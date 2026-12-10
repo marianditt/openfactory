@@ -1,42 +1,49 @@
 import { useState } from "react";
+import { Link, Navigate, useParams } from "react-router-dom";
 import {
   AlertTriangle,
+  ArrowLeft,
   CheckCircle2,
   ClipboardCopy,
   GitBranch,
+  GitCompareArrows,
   Hash,
+  ListTree,
   Loader2,
+  MessageSquareDot,
   ScrollText,
   Server,
   Square,
 } from "lucide-react";
-import type { ConnectionState } from "../hooks/useRunEvents";
-import { useCancel, useRun } from "../hooks/useRuns";
-import type { RunEvent } from "../lib/types";
+import { useCancel, useDiff, useRun, useRunInterrupts } from "../hooks/useRuns";
+import { useRunEvents } from "../hooks/useRunEvents";
 import { relativeTime, shortId, shortSha } from "../lib/format";
 import { cn } from "../lib/cn";
-import { PhaseGraph } from "./PhaseGraph";
-import { LogStream } from "./LogStream";
-import { StatusBadge } from "./StatusBadge";
-import { Badge } from "./ui/badge";
-import { Button } from "./ui/button";
+import { PhaseGraph } from "../components/PhaseGraph";
+import { LogStream } from "../components/LogStream";
+import { DiffPanel } from "../components/DiffPanel";
+import { InterruptPanel } from "../components/InterruptPanel";
+import { StatusBadge } from "../components/StatusBadge";
+import { Badge } from "../components/ui/badge";
+import { Button } from "../components/ui/button";
 
-export function RunDetail({
-  runId,
-  events,
-  connection,
-}: {
-  runId: string;
-  events: RunEvent[];
-  connection: ConnectionState;
-}) {
+type Tab = "stream" | "changes";
+
+function RunView({ runId }: { runId: string }) {
   const runQuery = useRun(runId);
+  const interrupts = useRunInterrupts(runId);
+  const diff = useDiff(runId);
   const cancel = useCancel(runId);
+  const { events, connection } = useRunEvents(runId);
+
+  const [tab, setTab] = useState<Tab>("stream");
   const [copied, setCopied] = useState(false);
 
   const run = runQuery.data;
   const plan = run?.plan;
   const active = run ? ["queued", "running", "needs_input"].includes(run.status) : false;
+  const pending = (interrupts.data ?? []).filter((item) => item.status === "pending");
+  const changedFiles = diff.data?.files.length ?? 0;
 
   const copyId = async () => {
     try {
@@ -48,9 +55,21 @@ export function RunDetail({
     }
   };
 
+  const focusAttention = () => {
+    document.getElementById("attention")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3">
-      <div className="surface relative overflow-hidden px-4 py-3">
+    <div className="page-shell space-y-3">
+      <Link
+        to="/"
+        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-ink-faint transition hover:text-ink-muted"
+      >
+        <ArrowLeft className="h-3.5 w-3.5" />
+        All runs
+      </Link>
+
+      <div className="surface relative overflow-hidden px-4 py-3.5">
         <div className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-glow/50 to-transparent" />
         <div className="flex flex-wrap items-center gap-2">
           <StatusBadge status={run?.status ?? "queued"} />
@@ -91,7 +110,7 @@ export function RunDetail({
           </div>
         </div>
 
-        <h1 className="mt-2 text-[15px] font-medium leading-snug text-ink">
+        <h1 className="mt-2 text-[15px] font-medium leading-snug text-ink sm:text-base">
           {run?.task ?? "Loading run…"}
         </h1>
 
@@ -112,8 +131,8 @@ export function RunDetail({
             <span className="font-mono text-emerald-300/80">{shortSha(run.commit_sha)}</span>
           )}
           {plan && (
-            <details className="group">
-              <summary className="flex cursor-pointer list-none items-center gap-1 transition hover:text-ink-muted">
+            <details className="group w-full">
+              <summary className="flex w-fit cursor-pointer list-none items-center gap-1 transition hover:text-ink-muted">
                 <ScrollText className="h-3 w-3" />
                 plan
               </summary>
@@ -138,6 +157,12 @@ export function RunDetail({
         )}
       </div>
 
+      {pending.length > 0 && (
+        <div id="attention" className="scroll-mt-20">
+          <InterruptPanel interrupts={interrupts.data ?? []} scope="run" />
+        </div>
+      )}
+
       <div className="surface shrink-0 px-2.5 py-2.5">
         <div className="mb-1.5 flex items-center gap-2 px-1">
           <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
@@ -148,7 +173,66 @@ export function RunDetail({
         <PhaseGraph events={events} run={run} compact />
       </div>
 
-      <LogStream events={events} connection={connection} />
+      <div className="flex items-center gap-1 rounded-xl border border-midnight-700/60 bg-midnight-950/50 p-1">
+        <button
+          type="button"
+          onClick={() => setTab("stream")}
+          className={cn(
+            "flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-[11px] font-medium transition",
+            tab === "stream"
+              ? "bg-control text-ink shadow-glow-sm"
+              : "text-ink-faint hover:text-ink-muted",
+          )}
+        >
+          <ListTree className="h-3.5 w-3.5" />
+          Stream
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab("changes")}
+          className={cn(
+            "flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-[11px] font-medium transition",
+            tab === "changes"
+              ? "bg-control text-ink shadow-glow-sm"
+              : "text-ink-faint hover:text-ink-muted",
+          )}
+        >
+          <GitCompareArrows className="h-3.5 w-3.5" />
+          Changes
+          {changedFiles > 0 && (
+            <span className="rounded-full border border-midnight-600/60 bg-midnight-800/70 px-1.5 text-[9px] text-ink-muted">
+              {changedFiles}
+            </span>
+          )}
+        </button>
+      </div>
+
+      <div className="flex h-[58vh] min-h-[340px] flex-col">
+        {tab === "stream" ? (
+          <LogStream events={events} connection={connection} />
+        ) : (
+          <DiffPanel diff={diff.data} run={run} loading={diff.isLoading} />
+        )}
+      </div>
+
+      {pending.length > 0 && (
+        <div className="pointer-events-none fixed inset-x-0 bottom-[calc(72px+env(safe-area-inset-bottom))] z-30 flex justify-center px-4 lg:hidden">
+          <button
+            type="button"
+            onClick={focusAttention}
+            className="pointer-events-auto flex items-center gap-2 rounded-full border border-amber-300/50 bg-amber-400 px-4 py-2.5 text-[12px] font-semibold text-amber-950 shadow-[0_8px_30px_-6px_rgba(251,191,36,0.6)] active:translate-y-px"
+          >
+            <MessageSquareDot className="h-4 w-4 animate-pulse" />
+            {pending.length} {pending.length === 1 ? "decision" : "decisions"} waiting — answer
+          </button>
+        </div>
+      )}
     </div>
   );
+}
+
+export default function RunPage() {
+  const { runId } = useParams<{ runId: string }>();
+  if (!runId) return <Navigate to="/" replace />;
+  return <RunView runId={runId} />;
 }

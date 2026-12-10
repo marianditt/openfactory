@@ -19,10 +19,11 @@ and a light glow.
   indicator is green when connected, the selected run has a glowing left rail.
 - Monospace for machine data (ids, branches, SHAs, logs, diffs, model ids); Inter for prose.
 - Quiet motion: 150–300 ms transitions, no bouncing. Static content never glows.
-- Layout is runs sidebar + detail workspace + attention/diff column; below `xl` the third column
-  collapses.
-- Stack: React + TS + Vite + Tailwind v3 + TanStack Query + `@xyflow/react`; primitives are copied
-  in-repo (shadcn-style), no component-library runtime.
+- Layout is multi-page (Runs, Inbox, Settings, Run detail). Mobile uses a fixed bottom tab
+  bar; desktop uses a left rail. The pending-interrupt signal is persistent in the shell
+  (see ADR 0008) and the run page shows attention directly under the header.
+- Stack: React + TS + Vite + Tailwind v3 + TanStack Query + React Router + `@xyflow/react`;
+  primitives are copied in-repo (shadcn-style), no component-library runtime.
 
 ## Consequences
 

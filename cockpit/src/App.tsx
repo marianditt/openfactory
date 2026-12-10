@@ -1,81 +1,35 @@
-import { useEffect, useState } from "react";
-import { CloudOff } from "lucide-react";
-import { Composer } from "./components/Composer";
-import { EmptyState } from "./components/EmptyState";
-import { RightPanel } from "./components/RightPanel";
-import { RunDetail } from "./components/RunDetail";
-import { RunList } from "./components/RunList";
+import { Navigate, Route, Routes } from "react-router-dom";
+import { MobileNav, SideNav } from "./components/AppNav";
 import { TopBar } from "./components/TopBar";
-import { useConfig, useInbox, useRuns } from "./hooks/useRuns";
-import { useRunEvents } from "./hooks/useRunEvents";
+import { useConfig, useInbox } from "./hooks/useRuns";
+import InboxPage from "./pages/InboxPage";
+import RunPage from "./pages/RunPage";
+import RunsPage from "./pages/RunsPage";
+import SettingsPage from "./pages/SettingsPage";
 
 export default function App() {
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const runs = useRuns();
   const config = useConfig();
   const inbox = useInbox();
-  const { events, connection } = useRunEvents(selectedId);
-
-  useEffect(() => {
-    if (selectedId || !runs.data?.length) return;
-    const preferred =
-      runs.data.find((run) => run.status === "needs_input") ??
-      runs.data.find((run) => run.status === "running") ??
-      runs.data.find((run) => run.status === "queued") ??
-      runs.data[0];
-    setSelectedId(preferred.id);
-  }, [runs.data, selectedId]);
-
-  // If the selected run disappears from the list (e.g. backend reset), recover.
-  useEffect(() => {
-    if (selectedId && runs.data && !runs.data.some((run) => run.id === selectedId)) {
-      setSelectedId(runs.data[0]?.id ?? null);
-    }
-  }, [runs.data, selectedId]);
+  const pending = inbox.data?.length ?? 0;
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden">
-      <TopBar
-        config={config.data}
-        connection={selectedId ? connection : "idle"}
-        pending={inbox.data?.length ?? 0}
-      />
+    <div className="flex min-h-screen flex-col">
+      <TopBar config={config.data} pending={pending} />
 
-      <main className="grid min-h-0 flex-1 gap-3 p-3 lg:grid-cols-[300px_minmax(0,1fr)] xl:grid-cols-[320px_minmax(0,1fr)_400px]">
-        <aside className="flex min-h-0 flex-col gap-3">
-          <div className="shrink-0">
-            <Composer onCreated={(run) => setSelectedId(run.id)} />
-          </div>
+      <div className="flex flex-1">
+        <SideNav pending={pending} />
+        <main className="min-w-0 flex-1 pb-24 lg:pb-6">
+          <Routes>
+            <Route path="/" element={<RunsPage />} />
+            <Route path="/runs/:runId" element={<RunPage />} />
+            <Route path="/inbox" element={<InboxPage />} />
+            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </main>
+      </div>
 
-          {runs.isError ? (
-            <div className="surface flex flex-col items-center gap-2 px-4 py-8 text-center">
-              <CloudOff className="h-5 w-5 text-rose-300" />
-              <p className="text-[11px] text-ink-muted">Backend unreachable</p>
-              <p className="text-[10px] text-ink-faint">
-                Start it with <span className="font-mono">make dev-backend</span>
-              </p>
-            </div>
-          ) : (
-            <RunList
-              runs={runs.data ?? []}
-              selectedId={selectedId}
-              onSelect={setSelectedId}
-            />
-          )}
-        </aside>
-
-        <section className="min-h-0 min-w-0">
-          {selectedId ? (
-            <RunDetail runId={selectedId} events={events} connection={connection} />
-          ) : (
-            <EmptyState config={config.data} />
-          )}
-        </section>
-
-        <aside className="hidden min-h-0 xl:flex xl:flex-col">
-          <RightPanel runId={selectedId} />
-        </aside>
-      </main>
+      <MobileNav pending={pending} />
     </div>
   );
 }

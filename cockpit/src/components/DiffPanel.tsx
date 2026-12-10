@@ -54,7 +54,7 @@ export function DiffPanel({
   const totals = useMemo(() => diffTotals(files), [files]);
 
   return (
-    <section className="surface flex min-h-0 flex-col overflow-hidden">
+    <section className="surface flex h-full min-h-0 flex-col overflow-hidden">
       <div className="flex items-center gap-2 border-b border-midnight-700/50 px-4 py-2.5">
         <GitCommitHorizontal className="h-3.5 w-3.5 text-emerald-300/80" />
         <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">

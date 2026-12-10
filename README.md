@@ -55,12 +55,15 @@ Read the full design in [`docs/architecture.md`](docs/architecture.md).
 ## Cockpit
 
 A dark control room: near-black canvas, midnight-blue controls, and a light blue glow that
-marks what is live. Compose a task on the left, watch the LangGraph phases and event stream in
-the center, and answer agent questions or review the diff on the right.
+marks what is live. It is mobile-first and multi-page: **Runs** (dispatch and browse),
+**Run detail** (phases, live stream, diff), **Inbox** (every pending decision), and
+**Settings** (runtime and connectors). On phones it uses a bottom tab bar; on desktop a left
+rail.
 
 The cockpit is the **only** user entry point — agent questions, graph decisions, and (from
-Milestone 1) PR review all surface there as interrupts. See [`docs/cockpit.md`](docs/cockpit.md)
-for the layout and design tokens.
+Milestone 1) PR review all surface there as interrupts. A persistent amber badge on every
+page means you can always tell when the factory is waiting on you. See
+[`docs/cockpit.md`](docs/cockpit.md) for the layout and design tokens.
 
 ## Quickstart
 

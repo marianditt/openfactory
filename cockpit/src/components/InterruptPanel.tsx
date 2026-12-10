@@ -1,5 +1,7 @@
 import { useState } from "react";
+import { Link } from "react-router-dom";
 import {
+  ArrowUpRight,
   ChevronDown,
   CircleCheck,
   Loader2,
@@ -9,7 +11,7 @@ import {
 } from "lucide-react";
 import type { Interrupt } from "../lib/types";
 import { useRespond } from "../hooks/useRuns";
-import { relativeTime } from "../lib/format";
+import { relativeTime, shortId } from "../lib/format";
 import { cn } from "../lib/cn";
 import { KindBadge } from "./StatusBadge";
 import { Button } from "./ui/button";
@@ -20,7 +22,13 @@ function choicesOf(interrupt: Interrupt): string[] {
   return Array.isArray(raw) ? raw.map(String) : [];
 }
 
-function InterruptCard({ interrupt }: { interrupt: Interrupt }) {
+function InterruptCard({
+  interrupt,
+  showRunLink,
+}: {
+  interrupt: Interrupt;
+  showRunLink?: boolean;
+}) {
   const [answer, setAnswer] = useState("");
   const [showPlan, setShowPlan] = useState(false);
   const respond = useRespond(interrupt.run_id);
@@ -42,6 +50,15 @@ function InterruptCard({ interrupt }: { interrupt: Interrupt }) {
       <div className="flex items-center gap-2">
         <MessageSquareDot className="h-3.5 w-3.5 text-amber-300" />
         <KindBadge kind={interrupt.kind} />
+        {showRunLink && (
+          <Link
+            to={`/runs/${interrupt.run_id}`}
+            className="flex items-center gap-0.5 rounded-md border border-midnight-600/60 bg-midnight-800/60 px-1.5 py-0.5 font-mono text-[10px] text-ink-muted transition hover:text-ink"
+          >
+            run {shortId(interrupt.run_id)}
+            <ArrowUpRight className="h-2.5 w-2.5" />
+          </Link>
+        )}
         <span className="ml-auto text-[10px] text-ink-faint">
           {relativeTime(interrupt.created_at)}
         </span>
@@ -108,9 +125,15 @@ function InterruptCard({ interrupt }: { interrupt: Interrupt }) {
         {respond.error && (
           <p className="mt-1.5 text-[11px] text-rose-300">{(respond.error as Error).message}</p>
         )}
-        <div className="mt-2 flex items-center justify-between">
-          <span className="text-[10px] text-ink-faint">⌘↵ to send</span>
-          <Button size="sm" variant="primary" disabled={!answer.trim() || respond.isPending} onClick={() => submit()}>
+        <div className="mt-2 flex items-center justify-between gap-2">
+          <span className="hidden text-[10px] text-ink-faint sm:inline">⌘↵ to send</span>
+          <Button
+            size="sm"
+            variant="primary"
+            className="ml-auto"
+            disabled={!answer.trim() || respond.isPending}
+            onClick={() => submit()}
+          >
             {respond.isPending ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
@@ -161,7 +184,13 @@ export function InterruptPanel({
             </p>
           </div>
         ) : (
-          pending.map((interrupt) => <InterruptCard key={interrupt.id} interrupt={interrupt} />)
+          pending.map((interrupt) => (
+            <InterruptCard
+              key={interrupt.id}
+              interrupt={interrupt}
+              showRunLink={scope === "inbox"}
+            />
+          ))
         )}
       </div>
     </section>

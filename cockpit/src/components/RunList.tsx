@@ -108,6 +108,11 @@ export function RunList({
                     <span className="font-mono">{shortId(run.id)}</span>
                     <span className="h-2.5 w-px bg-midnight-600/70" />
                     <span>{relativeTime(run.updated_at)}</span>
+                    {run.status === "needs_input" && (
+                      <span className="rounded-full border border-amber-400/40 bg-amber-400/15 px-1.5 py-px text-[9px] font-semibold uppercase tracking-wider text-amber-300">
+                        needs you
+                      </span>
+                    )}
                     <span className="ml-auto truncate font-mono text-[9px] uppercase tracking-wider">
                       {run.repo || "fixture"}
                     </span>
