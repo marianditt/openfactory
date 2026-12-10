@@ -1,0 +1,86 @@
+export type RunStatus =
+  | "queued"
+  | "running"
+  | "needs_input"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
+
+export type InterruptKind = "agent_question" | "graph_decision" | "pr_review";
+export type InterruptStatus = "pending" | "answered" | "cancelled";
+
+export interface Run {
+  id: string;
+  status: RunStatus;
+  task: string;
+  repo: string | null;
+  issue: string | null;
+  branch: string | null;
+  commit_sha: string | null;
+  plan: string | null;
+  summary: string | null;
+  error: string | null;
+  awaiting_interrupt_id: string | null;
+  created_at: string;
+  updated_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface RunEvent {
+  id: number;
+  run_id: string;
+  seq: number;
+  type: string;
+  level: "info" | "warn" | "error";
+  message: string | null;
+  data: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface Interrupt {
+  id: string;
+  run_id: string;
+  kind: InterruptKind;
+  title: string;
+  body: string | null;
+  payload: Record<string, unknown>;
+  status: InterruptStatus;
+  response: string | null;
+  created_at: string;
+  answered_at: string | null;
+}
+
+export interface DiffResponse {
+  diff: string;
+  files: string[];
+}
+
+export interface PublicConfig {
+  fake_agent: boolean;
+  coder_model: string;
+  planner_model: string;
+  sandbox_enabled: boolean;
+  model_connector: string;
+}
+
+export const PHASES = [
+  { id: "intake", label: "Intake" },
+  { id: "plan", label: "Plan" },
+  { id: "clarify", label: "Clarify" },
+  { id: "code", label: "Code" },
+  { id: "commit", label: "Commit" },
+  { id: "done", label: "Done" },
+] as const;
+
+export const EVENT_TYPES = [
+  "run.created",
+  "run.status",
+  "phase.started",
+  "phase.finished",
+  "log",
+  "interrupt.created",
+  "interrupt.answered",
+  "artifact.updated",
+  "error",
+] as const;

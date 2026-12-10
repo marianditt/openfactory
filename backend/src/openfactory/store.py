@@ -1,0 +1,441 @@
+"""SQLite-backed repositories for runs, events, and interrupts.
+
+The store is deliberately small and explicit. Every write goes through one
+asyncio lock so we get a consistent per-run event sequence without relying on a
+second process. Reads use short-lived connections (WAL allows them alongside the
+writer).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+from .db import connect, init_db
+from .models import (
+    Event,
+    Interrupt,
+    InterruptKind,
+    InterruptStatus,
+    Run,
+    RunCreate,
+    RunStatus,
+    utcnow,
+)
+
+
+def _new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:20]}"
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value else None
+
+
+def _dt(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value) if value else None
+
+
+def _run_from_row(row: aiosqlite.Row) -> Run:
+    return Run(
+        id=row["id"],
+        status=RunStatus(row["status"]),
+        task=row["task"],
+        repo=row["repo"],
+        issue=row["issue"],
+        branch=row["branch"],
+        commit_sha=row["commit_sha"],
+        plan=row["plan"],
+        summary=row["summary"],
+        error=row["error"],
+        awaiting_interrupt_id=row["awaiting_interrupt_id"],
+        created_at=_dt(row["created_at"]),
+        updated_at=_dt(row["updated_at"]),
+        started_at=_dt(row["started_at"]),
+        finished_at=_dt(row["finished_at"]),
+        resume=bool(row["resume"]),
+        resume_interrupt_id=row["resume_interrupt_id"],
+    )
+
+
+def _event_from_row(row: aiosqlite.Row) -> Event:
+    return Event(
+        id=row["id"],
+        run_id=row["run_id"],
+        seq=row["seq"],
+        type=row["type"],
+        level=row["level"],
+        message=row["message"],
+        data=json.loads(row["data"] or "{}"),
+        created_at=_dt(row["created_at"]),
+    )
+
+
+def _interrupt_from_row(row: aiosqlite.Row) -> Interrupt:
+    return Interrupt(
+        id=row["id"],
+        run_id=row["run_id"],
+        kind=InterruptKind(row["kind"]),
+        title=row["title"],
+        body=row["body"],
+        payload=json.loads(row["payload"] or "{}"),
+        status=InterruptStatus(row["status"]),
+        response=row["response"],
+        created_at=_dt(row["created_at"]),
+        answered_at=_dt(row["answered_at"]),
+    )
+
+
+class Store:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._write_lock = asyncio.Lock()
+
+    async def init(self) -> None:
+        await init_db(self.db_path)
+
+    async def _read_one(self, query: str, params: tuple[Any, ...] = ()) -> aiosqlite.Row | None:
+        async with connect(self.db_path) as conn:
+            cursor = await conn.execute(query, params)
+            return await cursor.fetchone()
+
+    async def _read_all(self, query: str, params: tuple[Any, ...] = ()) -> list[aiosqlite.Row]:
+        async with connect(self.db_path) as conn:
+            cursor = await conn.execute(query, params)
+            return list(await cursor.fetchall())
+
+    # ── runs ────────────────────────────────────────────────────────────────
+
+    async def create_run(self, payload: RunCreate) -> Run:
+        now = utcnow()
+        run = Run(
+            id=_new_id("run"),
+            status=RunStatus.QUEUED,
+            task=payload.task,
+            repo=payload.repo,
+            issue=payload.issue,
+            created_at=now,
+            updated_at=now,
+        )
+        async with self._write_lock, connect(self.db_path) as conn:
+            await conn.execute(
+                """
+                INSERT INTO runs (id, status, task, repo, issue, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run.id,
+                    run.status.value,
+                    run.task,
+                    run.repo,
+                    run.issue,
+                    _iso(run.created_at),
+                    _iso(run.updated_at),
+                ),
+            )
+            await conn.commit()
+        return run
+
+    async def get_run(self, run_id: str) -> Run | None:
+        row = await self._read_one("SELECT * FROM runs WHERE id = ?", (run_id,))
+        return _run_from_row(row) if row else None
+
+    async def list_runs(self, status: RunStatus | None = None, limit: int = 100) -> list[Run]:
+        if status is None:
+            rows = await self._read_all(
+                "SELECT * FROM runs ORDER BY created_at DESC LIMIT ?", (limit,)
+            )
+        else:
+            rows = await self._read_all(
+                "SELECT * FROM runs WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+                (status.value, limit),
+            )
+        return [_run_from_row(row) for row in rows]
+
+    async def claim_next(self) -> Run | None:
+        """Atomically move the oldest queued run to running."""
+        async with self._write_lock, connect(self.db_path) as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM runs WHERE status = ? ORDER BY created_at ASC LIMIT 1",
+                (RunStatus.QUEUED.value,),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                return None
+            now = utcnow()
+            await conn.execute(
+                "UPDATE runs SET status = ?, updated_at = ?, started_at = COALESCE(started_at, ?) "
+                "WHERE id = ?",
+                (RunStatus.RUNNING.value, _iso(now), _iso(now), row["id"]),
+            )
+            await conn.commit()
+            refreshed = _run_from_row(row)
+            refreshed.status = RunStatus.RUNNING
+            refreshed.updated_at = now
+            refreshed.started_at = _dt(row["started_at"]) or now
+            return refreshed
+
+    async def update_run(self, run_id: str, **fields: Any) -> Run | None:
+        allowed = {
+            "status",
+            "branch",
+            "commit_sha",
+            "plan",
+            "summary",
+            "error",
+            "awaiting_interrupt_id",
+            "resume",
+            "resume_interrupt_id",
+            "started_at",
+            "finished_at",
+        }
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"cannot update fields: {sorted(unknown)}")
+
+        values: dict[str, Any] = {"updated_at": utcnow()}
+        for key, value in fields.items():
+            if isinstance(value, RunStatus):
+                value = value.value
+            if isinstance(value, datetime):
+                value = _iso(value)
+            if isinstance(value, bool):
+                value = int(value)
+            values[key] = value
+
+        assignments = ", ".join(f"{key} = ?" for key in values)
+        params = (*values.values(), run_id)
+        async with self._write_lock, connect(self.db_path) as conn:
+            await conn.execute(f"UPDATE runs SET {assignments} WHERE id = ?", params)
+            await conn.commit()
+        return await self.get_run(run_id)
+
+    async def requeue_for_resume(self, run_id: str, interrupt_id: str) -> None:
+        await self.update_run(
+            run_id,
+            status=RunStatus.QUEUED,
+            resume=True,
+            resume_interrupt_id=interrupt_id,
+            awaiting_interrupt_id=None,
+        )
+
+    async def finish_run(
+        self,
+        run_id: str,
+        status: RunStatus,
+        *,
+        summary: str | None = None,
+        error: str | None = None,
+        plan: str | None = None,
+        branch: str | None = None,
+        commit_sha: str | None = None,
+    ) -> Run | None:
+        return await self.update_run(
+            run_id,
+            status=status,
+            summary=summary,
+            error=error,
+            plan=plan,
+            branch=branch,
+            commit_sha=commit_sha,
+            finished_at=utcnow(),
+            awaiting_interrupt_id=None,
+            resume=False,
+            resume_interrupt_id=None,
+        )
+
+    async def request_cancel(self, run_id: str) -> Run | None:
+        run = await self.get_run(run_id)
+        if run is None:
+            return None
+        if run.status in {RunStatus.QUEUED, RunStatus.NEEDS_INPUT}:
+            await self.cancel_pending_interrupts(run_id)
+            return await self.finish_run(
+                run_id, RunStatus.CANCELLED, error="cancelled by user"
+            )
+        async with self._write_lock, connect(self.db_path) as conn:
+            await conn.execute(
+                "UPDATE runs SET cancel_requested = 1, updated_at = ? WHERE id = ?",
+                (_iso(utcnow()), run_id),
+            )
+            await conn.commit()
+        return await self.get_run(run_id)
+
+    async def is_cancel_requested(self, run_id: str) -> bool:
+        row = await self._read_one(
+            "SELECT cancel_requested FROM runs WHERE id = ?", (run_id,)
+        )
+        return bool(row and row["cancel_requested"])
+
+    async def fail_stale_running(self) -> int:
+        """Mark runs left in `running` by a previous process as failed."""
+        async with self._write_lock, connect(self.db_path) as conn:
+            cursor = await conn.execute(
+                "SELECT COUNT(*) FROM runs WHERE status = ?", (RunStatus.RUNNING.value,)
+            )
+            (count,) = await cursor.fetchone()
+            if count:
+                now = _iso(utcnow())
+                await conn.execute(
+                    "UPDATE runs SET status = ?, error = ?, updated_at = ?, finished_at = ? "
+                    "WHERE status = ?",
+                    (
+                        RunStatus.FAILED.value,
+                        "backend restarted while the run was executing",
+                        now,
+                        now,
+                        RunStatus.RUNNING.value,
+                    ),
+                )
+                await conn.commit()
+        return int(count)
+
+    # ── events ──────────────────────────────────────────────────────────────
+
+    async def append_event(
+        self,
+        run_id: str,
+        type: str,
+        *,
+        message: str | None = None,
+        level: str = "info",
+        data: dict[str, Any] | None = None,
+    ) -> Event:
+        now = utcnow()
+        async with self._write_lock, connect(self.db_path) as conn:
+            cursor = await conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE run_id = ?", (run_id,)
+            )
+            (seq,) = await cursor.fetchone()
+            cursor = await conn.execute(
+                """
+                INSERT INTO events (run_id, seq, type, level, message, data, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, seq, type, level, message, json.dumps(data or {}), _iso(now)),
+            )
+            await conn.commit()
+            event_id = cursor.lastrowid
+        return Event(
+            id=event_id,
+            run_id=run_id,
+            seq=seq,
+            type=type,
+            level=level,
+            message=message,
+            data=data or {},
+            created_at=now,
+        )
+
+    async def list_events(self, run_id: str, after_id: int = 0, limit: int = 1000) -> list[Event]:
+        rows = await self._read_all(
+            "SELECT * FROM events WHERE run_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+            (run_id, after_id, limit),
+        )
+        return [_event_from_row(row) for row in rows]
+
+    # ── interrupts ──────────────────────────────────────────────────────────
+
+    async def create_interrupt(
+        self,
+        run_id: str,
+        kind: InterruptKind,
+        title: str,
+        *,
+        body: str | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> Interrupt:
+        now = utcnow()
+        interrupt = Interrupt(
+            id=_new_id("int"),
+            run_id=run_id,
+            kind=kind,
+            title=title,
+            body=body,
+            payload=payload or {},
+            created_at=now,
+        )
+        async with self._write_lock, connect(self.db_path) as conn:
+            await conn.execute(
+                """
+                INSERT INTO interrupts (id, run_id, kind, title, body, payload, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    interrupt.id,
+                    run_id,
+                    kind.value,
+                    title,
+                    body,
+                    json.dumps(interrupt.payload),
+                    interrupt.status.value,
+                    _iso(now),
+                ),
+            )
+            await conn.commit()
+        return interrupt
+
+    async def get_interrupt(self, interrupt_id: str) -> Interrupt | None:
+        row = await self._read_one("SELECT * FROM interrupts WHERE id = ?", (interrupt_id,))
+        return _interrupt_from_row(row) if row else None
+
+    async def list_interrupts(
+        self,
+        run_id: str | None = None,
+        status: InterruptStatus | None = None,
+    ) -> list[Interrupt]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status.value)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = await self._read_all(
+            f"SELECT * FROM interrupts {where} ORDER BY created_at DESC", tuple(params)
+        )
+        return [_interrupt_from_row(row) for row in rows]
+
+    async def answer_interrupt(
+        self, run_id: str, interrupt_id: str, response: str
+    ) -> Interrupt | None:
+        now = utcnow()
+        async with self._write_lock, connect(self.db_path) as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM interrupts WHERE id = ? AND run_id = ?", (interrupt_id, run_id)
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                return None
+            if row["status"] != InterruptStatus.PENDING.value:
+                raise ValueError("interrupt is not pending")
+            await conn.execute(
+                "UPDATE interrupts SET status = ?, response = ?, answered_at = ? WHERE id = ?",
+                (InterruptStatus.ANSWERED.value, response, _iso(now), interrupt_id),
+            )
+            await conn.commit()
+        await self.requeue_for_resume(run_id, interrupt_id)
+        return await self.get_interrupt(interrupt_id)
+
+    async def cancel_pending_interrupts(self, run_id: str) -> None:
+        now = utcnow()
+        async with self._write_lock, connect(self.db_path) as conn:
+            await conn.execute(
+                "UPDATE interrupts SET status = ?, answered_at = ? "
+                "WHERE run_id = ? AND status = ?",
+                (
+                    InterruptStatus.CANCELLED.value,
+                    _iso(now),
+                    run_id,
+                    InterruptStatus.PENDING.value,
+                ),
+            )
+            await conn.commit()

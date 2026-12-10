@@ -1,0 +1,206 @@
+"""HTTP API: runs, SSE, interrupts, diff, health."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Annotated
+
+from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
+
+from .. import __version__
+from ..connectors.repos import GitError, get_repo_provider
+from ..models import (
+    DiffResponse,
+    Event,
+    HealthResponse,
+    Interrupt,
+    InterruptResponse,
+    InterruptStatus,
+    PublicConfig,
+    Run,
+    RunCreate,
+    RunStatus,
+)
+
+router = APIRouter(prefix="/api")
+
+
+def _state(request: Request):
+    return request.app.state
+
+
+@router.get("/health", response_model=HealthResponse)
+async def health(request: Request) -> HealthResponse:
+    settings = _state(request).settings
+    return HealthResponse(status="ok", fake_agent=settings.fake_agent, version=__version__)
+
+
+@router.get("/config", response_model=PublicConfig)
+async def config(request: Request) -> PublicConfig:
+    settings = _state(request).settings
+    return PublicConfig(
+        fake_agent=settings.fake_agent,
+        coder_model=settings.coder_model,
+        planner_model=settings.planner_model,
+        sandbox_enabled=not settings.fake_agent,
+        model_connector=settings.model_connector,
+    )
+
+
+@router.post("/runs", response_model=Run, status_code=status.HTTP_201_CREATED)
+async def create_run(payload: RunCreate, request: Request) -> Run:
+    state = _state(request)
+    run = await state.store.create_run(payload)
+    await state.recorder.emit(
+        run.id,
+        "run.created",
+        message=run.task,
+        data={"run": run.model_dump(mode="json")},
+    )
+    state.worker.wake()
+    return run
+
+
+@router.get("/runs", response_model=list[Run])
+async def list_runs(
+    request: Request,
+    status_filter: Annotated[RunStatus | None, Query(alias="status")] = None,
+) -> list[Run]:
+    return await _state(request).store.list_runs(status_filter)
+
+
+@router.get("/runs/{run_id}", response_model=Run)
+async def get_run(run_id: str, request: Request) -> Run:
+    run = await _state(request).store.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    return run
+
+
+@router.get("/runs/{run_id}/events.json", response_model=list[Event])
+async def list_events(run_id: str, request: Request, after_id: int = 0) -> list[Event]:
+    run = await _state(request).store.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    return await _state(request).store.list_events(run_id, after_id=after_id)
+
+
+def _sse(event: Event) -> str:
+    data = json.dumps(event.model_dump(mode="json"))
+    return f"id: {event.id}\nevent: {event.type}\ndata: {data}\n\n"
+
+
+@router.get("/runs/{run_id}/events")
+async def stream_events(run_id: str, request: Request) -> StreamingResponse:
+    state = _state(request)
+    run = await state.store.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+
+    last_event_id = request.headers.get("last-event-id") or request.query_params.get("after")
+    try:
+        last = int(last_event_id) if last_event_id else 0
+    except ValueError:
+        last = 0
+
+    async def generate():
+        nonlocal last
+        async with state.bus.subscribe(run_id) as queue:
+            for event in await state.store.list_events(run_id, after_id=last):
+                last = event.id
+                yield _sse(event)
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=15)
+                except TimeoutError:
+                    yield ": heartbeat\n\n"
+                    continue
+                if event.id <= last:
+                    continue
+                last = event.id
+                yield _sse(event)
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get("/runs/{run_id}/interrupts", response_model=list[Interrupt])
+async def list_run_interrupts(run_id: str, request: Request) -> list[Interrupt]:
+    return await _state(request).store.list_interrupts(run_id)
+
+
+@router.get("/interrupts", response_model=list[Interrupt])
+async def list_interrupts(
+    request: Request,
+    status_filter: Annotated[
+        InterruptStatus | None, Query(alias="status")
+    ] = InterruptStatus.PENDING,
+) -> list[Interrupt]:
+    return await _state(request).store.list_interrupts(status=status_filter)
+
+
+@router.post(
+    "/runs/{run_id}/interrupts/{interrupt_id}/respond", response_model=Interrupt
+)
+async def respond(
+    run_id: str, interrupt_id: str, payload: InterruptResponse, request: Request
+) -> Interrupt:
+    state = _state(request)
+    try:
+        interrupt = await state.store.answer_interrupt(run_id, interrupt_id, payload.response)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if interrupt is None:
+        raise HTTPException(status_code=404, detail="interrupt not found")
+    await state.recorder.emit(
+        run_id,
+        "interrupt.answered",
+        message=payload.response,
+        data={"interrupt_id": interrupt_id, "response": payload.response},
+    )
+    state.worker.wake()
+    return interrupt
+
+
+@router.get("/runs/{run_id}/diff", response_model=DiffResponse)
+async def get_diff(run_id: str, request: Request) -> DiffResponse:
+    state = _state(request)
+    run = await state.store.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    workspace = state.settings.workspaces_dir / run_id
+    if not workspace.is_dir():
+        return DiffResponse(diff="", files=[])
+    provider = get_repo_provider(state.settings, run.repo)
+    try:
+        diff, files = await provider.diff(workspace)
+    except GitError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return DiffResponse(diff=diff, files=files)
+
+
+@router.post("/runs/{run_id}/cancel", response_model=Run, status_code=status.HTTP_202_ACCEPTED)
+async def cancel(run_id: str, request: Request) -> Run:
+    state = _state(request)
+    run = await state.store.request_cancel(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    await state.recorder.emit(
+        run_id,
+        "run.status",
+        message="cancellation requested",
+        data={"status": run.status.value, "cancel_requested": True},
+    )
+    state.worker.wake()
+    return run

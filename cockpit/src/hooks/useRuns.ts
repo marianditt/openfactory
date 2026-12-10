@@ -1,0 +1,91 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { api } from "../lib/api";
+import type { Run } from "../lib/types";
+
+const ACTIVE = new Set<Run["status"]>(["queued", "running", "needs_input"]);
+
+export function useConfig() {
+  return useQuery({ queryKey: ["config"], queryFn: api.config, staleTime: 60_000 });
+}
+
+export function useRuns() {
+  return useQuery({
+    queryKey: ["runs"],
+    queryFn: api.runs,
+    refetchInterval: 4_000,
+  });
+}
+
+export function useRun(runId: string | null) {
+  return useQuery({
+    queryKey: ["run", runId],
+    queryFn: () => api.run(runId!),
+    enabled: Boolean(runId),
+    refetchInterval: (query) => {
+      const run = query.state.data;
+      return run && ACTIVE.has(run.status) ? 2_000 : false;
+    },
+  });
+}
+
+export function useRunInterrupts(runId: string | null) {
+  return useQuery({
+    queryKey: ["interrupts", runId],
+    queryFn: () => api.interrupts(runId!),
+    enabled: Boolean(runId),
+    refetchInterval: 5_000,
+  });
+}
+
+export function useInbox() {
+  return useQuery({
+    queryKey: ["inbox"],
+    queryFn: api.inbox,
+    refetchInterval: 5_000,
+  });
+}
+
+export function useDiff(runId: string | null) {
+  return useQuery({
+    queryKey: ["diff", runId],
+    queryFn: () => api.diff(runId!),
+    enabled: Boolean(runId),
+  });
+}
+
+export function useCreateRun() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { task: string; repo: string | null; issue: string | null }) =>
+      api.createRun(input.task, input.repo, input.issue),
+    onSuccess: (run) => {
+      queryClient.invalidateQueries({ queryKey: ["runs"] });
+      queryClient.setQueryData(["run", run.id], run);
+    },
+  });
+}
+
+export function useRespond(runId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { interruptId: string; response: string }) =>
+      api.respond(runId!, input.interruptId, input.response),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["run", runId] });
+      queryClient.invalidateQueries({ queryKey: ["runs"] });
+      queryClient.invalidateQueries({ queryKey: ["interrupts", runId] });
+      queryClient.invalidateQueries({ queryKey: ["inbox"] });
+    },
+  });
+}
+
+export function useCancel(runId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.cancel(runId!),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["run", runId] });
+      queryClient.invalidateQueries({ queryKey: ["runs"] });
+    },
+  });
+}

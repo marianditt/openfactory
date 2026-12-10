@@ -1,0 +1,77 @@
+"""FastAPI application factory and lifespan wiring."""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+from ..agents import get_agent_runner
+from ..automation.runner import GraphRunner
+from ..config import get_settings
+from ..events import EventBus, EventRecorder
+from ..store import Store
+from ..worker import Worker
+from .routes import router
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+    )
+    settings = get_settings()
+    settings.ensure_dirs()
+
+    store = Store(settings.db_path)
+    await store.init()
+    bus = EventBus()
+    recorder = EventRecorder(store, bus)
+    agent = get_agent_runner(settings)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(settings, store, recorder, agent, checkpointer)
+        worker = Worker(store, recorder, runner)
+
+        app.state.settings = settings
+        app.state.store = store
+        app.state.bus = bus
+        app.state.recorder = recorder
+        app.state.worker = worker
+        app.state.runner = runner
+
+        await worker.start()
+        try:
+            yield
+        finally:
+            await worker.stop()
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(
+        title="OpenFactory",
+        version="0.1.0",
+        description="An operating system for agentic software development.",
+        lifespan=lifespan,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.include_router(router)
+
+    @app.get("/")
+    async def root() -> dict[str, str]:
+        return {"name": "openfactory", "docs": "/docs", "api": "/api"}
+
+    return app
+
+
+app = create_app()

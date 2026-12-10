@@ -1,0 +1,169 @@
+import { useState } from "react";
+import {
+  ChevronDown,
+  CircleCheck,
+  Loader2,
+  MessageSquareDot,
+  Send,
+  Sparkles,
+} from "lucide-react";
+import type { Interrupt } from "../lib/types";
+import { useRespond } from "../hooks/useRuns";
+import { relativeTime } from "../lib/format";
+import { cn } from "../lib/cn";
+import { KindBadge } from "./StatusBadge";
+import { Button } from "./ui/button";
+import { Textarea } from "./ui/input";
+
+function choicesOf(interrupt: Interrupt): string[] {
+  const raw = interrupt.payload.choices;
+  return Array.isArray(raw) ? raw.map(String) : [];
+}
+
+function InterruptCard({ interrupt }: { interrupt: Interrupt }) {
+  const [answer, setAnswer] = useState("");
+  const [showPlan, setShowPlan] = useState(false);
+  const respond = useRespond(interrupt.run_id);
+  const plan = typeof interrupt.payload.plan === "string" ? interrupt.payload.plan : null;
+  const choices = choicesOf(interrupt);
+
+  const submit = (value?: string) => {
+    const response = (value ?? answer).trim();
+    if (!response || respond.isPending) return;
+    respond.mutate(
+      { interruptId: interrupt.id, response },
+      { onSuccess: () => setAnswer("") },
+    );
+  };
+
+  return (
+    <article className="relative overflow-hidden rounded-xl border border-amber-400/25 bg-gradient-to-b from-amber-400/[0.07] to-midnight-900/80 p-3.5 shadow-[0_0_28px_-12px_rgba(251,191,36,0.45)]">
+      <div className="absolute inset-y-0 left-0 w-px bg-gradient-to-b from-amber-300/80 to-transparent" />
+      <div className="flex items-center gap-2">
+        <MessageSquareDot className="h-3.5 w-3.5 text-amber-300" />
+        <KindBadge kind={interrupt.kind} />
+        <span className="ml-auto text-[10px] text-ink-faint">
+          {relativeTime(interrupt.created_at)}
+        </span>
+      </div>
+
+      <h3 className="mt-2.5 text-[13px] font-medium leading-snug text-ink">
+        {interrupt.title}
+      </h3>
+      {interrupt.body && (
+        <p className="mt-1.5 whitespace-pre-wrap text-[12px] leading-relaxed text-ink-muted">
+          {interrupt.body}
+        </p>
+      )}
+
+      {plan && (
+        <div className="mt-2">
+          <button
+            type="button"
+            onClick={() => setShowPlan((value) => !value)}
+            className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-ink-faint transition hover:text-ink-muted"
+          >
+            <Sparkles className="h-3 w-3" />
+            proposed plan
+            <ChevronDown className={cn("h-3 w-3 transition", showPlan && "rotate-180")} />
+          </button>
+          {showPlan && (
+            <pre className="mt-1.5 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg border border-midnight-700/60 bg-midnight-950/70 p-2.5 font-mono text-[10.5px] leading-relaxed text-ink-muted">
+              {plan}
+            </pre>
+          )}
+        </div>
+      )}
+
+      {choices.length > 0 && (
+        <div className="mt-2.5 flex flex-wrap gap-1.5">
+          {choices.map((choice) => (
+            <Button
+              key={choice}
+              variant="outline"
+              size="sm"
+              disabled={respond.isPending}
+              onClick={() => submit(choice)}
+            >
+              {choice}
+            </Button>
+          ))}
+        </div>
+      )}
+
+      <div className="mt-2.5">
+        <Textarea
+          value={answer}
+          onChange={(event) => setAnswer(event.target.value)}
+          onKeyDown={(event) => {
+            if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+              event.preventDefault();
+              submit();
+            }
+          }}
+          rows={2}
+          placeholder="Answer the agent…"
+          className="border-midnight-600/60 bg-midnight-950/70 text-[12px]"
+        />
+        {respond.error && (
+          <p className="mt-1.5 text-[11px] text-rose-300">{(respond.error as Error).message}</p>
+        )}
+        <div className="mt-2 flex items-center justify-between">
+          <span className="text-[10px] text-ink-faint">⌘↵ to send</span>
+          <Button size="sm" variant="primary" disabled={!answer.trim() || respond.isPending} onClick={() => submit()}>
+            {respond.isPending ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Send className="h-3.5 w-3.5" />
+            )}
+            Send answer
+          </Button>
+        </div>
+      </div>
+    </article>
+  );
+}
+
+export function InterruptPanel({
+  interrupts,
+  scope,
+}: {
+  interrupts: Interrupt[];
+  scope: "run" | "inbox";
+}) {
+  const pending = interrupts.filter((interrupt) => interrupt.status === "pending");
+
+  return (
+    <section className="surface overflow-hidden">
+      <div className="flex items-center gap-2 border-b border-midnight-700/50 px-4 py-2.5">
+        <MessageSquareDot className="h-3.5 w-3.5 text-amber-300/90" />
+        <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
+          {scope === "run" ? "Attention" : "Interrupt inbox"}
+        </span>
+        <span
+          className={cn(
+            "ml-auto rounded-full border px-1.5 py-px text-[10px]",
+            pending.length > 0
+              ? "border-amber-400/30 bg-amber-400/10 text-amber-300"
+              : "border-midnight-600/60 bg-midnight-800/60 text-ink-faint",
+          )}
+        >
+          {pending.length} pending
+        </span>
+      </div>
+
+      <div className="space-y-2.5 p-3">
+        {pending.length === 0 ? (
+          <div className="flex flex-col items-center gap-2 rounded-xl border border-midnight-700/50 bg-midnight-900/40 px-4 py-7 text-center">
+            <CircleCheck className="h-5 w-5 text-emerald-400/70" />
+            <p className="text-[11px] text-ink-faint">
+              {scope === "run" ? "Nothing needs your input." : "No pending questions across runs."}
+            </p>
+          </div>
+        ) : (
+          pending.map((interrupt) => <InterruptCard key={interrupt.id} interrupt={interrupt} />)
+        )}
+      </div>
+    </section>
+  );
+}

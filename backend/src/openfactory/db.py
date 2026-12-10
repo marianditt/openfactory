@@ -1,0 +1,87 @@
+"""SQLite connection helpers and schema."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import aiosqlite
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    id                    TEXT PRIMARY KEY,
+    status                TEXT NOT NULL,
+    task                  TEXT NOT NULL,
+    repo                  TEXT,
+    issue                 TEXT,
+    branch                TEXT,
+    commit_sha            TEXT,
+    plan                  TEXT,
+    summary               TEXT,
+    error                 TEXT,
+    awaiting_interrupt_id TEXT,
+    resume                INTEGER NOT NULL DEFAULT 0,
+    resume_interrupt_id   TEXT,
+    cancel_requested      INTEGER NOT NULL DEFAULT 0,
+    created_at            TEXT NOT NULL,
+    updated_at            TEXT NOT NULL,
+    started_at            TEXT,
+    finished_at           TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_runs_status_created
+    ON runs (status, created_at);
+
+CREATE TABLE IF NOT EXISTS events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id     TEXT NOT NULL,
+    seq        INTEGER NOT NULL,
+    type       TEXT NOT NULL,
+    level      TEXT NOT NULL DEFAULT 'info',
+    message    TEXT,
+    data       TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs (id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_run_id
+    ON events (run_id, id);
+
+CREATE TABLE IF NOT EXISTS interrupts (
+    id          TEXT PRIMARY KEY,
+    run_id      TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    body        TEXT,
+    payload     TEXT NOT NULL DEFAULT '{}',
+    status      TEXT NOT NULL DEFAULT 'pending',
+    response    TEXT,
+    created_at  TEXT NOT NULL,
+    answered_at TEXT,
+    FOREIGN KEY (run_id) REFERENCES runs (id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_interrupts_run_status
+    ON interrupts (run_id, status);
+"""
+
+
+@asynccontextmanager
+async def connect(db_path: Path) -> AsyncIterator[aiosqlite.Connection]:
+    conn = await aiosqlite.connect(db_path)
+    conn.row_factory = aiosqlite.Row
+    await conn.execute("PRAGMA journal_mode=WAL")
+    await conn.execute("PRAGMA foreign_keys=ON")
+    await conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        yield conn
+    finally:
+        await conn.close()
+
+
+async def init_db(db_path: Path) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    async with connect(db_path) as conn:
+        await conn.executescript(SCHEMA)
+        await conn.commit()

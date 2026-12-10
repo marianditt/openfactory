@@ -1,0 +1,126 @@
+"""Model connectors render the LiteLLM gateway configuration.
+
+A connector is the "source of models" — exactly like a repo connector is the
+source of code. Swapping the connector changes where LiteLLM forwards requests,
+while the aliases OpenCode sees (`factory/coder`, `factory/planner`) stay stable.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+import yaml
+
+from ..config import Settings
+
+
+def _env_or_placeholder(name: str) -> str:
+    # LiteLLM understands `os.environ/NAME`; an empty value at runtime is a
+    # configuration error surfaced by the proxy, not by us.
+    return f"os.environ/{name}"
+
+
+def _qualify(model: str) -> str:
+    """LiteLLM needs a provider prefix for OpenAI-compatible endpoints."""
+    if "/" in model:
+        return model
+    return f"openai/{model}"
+
+
+class ModelConnector(Protocol):
+    name: str
+    description: str
+
+    def litellm_config(self, settings: Settings) -> dict[str, Any]: ...
+
+
+@dataclass
+class OpenCodeZenConnector:
+    """Route aliases to OpenCode Zen's OpenAI-compatible endpoint."""
+
+    name: str = "opencode-zen"
+    description: str = "OpenCode Zen (https://opencode.ai/zen) via LiteLLM"
+
+    def litellm_config(self, settings: Settings) -> dict[str, Any]:
+        return {
+            "model_list": [
+                {
+                    "model_name": "coder",
+                    "litellm_params": {
+                        "model": _qualify(settings.zen_coder_model),
+                        "api_base": settings.zen_base_url,
+                        "api_key": _env_or_placeholder("OPENCODE_API_KEY"),
+                    },
+                },
+                {
+                    "model_name": "planner",
+                    "litellm_params": {
+                        "model": _qualify(settings.zen_planner_model),
+                        "api_base": settings.zen_base_url,
+                        "api_key": _env_or_placeholder("OPENCODE_API_KEY"),
+                    },
+                },
+            ],
+            "general_settings": {
+                "master_key": _env_or_placeholder("LITELLM_MASTER_KEY"),
+            },
+            "litellm_settings": {"drop_params": True},
+        }
+
+
+@dataclass
+class OpenAICompatibleConnector:
+    """Any OpenAI-compatible endpoint (vLLM, OpenRouter, an internal gateway)."""
+
+    name: str = "openai-compatible"
+    description: str = "Any OpenAI-compatible chat-completions endpoint"
+
+    def litellm_config(self, settings: Settings) -> dict[str, Any]:
+        return {
+            "model_list": [
+                {
+                    "model_name": "coder",
+                    "litellm_params": {
+                        "model": _qualify(settings.openai_coder_model),
+                        "api_base": settings.openai_base_url,
+                        "api_key": _env_or_placeholder("OPENFACTORY_OPENAI_API_KEY"),
+                    },
+                },
+                {
+                    "model_name": "planner",
+                    "litellm_params": {
+                        "model": _qualify(settings.openai_planner_model),
+                        "api_base": settings.openai_base_url,
+                        "api_key": _env_or_placeholder("OPENFACTORY_OPENAI_API_KEY"),
+                    },
+                },
+            ],
+            "general_settings": {
+                "master_key": _env_or_placeholder("LITELLM_MASTER_KEY"),
+            },
+            "litellm_settings": {"drop_params": True},
+        }
+
+
+_CONNECTORS: dict[str, ModelConnector] = {
+    connector.name: connector
+    for connector in (OpenCodeZenConnector(), OpenAICompatibleConnector())
+}
+
+
+def available_model_connectors() -> dict[str, ModelConnector]:
+    return dict(_CONNECTORS)
+
+
+def get_model_connector(name: str) -> ModelConnector:
+    try:
+        return _CONNECTORS[name]
+    except KeyError as exc:
+        choices = ", ".join(sorted(_CONNECTORS))
+        raise ValueError(f"unknown model connector {name!r} (choose from {choices})") from exc
+
+
+def render_litellm_config(settings: Settings) -> str:
+    connector = get_model_connector(settings.model_connector)
+    return yaml.safe_dump(connector.litellm_config(settings), sort_keys=False)

@@ -1,0 +1,163 @@
+# OpenCode integration
+
+How OpenFactory drives headless OpenCode inside a sandbox, and how the agent talks back.
+
+Based on OpenCode **V2** docs (`opencode.ai/docs`). Verify against
+<https://opencode.ai/docs/> when upgrading.
+
+## Install & run
+
+- Sandbox image installs the CLI with `npm install -g @opencode/cli`
+  (the npm postinstall selects the native binary for the platform).
+- Headless command (one-shot, machine-readable):
+
+```bash
+opencode run \
+  --standalone \        # private server, no shared background service
+  --archived \          # keep scripted sessions out of inbox/session lists
+  --auto \              # auto-approve remaining `ask` rules (denies still win)
+  --format json \       # newline-delimited JSON events
+  --agent factory-builder \
+  --model factory/coder \
+  "<prompt>"
+```
+
+`--format json` gives NDJSON we can persist as logs. We parse the final answer for a sentinel
+(see below), not from the NDJSON shape, so this stays robust across minor output changes.
+
+## Injected bundle
+
+Per job, written into the cloned workspace before the container starts:
+
+```
+opencode.json
+AGENTS.md
+.opencode/agents/factory-planner.md
+.opencode/agents/factory-builder.md
+.opencode/skills/openfactory/SKILL.md
+```
+
+### `opencode.json` (shape)
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "factory/coder",
+  "default_agent": "factory-builder",
+  "update": "disable",
+  "permissions": [
+    { "action": "*", "resource": "*", "effect": "allow" },
+    { "action": "external_directory", "resource": "*", "effect": "deny" },
+    { "action": "read", "resource": ".git/**", "effect": "deny" },
+    { "action": "edit", "resource": ".git/**", "effect": "deny" },
+    { "action": "edit", "resource": ".opencode/**", "effect": "deny" },
+    { "action": "edit", "resource": "opencode.json", "effect": "deny" },
+    { "action": "edit", "resource": "opencode.jsonc", "effect": "deny" },
+    { "action": "webfetch", "resource": "*", "effect": "deny" },
+    { "action": "websearch", "resource": "*", "effect": "deny" },
+    { "action": "shell", "resource": "git push *", "effect": "deny" },
+    { "action": "shell", "resource": "sudo *", "effect": "deny" }
+  ],
+  "providers": {
+    "factory": {
+      "name": "OpenFactory Gateway",
+      "env": ["OPENFACTORY_LLM_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://litellm:4000/v1",
+        "apiKey": "{env:OPENFACTORY_LLM_KEY}"
+      },
+      "models": {
+        "coder":   { "modelID": "coder",   "name": "Factory Coder" },
+        "planner": { "modelID": "planner", "name": "Factory Planner" }
+      }
+    }
+  }
+}
+```
+
+Notes:
+- We use a **custom OpenAI-compatible provider** rather than OpenCode's experimental native
+  LiteLLM provider. It is stable, explicit, and still routes all traffic through LiteLLM.
+- `permissions` is ordered; the **last matching rule wins**, so broad `allow` comes first and
+  specific `deny` rules follow.
+- Default OpenCode policy allows `external_directory` access; we must deny it explicitly.
+- The container network is the real egress boundary; permissions are defense in depth.
+
+### Agent files
+
+`.opencode/agents/factory-planner.md`:
+
+```markdown
+---
+description: Plans a coding task and asks at most one clarifying question.
+mode: primary
+model: factory/planner
+---
+
+You are the OpenFactory planner. Read the repository, understand the task, and produce a concise
+implementation plan. If a single clarification is genuinely required, ask exactly one question.
+...
+```
+
+`.opencode/agents/factory-builder.md` is similar, with edits allowed and instructions to implement
+the plan.
+
+### Skills
+
+`.opencode/skills/openfactory/SKILL.md` is discovered automatically. It documents repository
+conventions and the result protocol.
+
+## Result protocol
+
+Headless agents cannot block on interactive `question`/permission prompts, so OpenFactory defines a
+sentinel the agent must emit as its **final line**:
+
+```text
+OPENFACTORY_RESULT: {"status":"plan","plan":"…"}
+OPENFACTORY_RESULT: {"status":"question","question":"…"}
+OPENFACTORY_RESULT: {"status":"done","summary":"…","changed_files":["…"]}
+```
+
+The driver parses the **last** occurrence of `OPENFACTORY_RESULT:` (falling back to the last fenced
+JSON block). Malformed output degrades gracefully: the planner treats the whole reply as the plan;
+the builder treats the reply as a summary.
+
+The graph maps `status=question` from the planner into a LangGraph `interrupt()`. On resume the
+answer is passed into the builder prompt. This keeps OpenCode one-shot while still supporting
+human-in-the-loop through the cockpit.
+
+## Sandbox invocation
+
+The backend launches a sibling container via the Docker socket:
+
+```bash
+docker run --rm \
+  --name openfactory-job-<run> \
+  --network openfactory-sandbox \        # internal network; only LiteLLM is reachable
+  --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,size=256m \
+  --tmpfs /home/agent:rw,noexec,nosuid,size=128m \
+  --mount type=bind,src=<host-workspace>,dst=/workspace \
+  --workdir /workspace \
+  --user 1000:1000 \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  --pids-limit 256 --memory 2g --cpus 2 \
+  -e HOME=/home/agent \
+  -e OPENFACTORY_LLM_KEY=<scoped-key> \
+  -e OPENCODE_FLAGS= \                   # we do not need experimental litellm
+  openfactory-sandbox:dev \
+  opencode run --standalone --archived --auto --format json \
+    --agent factory-builder --model factory/coder "<prompt>"
+```
+
+The workspace bind source must be the **host** path; when the backend itself runs in a container,
+`OPENFACTORY_HOST_WORKSPACES` bridges container path → host path.
+
+## Why not `opencode serve` yet?
+
+`opencode serve` + the HTTP API would let us answer native permission/question prompts live and
+stream structured events. That is richer but heavier. Milestone 0 uses one-shot `run` with
+graph-mediated questions (`docs/architecture.md#6-human-in-the-loop-protocol`). We keep the
+`AgentRunner` interface so a server-backed runner can replace the CLI runner later.

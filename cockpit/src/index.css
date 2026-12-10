@@ -1,0 +1,81 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-void font-sans text-ink antialiased;
+    background-image:
+      radial-gradient(1100px 760px at 6% -12%, rgba(59, 91, 219, 0.2), transparent 62%),
+      radial-gradient(900px 640px at 108% 4%, rgba(111, 140, 255, 0.11), transparent 56%),
+      radial-gradient(1000px 720px at 50% 118%, rgba(24, 40, 90, 0.38), transparent 60%);
+    background-attachment: fixed;
+  }
+
+  ::selection {
+    background: rgba(111, 140, 255, 0.32);
+    color: #fff;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #1a2e66 transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: #16264f;
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background: #22376f;
+    background-clip: padding-box;
+  }
+}
+
+@layer components {
+  .surface {
+    @apply rounded-2xl border border-midnight-700/70 bg-midnight-900/70 shadow-panel backdrop-blur-xl;
+  }
+
+  .surface-raised {
+    @apply rounded-xl border border-midnight-700/80 bg-midnight-850/80 shadow-panel backdrop-blur-xl;
+  }
+
+  .control-shell {
+    @apply bg-control shadow-glow-sm;
+  }
+
+  .glow-text {
+    text-shadow: 0 0 22px rgba(111, 140, 255, 0.55);
+  }
+
+  .grid-bg {
+    @apply bg-grid-lines bg-grid;
+  }
+
+  .hairline {
+    @apply border-midnight-700/60;
+  }
+
+  .focus-glow {
+    @apply outline-none ring-2 ring-glow/45 ring-offset-2 ring-offset-void;
+  }
+}

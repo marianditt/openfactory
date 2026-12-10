@@ -1,0 +1,64 @@
+# Roadmap
+
+Milestones are vertical slices. Each one ends in something demonstrable, not just scaffolding.
+
+## Milestone 0 — Local walking skeleton *(in progress)*
+
+**Goal:** prove the whole path Cockpit → Backend → LangGraph → agent → diff, locally.
+
+Scope:
+- Monorepo scaffold, Compose (LiteLLM + backend + cockpit), sandbox image.
+- SQLite state/event/queue schema; single-worker execution; SSE stream with replay.
+- LangGraph graph: `intake → plan → (clarify interrupt) → code → commit → done`, SQLite
+  checkpointer, resume via `Command(resume=…)`.
+- Deterministic fake agent (no key/Docker) **and** a real OpenCode runner wired to the sandbox.
+- OpenCode config/agent/skill injection + structured result protocol.
+- Cockpit: composer, run board, React Flow phase graph, live logs, interrupt card, diff viewer.
+- Fixture repo the agent edits and commits.
+- Docs: architecture, API, OpenCode integration, roadmap, ADRs.
+
+Acceptance criteria:
+- [ ] `make dev-backend` + `make dev-cockpit` runs with no LLM key or Docker.
+- [ ] Submitting a task creates a run that visibly walks the phases.
+- [ ] The fake agent asks one question; answering it resumes and completes the run.
+- [ ] The completed run shows the agent's change as a diff.
+- [ ] Backend tests pass; cockpit typechecks/builds.
+- [ ] Real OpenCode path is wired (`OPENFACTORY_FAKE_AGENT=0`) and documented.
+
+Out of scope: GitHub, PRs, push, wizard, multi-repo, auth, parallelism.
+
+## Milestone 1 — GitHub, review/merge, wizard
+
+**Goal:** real issue → PR → review/merge, plus the setup experience.
+
+- `RepoProvider` interface finalized; GitHub implementation (PAT).
+- Backend mirror + credential-free job clone + backend fetch/push (no token in sandbox).
+- Push branch, open PR, `pr_review` interrupt, cockpit review + merge.
+- Sandbox hardening pass: internal network verified, egress allowlist tested, resource limits,
+  permission regression tests.
+- LiteLLM per-job virtual keys + retry/fallback policy + error surfacing.
+- `openfactory` CLI (Typer + Rich): `init` (guided setup, keys, connectors, endpoints),
+  `up/down/status/doctor`, `add connector` (scaffolds boilerplate + extension point),
+  `migrate`. Wraps Docker Compose.
+- Manifest (`openfactory.yaml`) + `.env` generation; connector registry.
+
+Acceptance criteria:
+- [ ] From a clean machine, `openfactory init && openfactory up` yields a working stack.
+- [ ] A real GitHub issue produces a PR; sandbox never sees the PAT.
+- [ ] Cockpit can approve and merge; status round-trips from GitHub.
+- [ ] `openfactory add connector` produces a runnable, documented scaffold.
+
+## Milestone 2 — Extensibility & operations
+
+- Connector packages for Jira/AWS/Grafana (manifest-driven, entry points).
+- Agent/skill bundles; reviewer agent; multi-step test/fix loop.
+- Metrics (duration, tokens, cost), richer status visualizations, run history.
+- Migrations, backup/restore, `doctor` diagnostics.
+- Optional worker split (separate process) and Postgres/Redis backends behind interfaces.
+- Multi-repo runs and, later, concurrency.
+
+## Non-goals (for now)
+
+- A hosted multi-tenant SaaS.
+- Replacing GitHub/Jira UIs.
+- Letting agents talk directly to users outside the cockpit.

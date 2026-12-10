@@ -1,0 +1,95 @@
+# Models and connectors
+
+OpenFactory does not hardcode a model provider. Agents ask for stable aliases
+(`factory/coder`, `factory/planner`); a **model connector** decides what those
+aliases point at. This mirrors repository connectors: the connector is the
+source, the alias is the stable handle.
+
+## Upstream vs downstream
+
+Direction is relative to the gateway:
+
+```
+OpenCode (sandbox)  ──request──▶  LiteLLM  ──request──▶  model provider
+   downstream                    proxy                     upstream
+```
+
+- **Downstream** — toward the consumer. OpenCode and the backend are downstream of the gateway.
+- **Upstream** — toward the source. The provider/model that actually generates tokens is upstream.
+- An **upstream model** is therefore the real model behind a LiteLLM alias.
+
+Because the alias is stable, we can swap providers or models, add retries/fallbacks, and
+scope keys **without touching agent prompts or OpenCode config**.
+
+In a pipeline sense "upstream" can also mean an earlier stage (planner before coder). Here it
+always refers to the provider side unless stated otherwise.
+
+## Request path
+
+```
+agent (factory/coder)
+  → OpenCode custom provider "factory" (OpenAI-compatible, baseURL = LiteLLM)
+  → LiteLLM alias "coder"
+  → upstream model (e.g. OpenCode Zen "gpt-5.3-codex")
+```
+
+Only LiteLLM holds the upstream API key. The sandbox sees a LiteLLM URL and a scoped key
+(`OPENFACTORY_LLM_KEY`); in Milestone 1 this becomes a per-job virtual key.
+
+## Connectors
+
+| Connector | Upstream | Aliases |
+| --- | --- | --- |
+| `opencode-zen` (default) | OpenCode Zen, `https://opencode.ai/zen/v1` | `coder`, `planner` |
+| `openai-compatible` | any OpenAI-compatible endpoint (vLLM, OpenRouter, internal gateway) | `coder`, `planner` |
+
+Configure with:
+
+```dotenv
+OPENFACTORY_MODEL_CONNECTOR=opencode-zen
+OPENFACTORY_ZEN_BASE_URL=https://opencode.ai/zen/v1
+OPENFACTORY_ZEN_CODER_MODEL=gpt-5.3-codex
+OPENFACTORY_ZEN_PLANNER_MODEL=claude-haiku-4-5
+OPENCODE_API_KEY=...
+```
+
+or:
+
+```dotenv
+OPENFACTORY_MODEL_CONNECTOR=openai-compatible
+OPENFACTORY_OPENAI_BASE_URL=http://my-gateway/v1
+OPENFACTORY_OPENAI_CODER_MODEL=my-coder
+OPENFACTORY_OPENAI_PLANNER_MODEL=my-planner
+OPENFACTORY_OPENAI_API_KEY=...
+```
+
+Then render the gateway config and start the stack:
+
+```bash
+make models                       # writes docker/litellm/config.yaml
+docker compose up --build
+```
+
+`make models` is also a dependency of `make up`.
+
+### OpenCode Zen notes
+
+- Zen is an OpenAI-compatible endpoint with several protocol surfaces. OpenAI-compatible
+  chat-completions is sufficient for LiteLLM.
+- Model IDs evolve. Check `https://opencode.ai/zen/v1/models`, then update
+  `OPENFACTORY_ZEN_CODER_MODEL` / `OPENFACTORY_ZEN_PLANNER_MODEL` and re-render.
+- Keys are created at <https://opencode.ai/auth>. Free-tier models may require the OpenCode
+  client; paid models work through any client.
+
+## Adding a connector
+
+Implement the `ModelConnector` protocol (`backend/src/openfactory/connectors/models.py`):
+a `name`, a `description`, and `litellm_config(settings)` returning a LiteLLM mapping. Register
+it in `_CONNECTORS`. Milestone 2 turns this into a manifest-driven package with entry points and
+a scaffold command (`openfactory add connector`).
+
+## Failure handling
+
+LiteLLM owns retries and fallbacks. The backend observes failures through the sandbox exit
+code, the agent's emitted result, and proxy health. Milestone 1 adds explicit retry/fallback
+policy and per-job keys so spend and failures are isolated.

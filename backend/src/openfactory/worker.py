@@ -1,0 +1,76 @@
+"""Background worker: claims queued runs and executes them one at a time."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from .automation.runner import GraphRunner
+from .events import EventRecorder
+from .models import RunStatus
+from .store import Store
+
+logger = logging.getLogger(__name__)
+
+
+class Worker:
+    def __init__(self, store: Store, recorder: EventRecorder, runner: GraphRunner) -> None:
+        self.store = store
+        self.recorder = recorder
+        self.runner = runner
+        self._wake = asyncio.Event()
+        self._task: asyncio.Task | None = None
+        self._stopping = False
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    async def start(self) -> None:
+        stale = await self.store.fail_stale_running()
+        if stale:
+            logger.warning("marked %s stale running run(s) as failed", stale)
+        self._task = asyncio.create_task(self._loop(), name="openfactory-worker")
+
+    async def stop(self) -> None:
+        self._stopping = True
+        self._wake.set()
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+
+    async def _loop(self) -> None:
+        while not self._stopping:
+            run = await self.store.claim_next()
+            if run is None:
+                self._wake.clear()
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=1.0)
+                except TimeoutError:
+                    pass
+                continue
+
+            await self.recorder.emit(
+                run.id,
+                "run.status",
+                message="running",
+                data={"status": RunStatus.RUNNING.value, "run_id": run.id},
+            )
+            try:
+                await self.runner.execute(run)
+            except Exception as exc:  # noqa: BLE001 - last-resort guard
+                logger.exception("unhandled error executing run %s", run.id)
+                updated = await self.store.finish_run(
+                    run.id, RunStatus.FAILED, error=str(exc) or exc.__class__.__name__
+                )
+                await self.recorder.emit(run.id, "error", message=str(exc), level="error")
+                if updated:
+                    await self.recorder.emit(
+                        run.id,
+                        "run.status",
+                        message=updated.status.value,
+                        data={"status": updated.status.value},
+                    )

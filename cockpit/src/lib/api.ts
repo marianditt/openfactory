@@ -1,0 +1,53 @@
+import type {
+  DiffResponse,
+  Interrupt,
+  PublicConfig,
+  Run,
+  RunEvent,
+} from "./types";
+
+const BASE = "/api";
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`${BASE}${path}`, {
+    headers: { "Content-Type": "application/json" },
+    ...init,
+  });
+  if (!response.ok) {
+    let detail = response.statusText;
+    try {
+      const body = (await response.json()) as { detail?: string };
+      detail = body.detail ?? detail;
+    } catch {
+      /* ignore */
+    }
+    throw new Error(detail || `request failed (${response.status})`);
+  }
+  return (await response.json()) as T;
+}
+
+export const api = {
+  health: () => request<{ status: string; fake_agent: boolean; version: string }>("/health"),
+  config: () => request<PublicConfig>("/config"),
+  runs: () => request<Run[]>("/runs"),
+  run: (id: string) => request<Run>(`/runs/${id}`),
+  createRun: (task: string, repo: string | null, issue: string | null) =>
+    request<Run>("/runs", {
+      method: "POST",
+      body: JSON.stringify({ task, repo: repo || null, issue: issue || null }),
+    }),
+  events: (id: string) => request<RunEvent[]>(`/runs/${id}/events.json`),
+  interrupts: (id: string) => request<Interrupt[]>(`/runs/${id}/interrupts`),
+  inbox: () => request<Interrupt[]>("/interrupts?status=pending"),
+  respond: (runId: string, interruptId: string, response: string) =>
+    request<Interrupt>(`/runs/${runId}/interrupts/${interruptId}/respond`, {
+      method: "POST",
+      body: JSON.stringify({ response }),
+    }),
+  cancel: (id: string) => request<Run>(`/runs/${id}/cancel`, { method: "POST" }),
+  diff: (id: string) => request<DiffResponse>(`/runs/${id}/diff`),
+};
+
+export function runEventUrl(id: string, after = 0): string {
+  return `${BASE}/runs/${id}/events?after=${after}`;
+}

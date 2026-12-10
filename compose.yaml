@@ -1,0 +1,59 @@
+name: openfactory
+
+services:
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    restart: unless-stopped
+    command: ["--config", "/app/config.yaml", "--host", "0.0.0.0", "--port", "4000"]
+    volumes:
+      - ./docker/litellm/config.yaml:/app/config.yaml:ro
+    environment:
+      OPENCODE_API_KEY: ${OPENCODE_API_KEY:-}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-openfactory-master}
+    ports:
+      - "4000:4000"
+    networks:
+      - default
+      - sandbox
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      OPENFACTORY_DB: /data/openfactory.db
+      OPENFACTORY_WORKSPACES: /data/workspaces
+      # Host path Docker must bind-mount into job containers.
+      OPENFACTORY_HOST_WORKSPACES: ${PWD}/data/workspaces
+      OPENFACTORY_FIXTURE_REPO: /fixtures/demo-repo
+      OPENFACTORY_LITELLM_BASE_URL: http://litellm:4000
+      OPENFACTORY_SANDBOX_NETWORK: openfactory-sandbox
+      OPENFACTORY_SANDBOX_LITELLM_BASE_URL: http://litellm:4000/v1
+    volumes:
+      - ./data:/data
+      - ./fixtures:/fixtures:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "8000:8000"
+    depends_on:
+      - litellm
+    networks:
+      - default
+
+  cockpit:
+    build: ./cockpit
+    restart: unless-stopped
+    ports:
+      - "5173:80"
+    depends_on:
+      - backend
+    networks:
+      - default
+
+networks:
+  default:
+  sandbox:
+    name: openfactory-sandbox
+    internal: true
