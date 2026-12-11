@@ -1,6 +1,6 @@
 """`openfactory.yaml` manifest: non-secret project configuration.
 
-Secrets stay in `.env`; the manifest records the choices the CLI wizard made and
+Secrets stay in `.env`; the manifest records the choices `openfactory init` made and
 lets `openfactory up` render the gateway config deterministically.
 """
 

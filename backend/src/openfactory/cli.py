@@ -1,4 +1,4 @@
-"""`openfactory` command line: setup wizard, stack lifecycle, diagnostics, scaffolds.
+"""`openfactory` CLI: guided setup, stack lifecycle, diagnostics, scaffolds.
 
 The CLI wraps Docker Compose so a new user can go from nothing to a running
 factory, and it renders the LiteLLM gateway config from a connector + manifest.

@@ -25,9 +25,9 @@ Acceptance criteria:
 - [x] Backend tests pass; cockpit typechecks/builds.
 - [x] Real OpenCode path is wired (`OPENFACTORY_FAKE_AGENT=0`) and documented.
 
-Out of scope: GitHub, PRs, push, wizard, multi-repo, auth, parallelism.
+Out of scope: GitHub, PRs, push, guided setup, multi-repo, auth, parallelism.
 
-## Milestone 1 — GitHub, review/merge, wizard *(implemented; release verification pending)*
+## Milestone 1 — GitHub, review/merge, guided setup *(implemented; release verification pending)*
 
 **Goal:** real issue → PR → review/merge, plus the setup experience.
 

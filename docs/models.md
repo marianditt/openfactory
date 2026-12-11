@@ -70,7 +70,7 @@ make models                       # writes docker/litellm/config.yaml
 docker compose up --build
 ```
 
-`make models` is also a dependency of `make up`. With the wizard, `openfactory init` records the
+`make models` is also a dependency of `make up`. With guided setup, `openfactory init` records the
 choice in `openfactory.yaml`, and `openfactory up` re-renders the gateway from it.
 
 ### OpenCode Zen notes

@@ -3,7 +3,7 @@ UV ?= uv
 MODEL_CONNECTOR ?= opencode-zen
 LITELLM_CONFIG ?= docker/litellm/config.yaml
 
-.PHONY: help install dev-backend dev-cockpit sandbox-image up down logs test lint models demo smoke sandbox-check wizard status doctor
+.PHONY: help install dev-backend dev-cockpit sandbox-image up down logs test lint models demo smoke sandbox-check init status doctor
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -49,7 +49,7 @@ smoke: ## Run the end-to-end backend smoke test
 sandbox-check: ## Verify the sandbox network blocks public egress
 	./scripts/verify_sandbox.sh
 
-wizard: ## Guided setup: write openfactory.yaml, .env, and gateway config
+init: ## Guided setup: write openfactory.yaml, .env, and gateway config
 	$(UV) run openfactory init
 
 status: ## Show stack health and pending decisions

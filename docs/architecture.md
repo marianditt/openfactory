@@ -56,7 +56,7 @@ time, this is simple and adequate.
 - `connectors` — repo providers (fixture, GitHub) and model connectors (LiteLLM config), plus the
   local plugin registry.
 - `opencode` — bundle injection and per-invocation LiteLLM key management.
-- `manifest` / `cli` / `scaffold` — `openfactory.yaml`, the setup wizard, lifecycle commands, and
+- `manifest` / `cli` / `scaffold` — `openfactory.yaml`, guided setup, lifecycle commands, and
   connector scaffolding.
 - `api` — FastAPI routes + SSE.
 
@@ -237,5 +237,5 @@ Details, exact config, and the result protocol: [`opencode-integration.md`](open
 
 - Jira, AWS, and Grafana connectors (the interfaces and plugin registry exist).
 - Multi-repo runs, parallel jobs, multi-user/auth.
-- A hosted installer; the wizard wraps Docker Compose and currently builds from the checkout.
+- A hosted installer; the CLI wraps Docker Compose and currently builds from the checkout.
 - Hosted/versioned image distribution (init/up work from a checkout; publishing images is next).

@@ -7,10 +7,10 @@ OpenFactory turns a task or issue into reviewed code. You submit work in a **coc
 diff/branch and a GitHub PR that you review and merge — with every agent interaction routed back
 through the cockpit.
 
-> **Status: Milestone 1 — GitHub PRs, review/merge, and the setup wizard.**
+> **Status: Milestone 1 — GitHub PRs, review/merge, and guided setup.**
 > The local loop runs against a fixture repo in deterministic *fake-agent* mode, and against a
 > real GitHub repo with a PAT: the backend clones from a token-free local mirror, pushes the
-> branch, opens a PR, and pauses in the cockpit for approval before merging. The setup wizard
+> branch, opens a PR, and pauses in the cockpit for approval before merging. The OpenFactory CLI
 > (`openfactory init/up`) and connector scaffolds are in place. See
 > [`docs/roadmap.md`](docs/roadmap.md).
 
@@ -25,7 +25,7 @@ manifests, and a CLI that operates the whole system.
 | nodes / topics | LangGraph runs / events |
 | packages | connectors, agent/skill/tool bundles |
 | launch + params | `openfactory.yaml` manifests |
-| `ros2` CLI | `openfactory init/up/status/doctor` wizard |
+| `ros2` CLI | `openfactory` CLI |
 | package registry | local connector plugins (`openfactory add connector`) |
 
 ## Architecture at a glance
@@ -72,14 +72,18 @@ page means you can always tell when the factory is waiting on you. See
 
 ## Quickstart
 
-### Option A — one-command local stack (wizard)
+**Prerequisites:** [`uv`](https://docs.astral.sh/uv/) and Docker with Compose v2. The CLI
+currently builds images from a checkout (see the distribution note below). To work on the code
+rather than run it, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Run from an OpenFactory checkout so the wizard can find the Compose stack and build contexts:
+### Option A — one-command local stack (OpenFactory CLI)
+
+Run from an OpenFactory checkout so the CLI can find the Compose stack and build contexts:
 
 ```bash
 uv sync
-uv run openfactory init      # guided: model connector, repo connector, ports, keys
-uv run openfactory up        # render gateway → build sandbox if needed → compose up
+uv run openfactory init      # guided: agent mode, model connector, repo connector, ports, keys
+uv run openfactory up        # render gateway → build if needed → compose up
 uv run openfactory status    # services, health, pending decisions
 ```
 
@@ -87,26 +91,18 @@ uv run openfactory status    # services, health, pending decisions
 `docker/litellm/config.yaml` (rendered from the model connector), the plugin directory, and a
 Compose stack for the project. `up` derives a Compose project name from the manifest.
 
+By default `init` selects the deterministic **fake agent**, so you can exercise the full
+cockpit ↔ backend ↔ LangGraph loop with no model key and no sandbox. Choose the real agent in
+the prompts (or pass `--real`) to run headless OpenCode in a hardened sandbox and open real pull
+requests.
+
+Open the cockpit at **http://localhost:5173** (backend: http://localhost:8000).
+
 > **Distribution note:** `up` builds images from the checkout's `backend/` and `cockpit/`
 > contexts. Publishing versioned images (and replacing the build contexts) is the remaining step
 > for a machine with no checkout.
 
-### Option B — fake-agent mode (no keys, no Docker sandbox)
-
-Deterministic agent that edits the fixture repo and asks one clarifying question, so you can
-exercise the whole cockpit ↔ backend ↔ LangGraph loop.
-
-```bash
-make install                 # uv workspace + backend deps, pnpm install cockpit
-make dev-backend             # terminal 1 → http://localhost:8000
-make dev-cockpit             # terminal 2 → http://localhost:5173
-make demo                    # optional: dispatch a run and follow it
-```
-
-`make smoke` runs an end-to-end check against a running backend (create → interrupt → answer →
-diff).
-
-### Option C — full local stack with Docker Compose directly
+### Option B — manual Docker Compose (advanced)
 
 ```bash
 cp .env.example .env
@@ -132,17 +128,6 @@ Cockpit: http://localhost:5173 · Backend: http://localhost:8000 · LiteLLM: htt
 4. When `OPENFACTORY_PR_REVIEW=1`, the run pauses on a `pr_review` interrupt. Open the PR from
    the cockpit, approve to merge, or leave it open. Use **Sync** to refresh PR state.
 
-## Repository layout
-
-```
-backend/   Python control plane: FastAPI API, SQLite state, worker, LangGraph, OpenCode driver
-cockpit/   React + TypeScript cockpit (Vite, shadcn-style UI, TanStack Query, React Flow, SSE)
-docker/    Compose helpers: LiteLLM config, sandbox image
-fixtures/  Demo repo the walking skeleton operates on
-docs/      Architecture, API contract, OpenCode integration, roadmap, ADRs
-scripts/   Demo + smoke helpers
-```
-
 ## Documentation
 
 - [`docs/architecture.md`](docs/architecture.md) — components, data flow, state machine, security
@@ -164,7 +149,12 @@ The agent is treated as untrusted:
   pushes/merges for it;
 - OpenCode permissions explicitly deny `external_directory`, `.git`, and factory-managed config.
 
-See [`docs/architecture.md#security-model`](docs/architecture.md#security-model).
+See [`docs/architecture.md#7-security-model`](docs/architecture.md#7-security-model).
+
+## Contributing
+
+OpenFactory is built in the open. For the development environment, repository layout, tests, and
+how to add connectors, agents, and skills, see **[CONTRIBUTING.md](CONTRIBUTING.md)**.
 
 ## License
 

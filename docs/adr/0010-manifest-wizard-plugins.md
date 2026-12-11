@@ -1,4 +1,4 @@
-# ADR 0010 — Manifest, setup wizard, and local connector plugins
+# ADR 0010 — Manifest, guided setup, and local connector plugins
 
 - Status: Accepted
 - Date: 2026-12-10
@@ -15,9 +15,9 @@ extensible without patching the core. Secrets must not live in the committed man
   runtime ports, agent mode, model connector and aliases, repository connector/default branch,
   sandbox settings, and plugin path. Loading rejects an unknown `apiVersion`.
 - **`.env`** holds secrets only (`LITELLM_MASTER_KEY`, upstream model keys, GitHub token). The
-  wizard writes it with `0600` permissions and preserves existing secret values when re-run with
+  guided setup writes it with `0600` permissions and preserves existing secret values when re-run with
   `--force`.
-- **`openfactory init`** is a guided Typer/Rich wizard. Non-interactive flags make it scriptable.
+- **`openfactory init`** is a guided Typer/Rich setup command. Non-interactive flags make it scriptable.
   It renders `docker/litellm/config.yaml` from the selected model connector, creates the plugin
   directory, copies the Compose stack and demo fixture into the project, and points the stack at
   the install's build contexts when it runs from a checkout.

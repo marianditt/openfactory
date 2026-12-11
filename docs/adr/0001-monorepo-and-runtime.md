@@ -15,7 +15,7 @@ because the whole system is more than a pip package. The project is meant to be 
 - The backend is a **modular monolith**: FastAPI + an in-process worker, with state, queue, events,
   repos, agents, and sandbox behind interfaces. Extract a worker process or swap backends later.
 - Treat OpenFactory as an **operating system for agentic development** (ROS analogy): runtime +
-  connectors/packages + declarative manifests + a CLI wizard, not a single library.
+  connectors/packages + declarative manifests + a CLI with guided setup, not a single library.
 - Ship the runtime via **Docker Compose**; the `openfactory` CLI (M1) wraps it and scaffolds
   connectors. A pip-installable core remains possible by extraction.
 
@@ -23,4 +23,4 @@ because the whole system is more than a pip package. The project is meant to be 
 
 - Fast to build and reason about; one `docker compose up`.
 - Clear seams for future splitting and for connector packages.
-- The wizard becomes the primary UX for setup/upgrades; installer work is deferred.
+- The CLI becomes the primary UX for setup/upgrades; installer work is deferred.
