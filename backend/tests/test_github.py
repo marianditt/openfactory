@@ -50,6 +50,7 @@ def remote_root(tmp_path: Path) -> Path:
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return Settings(
+        _env_file=None,
         db_path=tmp_path / "db.sqlite",
         checkpoints_path=tmp_path / "checkpoints.sqlite",
         workspaces_dir=tmp_path / "workspaces",

@@ -4,6 +4,7 @@ import io
 from pathlib import Path
 
 import pytest
+import typer
 from rich.console import Console
 from typer.testing import CliRunner
 
@@ -138,3 +139,35 @@ def test_init_explains_where_to_get_github_token(
     manifest = (target / "openfactory.yaml").read_text(encoding="utf-8")
     assert "connector: github" in manifest
     assert "default: acme/widgets" in manifest
+
+
+def test_up_explains_stale_registry_login(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    buffer = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=buffer, width=100))
+    monkeypatch.setattr(
+        cli, "_registry_images", lambda cwd, env: ["ghcr.io/berriai/litellm:main-stable"]
+    )
+    monkeypatch.setattr(cli, "_local_image_exists", lambda image: False)
+    monkeypatch.setattr(cli, "_registry_denies", lambda image: True)
+
+    with pytest.raises(typer.Exit):
+        cli._preflight_registry(tmp_path, {})
+
+    output = buffer.getvalue()
+    assert "Docker registry access denied" in output
+    assert "docker logout ghcr.io" in output
+    assert "docker login ghcr.io" in output
+
+
+def test_up_preflight_skips_cached_images(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli, "_registry_images", lambda cwd, env: ["ghcr.io/acme/tool:1"])
+    monkeypatch.setattr(cli, "_local_image_exists", lambda image: True)
+    monkeypatch.setattr(
+        cli, "_registry_denies", lambda image: pytest.fail("should not hit the registry")
+    )
+
+    cli._preflight_registry(tmp_path, {})

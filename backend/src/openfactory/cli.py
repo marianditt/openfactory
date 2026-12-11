@@ -139,6 +139,87 @@ def _compose_env(manifest: Manifest, stack: Path | None) -> dict[str, str]:
     return env
 
 
+def _registry_images(cwd: Path, env: dict[str, str]) -> list[str]:
+    """List registry images referenced by the stack (built services excluded)."""
+    try:
+        completed = subprocess.run(
+            ["docker", "compose", "config", "--format", "json"],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if completed.returncode != 0:
+        return []
+    try:
+        config = json.loads(completed.stdout)
+    except json.JSONDecodeError:
+        return []
+    images: list[str] = []
+    for service in (config.get("services") or {}).values():
+        if not isinstance(service, dict) or service.get("build"):
+            continue
+        image = service.get("image")
+        if isinstance(image, str) and image:
+            images.append(image)
+    return list(dict.fromkeys(images))
+
+
+def _local_image_exists(image: str) -> bool:
+    try:
+        completed = subprocess.run(
+            ["docker", "image", "inspect", image],
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    return completed.returncode == 0
+
+
+def _registry_denies(image: str) -> bool:
+    """Detect a stale registry login, which makes even public pulls fail."""
+    try:
+        completed = subprocess.run(
+            ["docker", "manifest", "inspect", image],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    message = f"{completed.stdout}\n{completed.stderr}".lower()
+    return completed.returncode != 0 and ("denied" in message or "unauthorized" in message)
+
+
+def _preflight_registry(cwd: Path, env: dict[str, str]) -> None:
+    """Catch stale Docker logins before Compose fails with a raw registry error."""
+    for image in _registry_images(cwd, env):
+        if _local_image_exists(image) or not _registry_denies(image):
+            continue
+        console.print(
+            Panel.fit(
+                f"[bold]{image}[/bold] could not be pulled because the registry "
+                "denied access.\n\n"
+                "This is usually a stale or expired [bold]ghcr.io[/bold] login, not a "
+                "missing image: a bad credential makes ghcr deny even public images.\n\n"
+                "Fix it with:\n"
+                "  [bold]docker logout ghcr.io[/bold]\n"
+                "  [bold]openfactory up[/bold]\n\n"
+                "If you need private ghcr images, sign in again with a fresh token:\n"
+                "  [bold]docker login ghcr.io[/bold]",
+                title="Docker registry access denied",
+                border_style="red",
+            )
+        )
+        raise typer.Exit(1)
+
+
 def _ensure_sandbox_image(manifest: Manifest, stack: Path | None) -> None:
     if manifest.agent.fake or stack is None:
         return
@@ -846,12 +927,14 @@ def up(
     gateway = _render_gateway(manifest, target)
     console.print(f"[dim]rendered[/dim] {gateway.relative_to(target)}")
     _ensure_sandbox_image(manifest, stack)
+    compose_env = _compose_env(manifest, stack)
+    _preflight_registry(target, compose_env)
     args = ["up"]
     if build:
         args.append("--build")
     if not foreground:
         args.append("-d")
-    code = _compose(args, cwd=target, env=_compose_env(manifest, stack))
+    code = _compose(args, cwd=target, env=compose_env)
     if code == 0 and not foreground:
         console.print(
             f"[green]OpenFactory is up[/green] — cockpit "

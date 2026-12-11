@@ -29,7 +29,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 def test_sandbox_command_hardening_and_secret_handling(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    settings = Settings(host_workspaces_dir=tmp_path, sandbox_uid=1234, sandbox_gid=2345)
+    settings = Settings(
+        _env_file=None, host_workspaces_dir=tmp_path, sandbox_uid=1234, sandbox_gid=2345
+    )
     monkeypatch.setattr(DockerSandbox, "_binary", lambda self: "/usr/bin/docker")
     sandbox = DockerSandbox(settings)
     argv = sandbox.build_command(
@@ -66,6 +68,7 @@ async def test_gateway_issues_and_revokes_virtual_key() -> None:
         return httpx.Response(200, json={})
 
     settings = Settings(
+        _env_file=None,
         fake_agent=False,
         sandbox_virtual_keys=True,
         litellm_master_key="master-key",
@@ -130,7 +133,7 @@ register_model_connector(DemoConnector())
 """,
         encoding="utf-8",
     )
-    settings = Settings(plugin_path=plugins)
+    settings = Settings(_env_file=None, plugin_path=plugins)
     load_plugins(settings)
     assert get_model_connector("demo-plugin").description == "demo"
 
@@ -160,6 +163,7 @@ class FakePRProvider(FixtureRepoProvider):
 async def test_graph_pr_review_and_merge(tmp_path: Path) -> None:
     register_repo_provider("fakepr", FakePRProvider)
     settings = Settings(
+        _env_file=None,
         db_path=tmp_path / "openfactory.db",
         checkpoints_path=tmp_path / "checkpoints.db",
         workspaces_dir=tmp_path / "workspaces",

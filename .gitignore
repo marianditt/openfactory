@@ -29,6 +29,9 @@ data/
 openfactory_plugins/
 *.sqlite3
 
+# Local project config when running OpenFactory from this checkout
+/openfactory.yaml
+
 # OS / editor
 .DS_Store
 .idea/
