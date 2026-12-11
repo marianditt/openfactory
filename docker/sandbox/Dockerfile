@@ -15,7 +15,11 @@ RUN apt-get update \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-RUN useradd --create-home --uid 1000 --shell /bin/bash agent
+# node:22-bookworm-slim already ships a `node` user at UID/GID 1000. Replace it
+# so the sandbox user matches the backend's default sandbox_uid/sandbox_gid.
+RUN userdel --remove node 2>/dev/null || true; \
+    if getent group node >/dev/null; then groupdel node; fi; \
+    useradd --create-home --uid 1000 --shell /bin/bash agent
 
 USER agent
 ENV HOME=/home/agent

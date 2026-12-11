@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   ChevronDown,
   CircleCheck,
+  GitPullRequest,
   Loader2,
   MessageSquareDot,
   Send,
@@ -33,6 +34,9 @@ function InterruptCard({
   const [showPlan, setShowPlan] = useState(false);
   const respond = useRespond(interrupt.run_id);
   const plan = typeof interrupt.payload.plan === "string" ? interrupt.payload.plan : null;
+  const prUrl = typeof interrupt.payload.pr_url === "string" ? interrupt.payload.pr_url : null;
+  const prNumber =
+    typeof interrupt.payload.pr_number === "number" ? interrupt.payload.pr_number : null;
   const choices = choicesOf(interrupt);
 
   const submit = (value?: string) => {
@@ -71,6 +75,19 @@ function InterruptCard({
         <p className="mt-1.5 whitespace-pre-wrap text-[12px] leading-relaxed text-ink-muted">
           {interrupt.body}
         </p>
+      )}
+
+      {prUrl && (
+        <a
+          href={prUrl}
+          target="_blank"
+          rel="noreferrer"
+          className="mt-2 inline-flex items-center gap-1.5 rounded-md border border-midnight-600/60 bg-midnight-800/60 px-2 py-1 font-mono text-[11px] text-ink-muted transition hover:text-ink"
+        >
+          <GitPullRequest className="h-3.5 w-3.5 text-sky-300" />
+          {prNumber ? `PR #${prNumber}` : "pull request"}
+          <ArrowUpRight className="h-3 w-3" />
+        </a>
       )}
 
       {plan && (

@@ -24,6 +24,9 @@ dist-ssr/
 data/
 *.db
 *.db-*
+
+# Generated connector plugins (`openfactory init` / `add connector`)
+openfactory_plugins/
 *.sqlite3
 
 # OS / editor

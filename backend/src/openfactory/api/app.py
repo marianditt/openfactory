@@ -12,6 +12,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from ..agents import get_agent_runner
 from ..automation.runner import GraphRunner
 from ..config import get_settings
+from ..connectors.plugins import load_plugins
 from ..events import EventBus, EventRecorder
 from ..store import Store
 from ..worker import Worker
@@ -26,6 +27,7 @@ async def lifespan(app: FastAPI):
     )
     settings = get_settings()
     settings.ensure_dirs()
+    load_plugins(settings)
 
     store = Store(settings.db_path)
     await store.init()

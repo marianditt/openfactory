@@ -1,0 +1,167 @@
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import httpx
+import pytest
+
+from openfactory.config import Settings
+from openfactory.connectors.github import (
+    GitHubClient,
+    GitHubError,
+    PullRequest,
+    git_auth_args,
+    parse_repo_ref,
+)
+from openfactory.connectors.repos import GitHubRepoProvider
+
+
+def _git(*args: str, cwd: Path | None = None) -> str:
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+@pytest.fixture
+def remote_root(tmp_path: Path) -> Path:
+    source = tmp_path / "source"
+    source.mkdir()
+    _git("init", "-b", "main", cwd=source)
+    _git("config", "user.email", "test@example.com", cwd=source)
+    _git("config", "user.name", "Test", cwd=source)
+    (source / "README.md").write_text("# Demo\n", encoding="utf-8")
+    (source / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git("add", "-A", cwd=source)
+    _git("commit", "-m", "initial", cwd=source)
+    _git("branch", "release", cwd=source)
+
+    remote = tmp_path / "remotes" / "owner" / "name.git"
+    remote.parent.mkdir(parents=True)
+    _git("clone", "--bare", str(source), str(remote))
+    return remote
+
+
+@pytest.fixture
+def settings(tmp_path: Path) -> Settings:
+    return Settings(
+        db_path=tmp_path / "db.sqlite",
+        checkpoints_path=tmp_path / "checkpoints.sqlite",
+        workspaces_dir=tmp_path / "workspaces",
+        mirrors_dir=tmp_path / "mirrors",
+        fixture_repo=tmp_path / "fixture",
+        fake_agent=True,
+        github_token="test-token",
+        github_git_url=f"file://{tmp_path / 'remotes'}",
+        github_api_url="https://api.github.test",
+        repo_default_branch="release",
+    )
+
+
+class FakeGitHub:
+    def __init__(self) -> None:
+        self.pulls: dict[int, dict] = {}
+        self.merged = False
+        self.last_pull: dict = {}
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("authorization") == "Bearer test-token"
+        path = request.url.path
+        if request.method == "GET" and path == "/repos/owner/name":
+            return httpx.Response(200, json={"default_branch": "main"})
+        if request.method == "GET" and path == "/repos/owner/name/issues/3":
+            return httpx.Response(
+                200,
+                json={
+                    "title": "Add pagination",
+                    "body": "Page the report API.",
+                    "labels": [{"name": "feature"}],
+                },
+            )
+        if request.method == "POST" and path == "/repos/owner/name/pulls":
+            payload = json.loads(request.content)
+            self.last_pull = payload
+            pr = {
+                "number": 7,
+                "html_url": "https://github.test/owner/name/pull/7",
+                "state": "open",
+                "title": payload["title"],
+            }
+            self.pulls[7] = pr
+            return httpx.Response(201, json=pr)
+        if request.method == "GET" and path == "/repos/owner/name/pulls/7":
+            return httpx.Response(
+                200,
+                json={**self.pulls[7], "state": "closed", "merged": self.merged},
+            )
+        if request.method == "PUT" and path == "/repos/owner/name/pulls/7/merge":
+            self.merged = True
+            return httpx.Response(200, json={"merged": True, "sha": "merge-sha"})
+        return httpx.Response(404, json={"message": "not found"})
+
+
+def test_parse_repo_ref() -> None:
+    assert parse_repo_ref("owner/name").full_name == "owner/name"
+    assert parse_repo_ref("https://github.com/owner/name.git").full_name == "owner/name"
+    assert parse_repo_ref("git@github.com:owner/name.git").full_name == "owner/name"
+    with pytest.raises(GitHubError):
+        parse_repo_ref("https://gitlab.com/owner/name")
+    with pytest.raises(GitHubError):
+        parse_repo_ref("just-a-name")
+
+
+def test_git_auth_args_are_header_only() -> None:
+    args = git_auth_args("secret")
+    assert args[0] == "-c"
+    assert args[1].startswith("http.extraHeader=Authorization: Basic ")
+    assert "secret" not in args[1]
+
+
+async def test_github_provider_clone_commit_push_and_merge(
+    settings: Settings, remote_root: Path
+) -> None:
+    settings.ensure_dirs()
+    fake = FakeGitHub()
+    client = GitHubClient(settings, transport=httpx.MockTransport(fake.handler))
+    provider = GitHubRepoProvider(settings, client=client)
+    workspace = settings.workspaces_dir / "run_test"
+
+    base_sha = await provider.prepare(workspace, "owner/name")
+    assert base_sha
+    assert _git("config", "openfactory.baseBranch", cwd=workspace) == "release"
+    config = (workspace / ".git" / "config").read_text(encoding="utf-8")
+    assert "test-token" not in config
+    assert str(settings.mirrors_dir) in config  # origin is the backend mirror
+
+    issue = await provider.issue_context("owner/name", "3")
+    assert "Add pagination" in issue
+    assert "feature" in issue
+
+    (workspace / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    branch, sha = await provider.commit(workspace, "change value")
+    assert branch.startswith("openfactory/")
+    diff, files = await provider.diff(workspace, base_sha)
+    assert "app.py" in files
+    assert "VALUE = 2" in diff
+
+    pr = await provider.publish(
+        workspace, repo_ref="owner/name", title="Change value", body="Closes #3"
+    )
+    assert isinstance(pr, PullRequest)
+    assert pr.number == 7
+    assert fake.last_pull["base"] == "release"
+    # The branch reached the bare remote without the token entering the workspace.
+    remote_heads = _git(
+        "--git-dir", str(remote_root), "for-each-ref", "--format=%(refname:short)"
+    )
+    assert f"refs/heads/{branch}" in remote_heads or branch in remote_heads
+
+    merged_sha = await provider.merge_pull_request("owner/name", 7, title="Change value")
+    assert merged_sha == "merge-sha"
+    state = await provider.sync_pull_request("owner/name", 7)
+    assert state.merged is True

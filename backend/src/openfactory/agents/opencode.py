@@ -8,6 +8,7 @@ from pathlib import Path
 
 from ..config import Settings
 from ..opencode.bundle import parse_result, write_bundle
+from ..opencode.gateway import GatewayKeyError, GatewayKeyManager
 from ..sandbox import DockerSandbox, SandboxError
 from .base import AgentResult, EmitFn
 
@@ -16,6 +17,7 @@ class OpenCodeAgent:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.sandbox = DockerSandbox(settings)
+        self.keys = GatewayKeyManager(settings)
 
     def _command(self, agent: str, model: str, prompt: str) -> list[str]:
         return [
@@ -60,16 +62,33 @@ class OpenCodeAgent:
             except json.JSONDecodeError:
                 await emit("log", line, {"stream": "opencode"})
                 return
-            text = payload.get("text") or payload.get("content")
+            part = payload.get("part")
+            text = None
+            if isinstance(part, dict) and part.get("type") == "text":
+                text = part.get("text")
+            if text is None:
+                text = payload.get("text") or payload.get("content")
             if isinstance(text, str) and text.strip():
                 await emit("log", text.strip(), {"stream": "opencode"})
 
         try:
+            gateway_key = await self.keys.issue(run_id or "run", agent)
+        except GatewayKeyError as exc:
+            await emit("log", str(exc), {"stream": "system"})
+            return AgentResult(status="error", error=str(exc), text=str(exc))
+
+        try:
             result = await self.sandbox.run(
-                workspace, command, run_id=run_id, on_line=on_line
+                workspace,
+                command,
+                run_id=run_id,
+                on_line=on_line,
+                llm_key=gateway_key.key,
             )
         except SandboxError as exc:
             return AgentResult(status="error", error=str(exc), text=str(exc))
+        finally:
+            await self.keys.revoke(gateway_key)
 
         if result.stderr.strip():
             await emit("log", result.stderr.strip()[-4000:], {"stream": "stderr"})

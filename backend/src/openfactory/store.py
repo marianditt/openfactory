@@ -51,9 +51,14 @@ def _run_from_row(row: aiosqlite.Row) -> Run:
         issue=row["issue"],
         branch=row["branch"],
         commit_sha=row["commit_sha"],
+        base_sha=row["base_sha"],
         plan=row["plan"],
         summary=row["summary"],
         error=row["error"],
+        pr_url=row["pr_url"],
+        pr_number=row["pr_number"],
+        pr_state=row["pr_state"],
+        merged_sha=row["merged_sha"],
         awaiting_interrupt_id=row["awaiting_interrupt_id"],
         created_at=_dt(row["created_at"]),
         updated_at=_dt(row["updated_at"]),
@@ -186,9 +191,14 @@ class Store:
             "status",
             "branch",
             "commit_sha",
+            "base_sha",
             "plan",
             "summary",
             "error",
+            "pr_url",
+            "pr_number",
+            "pr_state",
+            "merged_sha",
             "awaiting_interrupt_id",
             "resume",
             "resume_interrupt_id",
@@ -235,20 +245,36 @@ class Store:
         plan: str | None = None,
         branch: str | None = None,
         commit_sha: str | None = None,
+        base_sha: str | None = None,
+        pr_url: str | None = None,
+        pr_number: int | None = None,
+        pr_state: str | None = None,
+        merged_sha: str | None = None,
     ) -> Run | None:
-        return await self.update_run(
-            run_id,
-            status=status,
-            summary=summary,
-            error=error,
-            plan=plan,
-            branch=branch,
-            commit_sha=commit_sha,
-            finished_at=utcnow(),
-            awaiting_interrupt_id=None,
-            resume=False,
-            resume_interrupt_id=None,
-        )
+        fields: dict[str, Any] = {
+            "status": status,
+            "summary": summary,
+            "error": error,
+            "plan": plan,
+            "branch": branch,
+            "commit_sha": commit_sha,
+            "finished_at": utcnow(),
+            "awaiting_interrupt_id": None,
+            "resume": False,
+            "resume_interrupt_id": None,
+        }
+        # Preserve pull-request metadata when a run fails or is cancelled after
+        # publishing; only overwrite it when the caller has a new value.
+        for key, value in (
+            ("base_sha", base_sha),
+            ("pr_url", pr_url),
+            ("pr_number", pr_number),
+            ("pr_state", pr_state),
+            ("merged_sha", merged_sha),
+        ):
+            if value is not None:
+                fields[key] = value
+        return await self.update_run(run_id, **fields)
 
     async def request_cancel(self, run_id: str) -> Run | None:
         run = await self.get_run(run_id)

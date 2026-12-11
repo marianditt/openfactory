@@ -7,7 +7,7 @@ import {
   Loader2,
   Sparkles,
 } from "lucide-react";
-import { useCreateRun } from "../hooks/useRuns";
+import { useConfig, useCreateRun } from "../hooks/useRuns";
 import type { Run } from "../lib/types";
 import { Button } from "./ui/button";
 import { Input, Textarea } from "./ui/input";
@@ -19,6 +19,12 @@ export function Composer({ onCreated }: { onCreated: (run: Run) => void }) {
   const [issue, setIssue] = useState("");
   const [advanced, setAdvanced] = useState(false);
   const create = useCreateRun();
+  const config = useConfig();
+  const repoHint = config.data?.repo_default
+    ? `${config.data.repo_default} (default)`
+    : config.data?.repo_connector === "github"
+      ? "owner/name"
+      : "fixture (default)";
 
   const submit = () => {
     const value = task.trim();
@@ -74,7 +80,7 @@ export function Composer({ onCreated }: { onCreated: (run: Run) => void }) {
               <Input
                 value={repo}
                 onChange={(event) => setRepo(event.target.value)}
-                placeholder="fixture (default)"
+                placeholder={repoHint}
                 className="pl-8 font-mono text-xs"
               />
             </div>

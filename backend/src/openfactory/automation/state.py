@@ -20,4 +20,9 @@ class RunState(TypedDict, total=False):
     changed_files: list[str]
     branch: str | None
     commit_sha: str | None
+    pr_url: str | None
+    pr_number: int | None
+    pr_state: str | None
+    merged_sha: str | None
+    review_decision: str | None
     error: str | None

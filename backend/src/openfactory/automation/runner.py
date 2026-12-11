@@ -81,6 +81,11 @@ class GraphRunner:
             plan=result.get("plan"),
             branch=result.get("branch"),
             commit_sha=result.get("commit_sha"),
+            base_sha=result.get("base_sha"),
+            pr_url=result.get("pr_url"),
+            pr_number=result.get("pr_number"),
+            pr_state=result.get("pr_state"),
+            merged_sha=result.get("merged_sha"),
         )
         if updated:
             await self.recorder.emit(
@@ -91,6 +96,10 @@ class GraphRunner:
                     "files": result.get("changed_files") or [],
                     "branch": result.get("branch"),
                     "commit_sha": result.get("commit_sha"),
+                    "pr_url": result.get("pr_url"),
+                    "pr_number": result.get("pr_number"),
+                    "pr_state": result.get("pr_state"),
+                    "merged_sha": result.get("merged_sha"),
                 },
             )
             await self._emit_status(run.id, updated)
@@ -116,6 +125,10 @@ class GraphRunner:
             awaiting_interrupt_id=interrupt.id,
             plan=result.get("plan"),
             summary=result.get("summary"),
+            base_sha=result.get("base_sha"),
+            pr_url=result.get("pr_url"),
+            pr_number=result.get("pr_number"),
+            pr_state=result.get("pr_state"),
         )
         await self.recorder.emit(
             run.id,

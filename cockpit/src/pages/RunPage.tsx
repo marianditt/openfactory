@@ -23,6 +23,7 @@ import { PhaseGraph } from "../components/PhaseGraph";
 import { LogStream } from "../components/LogStream";
 import { DiffPanel } from "../components/DiffPanel";
 import { InterruptPanel } from "../components/InterruptPanel";
+import { PullRequestCard } from "../components/PullRequestCard";
 import { StatusBadge } from "../components/StatusBadge";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -156,6 +157,8 @@ function RunView({ runId }: { runId: string }) {
           </div>
         )}
       </div>
+
+      {run && (run.pr_number || run.pr_url) && <PullRequestCard run={run} />}
 
       {pending.length > 0 && (
         <div id="attention" className="scroll-mt-20">

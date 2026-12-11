@@ -130,6 +130,30 @@ def write_bundle(workspace: Path, settings: Settings) -> None:
         target.write_text(content, encoding="utf-8")
 
 
+def _stream_text(text: str) -> str:
+    """Pull assistant text out of `opencode run --format json` NDJSON events."""
+    parts: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        part = payload.get("part")
+        value = None
+        if isinstance(part, dict) and part.get("type") == "text":
+            value = part.get("text")
+        if value is None:
+            value = payload.get("text") or payload.get("content")
+        if isinstance(value, str) and value.strip():
+            parts.append(value)
+    return "\n".join(parts)
+
+
 def _extract_json(text: str) -> dict | None:
     index = text.rfind(SENTINEL)
     if index != -1:
@@ -155,19 +179,23 @@ def _extract_json(text: str) -> dict | None:
 
 
 def parse_result(text: str, *, phase: str) -> AgentResult:
-    payload = _extract_json(text)
+    streamed = _stream_text(text)
+    readable = streamed or text
+    payload = _extract_json(readable) or _extract_json(text)
     if payload is None:
         # Degrade gracefully: treat prose as the plan/summary.
         if phase == "plan":
-            return AgentResult(status="plan", text=text, plan=text.strip() or None)
-        return AgentResult(status="done", text=text, summary=text.strip() or "Agent finished")
+            return AgentResult(status="plan", text=readable, plan=readable.strip() or None)
+        return AgentResult(
+            status="done", text=readable, summary=readable.strip() or "Agent finished"
+        )
 
     changed = payload.get("changed_files") or []
     if not isinstance(changed, list):
         changed = [str(changed)]
     return AgentResult(
         status=str(payload.get("status", "done")),
-        text=text,
+        text=readable,
         plan=payload.get("plan"),
         question=payload.get("question"),
         summary=payload.get("summary"),

@@ -51,9 +51,14 @@ class Run(BaseModel):
     issue: str | None = None
     branch: str | None = None
     commit_sha: str | None = None
+    base_sha: str | None = None
     plan: str | None = None
     summary: str | None = None
     error: str | None = None
+    pr_url: str | None = None
+    pr_number: int | None = None
+    pr_state: str | None = None
+    merged_sha: str | None = None
     awaiting_interrupt_id: str | None = None
     created_at: datetime
     updated_at: datetime
@@ -110,3 +115,8 @@ class PublicConfig(BaseModel):
     planner_model: str
     sandbox_enabled: bool
     model_connector: str
+    repo_connector: str = "fixture"
+    repo_default: str | None = None
+    github_configured: bool = False
+    pr_review: bool = False
+    virtual_keys: bool = False

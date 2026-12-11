@@ -1,4 +1,29 @@
+import json
+
 from openfactory.opencode.bundle import parse_result
+
+
+def test_parses_json_event_stream() -> None:
+    events = [
+        {"type": "step_start", "part": {"type": "step-start"}},
+        {
+            "type": "text",
+            "part": {
+                "type": "text",
+                "text": (
+                    'OPENFACTORY_RESULT: {"status":"done","summary":"from ndjson",'
+                    '"changed_files":["a.py"]}'
+                ),
+            },
+        },
+        {"type": "step_finish", "part": {"type": "step-finish"}},
+    ]
+    text = "\n".join(json.dumps(event) for event in events)
+    result = parse_result(text, phase="code")
+    assert result.status == "done"
+    assert result.summary == "from ndjson"
+    assert result.changed_files == ["a.py"]
+    assert "step_start" not in result.text
 
 
 def test_parses_sentinel() -> None:

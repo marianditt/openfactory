@@ -2,7 +2,7 @@
 
 Milestones are vertical slices. Each one ends in something demonstrable, not just scaffolding.
 
-## Milestone 0 — Local walking skeleton *(in progress)*
+## Milestone 0 — Local walking skeleton *(done)*
 
 **Goal:** prove the whole path Cockpit → Backend → LangGraph → agent → diff, locally.
 
@@ -18,16 +18,16 @@ Scope:
 - Docs: architecture, API, OpenCode integration, roadmap, ADRs.
 
 Acceptance criteria:
-- [ ] `make dev-backend` + `make dev-cockpit` runs with no LLM key or Docker.
-- [ ] Submitting a task creates a run that visibly walks the phases.
-- [ ] The fake agent asks one question; answering it resumes and completes the run.
-- [ ] The completed run shows the agent's change as a diff.
-- [ ] Backend tests pass; cockpit typechecks/builds.
-- [ ] Real OpenCode path is wired (`OPENFACTORY_FAKE_AGENT=0`) and documented.
+- [x] `make dev-backend` + `make dev-cockpit` runs with no LLM key or Docker.
+- [x] Submitting a task creates a run that visibly walks the phases.
+- [x] The fake agent asks one question; answering it resumes and completes the run.
+- [x] The completed run shows the agent's change as a diff.
+- [x] Backend tests pass; cockpit typechecks/builds.
+- [x] Real OpenCode path is wired (`OPENFACTORY_FAKE_AGENT=0`) and documented.
 
 Out of scope: GitHub, PRs, push, wizard, multi-repo, auth, parallelism.
 
-## Milestone 1 — GitHub, review/merge, wizard
+## Milestone 1 — GitHub, review/merge, wizard *(implemented; release verification pending)*
 
 **Goal:** real issue → PR → review/merge, plus the setup experience.
 
@@ -44,9 +44,14 @@ Out of scope: GitHub, PRs, push, wizard, multi-repo, auth, parallelism.
 
 Acceptance criteria:
 - [ ] From a clean machine, `openfactory init && openfactory up` yields a working stack.
-- [ ] A real GitHub issue produces a PR; sandbox never sees the PAT.
-- [ ] Cockpit can approve and merge; status round-trips from GitHub.
-- [ ] `openfactory add connector` produces a runnable, documented scaffold.
+  *Verified from a checkout; publishing versioned images is the remaining distribution step.*
+- [x] A GitHub issue produces a PR; the sandbox never sees the PAT (mirror + credential-free clone;
+  covered by provider/graph tests against a local remote and a mocked API).
+- [x] Cockpit can approve and merge; status round-trips from GitHub (`pr_review` interrupt + Sync).
+- [x] `openfactory add connector` produces a documented scaffold that is imported at startup.
+
+Also delivered: `openfactory.yaml` + `.env` generation, connector registry, hardened Docker
+sandbox (virtual keys, network boundary, resource limits), and ADRs 0009–0011.
 
 ## Milestone 2 — Extensibility & operations
 

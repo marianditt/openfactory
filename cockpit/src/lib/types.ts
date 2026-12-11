@@ -17,9 +17,14 @@ export interface Run {
   issue: string | null;
   branch: string | null;
   commit_sha: string | null;
+  base_sha: string | null;
   plan: string | null;
   summary: string | null;
   error: string | null;
+  pr_url: string | null;
+  pr_number: number | null;
+  pr_state: string | null;
+  merged_sha: string | null;
   awaiting_interrupt_id: string | null;
   created_at: string;
   updated_at: string;
@@ -62,6 +67,11 @@ export interface PublicConfig {
   planner_model: string;
   sandbox_enabled: boolean;
   model_connector: string;
+  repo_connector: string;
+  repo_default: string | null;
+  github_configured: boolean;
+  pr_review: boolean;
+  virtual_keys: boolean;
 }
 
 export const PHASES = [
@@ -70,6 +80,9 @@ export const PHASES = [
   { id: "clarify", label: "Clarify" },
   { id: "code", label: "Code" },
   { id: "commit", label: "Commit" },
+  { id: "publish", label: "Publish" },
+  { id: "review", label: "Review" },
+  { id: "merge", label: "Merge" },
   { id: "done", label: "Done" },
 ] as const;
 

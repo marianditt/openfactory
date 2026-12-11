@@ -1,0 +1,212 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import httpx
+import pytest
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+from openfactory.agents.fake import FakeAgent
+from openfactory.automation.runner import GraphRunner
+from openfactory.config import Settings
+from openfactory.connectors.github import PullRequest
+from openfactory.connectors.models import get_model_connector
+from openfactory.connectors.plugins import load_plugins
+from openfactory.connectors.repos import (
+    FixtureRepoProvider,
+    register_repo_provider,
+)
+from openfactory.events import EventBus, EventRecorder
+from openfactory.manifest import Manifest, load_manifest, save_manifest, write_env
+from openfactory.models import InterruptStatus, RunCreate, RunStatus
+from openfactory.opencode.gateway import GatewayKeyManager
+from openfactory.sandbox.docker import DockerSandbox
+from openfactory.store import Store
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_sandbox_command_hardening_and_secret_handling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings = Settings(host_workspaces_dir=tmp_path, sandbox_uid=1234, sandbox_gid=2345)
+    monkeypatch.setattr(DockerSandbox, "_binary", lambda self: "/usr/bin/docker")
+    sandbox = DockerSandbox(settings)
+    argv = sandbox.build_command(
+        tmp_path, ["opencode", "run"], name="job", llm_key="sk-super-secret"
+    )
+
+    assert "sk-super-secret" not in argv
+    assert "--read-only" in argv
+    assert "--cap-drop" in argv and "ALL" in argv
+    assert "no-new-privileges:true" in argv
+    assert "--memory-swap" in argv
+    assert "--ulimit" in argv
+    assert argv.count("--volume") == 1
+    assert f"{tmp_path}:/workspace" in argv
+    assert "OPENFACTORY_LLM_KEY" in argv
+    assert "OPENFACTORY_GITHUB_TOKEN" not in argv
+    assert "GITHUB_TOKEN" not in argv
+    assert "1234:2345" in argv
+
+
+async def test_gateway_issues_and_revokes_virtual_key() -> None:
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        assert request.headers.get("authorization") == "Bearer master-key"
+        if request.url.path == "/key/generate":
+            import json
+
+            payload = json.loads(request.content)
+            assert payload["models"] == ["coder", "planner"]
+            assert payload["metadata"]["run_id"] == "run_1"
+            return httpx.Response(200, json={"key": "sk-virtual"})
+        return httpx.Response(200, json={})
+
+    settings = Settings(
+        fake_agent=False,
+        sandbox_virtual_keys=True,
+        litellm_master_key="master-key",
+        litellm_base_url="https://litellm.test",
+    )
+    manager = GatewayKeyManager(settings, transport=httpx.MockTransport(handler))
+    key = await manager.issue("run_1", "factory-builder")
+    assert key.key == "sk-virtual"
+    assert key.virtual is True
+    await manager.revoke(key)
+    assert ("POST", "/key/generate") in calls
+    assert ("POST", "/key/delete") in calls
+
+
+def test_container_path_env_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENFACTORY_DB", "/data/openfactory.db")
+    monkeypatch.setenv("OPENFACTORY_WORKSPACES", "/data/workspaces")
+    monkeypatch.setenv("OPENFACTORY_MIRRORS", "/data/mirrors")
+    monkeypatch.setenv("OPENFACTORY_HOST_WORKSPACES", "/host/workspaces")
+    settings = Settings(_env_file=None)
+    assert str(settings.db_path) == "/data/openfactory.db"
+    assert str(settings.workspaces_dir) == "/data/workspaces"
+    assert str(settings.mirrors_dir) == "/data/mirrors"
+    assert str(settings.host_workspaces_dir) == "/host/workspaces"
+
+    monkeypatch.delenv("OPENFACTORY_DB")
+    monkeypatch.setenv("OPENFACTORY_DB_PATH", "/data/canonical.db")
+    assert str(Settings(_env_file=None).db_path) == "/data/canonical.db"
+
+
+def test_manifest_roundtrip_and_env(tmp_path: Path) -> None:
+    manifest = Manifest()
+    file = save_manifest(manifest, tmp_path / "openfactory.yaml")
+    loaded = load_manifest(file)
+    assert loaded.project.name == "openfactory"
+    env = write_env(tmp_path / ".env", loaded, secrets={"OPENFACTORY_GITHUB_TOKEN": "tok"})
+    text = env.read_text(encoding="utf-8")
+    assert "OPENFACTORY_GITHUB_TOKEN=tok" in text
+    assert "OPENFACTORY_MODEL_CONNECTOR=opencode-zen" in text
+    assert "OPENFACTORY_API_PORT=8000" in text
+    assert oct(env.stat().st_mode & 0o777) == "0o600"
+
+
+def test_plugin_registry_loads_model_connector(tmp_path: Path) -> None:
+    plugins = tmp_path / "plugins"
+    plugins.mkdir()
+    (plugins / "demo.py").write_text(
+        """
+from dataclasses import dataclass
+from typing import Any
+from openfactory.config import Settings
+from openfactory.connectors.models import register_model_connector
+
+@dataclass
+class DemoConnector:
+    name: str = "demo-plugin"
+    description: str = "demo"
+    def litellm_config(self, settings: Settings) -> dict[str, Any]:
+        return {}
+
+register_model_connector(DemoConnector())
+""",
+        encoding="utf-8",
+    )
+    settings = Settings(plugin_path=plugins)
+    load_plugins(settings)
+    assert get_model_connector("demo-plugin").description == "demo"
+
+
+class FakePRProvider(FixtureRepoProvider):
+    name = "fakepr"
+    supports_pull_requests = True
+
+    async def issue_context(self, repo_ref: str | None, issue: str | None) -> str:
+        return "Issue: Add a report"
+
+    async def publish(
+        self, workspace: Path, *, repo_ref: str | None, title: str, body: str
+    ) -> PullRequest | None:
+        return PullRequest(number=9, url="https://example.test/pull/9", state="open")
+
+    async def merge_pull_request(
+        self, repo_ref: str | None, number: int, *, title: str
+    ) -> str:
+        assert number == 9
+        return "merged-sha"
+
+    async def sync_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
+        return PullRequest(number=number, url="https://example.test/pull/9", state="merged")
+
+
+async def test_graph_pr_review_and_merge(tmp_path: Path) -> None:
+    register_repo_provider("fakepr", FakePRProvider)
+    settings = Settings(
+        db_path=tmp_path / "openfactory.db",
+        checkpoints_path=tmp_path / "checkpoints.db",
+        workspaces_dir=tmp_path / "workspaces",
+        mirrors_dir=tmp_path / "mirrors",
+        fixture_repo=REPO_ROOT / "fixtures" / "demo-repo",
+        fake_agent=True,
+        fake_ask=True,
+        repo_connector="fakepr",
+    )
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(settings, store, recorder, FakeAgent(settings), checkpointer)
+        run = await store.create_run(
+            RunCreate(task="Add pagination", repo="owner/name", issue="3")
+        )
+
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["agent_question"]
+        await store.answer_interrupt(run.id, pending[0].id, "Yes, add tests")
+
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+
+        reviewed = await store.get_run(run.id)
+        assert reviewed is not None
+        assert reviewed.status is RunStatus.NEEDS_INPUT
+        assert reviewed.pr_number == 9
+        assert reviewed.pr_url == "https://example.test/pull/9"
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert pending[0].kind.value == "pr_review"
+
+        await store.answer_interrupt(run.id, pending[0].id, "Approve and merge")
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+        assert finished.pr_state == "merged"
+        assert finished.merged_sha == "merged-sha"
+        assert "Merged PR #9" in (finished.summary or "")

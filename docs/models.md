@@ -33,8 +33,8 @@ agent (factory/coder)
   → upstream model (e.g. OpenCode Zen "gpt-5.3-codex")
 ```
 
-Only LiteLLM holds the upstream API key. The sandbox sees a LiteLLM URL and a scoped key
-(`OPENFACTORY_LLM_KEY`); in Milestone 1 this becomes a per-job virtual key.
+Only LiteLLM holds the upstream API key. The sandbox sees a LiteLLM URL and a short-lived virtual
+key (`OPENFACTORY_LLM_KEY`) scoped to `coder`/`planner`, issued and revoked per agent invocation.
 
 ## Connectors
 
@@ -70,7 +70,8 @@ make models                       # writes docker/litellm/config.yaml
 docker compose up --build
 ```
 
-`make models` is also a dependency of `make up`.
+`make models` is also a dependency of `make up`. With the wizard, `openfactory init` records the
+choice in `openfactory.yaml`, and `openfactory up` re-renders the gateway from it.
 
 ### OpenCode Zen notes
 
@@ -85,11 +86,18 @@ docker compose up --build
 
 Implement the `ModelConnector` protocol (`backend/src/openfactory/connectors/models.py`):
 a `name`, a `description`, and `litellm_config(settings)` returning a LiteLLM mapping. Register
-it in `_CONNECTORS`. Milestone 2 turns this into a manifest-driven package with entry points and
-a scaffold command (`openfactory add connector`).
+it with `register_model_connector`, or scaffold a local plugin with:
+
+```bash
+openfactory add connector model my-gateway
+```
+
+The backend imports plugins from the manifest's plugin path at startup. Milestone 2 evolves this
+into packaging/entry points.
 
 ## Failure handling
 
 LiteLLM owns retries and fallbacks. The backend observes failures through the sandbox exit
-code, the agent's emitted result, and proxy health. Milestone 1 adds explicit retry/fallback
-policy and per-job keys so spend and failures are isolated.
+code, the agent's emitted result, and proxy health. Per-invocation virtual keys isolate spend and
+failures; if a key cannot be issued the run fails with the gateway error rather than falling back
+silently.

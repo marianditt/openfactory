@@ -89,3 +89,14 @@ export function useCancel(runId: string | null) {
     },
   });
 }
+
+export function useSyncPullRequest(runId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.syncPullRequest(runId!),
+    onSuccess: (run) => {
+      queryClient.setQueryData(["run", run.id], run);
+      queryClient.invalidateQueries({ queryKey: ["runs"] });
+    },
+  });
+}

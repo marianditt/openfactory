@@ -46,6 +46,8 @@ export const api = {
     }),
   cancel: (id: string) => request<Run>(`/runs/${id}/cancel`, { method: "POST" }),
   diff: (id: string) => request<DiffResponse>(`/runs/${id}/diff`),
+  syncPullRequest: (id: string) =>
+    request<Run>(`/runs/${id}/pull-request/sync`, { method: "POST" }),
 };
 
 export function runEventUrl(id: string, after = 0): string {

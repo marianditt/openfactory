@@ -1,7 +1,7 @@
 # Architecture
 
-This document describes OpenFactory's intended architecture and the subset implemented in
-Milestone 0. It is the source of truth for how the pieces fit together.
+This document describes OpenFactory's intended architecture and the subset implemented through
+Milestone 1. It is the source of truth for how the pieces fit together.
 
 ## 1. Vocabulary
 
@@ -13,9 +13,9 @@ Milestone 0. It is the source of truth for how the pieces fit together.
   and may pause on an **interrupt**.
 - **Interrupt** — a typed request for human input (`agent_question`, `graph_decision`,
   `pr_review`). Answering it resumes the run. All interrupts surface in the cockpit.
-- **Connector** — an adapter to an external system (GitHub, Jira, AWS, Grafana…). Milestone 0 ships
-  a local fixture connector; Milestone 1 adds GitHub. Connectors are selected by configuration, not
-  hardcoded, and the repo under work is a per-run parameter.
+- **Connector** — an adapter to an external system (GitHub, Jira, AWS, Grafana…). Milestones 0–1
+  ship a local fixture provider and a GitHub provider; plugins can register more. Connectors are
+  selected by configuration, not hardcoded, and the repo under work is a per-run parameter.
 - **Model connector** — the source of models behind the stable aliases (`factory/coder`,
   `factory/planner`). Exactly like a repo connector is the source of code, a model connector decides
   what the aliases resolve to (OpenCode Zen, an OpenAI-compatible gateway, later Anthropic/AWS…).
@@ -53,7 +53,11 @@ time, this is simple and adequate.
 - `agents` — AgentRunner implementations: deterministic fake + OpenCode.
 - `sandbox` — Docker invocation with security flags.
 - `opencode` — config injection, command building, result-protocol parsing.
-- `connectors` — repo providers (fixture now; GitHub later) and model connectors (LiteLLM config).
+- `connectors` — repo providers (fixture, GitHub) and model connectors (LiteLLM config), plus the
+  local plugin registry.
+- `opencode` — bundle injection and per-invocation LiteLLM key management.
+- `manifest` / `cli` / `scaffold` — `openfactory.yaml`, the setup wizard, lifecycle commands, and
+  connector scaffolding.
 - `api` — FastAPI routes + SSE.
 
 ### Packaging
@@ -84,10 +88,14 @@ tokens, and component inventory: [`cockpit.md`](cockpit.md).
 7. Backend marks the interrupt answered, re-queues the run for resume. The worker calls the graph
    with `Command(resume=answer)`; `clarify` returns and the graph continues.
 8. `code` runs the agent (fake or OpenCode in the sandbox). `commit` records branch/sha and diff.
-9. Run becomes `succeeded` (or `failed` with an error event). Cockpit shows the diff.
+9. For pull-request providers, `publish` pushes the branch and opens a PR. The backend owns the
+   token; the job workspace was cloned from a local mirror and never had credentials.
+10. When `OPENFACTORY_PR_REVIEW=1`, `review` raises a `pr_review` interrupt. Approving resumes the
+    graph and merges; leaving it open ends the run with the PR still open. The cockpit can re-sync
+    PR state from GitHub at any time.
+11. Run becomes `succeeded` (or `failed` with an error event). Cockpit shows the diff and PR.
 
-Milestone 1 inserts `review → push → open PR → (pr_review interrupt) → merge` between commit and
-done.
+Providers without pull requests (the fixture) stop after `commit`.
 
 ## 4. State machine
 
@@ -108,13 +116,14 @@ queued ──▶ running ──▶ succeeded
 - **needs_input** — paused on an interrupt.
 - **succeeded / failed / cancelled** — terminal.
 
-Only one run may be `running` at a time in Milestone 0.
+Only one run may be `running` at a time through Milestone 1.
 
 ## 5. Data model (SQLite)
 
 ```
-runs(id, status, task, repo, issue, branch, commit_sha, plan, summary, question,
-     error, resume, awaiting_interrupt_id, created_at, updated_at, started_at, finished_at)
+runs(id, status, task, repo, issue, branch, commit_sha, base_sha, plan, summary, question,
+     error, pr_url, pr_number, pr_state, merged_sha, resume, awaiting_interrupt_id,
+     created_at, updated_at, started_at, finished_at)
 events(id, run_id, seq, type, level, message, data, created_at)
 interrupts(id, run_id, kind, title, body, payload, status, response, created_at, answered_at)
 ```
@@ -131,7 +140,7 @@ All human input is an interrupt with a `kind`:
 | --- | --- | --- | --- |
 | `agent_question` | planner/build agent | question text, optional choices | free-text answer |
 | `graph_decision` | LangGraph node | prompt + choices (e.g. retry/abort) | choice buttons |
-| `pr_review` | review step (M1) | diff summary, PR link | approve / request changes |
+| `pr_review` | review step | PR link/number, summary, branch | approve+merge / leave open |
 
 OpenCode headless is one-shot, so agent questions are mediated by the graph: agents emit a
 structured sentinel, the runner parses it, and a dedicated `clarify` node raises the interrupt
@@ -157,24 +166,25 @@ The agent is untrusted. Layered controls:
    configured `deny` rules still win. The container is the real boundary; permissions are defense
    in depth.
 7. **Git credential isolation** — the backend keeps a token-bearing mirror. Jobs get a
-   credential-free clone. The backend fetches the job's commit and pushes, then opens the PR.
+   credential-free clone. The backend commits in the workspace, then pushes from the backend and
+   opens the PR. The token is passed per git command and never written to config or remotes.
 
-## 8. Git isolation & credentials (design)
+## 8. Git isolation & credentials
 
 ```
 backend mirror (has PAT)
       │  clone file:///… (no credentials)
       ▼
 job workspace (sandbox, no remote creds)
-      │  commit
+      │  agent edits + backend commit
       ▼
-backend  git fetch <workspace> <branch>
-      │  push  (PAT lives only here)
+backend  git push <github-url>   (PAT passed per command, backend only)
+      │  REST API
       ▼
-GitHub → PR
+GitHub → PR → review/merge
 ```
 
-Milestone 0 uses a fixture repo and skips push/PR; the workspace/commit/diff path is real.
+The fixture provider skips mirror/push/PR; the workspace/commit/diff path is the same.
 
 ## 9. OpenCode integration
 
@@ -203,8 +213,9 @@ Details, exact config, and the result protocol: [`opencode-integration.md`](open
   selected model connector** (`openfactory models render` / `make models`) instead of hand-edited.
 - Agents and OpenCode reference stable aliases (`factory/coder`, `factory/planner`); swapping the
   connector or upstream model does not touch prompts or agent config.
-- Per-job virtual keys (M1) scope spend and isolate failures. In M0 the sandbox receives the master
-  key as `OPENFACTORY_LLM_KEY` — acceptable for a single local user, replaced by scoped keys in M1.
+- Per-invocation virtual keys scope the sandbox to the `coder`/`planner` aliases with a short TTL;
+  the backend issues and revokes them. If virtual keys are disabled, the master key is the local
+  development fallback and `/api/config` reports it.
 - Retries/fallbacks and error mapping live at the proxy; the backend observes failures through
   exit codes, agent output, and proxy health/logs.
 - OpenCode reaches it through a custom OpenAI-compatible provider whose `baseURL` points at the
@@ -212,15 +223,19 @@ Details, exact config, and the result protocol: [`opencode-integration.md`](open
 
 ## 11. Extension points
 
-- **Connectors** — implement a `RepoProvider`/integration interface; register via manifest (M2).
+- **Connectors** — implement `RepoProvider` or `ModelConnector` and register through a local
+  plugin (`openfactory add connector repo|model <name>`). See ADR 0010.
 - **Agents** — add Markdown agent definitions under `.opencode/agents/` (bundled per run).
 - **Skills** — add `SKILL.md` folders under `.opencode/skills/`.
 - **Tools** — OpenCode built-ins, MCP servers, or plugins (`mcp` / `plugins` config).
-- **Models** — add LiteLLM `model_list` entries; reference them as `factory/<name>`.
+- **Models** — add a model connector that renders LiteLLM `model_list` entries; agents keep the
+  stable aliases.
+- **Project config** — `openfactory.yaml` (`apiVersion: openfactory/v1`) records non-secret choices;
+  `.env` holds secrets and is written with mode `0600`.
 
-## 12. Explicit non-goals for Milestone 0
+## 12. Explicit non-goals through Milestone 1
 
-- GitHub, Jira, AWS, Grafana connectors (interfaces exist; GitHub lands in M1).
+- Jira, AWS, and Grafana connectors (the interfaces and plugin registry exist).
 - Multi-repo runs, parallel jobs, multi-user/auth.
-- Production hardening of the sandbox (M1 includes the hardened pass + tests).
-- Native installer (the wizard wraps Compose in M1).
+- A hosted installer; the wizard wraps Docker Compose and currently builds from the checkout.
+- Hosted/versioned image distribution (init/up work from a checkout; publishing images is next).

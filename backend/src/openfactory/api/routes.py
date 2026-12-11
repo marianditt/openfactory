@@ -40,18 +40,31 @@ async def health(request: Request) -> HealthResponse:
 @router.get("/config", response_model=PublicConfig)
 async def config(request: Request) -> PublicConfig:
     settings = _state(request).settings
+    repo_connector = settings.repo_connector
+    if repo_connector == "auto":
+        repo_connector = (
+            "github" if (settings.github_token or settings.repo_default) else "fixture"
+        )
     return PublicConfig(
         fake_agent=settings.fake_agent,
         coder_model=settings.coder_model,
         planner_model=settings.planner_model,
         sandbox_enabled=not settings.fake_agent,
         model_connector=settings.model_connector,
+        repo_connector=repo_connector,
+        repo_default=settings.repo_default,
+        github_configured=bool(settings.github_token),
+        pr_review=settings.pr_review,
+        virtual_keys=settings.sandbox_virtual_keys,
     )
 
 
 @router.post("/runs", response_model=Run, status_code=status.HTTP_201_CREATED)
 async def create_run(payload: RunCreate, request: Request) -> Run:
     state = _state(request)
+    settings = state.settings
+    if payload.repo is None and settings.repo_default and settings.repo_connector != "fixture":
+        payload = payload.model_copy(update={"repo": settings.repo_default})
     run = await state.store.create_run(payload)
     await state.recorder.emit(
         run.id,
@@ -184,10 +197,40 @@ async def get_diff(run_id: str, request: Request) -> DiffResponse:
         return DiffResponse(diff="", files=[])
     provider = get_repo_provider(state.settings, run.repo)
     try:
-        diff, files = await provider.diff(workspace)
+        diff, files = await provider.diff(workspace, run.base_sha)
     except GitError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return DiffResponse(diff=diff, files=files)
+
+
+@router.post("/runs/{run_id}/pull-request/sync", response_model=Run)
+async def sync_pull_request(run_id: str, request: Request) -> Run:
+    """Refresh the stored PR state from the repository provider."""
+    state = _state(request)
+    run = await state.store.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    if not run.pr_number:
+        raise HTTPException(status_code=409, detail="this run has no pull request")
+    provider = get_repo_provider(state.settings, run.repo)
+    if not provider.supports_pull_requests:
+        raise HTTPException(status_code=409, detail="the repository provider has no pull requests")
+    try:
+        pr = await provider.sync_pull_request(run.repo, run.pr_number)
+    except GitError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    updated = await state.store.update_run(
+        run_id,
+        pr_state=pr.state,
+        merged_sha=pr.merge_commit_sha or run.merged_sha,
+    )
+    await state.recorder.emit(
+        run_id,
+        "run.pr",
+        message=f"PR #{pr.number} is {pr.state}",
+        data={"pr_url": pr.url, "pr_number": pr.number, "pr_state": pr.state},
+    )
+    return updated or run
 
 
 @router.post("/runs/{run_id}/cancel", response_model=Run, status_code=status.HTTP_202_ACCEPTED)

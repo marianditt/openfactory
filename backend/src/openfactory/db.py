@@ -17,9 +17,14 @@ CREATE TABLE IF NOT EXISTS runs (
     issue                 TEXT,
     branch                TEXT,
     commit_sha            TEXT,
+    base_sha              TEXT,
     plan                  TEXT,
     summary               TEXT,
     error                 TEXT,
+    pr_url                TEXT,
+    pr_number             INTEGER,
+    pr_state              TEXT,
+    merged_sha            TEXT,
     awaiting_interrupt_id TEXT,
     resume                INTEGER NOT NULL DEFAULT 0,
     resume_interrupt_id   TEXT,
@@ -84,4 +89,24 @@ async def init_db(db_path: Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     async with connect(db_path) as conn:
         await conn.executescript(SCHEMA)
+        await _migrate(conn)
         await conn.commit()
+
+
+async def _migrate(conn: aiosqlite.Connection) -> None:
+    """Add columns introduced after a database was first created.
+
+    Additive only; destructive migrations belong behind `openfactory migrate`.
+    """
+    cursor = await conn.execute("PRAGMA table_info(runs)")
+    existing = {row["name"] for row in await cursor.fetchall()}
+    additions = {
+        "base_sha": "TEXT",
+        "pr_url": "TEXT",
+        "pr_number": "INTEGER",
+        "pr_state": "TEXT",
+        "merged_sha": "TEXT",
+    }
+    for column, sql_type in additions.items():
+        if column not in existing:
+            await conn.execute(f"ALTER TABLE runs ADD COLUMN {column} {sql_type}")

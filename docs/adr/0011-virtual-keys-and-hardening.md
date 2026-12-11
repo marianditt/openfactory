@@ -1,0 +1,38 @@
+# ADR 0011 — Per-invocation LiteLLM keys and sandbox hardening
+
+- Status: Accepted
+- Date: 2026-12-10
+
+## Context
+
+In Milestone 0 the sandbox received the LiteLLM master key. That key can call every model and
+cannot be revoked per job. The sandbox also needed a hardening pass: explicit resource limits,
+read-only root, no-new-privileges, and a network that can reach only the gateway.
+
+## Decision
+
+- The backend asks LiteLLM for a **short-lived virtual key** before each agent invocation
+  (`POST /key/generate`) scoped to the `coder` and `planner` models, with a TTL and metadata
+  (`run_id`, phase). It revokes the key after the invocation (`POST /key/delete`).
+- The virtual key is forwarded to `docker run` as `--env OPENFACTORY_LLM_KEY` **without the value**.
+  Docker reads the value from the backend process environment, so the secret never appears in the
+  sandbox's argv. The sandbox still sees only this scoped key.
+- If virtual keys are disabled (`OPENFACTORY_SANDBOX_VIRTUAL_KEYS=0`), the backend falls back to
+  the master key for local development and reports that in `/api/config`.
+- The job container runs with:
+  - a workspace-only bind mount, read-only root, tmpfs `/tmp`, `/run`, and `$HOME`;
+  - non-root UID/GID, `--cap-drop ALL`, `no-new-privileges:true`, private IPC;
+  - `--pids-limit`, `--memory`, `--memory-swap`, `--cpus`, `--ulimit`, and a wall-clock timeout;
+  - the `openfactory-sandbox` network, which is `internal` and whose only other member is LiteLLM.
+- `scripts/verify_sandbox.sh` checks the boundary: internal network, gateway reachable, public
+  egress blocked.
+
+## Consequences
+
+- A leaked sandbox key is scoped to two aliases and expires; it is not the master key.
+- Agent invocations need the gateway to be reachable when the key is issued; gateway failures are
+  surfaced as run errors instead of silently falling back.
+- The backend must be able to revoke keys; a failed revoke is logged and the TTL remains the
+  backstop.
+- The Docker socket stays in the trusted backend container. Anything that can talk to it is
+  effectively privileged.

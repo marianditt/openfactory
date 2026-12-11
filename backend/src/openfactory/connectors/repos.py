@@ -1,18 +1,22 @@
 """Repository providers: where code comes from and where commits go.
 
-Milestone 0 ships the fixture provider (a local template copied into the job
-workspace). GitHub is stubbed here and implemented in Milestone 1, including a
-credential-bearing backend mirror so the sandbox never sees a token.
+The fixture provider copies a local template, so the walking skeleton needs no
+network. The GitHub provider keeps a backend-owned bare mirror and a
+credential-free workspace: the token is only used by backend git/API calls and is
+never written into the job checkout or passed to the sandbox.
 """
 
 from __future__ import annotations
 
 import asyncio
+import re
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
 from ..config import Settings
+from .github import GitHubClient, GitHubError, PullRequest, RepoRef, git_auth_args, parse_repo_ref
 
 GIT_IDENTITY = (
     "-c",
@@ -21,36 +25,65 @@ GIT_IDENTITY = (
     "user.email=openfactory@localhost",
 )
 
+_EXCLUDE_LINES = (
+    ".git-home/\n"
+    "opencode.json\n"
+    "opencode.jsonc\n"
+    ".opencode/\n"
+    "AGENTS.md\n"
+)
+
 
 class GitError(RuntimeError):
     pass
 
 
-async def _git(workspace: Path, *args: str) -> str:
+def _display(args: tuple[str, ...]) -> str:
+    return " ".join(
+        "<redacted>" if arg.startswith("http.extraHeader=") else arg for arg in args
+    )
+
+
+async def _git(
+    cwd: Path,
+    *args: str,
+    home: Path | None = None,
+    token: str | None = None,
+) -> str:
+    home = home or (cwd / ".git-home")
+    home.mkdir(parents=True, exist_ok=True)
+    auth = git_auth_args(token)
     process = await asyncio.create_subprocess_exec(
         "git",
         *GIT_IDENTITY,
+        *auth,
         *args,
-        cwd=workspace,
+        cwd=cwd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env={
             "PATH": "/usr/local/bin:/usr/bin:/bin",
-            "HOME": str(workspace / ".git-home"),
+            "HOME": str(home),
             "GIT_TERMINAL_PROMPT": "0",
         },
     )
     stdout, stderr = await process.communicate()
     if process.returncode != 0:
         raise GitError(
-            f"git {' '.join(args)} failed ({process.returncode}): "
+            f"git {_display(args)} failed ({process.returncode}): "
             f"{stderr.decode(errors='replace').strip()}"
         )
     return stdout.decode(errors="replace").strip()
 
 
+def _slug(value: str, limit: int = 48) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "-", value).strip("-").lower()
+    return (cleaned or "task")[:limit]
+
+
 class RepoProvider(Protocol):
     name: str
+    supports_pull_requests: bool
 
     async def prepare(self, workspace: Path, repo_ref: str | None) -> str:
         """Create a clean checkout in `workspace`; return the base commit sha."""
@@ -58,12 +91,34 @@ class RepoProvider(Protocol):
     async def commit(self, workspace: Path, message: str) -> tuple[str, str]:
         """Stage and commit everything; return `(branch, sha)`."""
 
-    async def diff(self, workspace: Path) -> tuple[str, list[str]]:
+    async def diff(self, workspace: Path, base_sha: str | None = None) -> tuple[str, list[str]]:
         """Return `(unified diff, changed file paths)` for the whole run."""
+
+    async def issue_context(self, repo_ref: str | None, issue: str | None) -> str:
+        """Return optional issue text to add to the planning context."""
+
+    async def publish(
+        self,
+        workspace: Path,
+        *,
+        repo_ref: str | None,
+        title: str,
+        body: str,
+    ) -> PullRequest | None:
+        """Push the branch and open a pull request, if the provider supports it."""
+
+    async def merge_pull_request(
+        self, repo_ref: str | None, number: int, *, title: str
+    ) -> str:
+        """Merge a pull request; return the merge commit sha."""
+
+    async def sync_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
+        """Read the current state of a pull request from the provider."""
 
 
 class FixtureRepoProvider:
     name = "fixture"
+    supports_pull_requests = False
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -105,61 +160,308 @@ class FixtureRepoProvider:
         else:
             shutil.copytree(source, workspace, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
 
-        await _git(workspace, "init", "-b", "main", "--quiet")
-        exclude = workspace / ".git" / "info" / "exclude"
-        exclude.parent.mkdir(parents=True, exist_ok=True)
-        exclude.write_text(
-            "opencode.json\nopencode.jsonc\n.opencode/\nAGENTS.md\n", encoding="utf-8"
+        await _git(workspace, "init", "-b", "main", "--quiet", home=self.settings.workspaces_dir / ".git-home")
+        await _write_exclude(workspace)
+        await _git(workspace, "add", "-A", home=self.settings.workspaces_dir / ".git-home")
+        await _git(
+            workspace,
+            "commit",
+            "--quiet",
+            "-m",
+            "Initial fixture state",
+            home=self.settings.workspaces_dir / ".git-home",
         )
-        await _git(workspace, "add", "-A")
-        await _git(workspace, "commit", "--quiet", "-m", "Initial fixture state")
-        return await _git(workspace, "rev-parse", "HEAD")
+        return await _git(workspace, "rev-parse", "HEAD", home=self.settings.workspaces_dir / ".git-home")
 
     async def commit(self, workspace: Path, message: str) -> tuple[str, str]:
-        await _git(workspace, "add", "-A")
-        await _git(workspace, "commit", "--quiet", "--allow-empty", "-m", message)
-        branch = await _git(workspace, "rev-parse", "--abbrev-ref", "HEAD")
-        sha = await _git(workspace, "rev-parse", "HEAD")
+        home = self.settings.workspaces_dir / ".git-home"
+        await _git(workspace, "add", "-A", home=home)
+        await _git(workspace, "commit", "--quiet", "--allow-empty", "-m", message, home=home)
+        branch = await _git(workspace, "rev-parse", "--abbrev-ref", "HEAD", home=home)
+        sha = await _git(workspace, "rev-parse", "HEAD", home=home)
         return branch, sha
 
-    async def diff(self, workspace: Path) -> tuple[str, list[str]]:
-        base = await _git(workspace, "rev-list", "--max-parents=0", "HEAD")
-        diff = await _git(workspace, "diff", "--no-color", base, "HEAD")
-        names = await _git(workspace, "diff", "--name-only", base, "HEAD")
+    async def diff(self, workspace: Path, base_sha: str | None = None) -> tuple[str, list[str]]:
+        home = self.settings.workspaces_dir / ".git-home"
+        base = base_sha or await _git(workspace, "rev-list", "--max-parents=0", "HEAD", home=home)
+        diff = await _git(workspace, "diff", "--no-color", base, "HEAD", home=home)
+        names = await _git(workspace, "diff", "--name-only", base, "HEAD", home=home)
         files = [line for line in names.splitlines() if line.strip()]
         return diff, files
 
+    async def issue_context(self, repo_ref: str | None, issue: str | None) -> str:
+        return ""
+
+    async def publish(
+        self,
+        workspace: Path,
+        *,
+        repo_ref: str | None,
+        title: str,
+        body: str,
+    ) -> PullRequest | None:
+        return None
+
+    async def merge_pull_request(
+        self, repo_ref: str | None, number: int, *, title: str
+    ) -> str:
+        raise GitError("the fixture provider does not support pull requests")
+
+    async def sync_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
+        raise GitError("the fixture provider does not support pull requests")
+
 
 class GitHubRepoProvider:
-    """Placeholder for Milestone 1.
-
-    The real implementation clones from a backend-owned mirror (with the PAT) and
-    the sandbox receives a credential-free checkout. The backend then fetches the
-    job's commit and pushes it, so no token ever enters the sandbox.
-    """
-
     name = "github"
+    supports_pull_requests = True
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, client: GitHubClient | None = None) -> None:
         self.settings = settings
+        self.github = client or GitHubClient(settings)
+        self._workspace_home = settings.workspaces_dir / ".git-home"
+        self._mirror_home = settings.mirrors_dir / ".git-home"
 
-    def _missing(self) -> GitError:
-        return GitError(
-            "GitHub connector is part of Milestone 1. "
-            "Run with the fixture repo (repo omitted) for the local walking skeleton."
+    # ── helpers ─────────────────────────────────────────────────────────────
+
+    def _ref(self, repo_ref: str | None) -> RepoRef:
+        if not repo_ref:
+            raise GitError("the GitHub provider needs a repository such as 'owner/name'")
+        try:
+            return parse_repo_ref(repo_ref)
+        except GitHubError as exc:
+            raise GitError(str(exc)) from exc
+
+    def _remote_url(self, ref: RepoRef) -> str:
+        base = self.settings.github_git_url.rstrip("/")
+        return f"{base}/{ref.owner}/{ref.name}.git"
+
+    def _mirror_path(self, ref: RepoRef) -> Path:
+        safe = f"{ref.owner}--{ref.name}".replace("/", "-")
+        return self.settings.mirrors_dir / f"{safe}.git"
+
+    async def _ensure_mirror(self, ref: RepoRef) -> Path:
+        mirror = self._mirror_path(ref)
+        if not (mirror / "HEAD").exists():
+            if mirror.exists():
+                shutil.rmtree(mirror)
+            mirror.parent.mkdir(parents=True, exist_ok=True)
+            await _git(
+                mirror.parent,
+                "clone",
+                "--mirror",
+                "--quiet",
+                self._remote_url(ref),
+                str(mirror),
+                home=self._mirror_home,
+                token=self.settings.github_token,
+            )
+        else:
+            await _git(
+                mirror,
+                "remote",
+                "update",
+                "--prune",
+                home=self._mirror_home,
+                token=self.settings.github_token,
+            )
+        return mirror
+
+    async def _default_branch(self, mirror: Path) -> str:
+        try:
+            value = await _git(
+                mirror,
+                "symbolic-ref",
+                "--short",
+                "HEAD",
+                home=self._mirror_home,
+            )
+            return value or "main"
+        except GitError:
+            return "main"
+
+    async def _branch(self, workspace: Path) -> str:
+        return await _git(
+            workspace,
+            "rev-parse",
+            "--abbrev-ref",
+            "HEAD",
+            home=self._workspace_home,
         )
 
+    # ── RepoProvider ────────────────────────────────────────────────────────
+
     async def prepare(self, workspace: Path, repo_ref: str | None) -> str:
-        raise self._missing()
+        ref = self._ref(repo_ref)
+        mirror = await self._ensure_mirror(ref)
+        default_branch = self.settings.repo_default_branch or await self._default_branch(mirror)
+
+        if workspace.exists():
+            shutil.rmtree(workspace)
+        workspace.parent.mkdir(parents=True, exist_ok=True)
+        await _git(
+            workspace.parent,
+            "clone",
+            "--quiet",
+            "--no-hardlinks",
+            str(mirror),
+            str(workspace),
+            home=self._workspace_home,
+        )
+        # The clone's origin is the local mirror: no token, no remote network.
+        branch = f"openfactory/{_slug(workspace.name)}"
+        await _git(
+            workspace,
+            "checkout",
+            "-B",
+            branch,
+            f"origin/{default_branch}",
+            home=self._workspace_home,
+        )
+        await _git(
+            workspace,
+            "config",
+            "openfactory.baseBranch",
+            default_branch,
+            home=self._workspace_home,
+        )
+        await _write_exclude(workspace)
+        return await _git(workspace, "rev-parse", "HEAD", home=self._workspace_home)
 
     async def commit(self, workspace: Path, message: str) -> tuple[str, str]:
-        raise self._missing()
+        await _git(workspace, "add", "-A", home=self._workspace_home)
+        await _git(
+            workspace,
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            message,
+            home=self._workspace_home,
+        )
+        branch = await self._branch(workspace)
+        sha = await _git(workspace, "rev-parse", "HEAD", home=self._workspace_home)
+        return branch, sha
 
-    async def diff(self, workspace: Path) -> tuple[str, list[str]]:
-        raise self._missing()
+    async def diff(self, workspace: Path, base_sha: str | None = None) -> tuple[str, list[str]]:
+        base = base_sha
+        if not base:
+            base = await _git(
+                workspace,
+                "rev-list",
+                "--max-parents=0",
+                "HEAD",
+                home=self._workspace_home,
+            )
+        diff = await _git(
+            workspace, "diff", "--no-color", base, "HEAD", home=self._workspace_home
+        )
+        names = await _git(
+            workspace, "diff", "--name-only", base, "HEAD", home=self._workspace_home
+        )
+        return diff, [line for line in names.splitlines() if line.strip()]
+
+    async def issue_context(self, repo_ref: str | None, issue: str | None) -> str:
+        if not issue:
+            return ""
+        match = re.search(r"(\d+)\s*$", issue.strip())
+        if not match:
+            return ""
+        ref = self._ref(repo_ref)
+        try:
+            payload = await self.github.get_issue(ref, int(match.group(1)))
+        except GitHubError:
+            return ""
+        title = str(payload.get("title") or "").strip()
+        body = str(payload.get("body") or "").strip()
+        labels = ", ".join(
+            str(label.get("name")) for label in payload.get("labels", []) if isinstance(label, dict)
+        )
+        parts = [f"Issue #{match.group(1)}: {title}", body]
+        if labels:
+            parts.append(f"Labels: {labels}")
+        return "\n\n".join(part for part in parts if part)
+
+    async def publish(
+        self,
+        workspace: Path,
+        *,
+        repo_ref: str | None,
+        title: str,
+        body: str,
+    ) -> PullRequest | None:
+        ref = self._ref(repo_ref)
+        branch = await self._branch(workspace)
+        if not re.match(r"^[A-Za-z0-9._/-]+$", branch):
+            raise GitError(f"refusing to push unsafe branch name {branch!r}")
+        base = (
+            await _git(
+                workspace,
+                "config",
+                "openfactory.baseBranch",
+                home=self._workspace_home,
+            )
+            or "main"
+        )
+        await _git(
+            workspace,
+            "push",
+            "--quiet",
+            self._remote_url(ref),
+            f"HEAD:refs/heads/{branch}",
+            home=self._workspace_home,
+            token=self.settings.github_token,
+        )
+        return await self.github.create_pull_request(
+            ref,
+            title=title,
+            head=branch,
+            base=base,
+            body=body,
+        )
+
+    async def merge_pull_request(
+        self, repo_ref: str | None, number: int, *, title: str
+    ) -> str:
+        ref = self._ref(repo_ref)
+        return await self.github.merge_pull_request(
+            ref,
+            number,
+            merge_method=self.settings.github_merge_method,
+            commit_title=title,
+        )
+
+    async def sync_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
+        ref = self._ref(repo_ref)
+        return await self.github.get_pull_request(ref, number)
+
+
+_REPO_FACTORIES: dict[str, Callable[[Settings], RepoProvider]] = {
+    "fixture": FixtureRepoProvider,
+    "github": GitHubRepoProvider,
+}
+
+
+def register_repo_provider(name: str, factory: Callable[[Settings], RepoProvider]) -> None:
+    _REPO_FACTORIES[name] = factory
+
+
+def available_repo_providers() -> dict[str, Callable[[Settings], RepoProvider]]:
+    return dict(_REPO_FACTORIES)
 
 
 def get_repo_provider(settings: Settings, repo_ref: str | None) -> RepoProvider:
-    if repo_ref and repo_ref not in {"fixture", "demo"}:
-        return GitHubRepoProvider(settings)
-    return FixtureRepoProvider(settings)
+    name = settings.repo_connector
+    if name == "auto":
+        name = "fixture" if not repo_ref or repo_ref in {"fixture", "demo"} else "github"
+    try:
+        factory = _REPO_FACTORIES[name]
+    except KeyError as exc:
+        choices = ", ".join(sorted(_REPO_FACTORIES))
+        raise GitError(f"unknown repo connector {name!r} (choose from {choices})") from exc
+    return factory(settings)
+
+
+async def _write_exclude(workspace: Path) -> None:
+    exclude = workspace / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    exclude.write_text(_EXCLUDE_LINES, encoding="utf-8")

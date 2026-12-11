@@ -2,6 +2,8 @@ import {
   Cpu,
   Gauge,
   GitBranch,
+  GitPullRequest,
+  KeyRound,
   Layers,
   ServerCog,
   Settings2,
@@ -62,7 +64,7 @@ export default function SettingsPage() {
             Runtime
           </span>
           <Badge tone="accent" className="ml-auto uppercase">
-            m0
+            m1
           </Badge>
         </div>
         <div className="space-y-1.5 p-3">
@@ -80,7 +82,40 @@ export default function SettingsPage() {
             value={data ? (data.sandbox_enabled ? "enabled" : "off (fake mode)") : "…"}
             tone={data?.sandbox_enabled ? "ok" : "default"}
           />
-          <Row icon={GitBranch} label="repo connector" value="fixture (github in M1)" />
+          <Row
+            icon={KeyRound}
+            label="model keys"
+            value={
+              data
+                ? data.virtual_keys
+                  ? "short-lived, per invocation"
+                  : "master key in sandbox"
+                : "…"
+            }
+            tone={data?.virtual_keys ? "ok" : "default"}
+          />
+          <Row
+            icon={GitBranch}
+            label="repo connector"
+            value={
+              data
+                ? data.repo_connector === "github" && !data.github_configured
+                  ? "github (token missing)"
+                  : data.repo_connector
+                : "…"
+            }
+            tone={data?.repo_connector === "github" && data.github_configured ? "ok" : "default"}
+          />
+          <Row
+            icon={GitBranch}
+            label="default repo"
+            value={data ? (data.repo_default ?? "per-run") : "…"}
+          />
+          <Row
+            icon={GitPullRequest}
+            label="pull requests"
+            value={data ? (data.pr_review ? "pause for review" : "merge on completion") : "…"}
+          />
         </div>
       </section>
 
@@ -119,8 +154,10 @@ export default function SettingsPage() {
       </section>
 
       <p className="px-1 text-[10px] leading-relaxed text-ink-faint/70">
-        Configure connectors and models through <span className="font-mono">.env</span> and{" "}
-        <span className="font-mono">make models</span>. Runtime details live in{" "}
+        Configure the factory with <span className="font-mono">openfactory init</span> (or edit{" "}
+        <span className="font-mono">openfactory.yaml</span> and{" "}
+        <span className="font-mono">.env</span>) and re-render the gateway with{" "}
+        <span className="font-mono">openfactory up</span>. Runtime details live in{" "}
         <span className="font-mono">docs/models.md</span>.
       </p>
     </div>

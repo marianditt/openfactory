@@ -65,7 +65,11 @@ class OpenCodeZenConnector:
             "general_settings": {
                 "master_key": _env_or_placeholder("LITELLM_MASTER_KEY"),
             },
-            "litellm_settings": {"drop_params": True},
+            "litellm_settings": {
+                "drop_params": True,
+                "num_retries": 2,
+                "request_timeout": 600,
+            },
         }
 
 
@@ -99,7 +103,11 @@ class OpenAICompatibleConnector:
             "general_settings": {
                 "master_key": _env_or_placeholder("LITELLM_MASTER_KEY"),
             },
-            "litellm_settings": {"drop_params": True},
+            "litellm_settings": {
+                "drop_params": True,
+                "num_retries": 2,
+                "request_timeout": 600,
+            },
         }
 
 
@@ -111,6 +119,11 @@ _CONNECTORS: dict[str, ModelConnector] = {
 
 def available_model_connectors() -> dict[str, ModelConnector]:
     return dict(_CONNECTORS)
+
+
+def register_model_connector(connector: ModelConnector) -> None:
+    """Register a built-in or plugin-provided model connector."""
+    _CONNECTORS[connector.name] = connector
 
 
 def get_model_connector(name: str) -> ModelConnector:

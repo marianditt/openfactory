@@ -15,9 +15,14 @@ Base URL: `/api`. JSON in/out unless noted. The cockpit is the only client.
   "issue": "string|null",
   "branch": "string|null",
   "commit_sha": "string|null",
+  "base_sha": "string|null",
   "plan": "string|null",
   "summary": "string|null",
   "error": "string|null",
+  "pr_url": "string|null",
+  "pr_number": 12,
+  "pr_state": "open|merged|closed|null",
+  "merged_sha": "string|null",
   "awaiting_interrupt_id": "string|null",
   "created_at": "ISO-8601",
   "updated_at": "ISO-8601",
@@ -67,16 +72,24 @@ Base URL: `/api`. JSON in/out unless noted. The cockpit is the only client.
 
 ### `GET /api/config`
 Non-secret runtime info for the cockpit: fake agent flag, model aliases, active model connector,
-sandbox enabled.
+sandbox enabled, repo connector/default, PR review, and virtual-key mode.
 ```json
 {
   "fake_agent": true,
   "coder_model": "factory/coder",
   "planner_model": "factory/planner",
   "sandbox_enabled": false,
-  "model_connector": "opencode-zen"
+  "model_connector": "opencode-zen",
+  "repo_connector": "fixture",
+  "repo_default": null,
+  "github_configured": false,
+  "pr_review": true,
+  "virtual_keys": true
 }
 ```
+
+When `OPENFACTORY_REPO_CONNECTOR=auto`, `repo_connector` reports the effective choice (`github` if
+a token or default repo is configured, otherwise `fixture`).
 
 ### `POST /api/runs`
 Create and enqueue a run.
@@ -124,11 +137,16 @@ Request:
 Response: `200` + updated `Interrupt`. `409` if not pending.
 
 ### `GET /api/runs/{run_id}/diff`
-Unified diff + changed file list for the run's workspace.
+Unified diff + changed file list for the run's workspace, computed from `base_sha` to the run's
+commit.
 
 ```jsonc
 { "diff": "diff --git …", "files": ["src/…"] }
 ```
+
+### `POST /api/runs/{run_id}/pull-request/sync`
+Refresh `pr_state`/`merged_sha` from the repository provider (GitHub). Response: `200` + `Run`.
+`409` if the run has no PR or the provider has no pull requests; `502` if GitHub rejects the call.
 
 ### `POST /api/runs/{run_id}/cancel`
 Request cancellation. `202` + `Run`.
@@ -144,5 +162,8 @@ Standard FastAPI status codes (400/404/409/503).
 
 ## Notes
 - All timestamps are UTC ISO-8601.
-- `repo`/`issue` are opaque connector references in M0; GitHub semantics land in M1.
+- `repo` accepts `owner/name`, a GitHub HTTPS URL, or `git@github.com:owner/name`. `issue` accepts
+  `#123` or an issue URL. If `repo` is omitted, the backend uses `OPENFACTORY_REPO_DEFAULT`.
+- `pr_review` interrupts carry `pr_url`, `pr_number`, `branch`, `commit_sha`, `summary`, `plan`, and
+  `choices` (`Approve and merge`, `Leave open`).
 - The backend enforces one running job; extra runs stay `queued`.

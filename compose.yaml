@@ -1,4 +1,4 @@
-name: openfactory
+name: ${OPENFACTORY_PROJECT_NAME:-openfactory}
 
 services:
   litellm:
@@ -7,8 +7,12 @@ services:
     command: ["--config", "/app/config.yaml", "--host", "0.0.0.0", "--port", "4000"]
     volumes:
       - ./docker/litellm/config.yaml:/app/config.yaml:ro
+    env_file:
+      - path: .env
+        required: false
     environment:
       OPENCODE_API_KEY: ${OPENCODE_API_KEY:-}
+      OPENFACTORY_OPENAI_API_KEY: ${OPENFACTORY_OPENAI_API_KEY:-}
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-openfactory-master}
     ports:
       - "4000:4000"
@@ -17,36 +21,39 @@ services:
       - sandbox
 
   backend:
-    build: ./backend
+    build: ${OPENFACTORY_BACKEND_CONTEXT:-./backend}
     restart: unless-stopped
     env_file:
       - path: .env
         required: false
     environment:
-      OPENFACTORY_DB: /data/openfactory.db
-      OPENFACTORY_WORKSPACES: /data/workspaces
+      OPENFACTORY_DB_PATH: /data/openfactory.db
+      OPENFACTORY_WORKSPACES_DIR: /data/workspaces
+      OPENFACTORY_MIRRORS_DIR: /data/mirrors
       # Host path Docker must bind-mount into job containers.
-      OPENFACTORY_HOST_WORKSPACES: ${PWD}/data/workspaces
+      OPENFACTORY_HOST_WORKSPACES_DIR: ${PWD}/data/workspaces
       OPENFACTORY_FIXTURE_REPO: /fixtures/demo-repo
       OPENFACTORY_LITELLM_BASE_URL: http://litellm:4000
       OPENFACTORY_SANDBOX_NETWORK: openfactory-sandbox
       OPENFACTORY_SANDBOX_LITELLM_BASE_URL: http://litellm:4000/v1
+      OPENFACTORY_PLUGIN_PATH: /plugins
     volumes:
       - ./data:/data
       - ./fixtures:/fixtures:ro
+      - ./openfactory_plugins:/plugins:ro
       - /var/run/docker.sock:/var/run/docker.sock
     ports:
-      - "8000:8000"
+      - "${OPENFACTORY_API_PORT:-8000}:8000"
     depends_on:
       - litellm
     networks:
       - default
 
   cockpit:
-    build: ./cockpit
+    build: ${OPENFACTORY_COCKPIT_CONTEXT:-./cockpit}
     restart: unless-stopped
     ports:
-      - "5173:80"
+      - "${OPENFACTORY_COCKPIT_PORT:-5173}:80"
     depends_on:
       - backend
     networks:

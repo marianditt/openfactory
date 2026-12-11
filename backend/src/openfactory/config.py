@@ -9,7 +9,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,15 +24,52 @@ class Settings(BaseSettings):
     env: str = "dev"
 
     # Persistence
-    db_path: Path = Path("./data/openfactory.db")
+    db_path: Path = Field(
+        default=Path("./data/openfactory.db"),
+        validation_alias=AliasChoices("OPENFACTORY_DB_PATH", "OPENFACTORY_DB", "db_path"),
+    )
     checkpoints_path: Path | None = None
 
     # Workspaces
-    workspaces_dir: Path = Path("./data/workspaces")
+    workspaces_dir: Path = Field(
+        default=Path("./data/workspaces"),
+        validation_alias=AliasChoices(
+            "OPENFACTORY_WORKSPACES_DIR", "OPENFACTORY_WORKSPACES", "workspaces_dir"
+        ),
+    )
     # Host-side path that mirrors workspaces_dir. Needed when the backend runs in
     # a container but spawns sandbox containers via the Docker socket.
-    host_workspaces_dir: Path | None = None
+    host_workspaces_dir: Path | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "OPENFACTORY_HOST_WORKSPACES_DIR",
+            "OPENFACTORY_HOST_WORKSPACES",
+            "host_workspaces_dir",
+        ),
+    )
     fixture_repo: Path = Path("./fixtures/demo-repo")
+
+    # Repository connectors
+    repo_connector: str = "auto"
+    repo_default: str | None = None
+    repo_default_branch: str | None = None
+    mirrors_dir: Path = Field(
+        default=Path("./data/mirrors"),
+        validation_alias=AliasChoices(
+            "OPENFACTORY_MIRRORS_DIR", "OPENFACTORY_MIRRORS", "mirrors_dir"
+        ),
+    )
+    github_token: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("OPENFACTORY_GITHUB_TOKEN", "GITHUB_TOKEN"),
+    )
+    github_api_url: str = "https://api.github.com"
+    github_git_url: str = "https://github.com"
+    github_merge_method: str = "squash"
+    pr_review: bool = True
+
+    # Local connector plugins (scaffolded by `openfactory add connector`).
+    plugin_path: Path = Path("./openfactory_plugins")
 
     # Agent
     fake_agent: bool = True
@@ -57,20 +94,30 @@ class Settings(BaseSettings):
     sandbox_uid: int = 1000
     sandbox_gid: int = 1000
 
-    # Gateway credentials. These keep their conventional names (no prefix) so
-    # LiteLLM and the CLI can share them with the rest of the stack.
+    # LiteLLM gateway credentials. These keep their conventional names (no
+    # prefix) so LiteLLM and the CLI can share them with the rest of the stack.
     opencode_api_key: str | None = Field(default=None, validation_alias="OPENCODE_API_KEY")
+    openai_api_key: str | None = None
     litellm_base_url: str = "http://localhost:4000"
     litellm_master_key: str = Field(
         default="sk-openfactory-master", validation_alias="LITELLM_MASTER_KEY"
     )
+    # Issue short-lived per-invocation gateway keys instead of handing the master
+    # key to the sandbox.
+    sandbox_virtual_keys: bool = True
+    sandbox_virtual_key_ttl: str = "2h"
 
     @property
     def checkpoints_db(self) -> Path:
         return self.checkpoints_path or self.db_path.with_name("checkpoints.db")
 
     def ensure_dirs(self) -> None:
-        for path in (self.db_path.parent, self.workspaces_dir, self.checkpoints_db.parent):
+        for path in (
+            self.db_path.parent,
+            self.workspaces_dir,
+            self.mirrors_dir,
+            self.checkpoints_db.parent,
+        ):
             path.mkdir(parents=True, exist_ok=True)
 
     def host_workspace_for(self, local_workspace: Path) -> Path:

@@ -113,6 +113,18 @@ export function RunList({
                         needs you
                       </span>
                     )}
+                    {run.pr_number && (
+                      <span
+                        className={cn(
+                          "rounded-full border px-1.5 py-px text-[9px] font-semibold uppercase tracking-wider",
+                          run.pr_state === "merged"
+                            ? "border-emerald-400/40 bg-emerald-400/15 text-emerald-300"
+                            : "border-sky-400/40 bg-sky-400/15 text-sky-300",
+                        )}
+                      >
+                        {run.pr_state === "merged" ? "merged" : `pr #${run.pr_number}`}
+                      </span>
+                    )}
                     <span className="ml-auto truncate font-mono text-[9px] uppercase tracking-wider">
                       {run.repo || "fixture"}
                     </span>

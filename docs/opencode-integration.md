@@ -132,32 +132,39 @@ human-in-the-loop through the cockpit.
 The backend launches a sibling container via the Docker socket:
 
 ```bash
-docker run --rm \
+docker run --rm --init \
   --name openfactory-job-<run> \
   --network openfactory-sandbox \        # internal network; only LiteLLM is reachable
   --read-only \
   --tmpfs /tmp:rw,noexec,nosuid,size=256m \
-  --tmpfs /home/agent:rw,noexec,nosuid,size=128m \
-  --mount type=bind,src=<host-workspace>,dst=/workspace \
+  --tmpfs /run:rw,noexec,nosuid,size=64m \
+  --tmpfs /home/agent:rw,noexec,nosuid,size=256m \
+  --volume <host-workspace>:/workspace \
   --workdir /workspace \
   --user 1000:1000 \
   --cap-drop ALL \
-  --security-opt no-new-privileges \
-  --pids-limit 256 --memory 2g --cpus 2 \
-  -e HOME=/home/agent \
-  -e OPENFACTORY_LLM_KEY=<scoped-key> \
-  -e OPENCODE_FLAGS= \                   # we do not need experimental litellm
+  --security-opt no-new-privileges:true \
+  --ipc private \
+  --pids-limit 256 --memory 2g --memory-swap 2g --cpus 2 \
+  --ulimit nofile=1024:2048 \
+  --env HOME=/home/agent \
+  --env OPENFACTORY_LLM_KEY \           # forwards the backend's per-invocation key, value not in argv
   openfactory-sandbox:dev \
   opencode run --standalone --archived --auto --format json \
     --agent factory-builder --model factory/coder "<prompt>"
 ```
 
+The backend issues a short-lived LiteLLM virtual key scoped to `coder`/`planner`, sets it in the
+`docker run` process environment, and revokes it after the invocation. The sandbox never sees the
+LiteLLM master key (unless virtual keys are explicitly disabled for local development).
+
 The workspace bind source must be the **host** path; when the backend itself runs in a container,
-`OPENFACTORY_HOST_WORKSPACES` bridges container path → host path.
+`OPENFACTORY_HOST_WORKSPACES_DIR` bridges container path → host path (the legacy
+`OPENFACTORY_HOST_WORKSPACES` alias is also accepted).
 
 ## Why not `opencode serve` yet?
 
 `opencode serve` + the HTTP API would let us answer native permission/question prompts live and
-stream structured events. That is richer but heavier. Milestone 0 uses one-shot `run` with
+stream structured events. That is richer but heavier. OpenFactory uses one-shot `run` with
 graph-mediated questions (`docs/architecture.md#6-human-in-the-loop-protocol`). We keep the
 `AgentRunner` interface so a server-backed runner can replace the CLI runner later.

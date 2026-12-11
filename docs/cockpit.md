@@ -13,7 +13,7 @@ Three pages, reachable from a persistent navigation shell:
 | --- | --- | --- |
 | Runs | `/` | Dispatch a task, browse runs, jump into one. |
 | Inbox | `/inbox` | Every pending interrupt across all runs. |
-| Settings | `/settings` | Runtime, model connector, sandbox, and connector status. |
+| Settings | `/settings` | Runtime, model connector, repo default, sandbox, PR review, keys. |
 | Run detail | `/runs/:id` | One run: status, phases, live stream, changes, attention. |
 
 - **Mobile (< lg)** — a fixed bottom tab bar with Runs / Inbox / Settings.
@@ -44,12 +44,16 @@ together.
 ```
 back · status · id · repo · cancel
 task · issue · branch · sha · plan
+[ pull request card ]                   ← number, state, branch, merged sha, Open, Sync
 [ attention card + answer form ]        ← only while pending, else omitted
-pipeline (intake → plan → clarify → code → commit → done)
+pipeline (intake → plan → clarify → code → commit → publish → review → merge → done)
 [ Stream | Changes ]                    ← segmented tabs
   stream: live SSE event log (filterable)
   changes: unified diff with per-file stats
 ```
+
+A `pr_review` interrupt shows the PR link and the choices **Approve and merge** / **Leave open**.
+The card's **Sync** button refreshes PR state from GitHub without resuming the run.
 
 The stream and diff live in a bounded, internally scrolling region so the page keeps
 its place on mobile.
@@ -87,10 +91,12 @@ Rules:
 - `AppNav` (`SideNav`, `MobileNav`) — routed navigation with the pending badge.
 - `Composer` — task, optional repo/issue, ⌘↵ dispatch.
 - `RunList` — status dots, filters, a `needs you` chip, relative timestamps.
-- `PhaseGraph` — React Flow pipeline: intake → plan → clarify → code → commit → done.
+- `PhaseGraph` — React Flow pipeline: intake → plan → clarify → code → commit → publish → review →
+  merge → done. Providers without pull requests stop at commit.
+- `PullRequestCard` — PR number/state/branch/merged sha, an external link, and a state sync action.
 - `LogStream` — SSE-backed, filterable, auto-scrolls only when pinned to the bottom.
-- `InterruptPanel` — typed interrupt cards with textarea/quick choices; inbox cards link
-  back to their run.
+- `InterruptPanel` — typed interrupt cards with textarea/quick choices and a PR link for review;
+  inbox cards link back to their run.
 - `DiffPanel` — custom unified-diff viewer with per-file stats and line numbers.
 
 ## Realtime

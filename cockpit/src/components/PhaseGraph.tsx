@@ -12,8 +12,11 @@ import {
 import {
   ClipboardList,
   Code2,
+  Eye,
   Flag,
   GitCommitHorizontal,
+  GitMerge,
+  GitPullRequestArrow,
   Map,
   MessageSquareDot,
   type LucideIcon,
@@ -51,7 +54,8 @@ export function derivePhases(
       if (pending) states[pending.id] = "error";
     }
   } else if (run.status === "needs_input") {
-    if (states.clarify !== "done") states.clarify = "active";
+    if (run.pr_number && states.review !== "done") states.review = "active";
+    else if (states.clarify !== "done") states.clarify = "active";
   }
 
   return states;
@@ -63,6 +67,9 @@ const ICONS: Record<string, LucideIcon> = {
   clarify: MessageSquareDot,
   code: Code2,
   commit: GitCommitHorizontal,
+  publish: GitPullRequestArrow,
+  review: Eye,
+  merge: GitMerge,
   done: Flag,
 };
 

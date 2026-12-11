@@ -41,10 +41,17 @@ class DockerSandbox:
             )
         return docker
 
-    def build_command(self, host_workspace: Path, command: list[str], *, name: str) -> list[str]:
+    def build_command(
+        self,
+        host_workspace: Path,
+        command: list[str],
+        *,
+        name: str,
+        llm_key: str | None = None,
+    ) -> list[str]:
         uid = self.settings.sandbox_uid
         gid = self.settings.sandbox_gid
-        return [
+        argv = [
             self._binary(),
             "run",
             "--rm",
@@ -57,6 +64,8 @@ class DockerSandbox:
             "--tmpfs",
             "/tmp:rw,noexec,nosuid,size=256m,mode=1777",
             "--tmpfs",
+            "/run:rw,noexec,nosuid,size=64m,mode=755",
+            "--tmpfs",
             "/home/agent:rw,noexec,nosuid,size=256m,mode=1777",
             "--volume",
             f"{host_workspace}:/workspace",
@@ -67,20 +76,28 @@ class DockerSandbox:
             "--cap-drop",
             "ALL",
             "--security-opt",
-            "no-new-privileges",
+            "no-new-privileges:true",
+            "--ipc",
+            "private",
             "--pids-limit",
             "256",
             "--memory",
             "2g",
+            "--memory-swap",
+            "2g",
             "--cpus",
             "2",
+            "--ulimit",
+            "nofile=1024:2048",
             "--env",
             "HOME=/home/agent",
-            "--env",
-            f"OPENFACTORY_LLM_KEY={self.settings.litellm_master_key}",
-            self.settings.sandbox_image,
-            *command,
         ]
+        if llm_key:
+            # `-e NAME` (without a value) forwards the docker CLI's environment,
+            # keeping the key out of the process argument list.
+            argv.extend(["--env", "OPENFACTORY_LLM_KEY"])
+        argv.extend([self.settings.sandbox_image, *command])
+        return argv
 
     def _chown_tree(self, workspace: Path) -> None:
         """When the backend runs as root, hand the workspace to the sandbox user."""
@@ -103,17 +120,22 @@ class DockerSandbox:
         *,
         run_id: str,
         on_line=None,
+        llm_key: str | None = None,
     ) -> SandboxResult:
         if os.geteuid() == 0:
             self._chown_tree(workspace)
         host_workspace = self.settings.host_workspace_for(workspace)
         name = _safe_name(f"openfactory-job-{run_id}")
-        argv = self.build_command(host_workspace, command, name=name)
+        argv = self.build_command(host_workspace, command, name=name, llm_key=llm_key)
+        env = dict(os.environ)
+        if llm_key:
+            env["OPENFACTORY_LLM_KEY"] = llm_key
 
         process = await asyncio.create_subprocess_exec(
             *argv,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=env,
         )
 
         stdout_parts: list[str] = []
