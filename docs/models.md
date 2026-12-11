@@ -79,8 +79,9 @@ choice in `openfactory.yaml`, and `openfactory up` re-renders the gateway from i
   chat-completions is sufficient for LiteLLM.
 - Model IDs evolve. Check `https://opencode.ai/zen/v1/models`, then update
   `OPENFACTORY_ZEN_CODER_MODEL` / `OPENFACTORY_ZEN_PLANNER_MODEL` and re-render.
-- Keys are created at <https://opencode.ai/auth>. Free-tier models may require the OpenCode
-  client; paid models work through any client.
+- Keys are created in the [OpenCode Console](https://opencode.ai/console): sign in, add credits,
+  then use the account menu (top right) → **Account → Personal API keys → Add API key**.
+  Free-tier models may require the OpenCode client; paid models work through any client.
 
 ## Adding a connector
 

@@ -185,8 +185,25 @@ def _read_env_file(path: Path) -> dict[str, str]:
     return values
 
 
-def _choose(prompt: str, choices: list[str], default: str) -> str:
+def _note(lines: str | list[str]) -> None:
+    """Print dim 'how to get this' guidance for the prompt that follows."""
+    if isinstance(lines, str):
+        lines = [lines]
+    for line in lines:
+        console.print(f"  [dim]{line}[/dim]")
+
+
+def _choose(
+    prompt: str,
+    choices: list[str],
+    default: str,
+    hints: dict[str, str] | None = None,
+) -> str:
     console.print(f"[bold]{prompt}[/bold] ({', '.join(choices)})")
+    if hints:
+        for choice in choices:
+            if choice in hints:
+                console.print(f"  [cyan]{choice}[/cyan] [dim]{hints[choice]}[/dim]")
     value = typer.prompt("choice", default=default).strip().lower()
     if value not in choices:
         console.print(f"[red]choose one of: {', '.join(choices)}[/red]")
@@ -194,9 +211,16 @@ def _choose(prompt: str, choices: list[str], default: str) -> str:
     return value
 
 
-def _prompt_secret(label: str, default: str = "") -> str:
+def _prompt_secret(
+    label: str,
+    default: str = "",
+    hints: str | list[str] | None = None,
+) -> str:
     if default:
+        console.print(f"[dim]{label} is already set; keeping the existing value.[/dim]")
         return default
+    if hints:
+        _note(hints)
     value = typer.prompt(label, hide_input=True, default="", show_default=False)
     return value.strip()
 
@@ -269,40 +293,83 @@ def init(
         return os.getenv(name) or existing.get(name, "")
 
     if not yes:
-        name = name or typer.prompt("Project name", default=target.name or "openfactory")
+        if not name:
+            _note(
+                "Used as the project and Compose stack name; a short slug like 'acme-api' works well."
+            )
+            name = typer.prompt("Project name", default=target.name or "openfactory")
         model_connector = _choose(
             "Model connector",
             ["opencode-zen", "openai-compatible"],
             model_connector,
+            hints={
+                "opencode-zen": "OpenCode Console models; needs an OpenCode API key.",
+                "openai-compatible": (
+                    "Any OpenAI-compatible endpoint (OpenAI, Ollama, vLLM); needs a base URL + key."
+                ),
+            },
         )
         repo_connector = _choose(
             "Repository connector",
             ["auto", "fixture", "github"],
             repo_connector,
+            hints={
+                "auto": "GitHub when a repo is set, otherwise the bundled demo repo.",
+                "fixture": "Bundled local demo repo; no GitHub account needed.",
+                "github": "Open real pull requests on GitHub; needs a token.",
+            },
         )
         if repo_connector in {"github", "auto"}:
+            _note(
+                "Use the owner/name from the repository URL, e.g. "
+                "github.com/acme/widgets -> acme/widgets. Leave blank to pick a repo per run."
+            )
             repo = repo or typer.prompt(
                 "Default GitHub repository (owner/name, blank to leave per-run)", default=""
             ).strip() or None
             if repo:
+                _note("The branch pull requests target; usually 'main' (older repos use 'master').")
                 branch = branch or typer.prompt("Default base branch", default="main").strip() or None
+        _note(
+            "The fake agent makes deterministic edits without calling a model. "
+            "Choose no to use a real model and provide a key."
+        )
         fake = typer.confirm("Use the deterministic fake agent (no model key needed)?", default=fake)
         if repo_connector == "fixture":
             pr_review = False
         else:
+            _note(
+                "Yes pauses each pull request in the cockpit for your approval; "
+                "no merges automatically."
+            )
             pr_review = typer.confirm(
                 "Pause for review before merging a pull request?", default=pr_review
             )
         if not fake and model_connector == "opencode-zen":
             os.environ.setdefault(
                 "OPENCODE_API_KEY",
-                _prompt_secret("OpenCode Zen API key", secret_default("OPENCODE_API_KEY")),
+                _prompt_secret(
+                    "OpenCode Zen API key",
+                    secret_default("OPENCODE_API_KEY"),
+                    hints=[
+                        "Sign in at https://opencode.ai/console and add credits (Billing).",
+                        "Open the account menu (top right) -> Account -> Personal API keys -> Add API key.",
+                        "Copy the key into OPENCODE_API_KEY; it is stored in .env, not in the sandbox.",
+                    ],
+                ),
             )
         if not fake and model_connector == "openai-compatible":
             os.environ.setdefault(
                 "OPENFACTORY_OPENAI_API_KEY",
                 _prompt_secret(
-                    "OpenAI-compatible API key", secret_default("OPENFACTORY_OPENAI_API_KEY")
+                    "OpenAI-compatible API key",
+                    secret_default("OPENFACTORY_OPENAI_API_KEY"),
+                    hints=[
+                        "Create a key in your provider's dashboard "
+                        "(for OpenAI: https://platform.openai.com/api-keys).",
+                        "For a non-OpenAI endpoint, set models.openai_base_url in openfactory.yaml.",
+                        "Stored as OPENFACTORY_OPENAI_API_KEY in .env, not in the sandbox.",
+                    ],
                 ),
             )
         if repo_connector == "github" or (repo_connector == "auto" and repo):
@@ -311,8 +378,17 @@ def init(
                 _prompt_secret(
                     "GitHub token (repo + pull request scope)",
                     secret_default("OPENFACTORY_GITHUB_TOKEN"),
+                    hints=[
+                        "GitHub -> Settings -> Developer settings -> Personal access tokens "
+                        "-> Fine-grained tokens -> Generate new token.",
+                        "Grant access to the repository above with Contents read/write, "
+                        "Pull requests read/write, and Metadata read.",
+                        "Classic tokens need the 'repo' scope. "
+                        "Stored as OPENFACTORY_GITHUB_TOKEN in .env, not in the sandbox.",
+                    ],
                 ),
             )
+        _note("Local ports for the backend and cockpit; change them if the defaults are taken.")
         api_port = typer.prompt("Backend port", default=api_port, type=int)
         cockpit_port = typer.prompt("Cockpit port", default=cockpit_port, type=int)
 

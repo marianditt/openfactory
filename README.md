@@ -33,6 +33,7 @@ Run `openfactory init` and follow the prompts. It takes you through the project 
 execute (a built-in demo agent with no model key, or a real model), the model and repository
 connectors, a default repository, review behaviour, and the ports to serve on. It writes a project
 manifest (`openfactory.yaml`) and local settings; re-run it any time to change your configuration.
+Every prompt explains where to get the value it asks for, including API keys and tokens.
 Add `--help` for non-interactive options.
 
 ```bash
