@@ -43,34 +43,54 @@ class OpenCodeZenConnector:
     description: str = "OpenCode Zen (https://opencode.ai/zen) via LiteLLM"
 
     def litellm_config(self, settings: Settings) -> dict[str, Any]:
-        return {
-            "model_list": [
-                {
-                    "model_name": "coder",
-                    "litellm_params": {
-                        "model": _qualify(settings.zen_coder_model),
-                        "api_base": settings.zen_base_url,
-                        "api_key": _env_or_placeholder("OPENCODE_API_KEY"),
-                    },
+        return _opencode_litellm_config(settings)
+
+
+@dataclass
+class OpenCodeGoConnector:
+    """Route aliases to OpenCode Go's OpenAI-compatible endpoint.
+
+    Go uses a different base URL and model IDs from Zen, but the same personal
+    API key. `openfactory init` sets the Go base URL and model defaults when this
+    connector is selected.
+    """
+
+    name: str = "opencode-go"
+    description: str = "OpenCode Go (https://opencode.ai/inference/go) via LiteLLM"
+
+    def litellm_config(self, settings: Settings) -> dict[str, Any]:
+        return _opencode_litellm_config(settings)
+
+
+def _opencode_litellm_config(settings: Settings) -> dict[str, Any]:
+    return {
+        "model_list": [
+            {
+                "model_name": "coder",
+                "litellm_params": {
+                    "model": _qualify(settings.zen_coder_model),
+                    "api_base": settings.zen_base_url,
+                    "api_key": _env_or_placeholder("OPENCODE_API_KEY"),
                 },
-                {
-                    "model_name": "planner",
-                    "litellm_params": {
-                        "model": _qualify(settings.zen_planner_model),
-                        "api_base": settings.zen_base_url,
-                        "api_key": _env_or_placeholder("OPENCODE_API_KEY"),
-                    },
+            },
+            {
+                "model_name": "planner",
+                "litellm_params": {
+                    "model": _qualify(settings.zen_planner_model),
+                    "api_base": settings.zen_base_url,
+                    "api_key": _env_or_placeholder("OPENCODE_API_KEY"),
                 },
-            ],
-            "general_settings": {
-                "master_key": _env_or_placeholder("LITELLM_MASTER_KEY"),
             },
-            "litellm_settings": {
-                "drop_params": True,
-                "num_retries": 2,
-                "request_timeout": 600,
-            },
-        }
+        ],
+        "general_settings": {
+            "master_key": _env_or_placeholder("LITELLM_MASTER_KEY"),
+        },
+        "litellm_settings": {
+            "drop_params": True,
+            "num_retries": 2,
+            "request_timeout": 600,
+        },
+    }
 
 
 @dataclass
@@ -113,7 +133,11 @@ class OpenAICompatibleConnector:
 
 _CONNECTORS: dict[str, ModelConnector] = {
     connector.name: connector
-    for connector in (OpenCodeZenConnector(), OpenAICompatibleConnector())
+    for connector in (
+        OpenCodeZenConnector(),
+        OpenCodeGoConnector(),
+        OpenAICompatibleConnector(),
+    )
 }
 
 

@@ -40,8 +40,9 @@ key (`OPENFACTORY_LLM_KEY`) scoped to `coder`/`planner`, issued and revoked per 
 
 | Connector | Upstream | Aliases |
 | --- | --- | --- |
-| `opencode-zen` (default) | OpenCode Zen, `https://opencode.ai/zen/v1` | `coder`, `planner` |
-| `openai-compatible` | any OpenAI-compatible endpoint (vLLM, OpenRouter, internal gateway) | `coder`, `planner` |
+| `opencode-zen` (default) | OpenCode Console, `https://opencode.ai/zen/v1` | `coder`, `planner` |
+| `opencode-go` | OpenCode Go, `https://opencode.ai/inference/go/v1` | `coder`, `planner` |
+| `openai-compatible` | any OpenAI-compatible endpoint (vLLM, OpenRouter, Ollama, internal gateway) | `coder`, `planner` |
 
 Configure with:
 
@@ -50,6 +51,16 @@ OPENFACTORY_MODEL_CONNECTOR=opencode-zen
 OPENFACTORY_ZEN_BASE_URL=https://opencode.ai/zen/v1
 OPENFACTORY_ZEN_CODER_MODEL=gpt-5.3-codex
 OPENFACTORY_ZEN_PLANNER_MODEL=claude-haiku-4-5
+OPENCODE_API_KEY=...
+```
+
+For OpenCode Go, use the Go endpoint and Go model IDs with the same key:
+
+```dotenv
+OPENFACTORY_MODEL_CONNECTOR=opencode-go
+OPENFACTORY_ZEN_BASE_URL=https://opencode.ai/inference/go/v1
+OPENFACTORY_ZEN_CODER_MODEL=kimi-k3
+OPENFACTORY_ZEN_PLANNER_MODEL=glm-5.3-flash
 OPENCODE_API_KEY=...
 ```
 
@@ -73,15 +84,19 @@ docker compose up --build
 `make models` is also a dependency of `make up`. With guided setup, `openfactory init` records the
 choice in `openfactory.yaml`, and `openfactory up` re-renders the gateway from it.
 
-### OpenCode Zen notes
+### OpenCode notes
 
-- Zen is an OpenAI-compatible endpoint with several protocol surfaces. OpenAI-compatible
-  chat-completions is sufficient for LiteLLM.
-- Model IDs evolve. Check `https://opencode.ai/zen/v1/models`, then update
-  `OPENFACTORY_ZEN_CODER_MODEL` / `OPENFACTORY_ZEN_PLANNER_MODEL` and re-render.
+- OpenCode's OpenAI-compatible surfaces are sufficient for LiteLLM.
+- Model IDs evolve. Check `https://opencode.ai/zen/v1/models` (Console) or the Go model list, then
+  update `OPENFACTORY_ZEN_CODER_MODEL` / `OPENFACTORY_ZEN_PLANNER_MODEL` and re-render.
 - Keys are created in the [OpenCode Console](https://opencode.ai/console): sign in, add credits,
   then use the account menu (top right) → **Account → Personal API keys → Add API key**.
-  Free-tier models may require the OpenCode client; paid models work through any client.
+- Free models such as Big Pickle only run inside the OpenCode client; they are not usable through
+  an API key. Use the built-in demo agent, a local OpenAI-compatible endpoint, or a paid
+  Console/Go key for OpenFactory runs.
+- OpenCode Go uses the same personal API key with the
+  `https://opencode.ai/inference/go/v1` endpoint. The `opencode-go` connector sets that endpoint
+  and Go model defaults.
 
 ## Adding a connector
 

@@ -10,14 +10,19 @@ import asyncio
 import json
 import os
 import shutil
+import socket
 import subprocess
+import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
 
 import httpx
+import questionary
 import typer
 from rich.console import Console
 from rich.panel import Panel
+from rich.rule import Rule
 from rich.table import Table
 
 from . import __version__
@@ -193,36 +198,154 @@ def _note(lines: str | list[str]) -> None:
         console.print(f"  [dim]{line}[/dim]")
 
 
-def _choose(
-    prompt: str,
-    choices: list[str],
-    default: str,
-    hints: dict[str, str] | None = None,
-) -> str:
-    console.print(f"[bold]{prompt}[/bold] ({', '.join(choices)})")
-    if hints:
-        for choice in choices:
-            if choice in hints:
-                console.print(f"  [cyan]{choice}[/cyan] [dim]{hints[choice]}[/dim]")
-    value = typer.prompt("choice", default=default).strip().lower()
-    if value not in choices:
-        console.print(f"[red]choose one of: {', '.join(choices)}[/red]")
-        raise typer.Exit(1)
-    return value
+def _section(title: str, subtitle: str = "") -> None:
+    """Start a guided-setup section with a clear visual break."""
+    console.print()
+    console.print(Rule(f"[bold blue]{title}[/bold blue]", style="blue", align="left"))
+    if subtitle:
+        console.print(f"[dim]{subtitle}[/dim]")
+    console.print()
+
+
+@dataclass(frozen=True)
+class _Choice:
+    value: str
+    label: str
+    hint: str = ""
+
+
+def _interactive() -> bool:
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def _select(prompt: str, choices: list[_Choice], default: str | None = None) -> str:
+    """Pick a preset from a list, with arrow keys in a terminal."""
+    default = default or choices[0].value
+    if _interactive():
+        answer = questionary.select(
+            prompt,
+            choices=[
+                questionary.Choice(
+                    title=choice.label + (f"  — {choice.hint}" if choice.hint else ""),
+                    value=choice.value,
+                )
+                for choice in choices
+            ],
+            default=default,
+            qmark="?",
+            pointer="❯",
+            instruction="(arrow keys, Enter to select)",
+        ).ask()
+        if answer is None:
+            raise typer.Exit(1)
+        return answer
+
+    # Non-interactive terminals (CI, tests) get a numbered menu instead of
+    # prompt_toolkit's full-screen UI.
+    console.print(f"[bold]{prompt}[/bold]")
+    table = Table(show_header=False, box=None, padding=(0, 1))
+    table.add_column("#", style="cyan", no_wrap=True, width=3)
+    table.add_column("Option", style="bold")
+    table.add_column("", style="dim")
+    for index, choice in enumerate(choices, start=1):
+        table.add_row(str(index), choice.label, choice.hint)
+    console.print(table)
+    default_index = next(
+        (i for i, choice in enumerate(choices, start=1) if choice.value == default), 1
+    )
+    answer = typer.prompt("Select", default=str(default_index)).strip()
+    if answer.isdigit() and 1 <= int(answer) <= len(choices):
+        return choices[int(answer) - 1].value
+    if any(choice.value == answer for choice in choices):
+        return answer
+    console.print(f"[red]select 1-{len(choices)}[/red]")
+    raise typer.Exit(1)
+
+
+def _confirm(prompt: str, default: bool = True) -> bool:
+    return (
+        _select(
+            prompt,
+            [_Choice("yes", "Yes"), _Choice("no", "No")],
+            default="yes" if default else "no",
+        )
+        == "yes"
+    )
 
 
 def _prompt_secret(
     label: str,
     default: str = "",
     hints: str | list[str] | None = None,
+    optional: bool = False,
 ) -> str:
     if default:
         console.print(f"[dim]{label} is already set; keeping the existing value.[/dim]")
         return default
     if hints:
         _note(hints)
-    value = typer.prompt(label, hide_input=True, default="", show_default=False)
+    suffix = " (optional, Enter to skip)" if optional else ""
+    value = typer.prompt(f"{label}{suffix}", hide_input=True, default="", show_default=False)
     return value.strip()
+
+
+def _git_output(*args: str, cwd: Path | None = None) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=cwd or Path.cwd(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    return result.stdout.strip() or None if result.returncode == 0 else None
+
+
+def _github_repo_from_git(cwd: Path) -> str | None:
+    """Read a GitHub owner/name from the current checkout's origin remote."""
+    remote = _git_output("remote", "get-url", "origin", cwd=cwd)
+    if not remote:
+        return None
+    for prefix in (
+        "https://github.com/",
+        "http://github.com/",
+        "git@github.com:",
+        "ssh://git@github.com/",
+    ):
+        if remote.startswith(prefix):
+            repo = remote[len(prefix) :].strip("/")
+            return repo[:-4] if repo.endswith(".git") else repo
+    return None
+
+
+def _current_branch(cwd: Path) -> str | None:
+    return _git_output("rev-parse", "--abbrev-ref", "HEAD", cwd=cwd)
+
+
+def _port_available(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def _ollama_models() -> list[str]:
+    try:
+        response = httpx.get("http://localhost:11434/api/tags", timeout=1.0)
+        if response.status_code == 200:
+            models = response.json().get("models", [])
+            return [model["name"] for model in models if model.get("name")]
+    except (httpx.HTTPError, ValueError, KeyError):
+        pass
+    return []
 
 
 def _health(base: str) -> dict | None:
@@ -257,7 +380,8 @@ def init(
     directory: Annotated[Path, typer.Option(help="Project directory")] = Path("."),
     name: Annotated[str | None, typer.Option(help="Project name")] = None,
     model_connector: Annotated[
-        str, typer.Option(help="Model connector (opencode-zen or openai-compatible)")
+        str,
+        typer.Option(help="Model connector (opencode-zen, opencode-go, or openai-compatible)"),
     ] = "opencode-zen",
     repo_connector: Annotated[
         str, typer.Option(help="Repository connector (auto, fixture, github, ...)")
@@ -292,91 +416,287 @@ def init(
     def secret_default(name: str) -> str:
         return os.getenv(name) or existing.get(name, "")
 
+    zen_base_url = "https://opencode.ai/zen/v1"
+    zen_coder_model = "gpt-5.3-codex"
+    zen_planner_model = "claude-haiku-4-5"
+    openai_base_url = "https://api.openai.com/v1"
+    openai_coder_model = "gpt-4.1"
+    openai_planner_model = "gpt-4.1-mini"
+    if model_connector == "opencode-go":
+        zen_base_url = "https://opencode.ai/inference/go/v1"
+        zen_coder_model = "kimi-k3"
+        zen_planner_model = "glm-5.3-flash"
+    model_label = "Built-in demo agent (no key)"
+    repo_label = "Demo repository"
+
     if not yes:
+        _section("Project", f"Creating a factory in {target}. Enter accepts each default.")
         if not name:
-            _note(
-                "Used as the project and Compose stack name; a short slug like 'acme-api' works well."
-            )
             name = typer.prompt("Project name", default=target.name or "openfactory")
-        model_connector = _choose(
-            "Model connector",
-            ["opencode-zen", "openai-compatible"],
-            model_connector,
-            hints={
-                "opencode-zen": "OpenCode Console models; needs an OpenCode API key.",
-                "openai-compatible": (
-                    "Any OpenAI-compatible endpoint (OpenAI, Ollama, vLLM); needs a base URL + key."
+
+        _section(
+            "Model",
+            "Choose how OpenFactory writes code. Starting without a key is supported.",
+        )
+        preset = (
+            "demo"
+            if fake
+            else "opencode-go"
+            if model_connector == "opencode-go"
+            else "opencode-console"
+            if model_connector == "opencode-zen"
+            else "openai-compatible"
+        )
+        preset = _select(
+            "Model setup",
+            [
+                _Choice("demo", "Built-in demo agent", "no key - deterministic edits"),
+                _Choice("opencode-go", "OpenCode Go", "API key - subscription models"),
+                _Choice("opencode-console", "OpenCode Console", "API key - pay-as-you-go"),
+                _Choice(
+                    "openai-compatible",
+                    "Local or OpenAI-compatible",
+                    "Ollama, vLLM, any compatible URL",
                 ),
-            },
+            ],
+            default=preset,
         )
-        repo_connector = _choose(
-            "Repository connector",
-            ["auto", "fixture", "github"],
-            repo_connector,
-            hints={
-                "auto": "GitHub when a repo is set, otherwise the bundled demo repo.",
-                "fixture": "Bundled local demo repo; no GitHub account needed.",
-                "github": "Open real pull requests on GitHub; needs a token.",
-            },
-        )
-        if repo_connector in {"github", "auto"}:
+
+        if preset == "demo":
+            fake = True
+            model_label = "Built-in demo agent (no key)"
+        elif preset == "opencode-go":
+            fake = False
+            model_connector = "opencode-go"
+            zen_base_url = "https://opencode.ai/inference/go/v1"
+            zen_coder_model = "kimi-k3"
+            zen_planner_model = "glm-5.3-flash"
             _note(
-                "Use the owner/name from the repository URL, e.g. "
-                "github.com/acme/widgets -> acme/widgets. Leave blank to pick a repo per run."
+                "OpenCode's free models only run inside OpenCode. "
+                "OpenFactory uses a Go key for hosted models."
             )
-            repo = repo or typer.prompt(
-                "Default GitHub repository (owner/name, blank to leave per-run)", default=""
-            ).strip() or None
-            if repo:
-                _note("The branch pull requests target; usually 'main' (older repos use 'master').")
-                branch = branch or typer.prompt("Default base branch", default="main").strip() or None
-        _note(
-            "The fake agent makes deterministic edits without calling a model. "
-            "Choose no to use a real model and provide a key."
-        )
-        fake = typer.confirm("Use the deterministic fake agent (no model key needed)?", default=fake)
-        if repo_connector == "fixture":
-            pr_review = False
+            key = _prompt_secret(
+                "OpenCode Go API key",
+                secret_default("OPENCODE_API_KEY"),
+                hints=[
+                    "Sign in at https://opencode.ai/console and open the account menu (top right).",
+                    "Account -> Personal API keys -> Add API key.",
+                    "A Go subscription covers this key; stored as OPENCODE_API_KEY in .env.",
+                ],
+                optional=True,
+            )
+            if key:
+                os.environ["OPENCODE_API_KEY"] = key
+                model_label = f"OpenCode Go ({zen_coder_model})"
+            else:
+                fake = True
+                model_label = "Built-in demo agent (no key)"
+                console.print(
+                    "[yellow]No key entered - using the demo agent. "
+                    f"Add OPENCODE_API_KEY to {env_path.name} and re-run setup for real models.[/yellow]"
+                )
+        elif preset == "opencode-console":
+            fake = False
+            model_connector = "opencode-zen"
+            _note(
+                "OpenCode's free models only run inside OpenCode. "
+                "OpenFactory uses a Console key for hosted models."
+            )
+            key = _prompt_secret(
+                "OpenCode Console API key",
+                secret_default("OPENCODE_API_KEY"),
+                hints=[
+                    "Sign in at https://opencode.ai/console and add credits under Billing.",
+                    "Account menu (top right) -> Account -> Personal API keys -> Add API key.",
+                    "Stored as OPENCODE_API_KEY in .env, not in the sandbox.",
+                ],
+                optional=True,
+            )
+            if key:
+                os.environ["OPENCODE_API_KEY"] = key
+                model_label = f"OpenCode Console ({zen_coder_model})"
+            else:
+                fake = True
+                model_label = "Built-in demo agent (no key)"
+                console.print(
+                    "[yellow]No key entered - using the demo agent. "
+                    f"Add OPENCODE_API_KEY to {env_path.name} and re-run setup for real models.[/yellow]"
+                )
         else:
-            _note(
-                "Yes pauses each pull request in the cockpit for your approval; "
-                "no merges automatically."
+            fake = False
+            model_connector = "openai-compatible"
+            endpoint = _select(
+                "Endpoint",
+                [
+                    _Choice("ollama", "Ollama on this machine", "http://localhost:11434/v1"),
+                    _Choice("openai", "OpenAI", "https://api.openai.com/v1"),
+                    _Choice("custom", "Custom endpoint", "any OpenAI-compatible URL"),
+                ],
+                default="ollama",
             )
-            pr_review = typer.confirm(
-                "Pause for review before merging a pull request?", default=pr_review
-            )
-        if not fake and model_connector == "opencode-zen":
-            os.environ.setdefault(
-                "OPENCODE_API_KEY",
-                _prompt_secret(
-                    "OpenCode Zen API key",
-                    secret_default("OPENCODE_API_KEY"),
-                    hints=[
-                        "Sign in at https://opencode.ai/console and add credits (Billing).",
-                        "Open the account menu (top right) -> Account -> Personal API keys -> Add API key.",
-                        "Copy the key into OPENCODE_API_KEY; it is stored in .env, not in the sandbox.",
-                    ],
-                ),
-            )
-        if not fake and model_connector == "openai-compatible":
-            os.environ.setdefault(
-                "OPENFACTORY_OPENAI_API_KEY",
-                _prompt_secret(
-                    "OpenAI-compatible API key",
-                    secret_default("OPENFACTORY_OPENAI_API_KEY"),
-                    hints=[
-                        "Create a key in your provider's dashboard "
-                        "(for OpenAI: https://platform.openai.com/api-keys).",
-                        "For a non-OpenAI endpoint, set models.openai_base_url in openfactory.yaml.",
-                        "Stored as OPENFACTORY_OPENAI_API_KEY in .env, not in the sandbox.",
-                    ],
-                ),
-            )
-        if repo_connector == "github" or (repo_connector == "auto" and repo):
-            os.environ.setdefault(
-                "OPENFACTORY_GITHUB_TOKEN",
-                _prompt_secret(
-                    "GitHub token (repo + pull request scope)",
+            if endpoint == "ollama":
+                openai_base_url = "http://localhost:11434/v1"
+                available = _ollama_models()
+                if available:
+                    openai_coder_model = _select(
+                        "Coder model",
+                        [_Choice(model, model) for model in available],
+                        default=openai_coder_model if openai_coder_model in available else available[0],
+                    )
+                    planner_options = [
+                        _Choice("__same__", "Same as the coder model", openai_coder_model)
+                    ] + [_Choice(model, model) for model in available]
+                    planner = _select(
+                        "Planner model",
+                        planner_options,
+                        default="__same__",
+                    )
+                    openai_planner_model = (
+                        openai_coder_model if planner == "__same__" else planner
+                    )
+                else:
+                    _note("No Ollama models found; enter one you have pulled.")
+                    openai_coder_model = (
+                        typer.prompt("Coder model", default=openai_coder_model).strip()
+                        or openai_coder_model
+                    )
+                    openai_planner_model = (
+                        typer.prompt("Planner model", default=openai_coder_model).strip()
+                        or openai_coder_model
+                    )
+                os.environ["OPENFACTORY_OPENAI_API_KEY"] = "not-needed"
+                model_label = f"Ollama ({openai_coder_model})"
+            else:
+                if endpoint == "openai":
+                    openai_base_url = "https://api.openai.com/v1"
+                else:
+                    _note("Include the full path, for example http://localhost:8080/v1.")
+                    openai_base_url = (
+                        typer.prompt("Base URL", default=openai_base_url).strip()
+                        or openai_base_url
+                    )
+                openai_coder_model = (
+                    typer.prompt("Coder model", default=openai_coder_model).strip()
+                    or openai_coder_model
+                )
+                openai_planner_model = (
+                    typer.prompt("Planner model", default=openai_planner_model).strip()
+                    or openai_planner_model
+                )
+                needs_key = endpoint == "openai" or _confirm(
+                    "Does this endpoint require an API key?", default=True
+                )
+                if needs_key:
+                    key = _prompt_secret(
+                        "API key",
+                        secret_default("OPENFACTORY_OPENAI_API_KEY"),
+                        hints=[
+                            "Create a key in your provider's dashboard "
+                            "(for OpenAI: https://platform.openai.com/api-keys).",
+                            "Stored as OPENFACTORY_OPENAI_API_KEY in .env, not in the sandbox.",
+                        ],
+                        optional=True,
+                    )
+                    if key:
+                        os.environ["OPENFACTORY_OPENAI_API_KEY"] = key
+                        model_label = f"{openai_coder_model} via {openai_base_url}"
+                    else:
+                        fake = True
+                        model_label = "Built-in demo agent (no key)"
+                        console.print(
+                            "[yellow]No key entered - using the demo agent. "
+                            f"Add OPENFACTORY_OPENAI_API_KEY to {env_path.name} and re-run setup.[/yellow]"
+                        )
+                else:
+                    os.environ["OPENFACTORY_OPENAI_API_KEY"] = "not-needed"
+                    model_label = f"{openai_coder_model} via {openai_base_url}"
+
+        _section(
+            "Repository",
+            "Choose where OpenFactory works and whether it opens real pull requests.",
+        )
+        repo_default = "github" if repo or repo_connector == "github" else "fixture"
+        repo_preset = _select(
+            "Repository setup",
+            [
+                _Choice("fixture", "Demo repository", "bundled; no GitHub account"),
+                _Choice("github", "GitHub", "real pull requests; needs a token"),
+                _Choice("auto", "Decide per run", "GitHub when a repo is set"),
+            ],
+            default=repo_default,
+        )
+        if repo_preset == "fixture":
+            repo_connector = "fixture"
+            repo = None
+            branch = None
+            pr_review = False
+            repo_label = "Demo repository"
+        else:
+            repo_connector = repo_preset
+            if not repo:
+                detected = _github_repo_from_git(target) or _github_repo_from_git(Path.cwd())
+                if detected:
+                    repo_choice = _select(
+                        "Default repository",
+                        [
+                            _Choice(detected, f"Use {detected}", "detected from git"),
+                            _Choice("__other__", "Enter another repository"),
+                            _Choice("__none__", "No default", "choose per run"),
+                        ],
+                        default=detected,
+                    )
+                    if repo_choice == "__other__":
+                        repo = (
+                            typer.prompt("Repository (owner/name)", default=detected).strip()
+                            or None
+                        )
+                    elif repo_choice == "__none__":
+                        repo = None
+                    else:
+                        repo = repo_choice
+                else:
+                    _note(
+                        "Use the owner/name from the repository URL, e.g. "
+                        "github.com/acme/widgets -> acme/widgets."
+                    )
+                    repo = (
+                        typer.prompt(
+                            "Default GitHub repository (owner/name, blank for per-run)",
+                            default="",
+                        ).strip()
+                        or None
+                    )
+            if repo:
+                detected_branch = _current_branch(target) or _current_branch(Path.cwd())
+                branch_values = list(
+                    dict.fromkeys(
+                        value for value in (detected_branch, "main", "master") if value
+                    )
+                )
+                branch_choices = [
+                    _Choice(
+                        value,
+                        value,
+                        "current branch" if value == detected_branch else "",
+                    )
+                    for value in branch_values
+                ]
+                branch_choices.append(_Choice("__other__", "Other branch"))
+                branch_choice = _select(
+                    "Base branch",
+                    branch_choices,
+                    default=detected_branch or "main",
+                )
+                branch = (
+                    typer.prompt("Branch name", default="main").strip() or None
+                    if branch_choice == "__other__"
+                    else branch_choice
+                )
+            else:
+                branch = None
+            if repo:
+                token = _prompt_secret(
+                    "GitHub token (Contents + Pull requests)",
                     secret_default("OPENFACTORY_GITHUB_TOKEN"),
                     hints=[
                         "GitHub -> Settings -> Developer settings -> Personal access tokens "
@@ -386,17 +706,77 @@ def init(
                         "Classic tokens need the 'repo' scope. "
                         "Stored as OPENFACTORY_GITHUB_TOKEN in .env, not in the sandbox.",
                     ],
-                ),
+                    optional=True,
+                )
+                if token:
+                    os.environ["OPENFACTORY_GITHUB_TOKEN"] = token
+                    repo_label = f"GitHub - {repo}"
+                else:
+                    console.print(
+                        "[yellow]No token entered - using the demo repository for now. "
+                        f"Add OPENFACTORY_GITHUB_TOKEN to {env_path.name} and re-run setup for GitHub.[/yellow]"
+                    )
+                    repo_connector = "fixture"
+                    repo = None
+                    branch = None
+                    repo_label = "Demo repository (no token)"
+            else:
+                repo_label = "Choose a repository per run"
+
+        if repo:
+            _section("Review", "Choose what happens when a pull request is ready.")
+            pr_review = _confirm("Pause for review before merging?", default=pr_review)
+        else:
+            pr_review = False
+
+        _section("Network", "Local ports for the API and cockpit.")
+        if _interactive() and (
+            not _port_available(api_port) or not _port_available(cockpit_port)
+        ):
+            _note("A default port is already in use; choose custom ports below.")
+            use_default_ports = False
+        else:
+            use_default_ports = _confirm(
+                f"Use default ports ({api_port} / {cockpit_port})?",
+                default=True,
             )
-        _note("Local ports for the backend and cockpit; change them if the defaults are taken.")
-        api_port = typer.prompt("Backend port", default=api_port, type=int)
-        cockpit_port = typer.prompt("Cockpit port", default=cockpit_port, type=int)
+        if not use_default_ports:
+            api_port = typer.prompt("Backend port", default=api_port, type=int)
+            cockpit_port = typer.prompt("Cockpit port", default=cockpit_port, type=int)
+
+        _section("Summary", "Confirm the setup before files are written.")
+        summary = Table(show_header=False, box=None, padding=(0, 2))
+        summary.add_column(style="dim", no_wrap=True)
+        summary.add_column(style="bold")
+        summary.add_row("Project", name or target.name or "openfactory")
+        summary.add_row("Location", str(target))
+        summary.add_row("Model", model_label)
+        summary.add_row("Repository", repo_label)
+        summary.add_row(
+            "Pull requests",
+            "Pause for review" if repo and pr_review else "Merge automatically"
+            if repo
+            else "Not used for this repository",
+        )
+        summary.add_row("Ports", f"{api_port} (API) / {cockpit_port} (cockpit)")
+        console.print(summary)
+        if not _confirm("Create this configuration?", default=True):
+            console.print("[yellow]Cancelled; nothing was written.[/yellow]")
+            raise typer.Exit(1)
 
     manifest = Manifest(
         project=ProjectConfig(name=name or target.name or "openfactory"),
         runtime=RuntimeConfig(env="dev", api_port=api_port, cockpit_port=cockpit_port),
         agent=AgentConfig(fake=fake, ask=True),
-        models=ModelsConfig(connector=model_connector),
+        models=ModelsConfig(
+            connector=model_connector,
+            zen_base_url=zen_base_url,
+            zen_coder_model=zen_coder_model,
+            zen_planner_model=zen_planner_model,
+            openai_base_url=openai_base_url,
+            openai_coder_model=openai_coder_model,
+            openai_planner_model=openai_planner_model,
+        ),
         repository=RepositoryConfig(
             connector=repo_connector,
             default=repo,
@@ -623,7 +1003,7 @@ def doctor() -> None:
         else:
             key = (
                 settings.opencode_api_key
-                if manifest.models.connector == "opencode-zen"
+                if manifest.models.connector in {"opencode-zen", "opencode-go"}
                 else settings.openai_api_key
             )
             add("ok" if key else "fail", "model key", "configured" if key else "missing")

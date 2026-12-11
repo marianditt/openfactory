@@ -29,11 +29,14 @@ Install the OpenFactory CLI (see [Contributing](CONTRIBUTING.md) to build from s
 
 ### Guided setup
 
-Run `openfactory init` and follow the prompts. It takes you through the project name, how runs
-execute (a built-in demo agent with no model key, or a real model), the model and repository
-connectors, a default repository, review behaviour, and the ports to serve on. It writes a project
-manifest (`openfactory.yaml`) and local settings; re-run it any time to change your configuration.
-Every prompt explains where to get the value it asks for, including API keys and tokens.
+Run `openfactory init` and follow the prompts. Setup is split into clear sections — project,
+model, repository, review, network, and a summary — and uses selectable presets, so you mostly
+pick from a list instead of typing values. It writes a project manifest (`openfactory.yaml`) and
+local settings; re-run it any time to change your configuration. Every prompt explains where to
+get the value it asks for, including API keys and tokens.
+
+A model key is optional: the built-in demo agent needs no key, and a local Ollama endpoint works
+without one. Choose OpenCode Go, OpenCode Console, or another provider when you want hosted models.
 Add `--help` for non-interactive options.
 
 ```bash
