@@ -733,6 +733,12 @@ provides-extras = ["dev"]
 name = "openfactory-workspace"
 version = "0.0.0"
 source = { virtual = "." }
+dependencies = [
+    { name = "openfactory" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "openfactory", editable = "backend" }]
 
 [[package]]
 name = "opentelemetry-api"

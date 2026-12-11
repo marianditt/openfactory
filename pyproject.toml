@@ -3,7 +3,10 @@ name = "openfactory-workspace"
 version = "0.0.0"
 description = "OpenFactory workspace root"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["openfactory"]
 
 [tool.uv.workspace]
 members = ["backend"]
+
+[tool.uv.sources]
+openfactory = { workspace = true }
