@@ -63,7 +63,9 @@ make install          # uv sync --all-packages --all-extras + pnpm install
 ```
 
 `make install` installs the backend workspace and cockpit dependencies. A local `.env` is optional
-for fake-agent work; copy `.env.example` to `.env` when you need overrides. Check your setup with:
+for fake-agent work; copy `.env.example` to `.env` when you need overrides. The `openfactory`
+console script is installed into the workspace virtualenv, so run it as `uv run openfactory …` (or
+activate `.venv`). Check your setup with:
 
 ```bash
 uv run openfactory doctor

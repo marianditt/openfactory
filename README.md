@@ -2,160 +2,101 @@
 
 **An operating system for agentic software development.**
 
-OpenFactory turns a task or issue into reviewed code. You submit work in a **cockpit**; a
-**LangGraph** pipeline plans and codes using **headless OpenCode**; the result comes back as a
-diff/branch and a GitHub PR that you review and merge — with every agent interaction routed back
-through the cockpit.
+OpenFactory turns a task or issue into reviewed code. You describe the work in the
+**cockpit**; a pipeline plans the change, runs a coding agent in an isolated workspace, and
+brings the result back as a diff and a pull request for you to review.
 
-> **Status: Milestone 1 — GitHub PRs, review/merge, and guided setup.**
-> The local loop runs against a fixture repo in deterministic *fake-agent* mode, and against a
-> real GitHub repo with a PAT: the backend clones from a token-free local mirror, pushes the
-> branch, opens a PR, and pauses in the cockpit for approval before merging. The OpenFactory CLI
-> (`openfactory init/up`) and connector scaffolds are in place. See
-> [`docs/roadmap.md`](docs/roadmap.md).
+Every question the agent has, and every decision that needs approval, comes back to the cockpit —
+so you stay in control without babysitting a terminal.
 
-## Why "operating system"?
+> **Status:** Milestone 1 — GitHub pull requests, review/merge, and guided setup. See the
+> [roadmap](docs/roadmap.md).
 
-The project borrows its shape from ROS: a runtime, a package/extension model, declarative
-manifests, and a CLI that operates the whole system.
+## How it works
 
-| ROS | OpenFactory |
+1. **You submit a task** in the cockpit (optionally linked to an issue).
+2. **OpenFactory runs it** — planning, coding, and checks happen in an isolated workspace.
+3. **You review the result** — inspect the diff, answer questions, and approve or leave the pull
+   request open.
+
+Under the hood OpenFactory plans and executes the work in an isolated workspace and uses pluggable
+connectors for repositories and models. See [architecture](docs/architecture.md) for the full
+design.
+
+## Get started
+
+Install the OpenFactory CLI (see [Contributing](CONTRIBUTING.md) to build from source).
+
+### Guided setup
+
+Run `openfactory init` and follow the prompts. It takes you through the project name, how runs
+execute (a built-in demo agent with no model key, or a real model), the model and repository
+connectors, a default repository, review behaviour, and the ports to serve on. It writes a project
+manifest (`openfactory.yaml`) and local settings; re-run it any time to change your configuration.
+Add `--help` for non-interactive options.
+
+```bash
+openfactory init
+openfactory up
+```
+
+`openfactory up` starts OpenFactory and prints the cockpit address (default
+`http://localhost:5173`).
+
+### Commands
+
+| Command | What it does |
 | --- | --- |
-| runtime / master | control plane (backend + event bus + state) |
-| nodes / topics | LangGraph runs / events |
-| packages | connectors, agent/skill/tool bundles |
-| launch + params | `openfactory.yaml` manifests |
-| `ros2` CLI | `openfactory` CLI |
-| package registry | local connector plugins (`openfactory add connector`) |
+| `openfactory init` | Guided setup for a project. |
+| `openfactory up` | Start OpenFactory and print the cockpit and API addresses. |
+| `openfactory status` | Show services, health, and pending decisions. |
+| `openfactory doctor` | Check the system, configuration, credentials, and running services. |
+| `openfactory logs` | Follow service logs. |
+| `openfactory down` | Stop OpenFactory. |
 
-## Architecture at a glance
+## Using the cockpit
 
-```
-┌──────────────────────── Cockpit (React/TS) ────────────────────────┐
-│ prompt · run board · phase graph · live logs · interrupts · diff    │
-└───────────────▲───────────────────────────────┬────────────────────┘
-        SSE / REST                              │ POST actions
-                │                               ▼
-┌───────────────┴──────── OpenFactory Backend (FastAPI) ─────────────┐
-│ API · SSE hub · SQLite(runs/events/interrupts/checkpoints)          │
-│ queue (1 at a time) · LangGraph worker · RepoConnector              │
-└───────┬───────────────────────────────┬────────────────────────────┘
-        │ spawn per job (hardened)      │ proxy calls
-        ▼                               ▼
-┌──────────────────┐          ┌─────────────────────┐
-│ sandbox container│  LLM →   │ LiteLLM proxy       │→ provider(s)
-│ opencode run     │─────────▶│ virtual keys, retry │
-│ cloned workspace │          └─────────────────────┘
-└──────────────────┘
-        │ commit in workspace
-        ▼
-   backend pushes branch + opens PR (PAT stays here)
-        │
-        ▼
-   GitHub → PR → review/merge
-```
+The cockpit is the single place to work with OpenFactory:
 
-Read the full design in [`docs/architecture.md`](docs/architecture.md).
+- **Runs** — submit a task and follow its progress.
+- **Run detail** — see the plan, live activity, changes, and the resulting pull request.
+- **Inbox** — answer questions and review decisions that are waiting on you.
+- **Settings** — see the active runtime and connector configuration.
 
-## Cockpit
+When OpenFactory needs your input, the run pauses and the request appears in the Inbox until you
+respond.
 
-A dark control room: near-black canvas, midnight-blue controls, and a light blue glow that
-marks what is live. It is mobile-first and multi-page: **Runs** (dispatch and browse),
-**Run detail** (phases, live stream, diff), **Inbox** (every pending decision), and
-**Settings** (runtime and connectors). On phones it uses a bottom tab bar; on desktop a left
-rail.
+## Connect a repository
 
-The cockpit is the **only** user entry point — agent questions, graph decisions, and PR review
-all surface there as interrupts. A persistent amber badge on every
-page means you can always tell when the factory is waiting on you. See
-[`docs/cockpit.md`](docs/cockpit.md) for the layout and design tokens.
+During `openfactory init`, choose a repository connector and (for GitHub) provide access. You can
+also set a default repository so new runs know where to work.
 
-## Quickstart
-
-**Prerequisites:** [`uv`](https://docs.astral.sh/uv/) and Docker with Compose v2. The CLI
-currently builds images from a checkout (see the distribution note below). To work on the code
-rather than run it, see [CONTRIBUTING.md](CONTRIBUTING.md).
-
-### Option A — one-command local stack (OpenFactory CLI)
-
-Run from an OpenFactory checkout so the CLI can find the Compose stack and build contexts:
-
-```bash
-uv sync
-uv run openfactory init      # guided: agent mode, model connector, repo connector, ports, keys
-uv run openfactory up        # render gateway → build if needed → compose up
-uv run openfactory status    # services, health, pending decisions
-```
-
-`init` writes `openfactory.yaml` (non-secret project config), `.env` (secrets, mode `0600`),
-`docker/litellm/config.yaml` (rendered from the model connector), the plugin directory, and a
-Compose stack for the project. `up` derives a Compose project name from the manifest.
-
-By default `init` selects the deterministic **fake agent**, so you can exercise the full
-cockpit ↔ backend ↔ LangGraph loop with no model key and no sandbox. Choose the real agent in
-the prompts (or pass `--real`) to run headless OpenCode in a hardened sandbox and open real pull
-requests.
-
-Open the cockpit at **http://localhost:5173** (backend: http://localhost:8000).
-
-> **Distribution note:** `up` builds images from the checkout's `backend/` and `cockpit/`
-> contexts. Publishing versioned images (and replacing the build contexts) is the remaining step
-> for a machine with no checkout.
-
-### Option B — manual Docker Compose (advanced)
-
-```bash
-cp .env.example .env
-# set OPENFACTORY_FAKE_AGENT=0, a model key, and OPENFACTORY_GITHUB_TOKEN for real PRs
-make sandbox-image
-make models                  # render LiteLLM config from the model connector
-docker compose up --build
-```
-
-Cockpit: http://localhost:5173 · Backend: http://localhost:8000 · LiteLLM: http://localhost:4000
-
-> The sandbox image is built separately because job containers are launched on demand by the
-> backend, not as a long-running compose service. `openfactory up` builds it automatically when
-> the real agent is enabled.
-
-### Real GitHub flow
-
-1. Set `OPENFACTORY_REPO_CONNECTOR=github`, `OPENFACTORY_REPO_DEFAULT=owner/name`, and a PAT in
-   `OPENFACTORY_GITHUB_TOKEN` (repo + pull-request scope). The token stays in the backend.
-2. Submit a task with an optional issue reference (`#123` or an issue URL).
-3. The backend clones from its local mirror, the agent works in a credential-free sandbox, and
-   the backend pushes `openfactory/<run>` and opens a PR.
-4. When `OPENFACTORY_PR_REVIEW=1`, the run pauses on a `pr_review` interrupt. Open the PR from
-   the cockpit, approve to merge, or leave it open. Use **Sync** to refresh PR state.
+For a GitHub repository, submit a task with an optional issue reference (`#123` or an issue URL).
+OpenFactory prepares an isolated workspace, opens a pull request with the result, and asks for your
+review in the cockpit before merging. Repository credentials stay with OpenFactory — the coding
+agent never sees them.
 
 ## Documentation
 
-- [`docs/architecture.md`](docs/architecture.md) — components, data flow, state machine, security
-- [`docs/api.md`](docs/api.md) — REST + SSE contract
-- [`docs/opencode-integration.md`](docs/opencode-integration.md) — injection, permissions, sandbox
-- [`docs/models.md`](docs/models.md) — upstream/downstream, model connectors, LiteLLM
-- [`docs/cockpit.md`](docs/cockpit.md) — cockpit layout and the dark control-room design language
-- [`docs/roadmap.md`](docs/roadmap.md) — milestones and acceptance criteria
-- [`docs/adr/`](docs/adr/) — architecture decision records
+- [Architecture](docs/architecture.md) — components, data flow, state machine, security
+- [API](docs/api.md) — REST + SSE contract
+- [Agent runtime](docs/opencode-integration.md) — permissions, isolation, and configuration
+- [Models](docs/models.md) — model connectors and the model gateway
+- [Cockpit](docs/cockpit.md) — layout and interaction details
+- [Roadmap](docs/roadmap.md) — milestones and acceptance criteria
+- [ADRs](docs/adr/) — architecture decision records
 
 ## Safety
 
-The agent is treated as untrusted:
-
-- runs in a container with **workspace-only** mounts and a clean environment;
-- gets a **short-lived, scoped LiteLLM key** per invocation, never the master key;
-- has egress restricted to the LiteLLM proxy;
-- never receives GitHub credentials — the backend owns the token, clones from a local mirror, and
-  pushes/merges for it;
-- OpenCode permissions explicitly deny `external_directory`, `.git`, and factory-managed config.
-
-See [`docs/architecture.md#7-security-model`](docs/architecture.md#7-security-model).
+The coding agent is treated as untrusted. It runs in an isolated workspace with restricted access,
+receives only short-lived model credentials, and never receives repository credentials. See the
+[security model](docs/architecture.md#7-security-model).
 
 ## Contributing
 
-OpenFactory is built in the open. For the development environment, repository layout, tests, and
-how to add connectors, agents, and skills, see **[CONTRIBUTING.md](CONTRIBUTING.md)**.
+OpenFactory is built in the open. For development setup, tests, and extension points, see
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+MIT — see [LICENSE](LICENSE).
