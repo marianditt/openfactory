@@ -5,8 +5,10 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
 # Docker CLI (to launch job sandboxes), git (to fetch job commits), curl (health).
+# Debian trixie splits the client out of docker.io, so install docker-cli
+# explicitly; the daemon is the host's, reached through the mounted socket.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git docker.io \
+    && apt-get install -y --no-install-recommends ca-certificates curl git docker-cli \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
