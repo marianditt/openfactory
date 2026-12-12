@@ -28,11 +28,6 @@ dist-ssr/
 .env.*
 !.env.example
 
-# Legacy generated paths from builds before the .openfactory/ layout.
-# Kept ignored so upgrading users never commit runtime data or scaffolds.
-/data/
-/openfactory_plugins/
-
 # OS / editor
 .DS_Store
 .idea/
