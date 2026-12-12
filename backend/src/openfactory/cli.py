@@ -27,12 +27,16 @@ from rich.table import Table
 
 from . import __version__
 from .config import get_settings
-from .connectors.models import available_model_connectors, render_litellm_config
+from .connectors.github import GitHubError, parse_repo_ref
+from .connectors.models import (
+    available_model_connectors,
+    connector_requires_key,
+    render_litellm_config,
+)
 from .connectors.plugins import load_plugins
 from .connectors.repos import available_repo_providers
 from .manifest import (
     MANIFEST_NAME,
-    AgentConfig,
     Manifest,
     ModelsConfig,
     PluginsConfig,
@@ -112,16 +116,12 @@ def _stack_root() -> Path | None:
 
 
 def _ensure_stack_files(target: Path) -> Path | None:
-    """Copy the Compose stack and fixture repo into a fresh project directory."""
+    """Copy the Compose stack into a fresh project directory."""
     root = _stack_root()
     if root is None:
         return None
     if not (target / "compose.yaml").exists():
         shutil.copy2(root / "compose.yaml", target / "compose.yaml")
-    fixtures = target / "fixtures" / "demo-repo"
-    source_fixtures = root / "fixtures" / "demo-repo"
-    if not fixtures.exists() and source_fixtures.is_dir():
-        shutil.copytree(source_fixtures, fixtures)
     return root
 
 
@@ -221,7 +221,7 @@ def _preflight_registry(cwd: Path, env: dict[str, str]) -> None:
 
 
 def _ensure_sandbox_image(manifest: Manifest, stack: Path | None) -> None:
-    if manifest.agent.fake or stack is None:
+    if stack is None:
         return
     image = manifest.sandbox.image
     inspect = subprocess.run(
@@ -357,20 +357,36 @@ def _confirm(prompt: str, default: bool = True) -> bool:
     )
 
 
+def _mask(value: str) -> str:
+    return "***" if value else "(not set)"
+
+
 def _prompt_secret(
     label: str,
     default: str = "",
     hints: str | list[str] | None = None,
     optional: bool = False,
+    allow_reset: bool = True,
 ) -> str:
-    if default:
-        console.print(f"[dim]{label} is already set; keeping the existing value.[/dim]")
-        return default
+    """Prompt for a secret, masking values as ``***`` and allowing a reset.
+
+    Existing values are never echoed. The user can keep them, or choose to paste
+    a replacement (useful after rotating a key).
+    """
     if hints:
         _note(hints)
+    if default:
+        console.print(f"{label}: [green]{_mask(default)}[/green] [dim](already set)[/dim]")
+        if not allow_reset or _confirm(f"Keep the existing {label}?", default=True):
+            return default
+        console.print(f"[dim]Paste a new {label}, or leave blank to remove it.[/dim]")
     suffix = " (optional, Enter to skip)" if optional else ""
-    value = typer.prompt(f"{label}{suffix}", hide_input=True, default="", show_default=False)
-    return value.strip()
+    value = typer.prompt(
+        f"{label}{suffix}", hide_input=True, default="", show_default=False
+    ).strip()
+    if value:
+        console.print(f"{label}: [green]{_mask(value)}[/green]")
+    return value
 
 
 def _git_output(*args: str, cwd: Path | None = None) -> str | None:
@@ -439,6 +455,672 @@ def _health(base: str) -> dict | None:
     return None
 
 
+# ── guided setup: presets, verification, and state ───────────────────────────
+
+_OPENCODE_ZEN_URL = "https://opencode.ai/zen/v1"
+_OPENCODE_GO_URL = "https://opencode.ai/inference/go/v1"
+
+_MODEL_PRESETS: dict[str, dict[str, str]] = {
+    "opencode-go": {
+        "base": _OPENCODE_GO_URL,
+        "coder": "kimi-k3",
+        "planner": "glm-5.3-flash",
+    },
+    "opencode-zen": {
+        "base": _OPENCODE_ZEN_URL,
+        "coder": "claude-opus-5",
+        "planner": "claude-haiku-5-5",
+    },
+    "opencode-free": {
+        "base": _OPENCODE_ZEN_URL,
+        "coder": "big-pickle",
+        "planner": "deepseek-v4.1-flash-free",
+    },
+    "openai-compatible": {
+        "base": "https://api.openai.com/v1",
+        "coder": "gpt-4.1",
+        "planner": "gpt-4.1-mini",
+    },
+}
+
+_CODER_PRESETS: dict[str, list[str]] = {
+    "opencode-go": [
+        "kimi-k3",
+        "claude-haiku-5-5",
+        "deepseek-v4-pro",
+        "glm-5.3",
+        "qwen3.8-max",
+        "gpt-6-luna",
+    ],
+    "opencode-zen": [
+        "claude-opus-5",
+        "claude-opus-4-8",
+        "claude-haiku-5-5",
+        "claude-haiku-4-5",
+    ],
+    "opencode-free": [
+        "big-pickle",
+        "deepseek-v4.1-flash-free",
+        "mimo-v2.6-flash-free",
+        "nemotron-3.5-lightning-free",
+    ],
+}
+
+_PLANNER_PRESETS: dict[str, list[str]] = {
+    "opencode-go": [
+        "glm-5.3-flash",
+        "kimi-k3",
+        "deepseek-v4.1-flash",
+        "claude-haiku-5-5",
+        "qwen3.8-flash",
+    ],
+    "opencode-zen": [
+        "claude-haiku-5-5",
+        "claude-haiku-4-5",
+        "claude-opus-5",
+    ],
+    "opencode-free": [
+        "deepseek-v4.1-flash-free",
+        "mimo-v2.6-flash-free",
+        "big-pickle",
+    ],
+}
+
+_CONNECTOR_LABELS = {
+    "opencode-go": "OpenCode Go",
+    "opencode-zen": "OpenCode Console (Zen)",
+    "opencode-free": "OpenCode free",
+    "openai-compatible": "OpenAI-compatible",
+}
+
+
+@dataclass(frozen=True)
+class _Check:
+    level: str  # ok | warn | fail
+    detail: str
+    models: tuple[str, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        # A warning still proves the endpoint is reachable, so setup may proceed.
+        return self.level != "fail"
+
+
+def _response_detail(response: httpx.Response) -> str:
+    text = response.text.strip()
+    try:
+        payload = response.json()
+    except ValueError:
+        return text[:300] or response.reason_phrase
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict):
+            return str(error.get("message") or error.get("type") or text)[:300]
+        if isinstance(error, str):
+            return error[:300]
+        return str(payload.get("message") or text)[:300]
+    return text[:300]
+
+
+def _verify_model(
+    base_url: str, model: str, key: str | None = None, *, timeout: float = 45.0
+) -> _Check:
+    """Strictly verify an OpenAI-compatible endpoint and one tiny completion."""
+    base = base_url.rstrip("/")
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    models: tuple[str, ...] = ()
+
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            listing = client.get(f"{base}/models", headers=headers)
+            if listing.status_code in {401, 403}:
+                return _Check("fail", f"the endpoint rejected the API key ({listing.status_code})")
+            if listing.status_code == 200:
+                try:
+                    data = listing.json().get("data", [])
+                    models = tuple(
+                        str(item["id"]) for item in data if isinstance(item, dict) and item.get("id")
+                    )
+                except (ValueError, AttributeError):
+                    models = ()
+                if models and model not in models:
+                    return _Check(
+                        "fail",
+                        f"model {model!r} is not offered by {base}",
+                        models,
+                    )
+
+            completion = client.post(
+                f"{base}/chat/completions",
+                headers=headers,
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": "Reply with OK"}],
+                    "max_tokens": 8,
+                },
+            )
+    except httpx.HTTPError as exc:
+        return _Check("fail", f"could not reach {base}: {exc}", models)
+
+    if completion.status_code == 200:
+        return _Check("ok", f"{model} answered from {base}", models)
+
+    detail = _response_detail(completion)
+    if completion.status_code == 429:
+        return _Check(
+            "warn",
+            f"{base} is reachable, but the free/rate limit is exhausted: {detail}",
+            models,
+        )
+    if completion.status_code in {401, 403}:
+        return _Check("fail", f"the endpoint rejected the API key: {detail}", models)
+    return _Check("fail", f"{completion.status_code}: {detail}", models)
+
+
+def _verify_github(
+    repo: str,
+    token: str | None,
+    api_url: str = "https://api.github.com",
+    *,
+    timeout: float = 20.0,
+) -> _Check:
+    """Verify GitHub authentication, repository access, and push permission."""
+    try:
+        ref = parse_repo_ref(repo)
+    except GitHubError as exc:
+        return _Check("fail", str(exc))
+
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "openfactory",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    base = api_url.rstrip("/")
+    try:
+        with httpx.Client(timeout=timeout, headers=headers) as client:
+            if token:
+                who = client.get(f"{base}/user")
+                if who.status_code in {401, 403}:
+                    return _Check("fail", "GitHub rejected the token (401/403)")
+                if who.status_code >= 400:
+                    return _Check("fail", f"GitHub /user returned {who.status_code}")
+            repository = client.get(f"{base}/repos/{ref.full_name}")
+    except httpx.HTTPError as exc:
+        return _Check("fail", f"could not reach {base}: {exc}")
+
+    if repository.status_code == 404:
+        return _Check(
+            "fail",
+            f"{ref.full_name} was not found, or the token cannot see it",
+        )
+    if repository.status_code >= 400:
+        return _Check(
+            "fail", f"GitHub returned {repository.status_code}: {_response_detail(repository)}"
+        )
+
+    if not token:
+        return _Check(
+            "warn",
+            f"{ref.full_name} is reachable without a token, but push and pull requests need one",
+        )
+
+    try:
+        payload = repository.json()
+    except ValueError:
+        payload = {}
+    permissions = payload.get("permissions") if isinstance(payload, dict) else {}
+    if isinstance(permissions, dict) and permissions.get("push") is False:
+        return _Check(
+            "fail",
+            f"the token can read {ref.full_name} but cannot push or open pull requests",
+        )
+    private = "private" if isinstance(payload, dict) and payload.get("private") else "public"
+    return _Check("ok", f"can push to {ref.full_name} ({private})")
+
+
+def _handle_check(check: _Check, title: str) -> str:
+    """Print a check result and, on failure, ask how to proceed.
+
+    Returns ``ok``, ``retry``, ``edit``, or ``continue``. Failure never aborts
+    setup automatically: the user can correct the value or continue knowingly.
+    """
+    styles = {"ok": "green", "warn": "yellow", "fail": "red"}
+    labels = {"ok": "connected", "warn": "connected with a warning", "fail": "failed"}
+    console.print(
+        f"[{styles[check.level]}]{title}: {labels[check.level]}[/{styles[check.level]}] "
+        f"[dim]{check.detail}[/dim]"
+    )
+    if check.models:
+        preview = ", ".join(check.models[:6])
+        if len(check.models) > 6:
+            preview += ", …"
+        console.print(f"  [dim]models: {preview}[/dim]")
+    if check.ok:
+        return "ok"
+    if not _interactive():
+        return "continue"
+    return _select(
+        f"{title} could not be verified. What next?",
+        [
+            _Choice("edit", "Change settings", "correct the value and check again"),
+            _Choice("retry", "Try again", "run the same check again"),
+            _Choice("continue", "Continue anyway", "keep a configuration that is not verified"),
+        ],
+        default="edit",
+    )
+
+
+@dataclass
+class _SetupState:
+    target: Path
+    name: str
+    existing: dict[str, str]
+    model_connector: str = "opencode-zen"
+    zen_base_url: str = _OPENCODE_ZEN_URL
+    zen_coder_model: str = "claude-opus-5"
+    zen_planner_model: str = "claude-haiku-5-5"
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_coder_model: str = "gpt-4.1"
+    openai_planner_model: str = "gpt-4.1-mini"
+    model_key: str = ""
+    model_label: str = ""
+    model_verified: bool = False
+    model_level: str = ""
+    repo_connector: str = "github"
+    repo: str | None = None
+    branch: str | None = None
+    pr_review: bool = True
+    repo_label: str = "Configure a repository before running jobs"
+    github_token: str = ""
+    repo_verified: bool = False
+    api_port: int = 8000
+    cockpit_port: int = 5173
+    sandbox_image: str = "openfactory-sandbox:dev"
+
+    def secret(self, name: str) -> str:
+        return os.getenv(name) or self.existing.get(name, "")
+
+    @property
+    def model_base(self) -> str:
+        return self.zen_base_url if self.model_connector != "openai-compatible" else self.openai_base_url
+
+    @property
+    def coder_model(self) -> str:
+        return (
+            self.zen_coder_model
+            if self.model_connector != "openai-compatible"
+            else self.openai_coder_model
+        )
+
+    @property
+    def planner_model(self) -> str:
+        return (
+            self.zen_planner_model
+            if self.model_connector != "openai-compatible"
+            else self.openai_planner_model
+        )
+
+    @property
+    def model_key_for_check(self) -> str | None:
+        if not connector_requires_key(self.model_connector):
+            return None
+        return self.model_key or None
+
+
+def _model_label(state: _SetupState) -> str:
+    label = _CONNECTOR_LABELS.get(state.model_connector, state.model_connector)
+    return f"{state.coder_model} via {label}"
+
+
+def _select_model(prompt: str, presets: list[str], default: str) -> str:
+    choices = [_Choice(model, model) for model in presets]
+    if default not in presets:
+        choices.insert(0, _Choice(default, default, "current"))
+    choices.append(_Choice("__other__", "Other model id"))
+    answer = _select(prompt, choices, default=default)
+    if answer == "__other__":
+        return typer.prompt("Model id", default=default).strip() or default
+    return answer
+
+
+def _configure_model(state: _SetupState, *, verify: bool = True) -> None:
+    while True:
+        preset = _select(
+            "Model setup",
+            [
+                _Choice("opencode-go", "OpenCode Go", "API key — subscription models"),
+                _Choice("opencode-zen", "OpenCode Console (Zen)", "API key — pay-as-you-go"),
+                _Choice("opencode-free", "OpenCode free models", "no key — rate limited"),
+                _Choice(
+                    "openai-compatible",
+                    "Local or OpenAI-compatible",
+                    "Ollama, vLLM, any compatible URL",
+                ),
+            ],
+            default=state.model_connector,
+        )
+        state.model_connector = preset
+
+        if preset == "openai-compatible":
+            _configure_openai_endpoint(state, verify=verify)
+            return
+
+        defaults = _MODEL_PRESETS[preset]
+        state.zen_base_url = defaults["base"]
+        state.zen_coder_model = _select_model(
+            "Coder model", _CODER_PRESETS[preset], defaults["coder"]
+        )
+        state.zen_planner_model = _select_model(
+            "Planner model", _PLANNER_PRESETS[preset], defaults["planner"]
+        )
+
+        if preset == "opencode-free":
+            state.model_key = ""
+            _note(
+                "Free models need no key. They are rate limited and can be "
+                "unavailable at peak times."
+            )
+        else:
+            _note(
+                [
+                    "OpenCode Go and Zen are hosted OpenAI-compatible endpoints.",
+                    "Go is included with a subscription; Zen is pay-as-you-go.",
+                ]
+            )
+            state.model_key = _prompt_secret(
+                "OpenCode API key",
+                state.secret("OPENCODE_API_KEY"),
+                hints=[
+                    "Sign in at https://opencode.ai/console and open the account menu (top right).",
+                    "Account -> Personal API keys -> Add API key.",
+                    "The same key works for Go and Zen. Stored as OPENCODE_API_KEY in .env.",
+                ],
+                optional=True,
+            )
+            if not state.model_key:
+                console.print(
+                    "[yellow]No key entered — checking OpenCode's free models instead.[/yellow]"
+                )
+                state.model_connector = "opencode-free"
+                free = _MODEL_PRESETS["opencode-free"]
+                state.zen_base_url = free["base"]
+                state.zen_coder_model = free["coder"]
+                state.zen_planner_model = free["planner"]
+
+        state.model_label = _model_label(state)
+        console.print(f"[bold]Agent model:[/bold] {state.model_label}")
+        if not verify:
+            state.model_verified = False
+            return
+
+        check = _verify_model(
+            state.model_base, state.coder_model, state.model_key_for_check
+        )
+        action = _handle_check(check, f"Model · {state.coder_model}")
+        if action in {"ok", "continue"}:
+            state.model_verified = action == "ok"
+            state.model_level = check.level if action == "ok" else "fail"
+            return
+
+
+def _configure_openai_endpoint(state: _SetupState, *, verify: bool = True) -> None:
+    while True:
+        endpoint = _select(
+            "Endpoint",
+            [
+                _Choice("ollama", "Ollama on this machine", "http://localhost:11434/v1"),
+                _Choice("openai", "OpenAI", "https://api.openai.com/v1"),
+                _Choice("custom", "Custom endpoint", "any OpenAI-compatible URL"),
+            ],
+            default="ollama",
+        )
+        state.model_connector = "openai-compatible"
+
+        if endpoint == "ollama":
+            state.openai_base_url = "http://localhost:11434/v1"
+            available = _ollama_models()
+            if available:
+                state.openai_coder_model = _select_model(
+                    "Coder model", available, available[0]
+                )
+                planner = _select(
+                    "Planner model",
+                    [_Choice("__same__", "Same as the coder model", state.openai_coder_model)]
+                    + [_Choice(model, model) for model in available],
+                    default="__same__",
+                )
+                state.openai_planner_model = (
+                    state.openai_coder_model if planner == "__same__" else planner
+                )
+            else:
+                _note("No Ollama models found; enter one you have pulled.")
+                state.openai_coder_model = (
+                    typer.prompt("Coder model", default=state.openai_coder_model).strip()
+                    or state.openai_coder_model
+                )
+                state.openai_planner_model = (
+                    typer.prompt(
+                        "Planner model", default=state.openai_coder_model
+                    ).strip()
+                    or state.openai_coder_model
+                )
+            state.model_key = "not-needed"
+        elif endpoint == "openai":
+            state.openai_base_url = "https://api.openai.com/v1"
+            state.openai_coder_model = _select_model(
+                "Coder model",
+                ["gpt-4.1", "gpt-4.1-mini", "o4-mini"],
+                state.openai_coder_model,
+            )
+            state.openai_planner_model = _select_model(
+                "Planner model",
+                ["gpt-4.1-mini", "gpt-4.1", "o4-mini"],
+                state.openai_planner_model,
+            )
+            state.model_key = _prompt_secret(
+                "OpenAI API key",
+                state.secret("OPENFACTORY_OPENAI_API_KEY"),
+                hints=[
+                    "Create a key at https://platform.openai.com/api-keys.",
+                    "Stored as OPENFACTORY_OPENAI_API_KEY in .env, never in the sandbox.",
+                ],
+                optional=True,
+            )
+        else:
+            _note("Include the full path, for example http://localhost:8080/v1.")
+            state.openai_base_url = (
+                typer.prompt("Base URL", default=state.openai_base_url).strip()
+                or state.openai_base_url
+            )
+            state.openai_coder_model = (
+                typer.prompt("Coder model", default=state.openai_coder_model).strip()
+                or state.openai_coder_model
+            )
+            state.openai_planner_model = (
+                typer.prompt("Planner model", default=state.openai_planner_model).strip()
+                or state.openai_planner_model
+            )
+            needs_key = _confirm("Does this endpoint require an API key?", default=False)
+            state.model_key = (
+                _prompt_secret(
+                    "API key",
+                    state.secret("OPENFACTORY_OPENAI_API_KEY"),
+                    hints=[
+                        "Paste the key your endpoint expects. Stored as "
+                        "OPENFACTORY_OPENAI_API_KEY in .env."
+                    ],
+                    optional=False,
+                )
+                if needs_key
+                else "not-needed"
+            )
+
+        state.model_label = _model_label(state)
+        console.print(f"[bold]Agent model:[/bold] {state.model_label}")
+        if not verify:
+            state.model_verified = False
+            return
+
+        check = _verify_model(
+            state.openai_base_url,
+            state.openai_coder_model,
+            None if state.model_key in {"", "not-needed"} else state.model_key,
+        )
+        action = _handle_check(check, f"Model · {state.openai_coder_model}")
+        if action in {"ok", "continue"}:
+            state.model_verified = action == "ok"
+            state.model_level = check.level if action == "ok" else "fail"
+            return
+
+
+def _prompt_repository(state: _SetupState) -> str | None:
+    detected = _github_repo_from_git(state.target) or _github_repo_from_git(Path.cwd())
+    current = state.repo or detected
+    if current:
+        choices = [
+            _Choice(current, f"Use {current}", "detected from git" if current == detected else "current"),
+            _Choice("__other__", "Enter another repository"),
+            _Choice("__none__", "No default repository", "choose per run"),
+        ]
+        answer = _select("Default repository", choices, default=current)
+        if answer == "__none__":
+            return None
+        if answer == "__other__":
+            _note(
+                "Use the owner/name from the repository URL, e.g. "
+                "github.com/acme/widgets -> acme/widgets."
+            )
+            return (
+                typer.prompt("Repository (owner/name)", default=current).strip() or None
+            )
+        return answer
+
+    _note(
+        "Use the owner/name from the repository URL, e.g. "
+        "github.com/acme/widgets -> acme/widgets."
+    )
+    return (
+        typer.prompt(
+            "Default GitHub repository (owner/name, blank for per-run)", default=""
+        ).strip()
+        or None
+    )
+
+
+def _prompt_branch(state: _SetupState) -> str | None:
+    detected = _current_branch(state.target) or _current_branch(Path.cwd())
+    values = list(dict.fromkeys(value for value in (state.branch, detected, "main", "master") if value))
+    choices = [
+        _Choice(value, value, "current branch" if value == detected else "")
+        for value in values
+    ]
+    choices.append(_Choice("__other__", "Other branch"))
+    answer = _select(
+        "Base branch", choices, default=state.branch or detected or "main"
+    )
+    if answer == "__other__":
+        return typer.prompt("Branch name", default="main").strip() or None
+    return answer
+
+
+def _configure_repo(state: _SetupState, *, verify: bool = True) -> None:
+    while True:
+        preset = _select(
+            "Repository setup",
+            [
+                _Choice("github", "GitHub", "real pull requests; needs a token"),
+                _Choice("__none__", "Set up later", "choose a repository per run"),
+            ],
+            default="github" if state.repo else "github",
+        )
+        if preset == "__none__":
+            state.repo = None
+            state.branch = None
+            state.pr_review = False
+            state.repo_connector = "github"
+            state.repo_label = "Configure a repository before running jobs"
+            state.repo_verified = False
+            return
+
+        state.repo_connector = "github"
+        state.repo = _prompt_repository(state)
+        if not state.repo:
+            state.repo_label = "Configure a repository before running jobs"
+            state.repo_verified = False
+            return
+
+        state.branch = _prompt_branch(state)
+        state.github_token = _prompt_secret(
+            "GitHub token (Contents + Pull requests)",
+            state.secret("OPENFACTORY_GITHUB_TOKEN"),
+            hints=[
+                "GitHub -> Settings -> Developer settings -> Personal access tokens "
+                "-> Fine-grained tokens -> Generate new token.",
+                "Grant access to the repository above with Contents read/write, "
+                "Pull requests read/write, and Metadata read.",
+                "Classic tokens need the 'repo' scope. Stored as "
+                "OPENFACTORY_GITHUB_TOKEN in .env, never in the sandbox.",
+            ],
+            optional=True,
+        )
+        state.repo_label = f"GitHub · {state.repo}"
+        console.print(f"[bold]Repository:[/bold] {state.repo} (branch {state.branch})")
+
+        if not verify:
+            state.repo_verified = False
+        else:
+            check = _verify_github(state.repo, state.github_token or None)
+            action = _handle_check(check, f"GitHub · {state.repo}")
+            if action not in {"ok", "continue"}:
+                continue
+            state.repo_verified = action == "ok" and bool(state.github_token)
+
+        state.pr_review = _confirm(
+            "Pause for review before merging?", default=state.pr_review
+        )
+        return
+
+
+def _print_summary(state: _SetupState) -> None:
+    summary = Table(show_header=False, box=None, padding=(0, 2))
+    summary.add_column(style="dim", no_wrap=True)
+    summary.add_column(style="bold")
+    summary.add_row("Project", state.name)
+    summary.add_row("Location", str(state.target))
+    summary.add_row(
+        "Agent",
+        f"Sandboxed OpenCode · {state.model_label}",
+    )
+    model_check = {
+        "ok": "verified",
+        "warn": "reachable (rate limited)",
+    }.get(state.model_level, "not verified")
+    summary.add_row("Model check", model_check)
+    summary.add_row(
+        "Repository",
+        f"{state.repo_label} · {'verified' if state.repo_verified else 'not verified'}",
+    )
+    summary.add_row(
+        "GitHub token",
+        _mask(state.github_token) if state.repo else "not configured",
+    )
+    summary.add_row(
+        "Pull requests",
+        "Pause for review"
+        if state.repo and state.pr_review
+        else "Merge automatically"
+        if state.repo
+        else "Configure a repository first",
+    )
+    summary.add_row(
+        "Ports", f"{state.api_port} (API) / {state.cockpit_port} (cockpit)"
+    )
+    console.print(summary)
+
+
 # ── core commands ────────────────────────────────────────────────────────────
 
 
@@ -456,31 +1138,62 @@ def serve(host: str = "127.0.0.1", port: int = 8000, reload: bool = False) -> No
     uvicorn.run("openfactory.api.app:app", host=host, port=port, reload=reload)
 
 
+def _configure_network(state: _SetupState) -> None:
+    defaults_available = True
+    if _interactive() and (
+        not _port_available(state.api_port) or not _port_available(state.cockpit_port)
+    ):
+        _note("A default port is already in use; choose custom ports below.")
+        defaults_available = False
+    if defaults_available and _confirm(
+        f"Use default ports ({state.api_port} / {state.cockpit_port})?", default=True
+    ):
+        return
+    state.api_port = typer.prompt("Backend port", default=state.api_port, type=int)
+    state.cockpit_port = typer.prompt(
+        "Cockpit port", default=state.cockpit_port, type=int
+    )
+
+
 @app.command()
 def init(
     directory: Annotated[Path, typer.Option(help="Project directory")] = Path("."),
     name: Annotated[str | None, typer.Option(help="Project name")] = None,
     model_connector: Annotated[
         str,
-        typer.Option(help="Model connector (opencode-zen, opencode-go, or openai-compatible)"),
+        typer.Option(
+            help="Model connector (opencode-go, opencode-zen, opencode-free, "
+            "openai-compatible, or a plugin)"
+        ),
     ] = "opencode-zen",
     repo_connector: Annotated[
-        str, typer.Option(help="Repository connector (auto, fixture, github, ...)")
-    ] = "auto",
+        str, typer.Option(help="Repository connector (github or a plugin)")
+    ] = "github",
     repo: Annotated[str | None, typer.Option(help="Default GitHub repo, owner/name")] = None,
     branch: Annotated[str | None, typer.Option(help="Default base branch")] = None,
     pr_review: Annotated[
         bool,
         typer.Option("--pr-review/--auto-merge", help="Pause for review before merging a PR"),
     ] = True,
-    fake: Annotated[bool, typer.Option("--fake/--real", help="Use the deterministic agent")] = True,
     api_port: Annotated[int, typer.Option(help="Backend port")] = 8000,
     cockpit_port: Annotated[int, typer.Option(help="Cockpit port")] = 5173,
     sandbox_image: Annotated[str, typer.Option(help="Sandbox image tag")] = "openfactory-sandbox:dev",
+    verify: Annotated[
+        bool,
+        typer.Option(
+            "--verify/--no-verify",
+            help="Verify model and GitHub connectivity during setup",
+        ),
+    ] = True,
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Non-interactive, accept defaults")] = False,
     force: Annotated[bool, typer.Option(help="Overwrite an existing manifest and .env")] = False,
 ) -> None:
-    """Guided setup: write openfactory.yaml, .env, and the gateway config."""
+    """Guided setup: write openfactory.yaml, .env, and the gateway config.
+
+    Setup only configures the production factory: a real OpenCode model and,
+    optionally, a real GitHub repository. Test fixtures and demo agents are
+    never offered.
+    """
     target = directory.resolve()
     target.mkdir(parents=True, exist_ok=True)
     manifest_path = target / MANIFEST_NAME
@@ -492,387 +1205,173 @@ def init(
         )
         raise typer.Exit(1)
 
+    if model_connector not in available_model_connectors():
+        choices = ", ".join(sorted(available_model_connectors()))
+        console.print(f"[red]unknown model connector {model_connector!r}[/red] (choose from {choices})")
+        raise typer.Exit(1)
+    if repo_connector not in available_repo_providers():
+        choices = ", ".join(sorted(available_repo_providers()))
+        console.print(f"[red]unknown repo connector {repo_connector!r}[/red] (choose from {choices})")
+        raise typer.Exit(1)
+
     existing = _read_env_file(env_path)
-
-    def secret_default(name: str) -> str:
-        return os.getenv(name) or existing.get(name, "")
-
-    zen_base_url = "https://opencode.ai/zen/v1"
-    zen_coder_model = "gpt-5.3-codex"
-    zen_planner_model = "claude-haiku-4-5"
-    openai_base_url = "https://api.openai.com/v1"
-    openai_coder_model = "gpt-4.1"
-    openai_planner_model = "gpt-4.1-mini"
-    if model_connector == "opencode-go":
-        zen_base_url = "https://opencode.ai/inference/go/v1"
-        zen_coder_model = "kimi-k3"
-        zen_planner_model = "glm-5.3-flash"
-    model_label = "Built-in demo agent (no key)"
-    repo_label = "Demo repository"
+    defaults = _MODEL_PRESETS.get(model_connector, _MODEL_PRESETS["opencode-zen"])
+    state = _SetupState(
+        target=target,
+        name=name or target.name or "openfactory",
+        existing=existing,
+        model_connector=model_connector,
+        zen_base_url=defaults["base"],
+        zen_coder_model=defaults["coder"],
+        zen_planner_model=defaults["planner"],
+        openai_base_url="https://api.openai.com/v1",
+        openai_coder_model="gpt-4.1",
+        openai_planner_model="gpt-4.1-mini",
+        model_key=os.getenv("OPENCODE_API_KEY") or existing.get("OPENCODE_API_KEY", ""),
+        repo_connector=repo_connector,
+        repo=repo,
+        branch=branch,
+        pr_review=pr_review,
+        api_port=api_port,
+        cockpit_port=cockpit_port,
+        sandbox_image=sandbox_image,
+        github_token=os.getenv("OPENFACTORY_GITHUB_TOKEN")
+        or existing.get("OPENFACTORY_GITHUB_TOKEN", ""),
+    )
+    if model_connector == "openai-compatible":
+        state.model_key = os.getenv("OPENFACTORY_OPENAI_API_KEY") or existing.get(
+            "OPENFACTORY_OPENAI_API_KEY", ""
+        )
 
     if not yes:
         _section("Project", f"Creating a factory in {target}. Enter accepts each default.")
         if not name:
-            name = typer.prompt("Project name", default=target.name or "openfactory")
+            state.name = (
+                typer.prompt("Project name", default=state.name).strip() or state.name
+            )
 
         _section(
             "Model",
-            "Choose how OpenFactory writes code. Starting without a key is supported.",
+            "Choose how OpenFactory writes code. Every option is a real connection; "
+            "free models need no API key.",
         )
-        preset = (
-            "demo"
-            if fake
-            else "opencode-go"
-            if model_connector == "opencode-go"
-            else "opencode-console"
-            if model_connector == "opencode-zen"
-            else "openai-compatible"
-        )
-        preset = _select(
-            "Model setup",
-            [
-                _Choice("demo", "Built-in demo agent", "no key - deterministic edits"),
-                _Choice("opencode-go", "OpenCode Go", "API key - subscription models"),
-                _Choice("opencode-console", "OpenCode Console", "API key - pay-as-you-go"),
-                _Choice(
-                    "openai-compatible",
-                    "Local or OpenAI-compatible",
-                    "Ollama, vLLM, any compatible URL",
-                ),
-            ],
-            default=preset,
-        )
-
-        if preset == "demo":
-            fake = True
-            model_label = "Built-in demo agent (no key)"
-        elif preset == "opencode-go":
-            fake = False
-            model_connector = "opencode-go"
-            zen_base_url = "https://opencode.ai/inference/go/v1"
-            zen_coder_model = "kimi-k3"
-            zen_planner_model = "glm-5.3-flash"
-            _note(
-                "OpenCode's free models only run inside OpenCode. "
-                "OpenFactory uses a Go key for hosted models."
-            )
-            key = _prompt_secret(
-                "OpenCode Go API key",
-                secret_default("OPENCODE_API_KEY"),
-                hints=[
-                    "Sign in at https://opencode.ai/console and open the account menu (top right).",
-                    "Account -> Personal API keys -> Add API key.",
-                    "A Go subscription covers this key; stored as OPENCODE_API_KEY in .env.",
-                ],
-                optional=True,
-            )
-            if key:
-                os.environ["OPENCODE_API_KEY"] = key
-                model_label = f"OpenCode Go ({zen_coder_model})"
-            else:
-                fake = True
-                model_label = "Built-in demo agent (no key)"
-                console.print(
-                    "[yellow]No key entered - using the demo agent. "
-                    f"Add OPENCODE_API_KEY to {env_path.name} and re-run setup for real models.[/yellow]"
-                )
-        elif preset == "opencode-console":
-            fake = False
-            model_connector = "opencode-zen"
-            _note(
-                "OpenCode's free models only run inside OpenCode. "
-                "OpenFactory uses a Console key for hosted models."
-            )
-            key = _prompt_secret(
-                "OpenCode Console API key",
-                secret_default("OPENCODE_API_KEY"),
-                hints=[
-                    "Sign in at https://opencode.ai/console and add credits under Billing.",
-                    "Account menu (top right) -> Account -> Personal API keys -> Add API key.",
-                    "Stored as OPENCODE_API_KEY in .env, not in the sandbox.",
-                ],
-                optional=True,
-            )
-            if key:
-                os.environ["OPENCODE_API_KEY"] = key
-                model_label = f"OpenCode Console ({zen_coder_model})"
-            else:
-                fake = True
-                model_label = "Built-in demo agent (no key)"
-                console.print(
-                    "[yellow]No key entered - using the demo agent. "
-                    f"Add OPENCODE_API_KEY to {env_path.name} and re-run setup for real models.[/yellow]"
-                )
-        else:
-            fake = False
-            model_connector = "openai-compatible"
-            endpoint = _select(
-                "Endpoint",
-                [
-                    _Choice("ollama", "Ollama on this machine", "http://localhost:11434/v1"),
-                    _Choice("openai", "OpenAI", "https://api.openai.com/v1"),
-                    _Choice("custom", "Custom endpoint", "any OpenAI-compatible URL"),
-                ],
-                default="ollama",
-            )
-            if endpoint == "ollama":
-                openai_base_url = "http://localhost:11434/v1"
-                available = _ollama_models()
-                if available:
-                    openai_coder_model = _select(
-                        "Coder model",
-                        [_Choice(model, model) for model in available],
-                        default=openai_coder_model if openai_coder_model in available else available[0],
-                    )
-                    planner_options = [
-                        _Choice("__same__", "Same as the coder model", openai_coder_model)
-                    ] + [_Choice(model, model) for model in available]
-                    planner = _select(
-                        "Planner model",
-                        planner_options,
-                        default="__same__",
-                    )
-                    openai_planner_model = (
-                        openai_coder_model if planner == "__same__" else planner
-                    )
-                else:
-                    _note("No Ollama models found; enter one you have pulled.")
-                    openai_coder_model = (
-                        typer.prompt("Coder model", default=openai_coder_model).strip()
-                        or openai_coder_model
-                    )
-                    openai_planner_model = (
-                        typer.prompt("Planner model", default=openai_coder_model).strip()
-                        or openai_coder_model
-                    )
-                os.environ["OPENFACTORY_OPENAI_API_KEY"] = "not-needed"
-                model_label = f"Ollama ({openai_coder_model})"
-            else:
-                if endpoint == "openai":
-                    openai_base_url = "https://api.openai.com/v1"
-                else:
-                    _note("Include the full path, for example http://localhost:8080/v1.")
-                    openai_base_url = (
-                        typer.prompt("Base URL", default=openai_base_url).strip()
-                        or openai_base_url
-                    )
-                openai_coder_model = (
-                    typer.prompt("Coder model", default=openai_coder_model).strip()
-                    or openai_coder_model
-                )
-                openai_planner_model = (
-                    typer.prompt("Planner model", default=openai_planner_model).strip()
-                    or openai_planner_model
-                )
-                needs_key = endpoint == "openai" or _confirm(
-                    "Does this endpoint require an API key?", default=True
-                )
-                if needs_key:
-                    key = _prompt_secret(
-                        "API key",
-                        secret_default("OPENFACTORY_OPENAI_API_KEY"),
-                        hints=[
-                            "Create a key in your provider's dashboard "
-                            "(for OpenAI: https://platform.openai.com/api-keys).",
-                            "Stored as OPENFACTORY_OPENAI_API_KEY in .env, not in the sandbox.",
-                        ],
-                        optional=True,
-                    )
-                    if key:
-                        os.environ["OPENFACTORY_OPENAI_API_KEY"] = key
-                        model_label = f"{openai_coder_model} via {openai_base_url}"
-                    else:
-                        fake = True
-                        model_label = "Built-in demo agent (no key)"
-                        console.print(
-                            "[yellow]No key entered - using the demo agent. "
-                            f"Add OPENFACTORY_OPENAI_API_KEY to {env_path.name} and re-run setup.[/yellow]"
-                        )
-                else:
-                    os.environ["OPENFACTORY_OPENAI_API_KEY"] = "not-needed"
-                    model_label = f"{openai_coder_model} via {openai_base_url}"
+        _configure_model(state, verify=verify)
 
         _section(
             "Repository",
             "Choose where OpenFactory works and whether it opens real pull requests.",
         )
-        repo_default = "github" if repo or repo_connector == "github" else "fixture"
-        repo_preset = _select(
-            "Repository setup",
-            [
-                _Choice("fixture", "Demo repository", "bundled; no GitHub account"),
-                _Choice("github", "GitHub", "real pull requests; needs a token"),
-                _Choice("auto", "Decide per run", "GitHub when a repo is set"),
-            ],
-            default=repo_default,
-        )
-        if repo_preset == "fixture":
-            repo_connector = "fixture"
-            repo = None
-            branch = None
-            pr_review = False
-            repo_label = "Demo repository"
-        else:
-            repo_connector = repo_preset
-            if not repo:
-                detected = _github_repo_from_git(target) or _github_repo_from_git(Path.cwd())
-                if detected:
-                    repo_choice = _select(
-                        "Default repository",
-                        [
-                            _Choice(detected, f"Use {detected}", "detected from git"),
-                            _Choice("__other__", "Enter another repository"),
-                            _Choice("__none__", "No default", "choose per run"),
-                        ],
-                        default=detected,
-                    )
-                    if repo_choice == "__other__":
-                        repo = (
-                            typer.prompt("Repository (owner/name)", default=detected).strip()
-                            or None
-                        )
-                    elif repo_choice == "__none__":
-                        repo = None
-                    else:
-                        repo = repo_choice
-                else:
-                    _note(
-                        "Use the owner/name from the repository URL, e.g. "
-                        "github.com/acme/widgets -> acme/widgets."
-                    )
-                    repo = (
-                        typer.prompt(
-                            "Default GitHub repository (owner/name, blank for per-run)",
-                            default="",
-                        ).strip()
-                        or None
-                    )
-            if repo:
-                detected_branch = _current_branch(target) or _current_branch(Path.cwd())
-                branch_values = list(
-                    dict.fromkeys(
-                        value for value in (detected_branch, "main", "master") if value
-                    )
-                )
-                branch_choices = [
-                    _Choice(
-                        value,
-                        value,
-                        "current branch" if value == detected_branch else "",
-                    )
-                    for value in branch_values
-                ]
-                branch_choices.append(_Choice("__other__", "Other branch"))
-                branch_choice = _select(
-                    "Base branch",
-                    branch_choices,
-                    default=detected_branch or "main",
-                )
-                branch = (
-                    typer.prompt("Branch name", default="main").strip() or None
-                    if branch_choice == "__other__"
-                    else branch_choice
-                )
-            else:
-                branch = None
-            if repo:
-                token = _prompt_secret(
-                    "GitHub token (Contents + Pull requests)",
-                    secret_default("OPENFACTORY_GITHUB_TOKEN"),
-                    hints=[
-                        "GitHub -> Settings -> Developer settings -> Personal access tokens "
-                        "-> Fine-grained tokens -> Generate new token.",
-                        "Grant access to the repository above with Contents read/write, "
-                        "Pull requests read/write, and Metadata read.",
-                        "Classic tokens need the 'repo' scope. "
-                        "Stored as OPENFACTORY_GITHUB_TOKEN in .env, not in the sandbox.",
-                    ],
-                    optional=True,
-                )
-                if token:
-                    os.environ["OPENFACTORY_GITHUB_TOKEN"] = token
-                    repo_label = f"GitHub - {repo}"
-                else:
-                    console.print(
-                        "[yellow]No token entered - using the demo repository for now. "
-                        f"Add OPENFACTORY_GITHUB_TOKEN to {env_path.name} and re-run setup for GitHub.[/yellow]"
-                    )
-                    repo_connector = "fixture"
-                    repo = None
-                    branch = None
-                    repo_label = "Demo repository (no token)"
-            else:
-                repo_label = "Choose a repository per run"
-
-        if repo:
-            _section("Review", "Choose what happens when a pull request is ready.")
-            pr_review = _confirm("Pause for review before merging?", default=pr_review)
-        else:
-            pr_review = False
+        _configure_repo(state, verify=verify)
 
         _section("Network", "Local ports for the API and cockpit.")
-        if _interactive() and (
-            not _port_available(api_port) or not _port_available(cockpit_port)
-        ):
-            _note("A default port is already in use; choose custom ports below.")
-            use_default_ports = False
-        else:
-            use_default_ports = _confirm(
-                f"Use default ports ({api_port} / {cockpit_port})?",
-                default=True,
-            )
-        if not use_default_ports:
-            api_port = typer.prompt("Backend port", default=api_port, type=int)
-            cockpit_port = typer.prompt("Cockpit port", default=cockpit_port, type=int)
+        _configure_network(state)
 
-        _section("Summary", "Confirm the setup before files are written.")
-        summary = Table(show_header=False, box=None, padding=(0, 2))
-        summary.add_column(style="dim", no_wrap=True)
-        summary.add_column(style="bold")
-        summary.add_row("Project", name or target.name or "openfactory")
-        summary.add_row("Location", str(target))
-        summary.add_row("Model", model_label)
-        summary.add_row("Repository", repo_label)
-        summary.add_row(
-            "Pull requests",
-            "Pause for review" if repo and pr_review else "Merge automatically"
-            if repo
-            else "Not used for this repository",
+        while True:
+            _section("Summary", "Confirm the setup before files are written.")
+            _print_summary(state)
+            action = _select(
+                "What next?",
+                [
+                    _Choice("write", "Write configuration", "save and continue"),
+                    _Choice("model", "Change model", state.model_label),
+                    _Choice("repository", "Change repository", state.repo_label),
+                    _Choice("network", "Change ports", f"{state.api_port}/{state.cockpit_port}"),
+                    _Choice("cancel", "Cancel", "nothing is written"),
+                ],
+                default="write",
+            )
+            if action == "write":
+                break
+            if action == "cancel":
+                console.print("[yellow]Cancelled; nothing was written.[/yellow]")
+                raise typer.Exit(1)
+            if action == "model":
+                _section("Model", "Update the model connection.")
+                _configure_model(state, verify=verify)
+            elif action == "repository":
+                _section("Repository", "Update the repository connection.")
+                _configure_repo(state, verify=verify)
+            elif action == "network":
+                _section("Network", "Update local ports.")
+                state.api_port = typer.prompt(
+                    "Backend port", default=state.api_port, type=int
+                )
+                state.cockpit_port = typer.prompt(
+                    "Cockpit port", default=state.cockpit_port, type=int
+                )
+    else:
+        if connector_requires_key(state.model_connector) and not state.model_key:
+            console.print(
+                "[yellow]No model API key found — using OpenCode free models.[/yellow]"
+            )
+            state.model_connector = "opencode-free"
+            free = _MODEL_PRESETS["opencode-free"]
+            state.zen_base_url = free["base"]
+            state.zen_coder_model = free["coder"]
+            state.zen_planner_model = free["planner"]
+        state.model_label = _model_label(state)
+        state.repo_label = (
+            f"GitHub · {state.repo}" if state.repo else "Configure a repository before running jobs"
         )
-        summary.add_row("Ports", f"{api_port} (API) / {cockpit_port} (cockpit)")
-        console.print(summary)
-        if not _confirm("Create this configuration?", default=True):
-            console.print("[yellow]Cancelled; nothing was written.[/yellow]")
-            raise typer.Exit(1)
+        if state.repo and not state.github_token:
+            console.print(
+                "[yellow]No GitHub token found. Repository runs will be rejected until "
+                "OPENFACTORY_GITHUB_TOKEN is set.[/yellow]"
+            )
+        if verify:
+            model_check = _verify_model(
+                state.model_base, state.coder_model, state.model_key_for_check
+            )
+            _handle_check(model_check, f"Model · {state.coder_model}")
+            state.model_verified = model_check.ok
+            state.model_level = model_check.level
+            if state.repo:
+                repo_check = _verify_github(state.repo, state.github_token or None)
+                _handle_check(repo_check, f"GitHub · {state.repo}")
+                state.repo_verified = repo_check.ok and bool(state.github_token)
+        _print_summary(state)
+
+    opencode_key: str
+    openai_key: str
+    if state.model_connector == "openai-compatible":
+        opencode_key = state.secret("OPENCODE_API_KEY")
+        openai_key = state.model_key
+    elif state.model_connector == "opencode-free":
+        opencode_key = state.secret("OPENCODE_API_KEY")
+        openai_key = state.secret("OPENFACTORY_OPENAI_API_KEY")
+    else:
+        opencode_key = state.model_key
+        openai_key = state.secret("OPENFACTORY_OPENAI_API_KEY")
 
     manifest = Manifest(
-        project=ProjectConfig(name=name or target.name or "openfactory"),
-        runtime=RuntimeConfig(env="dev", api_port=api_port, cockpit_port=cockpit_port),
-        agent=AgentConfig(fake=fake, ask=True),
+        project=ProjectConfig(name=state.name),
+        runtime=RuntimeConfig(
+            env="dev", api_port=state.api_port, cockpit_port=state.cockpit_port
+        ),
         models=ModelsConfig(
-            connector=model_connector,
-            zen_base_url=zen_base_url,
-            zen_coder_model=zen_coder_model,
-            zen_planner_model=zen_planner_model,
-            openai_base_url=openai_base_url,
-            openai_coder_model=openai_coder_model,
-            openai_planner_model=openai_planner_model,
+            connector=state.model_connector,
+            zen_base_url=state.zen_base_url,
+            zen_coder_model=state.zen_coder_model,
+            zen_planner_model=state.zen_planner_model,
+            openai_base_url=state.openai_base_url,
+            openai_coder_model=state.openai_coder_model,
+            openai_planner_model=state.openai_planner_model,
         ),
         repository=RepositoryConfig(
-            connector=repo_connector,
-            default=repo,
-            default_branch=branch,
-            pr_review=pr_review,
+            connector=state.repo_connector,
+            default=state.repo,
+            default_branch=state.branch,
+            pr_review=state.pr_review if state.repo else False,
         ),
-        sandbox=SandboxConfig(image=sandbox_image),
+        sandbox=SandboxConfig(image=state.sandbox_image),
         plugins=PluginsConfig(path="./openfactory_plugins"),
     )
     secrets = {
         "LITELLM_MASTER_KEY": os.getenv("LITELLM_MASTER_KEY")
         or existing.get("LITELLM_MASTER_KEY", "sk-openfactory-master"),
-        "OPENCODE_API_KEY": secret_default("OPENCODE_API_KEY"),
-        "OPENFACTORY_OPENAI_API_KEY": secret_default("OPENFACTORY_OPENAI_API_KEY"),
-        "OPENFACTORY_GITHUB_TOKEN": secret_default("OPENFACTORY_GITHUB_TOKEN"),
+        "OPENCODE_API_KEY": opencode_key,
+        "OPENFACTORY_OPENAI_API_KEY": openai_key,
+        "OPENFACTORY_GITHUB_TOKEN": state.github_token,
     }
     save_manifest(manifest, manifest_path)
     write_env(env_path, manifest, secrets=secrets)
@@ -888,11 +1387,13 @@ def init(
     console.print(
         Panel.fit(
             f"[green]Wrote[/green] {manifest_path.name}, {env_path.name}, {gateway.relative_to(target)}\n"
+            f"Agent model: [bold]{state.model_label}[/bold]\n"
+            f"Repository: [bold]{state.repo_label}[/bold]\n"
             f"Connector plugins: [cyan]{plugin_dir.relative_to(target)}[/cyan]\n"
             f"Compose stack: [cyan]{'ready' if (target / 'compose.yaml').is_file() else 'not found'}[/cyan]\n\n"
             "Next:\n"
             "  [bold]openfactory up[/bold]        start the stack\n"
-            "  [bold]openfactory status[/bold]    check health\n"
+            "  [bold]openfactory status[/bold]    check health and the active model\n"
             "  [bold]openfactory doctor[/bold]    diagnose prerequisites",
             title="OpenFactory is configured",
         )
@@ -1020,8 +1521,16 @@ def status() -> None:
 
     base = f"http://127.0.0.1:{manifest.runtime.api_port if manifest else 8000}"
     health = _health(base)
+    configured_model = manifest.settings().coder_model_id if manifest else "?"
+    configured_connector = manifest.models.connector if manifest else "?"
     if health:
-        console.print(f"[green]backend healthy[/green] (v{health.get('version')}, fake_agent={health.get('fake_agent')})")
+        model = health.get("model") or configured_model
+        connector = health.get("model_connector") or configured_connector
+        agent = health.get("agent") or "opencode"
+        console.print(
+            f"[green]backend healthy[/green] (v{health.get('version')}, "
+            f"agent={agent}, model=[bold]{model}[/bold] via {connector})"
+        )
         try:
             pending = httpx.get(f"{base}/api/interrupts", params={"status": "pending"}, timeout=2.0)
             if pending.status_code == 200:
@@ -1031,7 +1540,10 @@ def status() -> None:
         except httpx.HTTPError:
             pass
     else:
-        console.print(f"[yellow]backend not reachable at {base}[/yellow]")
+        console.print(
+            f"[yellow]backend not reachable at {base}[/yellow] "
+            f"[dim](configured model: {configured_model} via {configured_connector})[/dim]"
+        )
 
 
 @app.command()
@@ -1081,20 +1593,45 @@ def doctor() -> None:
 
     if manifest:
         settings = get_settings()
-        if manifest.agent.fake:
-            add("warn", "agent", "deterministic fake (set --real for OpenCode)")
-        else:
+        from_manifest = manifest.settings()
+        connector = manifest.models.connector
+        model = from_manifest.coder_model_id
+        base_url = (
+            from_manifest.zen_base_url
+            if connector.startswith("opencode")
+            else from_manifest.openai_base_url
+        )
+        add("ok", "agent", f"OpenCode · {model} via {connector}")
+        if connector_requires_key(connector):
             key = (
                 settings.opencode_api_key
-                if manifest.models.connector in {"opencode-zen", "opencode-go"}
+                if connector.startswith("opencode")
                 else settings.openai_api_key
             )
             add("ok" if key else "fail", "model key", "configured" if key else "missing")
-        if manifest.repository.connector == "github" or manifest.repository.default:
+        else:
+            key = None
+            add("ok", "model key", "not required (free models)")
+        check = _verify_model(base_url, model, key)
+        level = {"ok": "ok", "warn": "warn", "fail": "fail"}[check.level]
+        add(level, "model connection", check.detail)
+
+        if manifest.repository.default:
             token = settings.github_token
-            add("ok" if token else "fail", "github token", "configured" if token else "missing")
-        fixture = target / "fixtures" / "demo-repo"
-        add("ok" if fixture.is_dir() else "warn", "fixture repo", str(fixture))
+            add(
+                "ok" if token else "fail",
+                "github token",
+                "configured" if token else "missing",
+            )
+            repo_check = _verify_github(manifest.repository.default, token)
+            add(
+                {"ok": "ok", "warn": "warn", "fail": "fail"}[repo_check.level],
+                "github connection",
+                repo_check.detail,
+            )
+        elif manifest.repository.connector == "github":
+            add("warn", "repository", "no default repository configured")
+
         base = f"http://127.0.0.1:{manifest.runtime.api_port}"
         add("ok" if _health(base) else "warn", "backend", base)
 

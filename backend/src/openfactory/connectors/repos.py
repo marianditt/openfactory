@@ -1,9 +1,10 @@
 """Repository providers: where code comes from and where commits go.
 
-The fixture provider copies a local template, so the walking skeleton needs no
-network. The GitHub provider keeps a backend-owned bare mirror and a
-credential-free workspace: the token is only used by backend git/API calls and is
-never written into the job checkout or passed to the sandbox.
+`DirectoryRepoProvider` is a reusable base for local or custom forges: it copies
+a working tree into the job workspace and keeps a normal git history without
+publishing pull requests. The GitHub provider keeps a backend-owned bare mirror
+and a credential-free workspace: the token is only used by backend git/API calls
+and is never written into the job checkout or passed to the sandbox.
 """
 
 from __future__ import annotations
@@ -116,27 +117,33 @@ class RepoProvider(Protocol):
         """Read the current state of a pull request from the provider."""
 
 
-class FixtureRepoProvider:
-    name = "fixture"
+class DirectoryRepoProvider:
+    """Copy a local working tree into the workspace and track changes with git.
+
+    This is the base for custom/self-hosted forges and for the test factory. It
+    does not publish pull requests, so the graph stops after commit.
+    """
+
+    name = "directory"
     supports_pull_requests = False
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, source: Path) -> None:
         self.settings = settings
+        self.source = source.resolve()
 
     async def prepare(self, workspace: Path, repo_ref: str | None) -> str:
-        source = self.settings.fixture_repo.resolve()
-        if not source.is_dir():
-            raise GitError(f"fixture repo not found: {source}")
+        if not self.source.is_dir():
+            raise GitError(f"source repository not found: {self.source}")
         if workspace.exists():
             shutil.rmtree(workspace)
         workspace.mkdir(parents=True, exist_ok=True)
 
-        if (source / ".git").is_dir():
+        if (self.source / ".git").is_dir():
             # Copy tracked content only, so the workspace starts without history.
             archive = await asyncio.create_subprocess_exec(
                 "git",
                 "-C",
-                str(source),
+                str(self.source),
                 "archive",
                 "HEAD",
                 stdout=asyncio.subprocess.PIPE,
@@ -158,34 +165,48 @@ class FixtureRepoProvider:
             if tar.returncode != 0:
                 raise GitError(f"tar extract failed: {tar_err.decode(errors='replace')}")
         else:
-            shutil.copytree(source, workspace, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
+            shutil.copytree(
+                self.source,
+                workspace,
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns(".git"),
+            )
 
-        await _git(workspace, "init", "-b", "main", "--quiet", home=self.settings.workspaces_dir / ".git-home")
+        home = self.settings.workspaces_dir / ".git-home"
+        await _git(workspace, "init", "-b", "main", "--quiet", home=home)
         await _write_exclude(workspace)
-        await _git(workspace, "add", "-A", home=self.settings.workspaces_dir / ".git-home")
+        await _git(workspace, "add", "-A", home=home)
         await _git(
             workspace,
             "commit",
             "--quiet",
             "-m",
-            "Initial fixture state",
-            home=self.settings.workspaces_dir / ".git-home",
+            "Initial workspace state",
+            home=home,
         )
-        return await _git(workspace, "rev-parse", "HEAD", home=self.settings.workspaces_dir / ".git-home")
+        return await _git(workspace, "rev-parse", "HEAD", home=home)
 
     async def commit(self, workspace: Path, message: str) -> tuple[str, str]:
         home = self.settings.workspaces_dir / ".git-home"
         await _git(workspace, "add", "-A", home=home)
-        await _git(workspace, "commit", "--quiet", "--allow-empty", "-m", message, home=home)
+        await _git(
+            workspace, "commit", "--quiet", "--allow-empty", "-m", message, home=home
+        )
         branch = await _git(workspace, "rev-parse", "--abbrev-ref", "HEAD", home=home)
         sha = await _git(workspace, "rev-parse", "HEAD", home=home)
         return branch, sha
 
-    async def diff(self, workspace: Path, base_sha: str | None = None) -> tuple[str, list[str]]:
+    async def diff(
+        self, workspace: Path, base_sha: str | None = None
+    ) -> tuple[str, list[str]]:
         home = self.settings.workspaces_dir / ".git-home"
-        base = base_sha or await _git(workspace, "rev-list", "--max-parents=0", "HEAD", home=home)
+        base = base_sha or await _git(
+            workspace, "rev-list", "--max-parents=0", "HEAD", home=home
+        )
         diff = await _git(workspace, "diff", "--no-color", base, "HEAD", home=home)
-        names = await _git(workspace, "diff", "--name-only", base, "HEAD", home=home)
+        names = await _git(
+            workspace, "diff", "--name-only", base, "HEAD", home=home
+        )
         files = [line for line in names.splitlines() if line.strip()]
         return diff, files
 
@@ -205,10 +226,10 @@ class FixtureRepoProvider:
     async def merge_pull_request(
         self, repo_ref: str | None, number: int, *, title: str
     ) -> str:
-        raise GitError("the fixture provider does not support pull requests")
+        raise GitError("this provider does not support pull requests")
 
     async def sync_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
-        raise GitError("the fixture provider does not support pull requests")
+        raise GitError("this provider does not support pull requests")
 
 
 class GitHubRepoProvider:
@@ -436,7 +457,6 @@ class GitHubRepoProvider:
 
 
 _REPO_FACTORIES: dict[str, Callable[[Settings], RepoProvider]] = {
-    "fixture": FixtureRepoProvider,
     "github": GitHubRepoProvider,
 }
 
@@ -451,8 +471,6 @@ def available_repo_providers() -> dict[str, Callable[[Settings], RepoProvider]]:
 
 def get_repo_provider(settings: Settings, repo_ref: str | None) -> RepoProvider:
     name = settings.repo_connector
-    if name == "auto":
-        name = "fixture" if not repo_ref or repo_ref in {"fixture", "demo"} else "github"
     try:
         factory = _REPO_FACTORIES[name]
     except KeyError as exc:

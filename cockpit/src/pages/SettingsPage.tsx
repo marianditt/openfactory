@@ -71,16 +71,28 @@ export default function SettingsPage() {
           <Row
             icon={ServerCog}
             label="agent"
-            value={data ? (data.fake_agent ? "deterministic fake" : "opencode sandbox") : "…"}
+            value={data ? `${data.agent} (sandboxed)` : "…"}
           />
           <Row icon={Waypoints} label="gateway" value={data?.model_connector ?? "…"} />
-          <Row icon={Layers} label="coder alias" value={data?.coder_model ?? "…"} />
-          <Row icon={Gauge} label="planner alias" value={data?.planner_model ?? "…"} />
+          <Row icon={Layers} label="model" value={data?.model ?? "…"} tone="ok" />
+          <Row icon={Gauge} label="planner" value={data?.planner_model ?? "…"} />
           <Row
             icon={ShieldCheck}
             label="sandbox"
-            value={data ? (data.sandbox_enabled ? "enabled" : "off (fake mode)") : "…"}
-            tone={data?.sandbox_enabled ? "ok" : "default"}
+            value={data ? "enabled" : "…"}
+            tone={data ? "ok" : "default"}
+          />
+          <Row
+            icon={KeyRound}
+            label="model key"
+            value={
+              data
+                ? data.model_requires_key
+                  ? "required"
+                  : "not required (free models)"
+                : "…"
+            }
+            tone={data && !data.model_requires_key ? "ok" : "default"}
           />
           <Row
             icon={KeyRound}

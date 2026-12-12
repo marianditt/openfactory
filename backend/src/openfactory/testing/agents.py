@@ -1,7 +1,8 @@
-"""Deterministic in-process agent used for the walking skeleton.
+"""Deterministic in-process agent for the test factory.
 
-It needs no model, no network, and no Docker, but it exercises the same graph,
-interrupt, commit, and diff paths as the real agent.
+It needs no model, no network, and no Docker, but exercises the same graph,
+interrupt, commit, and diff paths as the real OpenCode agent. Production code
+never imports it; constructing it requires ``Settings.testing``.
 """
 
 from __future__ import annotations
@@ -10,13 +11,19 @@ import asyncio
 import textwrap
 from pathlib import Path
 
+from ..agents.base import AgentResult, EmitFn
 from ..config import Settings
-from .base import AgentResult, EmitFn
 
 
 class FakeAgent:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, ask: bool = True) -> None:
+        if not settings.testing:
+            raise RuntimeError(
+                "FakeAgent belongs to the test factory; set Settings(testing=True) "
+                "in tests instead of production configuration."
+            )
         self.settings = settings
+        self.ask = ask
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
         await emit("log", message, {"stream": "agent", **data})
@@ -44,7 +51,7 @@ class FakeAgent:
             """
         ).strip()
 
-        if self.settings.fake_ask:
+        if self.ask:
             await self._log(emit, "I need one clarification before writing code.")
             return AgentResult(
                 status="question",
@@ -84,7 +91,7 @@ class FakeAgent:
                 Clarification:
                     {answer or "none"}
 
-                This file is the deterministic agent's output for the walking skeleton.
+                This file is the deterministic test agent's output.
                 """
 
 

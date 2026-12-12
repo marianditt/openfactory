@@ -11,19 +11,20 @@ Scope:
 - SQLite state/event/queue schema; single-worker execution; SSE stream with replay.
 - LangGraph graph: `intake → plan → (clarify interrupt) → code → commit → done`, SQLite
   checkpointer, resume via `Command(resume=…)`.
-- Deterministic fake agent (no key/Docker) **and** a real OpenCode runner wired to the sandbox.
+- Deterministic test agent (no key/Docker, test factory only) **and** a real OpenCode runner
+  wired to the sandbox.
 - OpenCode config/agent/skill injection + structured result protocol.
 - Cockpit: composer, run board, React Flow phase graph, live logs, interrupt card, diff viewer.
-- Fixture repo the agent edits and commits.
+- Fixture repository used only by tests and explicit test mode.
 - Docs: architecture, API, OpenCode integration, roadmap, ADRs.
 
 Acceptance criteria:
-- [x] `make dev-backend` + `make dev-cockpit` runs with no LLM key or Docker.
+- [x] `OPENFACTORY_TESTING=1 make dev-backend` + `make dev-cockpit` runs with no LLM key or Docker.
 - [x] Submitting a task creates a run that visibly walks the phases.
-- [x] The fake agent asks one question; answering it resumes and completes the run.
+- [x] The test agent asks one question; answering it resumes and completes the run.
 - [x] The completed run shows the agent's change as a diff.
 - [x] Backend tests pass; cockpit typechecks/builds.
-- [x] Real OpenCode path is wired (`OPENFACTORY_FAKE_AGENT=0`) and documented.
+- [x] Real OpenCode path is the production default and documented.
 
 Out of scope: GitHub, PRs, push, guided setup, multi-repo, auth, parallelism.
 

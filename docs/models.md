@@ -30,7 +30,7 @@ always refers to the provider side unless stated otherwise.
 agent (factory/coder)
   → OpenCode custom provider "factory" (OpenAI-compatible, baseURL = LiteLLM)
   → LiteLLM alias "coder"
-  → upstream model (e.g. OpenCode Zen "gpt-5.3-codex")
+  → upstream model (e.g. OpenCode Zen "claude-opus-5")
 ```
 
 Only LiteLLM holds the upstream API key. The sandbox sees a LiteLLM URL and a short-lived virtual
@@ -38,19 +38,20 @@ key (`OPENFACTORY_LLM_KEY`) scoped to `coder`/`planner`, issued and revoked per 
 
 ## Connectors
 
-| Connector | Upstream | Aliases |
-| --- | --- | --- |
-| `opencode-zen` (default) | OpenCode Console, `https://opencode.ai/zen/v1` | `coder`, `planner` |
-| `opencode-go` | OpenCode Go, `https://opencode.ai/inference/go/v1` | `coder`, `planner` |
-| `openai-compatible` | any OpenAI-compatible endpoint (vLLM, OpenRouter, Ollama, internal gateway) | `coder`, `planner` |
+| Connector | Upstream | Key | Aliases |
+| --- | --- | --- | --- |
+| `opencode-zen` (default) | OpenCode Console, `https://opencode.ai/zen/v1` | required | `coder`, `planner` |
+| `opencode-go` | OpenCode Go, `https://opencode.ai/inference/go/v1` | required | `coder`, `planner` |
+| `opencode-free` | OpenCode free models, `https://opencode.ai/zen/v1` | not required | `coder`, `planner` |
+| `openai-compatible` | any OpenAI-compatible endpoint (vLLM, OpenRouter, Ollama, internal gateway) | optional | `coder`, `planner` |
 
 Configure with:
 
 ```dotenv
 OPENFACTORY_MODEL_CONNECTOR=opencode-zen
 OPENFACTORY_ZEN_BASE_URL=https://opencode.ai/zen/v1
-OPENFACTORY_ZEN_CODER_MODEL=gpt-5.3-codex
-OPENFACTORY_ZEN_PLANNER_MODEL=claude-haiku-4-5
+OPENFACTORY_ZEN_CODER_MODEL=claude-opus-5
+OPENFACTORY_ZEN_PLANNER_MODEL=claude-haiku-5-5
 OPENCODE_API_KEY=...
 ```
 
@@ -62,6 +63,15 @@ OPENFACTORY_ZEN_BASE_URL=https://opencode.ai/inference/go/v1
 OPENFACTORY_ZEN_CODER_MODEL=kimi-k3
 OPENFACTORY_ZEN_PLANNER_MODEL=glm-5.3-flash
 OPENCODE_API_KEY=...
+```
+
+For keyless free models, use the Zen endpoint with a free model id. No key is sent:
+
+```dotenv
+OPENFACTORY_MODEL_CONNECTOR=opencode-free
+OPENFACTORY_ZEN_BASE_URL=https://opencode.ai/zen/v1
+OPENFACTORY_ZEN_CODER_MODEL=big-pickle
+OPENFACTORY_ZEN_PLANNER_MODEL=deepseek-v4.1-flash-free
 ```
 
 or:
@@ -91,12 +101,30 @@ choice in `openfactory.yaml`, and `openfactory up` re-renders the gateway from i
   update `OPENFACTORY_ZEN_CODER_MODEL` / `OPENFACTORY_ZEN_PLANNER_MODEL` and re-render.
 - Keys are created in the [OpenCode Console](https://opencode.ai/console): sign in, add credits,
   then use the account menu (top right) → **Account → Personal API keys → Add API key**.
-- Free models such as Big Pickle only run inside the OpenCode client; they are not usable through
-  an API key. Use the built-in demo agent, a local OpenAI-compatible endpoint, or a paid
-  Console/Go key for OpenFactory runs.
+- Free models such as Big Pickle are reachable through the Zen endpoint **without an API key**,
+  but they are rate-limited and can be unavailable at peak times. The `opencode-free` connector
+  sends no key and the guided setup verifies reachability; an exhausted free quota is reported as
+  a warning, not hidden.
 - OpenCode Go uses the same personal API key with the
   `https://opencode.ai/inference/go/v1` endpoint. The `opencode-go` connector sets that endpoint
   and Go model defaults.
+
+## Connection verification
+
+`openfactory init` and `openfactory doctor` check the real connection, not just the shape of the
+configuration:
+
+- **Model** — list `/models`, confirm the selected id is offered, then send one tiny
+  `/chat/completions` request. 401/403 is a failure; 429 (free quota/rate limit) is a warning that
+  still proves reachability.
+- **GitHub** — call `/user` when a token is present, read the repository, and check that the token
+  can push. A token without push access cannot open or merge pull requests.
+- **No key** — keyless free models and local OpenAI-compatible endpoints are verified without an
+  API key.
+
+`openfactory status` and `openfactory doctor` always print the concrete model behind the stable
+`factory/coder` alias, plus the connector that supplies it. The cockpit shows the same model in the
+top bar and Settings page.
 
 ## Adding a connector
 

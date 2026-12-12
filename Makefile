@@ -12,8 +12,8 @@ install: ## Install backend (uv workspace) and cockpit (pnpm) dependencies
 	$(UV) sync --all-packages --all-extras
 	cd cockpit && pnpm install
 
-dev-backend: ## Run the backend on :8000 (fake agent unless OPENFACTORY_FAKE_AGENT=0)
-	OPENFACTORY_FAKE_AGENT=$${OPENFACTORY_FAKE_AGENT:-1} $(UV) run uvicorn openfactory.api.app:app --reload --port 8000
+dev-backend: ## Run the backend on :8000 (the test factory is opt-in: OPENFACTORY_TESTING=1)
+	OPENFACTORY_TESTING=$${OPENFACTORY_TESTING:-0} $(UV) run uvicorn openfactory.api.app:app --reload --port 8000
 
 dev-cockpit: ## Run the cockpit dev server on :5173
 	cd cockpit && pnpm dev

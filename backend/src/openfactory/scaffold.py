@@ -106,59 +106,23 @@ def repo_connector_template(name: str, description: str) -> str:
 
         from __future__ import annotations
 
-        import shutil
         from pathlib import Path
 
         from openfactory.config import Settings
-        from openfactory.connectors.github import PullRequest
         from openfactory.connectors.repos import (
-            FixtureRepoProvider,
-            GitError,
+            DirectoryRepoProvider,
             register_repo_provider,
         )
 
 
-        class {_class_name(module)}Provider(FixtureRepoProvider):
+        class {_class_name(module)}Provider(DirectoryRepoProvider):
             name = "{name}"
             supports_pull_requests = False
 
             def __init__(self, settings: Settings) -> None:
-                super().__init__(settings)
-                self.source = Path("<path-to-a-local-checkout>")
+                super().__init__(settings, Path("<path-to-a-local-checkout>"))
 
-            async def prepare(self, workspace: Path, repo_ref: str | None) -> str:
-                if not self.source.is_dir():
-                    raise GitError(f"source repository not found: {{self.source}}")
-                if workspace.exists():
-                    shutil.rmtree(workspace)
-                if (self.source / ".git").is_dir():
-                    shutil.copytree(self.source, workspace)
-                else:
-                    shutil.copytree(self.source, workspace, ignore=shutil.ignore_patterns(".git"))
-                return await super().prepare(workspace, None)
-
-            async def issue_context(self, repo_ref: str | None, issue: str | None) -> str:
-                return ""
-
-            async def publish(
-                self,
-                workspace: Path,
-                *,
-                repo_ref: str | None,
-                title: str,
-                body: str,
-            ) -> PullRequest | None:
-                return None
-
-            async def merge_pull_request(
-                self, repo_ref: str | None, number: int, *, title: str
-            ) -> str:
-                raise GitError("this connector does not support pull requests")
-
-            async def sync_pull_request(
-                self, repo_ref: str | None, number: int
-            ) -> PullRequest:
-                raise GitError("this connector does not support pull requests")
+            # Override prepare/commit/diff/publish to talk to your forge.
 
 
         register_repo_provider("{name}", {_class_name(module)}Provider)

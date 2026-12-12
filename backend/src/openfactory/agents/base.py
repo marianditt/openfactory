@@ -48,9 +48,11 @@ class AgentRunner(Protocol):
 
 
 def get_agent_runner(settings: Settings) -> AgentRunner:
-    # Imported lazily so fake mode never touches the Docker/OpenCode code path.
-    if settings.fake_agent:
-        from .fake import FakeAgent
+    # Production always runs the sandboxed OpenCode agent. The deterministic
+    # test agent lives in ``openfactory.testing`` and is only reachable when a
+    # test explicitly enables the test factory.
+    if settings.testing:
+        from ..testing import FakeAgent
 
         return FakeAgent(settings)
 

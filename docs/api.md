@@ -67,37 +67,48 @@ Base URL: `/api`. JSON in/out unless noted. The cockpit is the only client.
 
 ### `GET /api/health`
 ```json
-{ "status": "ok", "fake_agent": true, "version": "0.1.0" }
+{
+  "status": "ok",
+  "version": "0.1.0",
+  "agent": "opencode",
+  "model": "claude-opus-5",
+  "planner_model": "claude-haiku-5-5",
+  "model_connector": "opencode-zen"
+}
 ```
 
 ### `GET /api/config`
-Non-secret runtime info for the cockpit: fake agent flag, model aliases, active model connector,
-sandbox enabled, repo connector/default, PR review, and virtual-key mode.
+Non-secret runtime info for the cockpit: the concrete agent model and planner, active model
+connector, whether that connector needs a key, sandbox enabled, repo connector/default, PR review,
+and virtual-key mode.
 ```json
 {
-  "fake_agent": true,
-  "coder_model": "factory/coder",
-  "planner_model": "factory/planner",
-  "sandbox_enabled": false,
+  "agent": "opencode",
+  "model": "claude-opus-5",
+  "planner_model": "claude-haiku-5-5",
+  "sandbox_enabled": true,
   "model_connector": "opencode-zen",
-  "repo_connector": "fixture",
-  "repo_default": null,
-  "github_configured": false,
+  "model_requires_key": true,
+  "repo_connector": "github",
+  "repo_default": "acme/widgets",
+  "github_configured": true,
   "pr_review": true,
   "virtual_keys": true
 }
 ```
 
-When `OPENFACTORY_REPO_CONNECTOR=auto`, `repo_connector` reports the effective choice (`github` if
-a token or default repo is configured, otherwise `fixture`).
+`model` is the concrete upstream id the agent runs, not the stable `factory/coder` alias.
 
 ### `POST /api/runs`
 Create and enqueue a run.
 
 Request:
 ```jsonc
-{ "task": "Add a health check endpoint", "repo": null, "issue": null }
+{ "task": "Add a health check endpoint", "repo": "acme/widgets", "issue": null }
 ```
+`repo` may be omitted when a default repository is configured. Production runs require a real
+repository; the API returns `400` instead of inventing one. Test-mode processes
+(`OPENFACTORY_TESTING=1`) may omit it when using the fixture provider.
 Response: `201` + `Run`.
 
 ### `GET /api/runs`

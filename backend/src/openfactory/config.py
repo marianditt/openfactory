@@ -9,7 +9,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -47,10 +47,13 @@ class Settings(BaseSettings):
             "host_workspaces_dir",
         ),
     )
+    # Test factory only. Production code never reads this flag; test agents and
+    # providers refuse to construct unless it is enabled explicitly.
+    testing: bool = False
     fixture_repo: Path = Path("./fixtures/demo-repo")
 
     # Repository connectors
-    repo_connector: str = "auto"
+    repo_connector: str = "github"
     repo_default: str | None = None
     repo_default_branch: str | None = None
     mirrors_dir: Path = Field(
@@ -71,17 +74,23 @@ class Settings(BaseSettings):
     # Local connector plugins (scaffolded by `openfactory add connector`).
     plugin_path: Path = Path("./openfactory_plugins")
 
-    # Agent
-    fake_agent: bool = True
-    fake_ask: bool = True
+    @field_validator("repo_connector")
+    @classmethod
+    def _normalize_repo_connector(cls, value: str) -> str:
+        # Older manifests/configs used ``auto`` to mean "fixture when no repo is
+        # set". Production now always requires a real provider.
+        return "github" if value == "auto" else value
+
+    # Agent and model aliases. The factory currently drives OpenCode's default
+    # agent; agent orchestration is a later milestone.
     coder_model: str = "factory/coder"
     planner_model: str = "factory/planner"
 
     # Models / connectors
     model_connector: str = "opencode-zen"
     zen_base_url: str = "https://opencode.ai/zen/v1"
-    zen_coder_model: str = "gpt-5.3-codex"
-    zen_planner_model: str = "claude-haiku-4-5"
+    zen_coder_model: str = "claude-opus-5"
+    zen_planner_model: str = "claude-haiku-5-5"
     openai_base_url: str = "https://api.openai.com/v1"
     openai_coder_model: str = "gpt-4.1"
     openai_planner_model: str = "gpt-4.1-mini"
@@ -119,6 +128,23 @@ class Settings(BaseSettings):
             self.checkpoints_db.parent,
         ):
             path.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def uses_opencode_connector(self) -> bool:
+        return self.model_connector in {"opencode-zen", "opencode-go", "opencode-free"}
+
+    @property
+    def coder_model_id(self) -> str:
+        """The concrete model id the agent will run, not the gateway alias."""
+        if self.uses_opencode_connector:
+            return self.zen_coder_model
+        return self.openai_coder_model
+
+    @property
+    def planner_model_id(self) -> str:
+        if self.uses_opencode_connector:
+            return self.zen_planner_model
+        return self.openai_planner_model
 
     def host_workspace_for(self, local_workspace: Path) -> Path:
         """Map a container-side workspace path to the host path Docker must mount."""

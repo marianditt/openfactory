@@ -105,17 +105,21 @@ class DiffResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str = "ok"
-    fake_agent: bool
     version: str
+    agent: str = "opencode"
+    model: str
+    planner_model: str
+    model_connector: str
 
 
 class PublicConfig(BaseModel):
-    fake_agent: bool
-    coder_model: str
+    agent: str = "opencode"
+    model: str
     planner_model: str
     sandbox_enabled: bool
     model_connector: str
-    repo_connector: str = "fixture"
+    model_requires_key: bool = True
+    repo_connector: str = "github"
     repo_default: str | None = None
     github_configured: bool = False
     pr_review: bool = False

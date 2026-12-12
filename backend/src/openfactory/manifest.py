@@ -27,25 +27,20 @@ class RuntimeConfig(BaseModel):
     cockpit_port: int = 5173
 
 
-class AgentConfig(BaseModel):
-    fake: bool = True
-    ask: bool = True
-
-
 class ModelsConfig(BaseModel):
     connector: str = "opencode-zen"
     coder_alias: str = "factory/coder"
     planner_alias: str = "factory/planner"
     zen_base_url: str = "https://opencode.ai/zen/v1"
-    zen_coder_model: str = "gpt-5.3-codex"
-    zen_planner_model: str = "claude-haiku-4-5"
+    zen_coder_model: str = "claude-opus-5"
+    zen_planner_model: str = "claude-haiku-5-5"
     openai_base_url: str = "https://api.openai.com/v1"
     openai_coder_model: str = "gpt-4.1"
     openai_planner_model: str = "gpt-4.1-mini"
 
 
 class RepositoryConfig(BaseModel):
-    connector: str = "auto"
+    connector: str = "github"
     default: str | None = None
     default_branch: str | None = None
     pr_review: bool = True
@@ -68,7 +63,6 @@ class Manifest(BaseModel):
     apiVersion: str = MANIFEST_VERSION
     project: ProjectConfig = Field(default_factory=ProjectConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
-    agent: AgentConfig = Field(default_factory=AgentConfig)
     models: ModelsConfig = Field(default_factory=ModelsConfig)
     repository: RepositoryConfig = Field(default_factory=RepositoryConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
@@ -80,8 +74,6 @@ class Manifest(BaseModel):
         sandbox = self.sandbox
         return Settings(
             env=self.runtime.env,
-            fake_agent=self.agent.fake,
-            fake_ask=self.agent.ask,
             coder_model=models.coder_alias,
             planner_model=models.planner_alias,
             model_connector=models.connector,
@@ -113,8 +105,6 @@ class Manifest(BaseModel):
             "",
             "# Runtime",
             f"OPENFACTORY_ENV={self.runtime.env}",
-            f"OPENFACTORY_FAKE_AGENT={1 if self.agent.fake else 0}",
-            f"OPENFACTORY_FAKE_ASK={1 if self.agent.ask else 0}",
             f"OPENFACTORY_API_PORT={self.runtime.api_port}",
             f"OPENFACTORY_COCKPIT_PORT={self.runtime.cockpit_port}",
             "",

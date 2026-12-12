@@ -22,9 +22,7 @@ export function Composer({ onCreated }: { onCreated: (run: Run) => void }) {
   const config = useConfig();
   const repoHint = config.data?.repo_default
     ? `${config.data.repo_default} (default)`
-    : config.data?.repo_connector === "github"
-      ? "owner/name"
-      : "fixture (default)";
+    : "owner/name (required)";
 
   const submit = () => {
     const value = task.trim();

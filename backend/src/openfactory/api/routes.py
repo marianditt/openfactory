@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 
 from .. import __version__
+from ..connectors.models import connector_requires_key
 from ..connectors.repos import GitError, get_repo_provider
 from ..models import (
     DiffResponse,
@@ -34,24 +35,27 @@ def _state(request: Request):
 @router.get("/health", response_model=HealthResponse)
 async def health(request: Request) -> HealthResponse:
     settings = _state(request).settings
-    return HealthResponse(status="ok", fake_agent=settings.fake_agent, version=__version__)
+    return HealthResponse(
+        status="ok",
+        version=__version__,
+        agent="test" if settings.testing else "opencode",
+        model=settings.coder_model_id,
+        planner_model=settings.planner_model_id,
+        model_connector=settings.model_connector,
+    )
 
 
 @router.get("/config", response_model=PublicConfig)
 async def config(request: Request) -> PublicConfig:
     settings = _state(request).settings
-    repo_connector = settings.repo_connector
-    if repo_connector == "auto":
-        repo_connector = (
-            "github" if (settings.github_token or settings.repo_default) else "fixture"
-        )
     return PublicConfig(
-        fake_agent=settings.fake_agent,
-        coder_model=settings.coder_model,
-        planner_model=settings.planner_model,
-        sandbox_enabled=not settings.fake_agent,
+        agent="test" if settings.testing else "opencode",
+        model=settings.coder_model_id,
+        planner_model=settings.planner_model_id,
+        sandbox_enabled=not settings.testing,
         model_connector=settings.model_connector,
-        repo_connector=repo_connector,
+        model_requires_key=connector_requires_key(settings.model_connector),
+        repo_connector=settings.repo_connector,
         repo_default=settings.repo_default,
         github_configured=bool(settings.github_token),
         pr_review=settings.pr_review,
@@ -63,8 +67,15 @@ async def config(request: Request) -> PublicConfig:
 async def create_run(payload: RunCreate, request: Request) -> Run:
     state = _state(request)
     settings = state.settings
-    if payload.repo is None and settings.repo_default and settings.repo_connector != "fixture":
-        payload = payload.model_copy(update={"repo": settings.repo_default})
+    if payload.repo is None:
+        if not settings.repo_default and not settings.testing:
+            raise HTTPException(
+                status_code=400,
+                detail="No repository configured. Set a default repository during "
+                "`openfactory init` or include `repo` in the request.",
+            )
+        if settings.repo_default:
+            payload = payload.model_copy(update={"repo": settings.repo_default})
     run = await state.store.create_run(payload)
     await state.recorder.emit(
         run.id,

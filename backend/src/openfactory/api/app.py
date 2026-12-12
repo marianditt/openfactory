@@ -28,6 +28,12 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     settings.ensure_dirs()
     load_plugins(settings)
+    if settings.testing:
+        # Explicit local test mode: register the fixture provider. Production
+        # never reaches this branch and never imports the test factory.
+        from ..testing import install_test_factory
+
+        install_test_factory(settings)
 
     store = Store(settings.db_path)
     await store.init()

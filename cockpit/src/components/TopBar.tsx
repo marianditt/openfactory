@@ -35,13 +35,13 @@ export function TopBar({
       <div className="ml-auto flex items-center gap-1.5 sm:gap-2">
         <div className="hidden items-center gap-2 rounded-lg border border-midnight-700/70 bg-midnight-900/60 px-2.5 py-1.5 text-[11px] text-ink-muted shadow-glow-sm md:flex">
           <Sparkles className="h-3.5 w-3.5 text-glow-soft" />
-          <span className="text-ink-faint">gateway</span>
-          <span className="font-mono text-ink">{config?.model_connector ?? "…"}</span>
+          <span className="text-ink-faint">model</span>
+          <span className="font-mono text-ink">{config?.model ?? "…"}</span>
         </div>
 
         <div className="hidden items-center gap-2 rounded-lg border border-midnight-700/70 bg-midnight-900/60 px-2.5 py-1.5 text-[11px] text-ink-muted shadow-glow-sm xl:flex">
           <ShieldCheck className="h-3.5 w-3.5 text-emerald-300/80" />
-          <span>{config?.fake_agent ? "deterministic agent" : "sandboxed OpenCode"}</span>
+          <span>sandboxed OpenCode</span>
         </div>
 
         <Link

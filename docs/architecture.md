@@ -13,9 +13,10 @@ Milestone 1. It is the source of truth for how the pieces fit together.
   and may pause on an **interrupt**.
 - **Interrupt** — a typed request for human input (`agent_question`, `graph_decision`,
   `pr_review`). Answering it resumes the run. All interrupts surface in the cockpit.
-- **Connector** — an adapter to an external system (GitHub, Jira, AWS, Grafana…). Milestones 0–1
-  ship a local fixture provider and a GitHub provider; plugins can register more. Connectors are
-  selected by configuration, not hardcoded, and the repo under work is a per-run parameter.
+- **Connector** — an adapter to an external system (GitHub, Jira, AWS, Grafana…). Production ships
+  the GitHub provider; plugins can register more. The test factory adds a fixture provider, which
+  production never registers. Connectors are selected by configuration, not hardcoded, and the repo
+  under work is a per-run parameter.
 - **Model connector** — the source of models behind the stable aliases (`factory/coder`,
   `factory/planner`). Exactly like a repo connector is the source of code, a model connector decides
   what the aliases resolve to (OpenCode Zen, an OpenAI-compatible gateway, later Anthropic/AWS…).
@@ -31,8 +32,8 @@ Cockpit ──REST + SSE──▶ Backend ──SQLite──▶ runs / events / 
                           │
                           ├─ Worker (1 job at a time) ──▶ LangGraph graph
                           │                                  │
-                          │                                  ├─ AgentRunner (fake | OpenCode)
-                          │                                  └─ RepoProvider (fixture | GitHub)
+                          │                                  ├─ AgentRunner (OpenCode; test: FakeAgent)
+                          │                                  └─ RepoProvider (GitHub; test: fixture)
                           │
                           ├─ SandboxDriver ──docker run──▶ sandbox container (OpenCode)
                           │
@@ -50,11 +51,13 @@ time, this is simple and adequate.
 - `events` — append-only event log + in-process pub/sub for SSE.
 - `worker` — claims queued runs, executes/resumes the graph, marks results.
 - `automation` — LangGraph state, graph, nodes, runner.
-- `agents` — AgentRunner implementations: deterministic fake + OpenCode.
+- `agents` — the production OpenCode AgentRunner.
+- `testing` — test-only FakeAgent, fixture provider, and explicit test-mode installer. Produced
+  code never imports it unless `Settings.testing` is on.
 - `sandbox` — Docker invocation with security flags.
 - `opencode` — config injection, command building, result-protocol parsing.
-- `connectors` — repo providers (fixture, GitHub) and model connectors (LiteLLM config), plus the
-  local plugin registry.
+- `connectors` — repo providers (GitHub plus the shared local-directory base) and model connectors
+  (LiteLLM config), plus the local plugin registry.
 - `opencode` — bundle injection and per-invocation LiteLLM key management.
 - `manifest` / `cli` / `scaffold` — `openfactory.yaml`, guided setup, lifecycle commands, and
   connector scaffolding.
@@ -87,7 +90,8 @@ tokens, and component inventory: [`cockpit.md`](cockpit.md).
 6. Cockpit shows the card; user answers → `POST /api/runs/{id}/interrupts/{iid}/respond`.
 7. Backend marks the interrupt answered, re-queues the run for resume. The worker calls the graph
    with `Command(resume=answer)`; `clarify` returns and the graph continues.
-8. `code` runs the agent (fake or OpenCode in the sandbox). `commit` records branch/sha and diff.
+8. `code` runs the agent (OpenCode in the sandbox; the test factory substitutes a deterministic
+   agent). `commit` records branch/sha and diff.
 9. For pull-request providers, `publish` pushes the branch and opens a PR. The backend owns the
    token; the job workspace was cloned from a local mirror and never had credentials.
 10. When `OPENFACTORY_PR_REVIEW=1`, `review` raises a `pr_review` interrupt. Approving resumes the
@@ -95,7 +99,8 @@ tokens, and component inventory: [`cockpit.md`](cockpit.md).
     PR state from GitHub at any time.
 11. Run becomes `succeeded` (or `failed` with an error event). Cockpit shows the diff and PR.
 
-Providers without pull requests (the fixture) stop after `commit`.
+Providers without pull requests (a custom directory provider, or the test fixture) stop after
+`commit`.
 
 ## 4. State machine
 
@@ -184,7 +189,8 @@ backend  git push <github-url>   (PAT passed per command, backend only)
 GitHub → PR → review/merge
 ```
 
-The fixture provider skips mirror/push/PR; the workspace/commit/diff path is the same.
+Local-directory providers (including the test factory's fixture) skip mirror/push/PR; the
+workspace/commit/diff path is the same.
 
 ## 9. OpenCode integration
 

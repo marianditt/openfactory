@@ -40,7 +40,7 @@ class GatewayKeyManager:
 
     @property
     def enabled(self) -> bool:
-        return self.settings.sandbox_virtual_keys and not self.settings.fake_agent
+        return self.settings.sandbox_virtual_keys and not self.settings.testing
 
     def _client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(

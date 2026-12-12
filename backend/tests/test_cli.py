@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 from pathlib import Path
 
+import httpx
 import pytest
 import typer
 from rich.console import Console
@@ -17,11 +18,26 @@ def _run_init(
     args: list[str],
     answers: str,
     env: dict[str, str] | None = None,
+    *,
+    model_check: cli._Check | None = None,
+    github_check: cli._Check | None = None,
 ) -> str:
     """Run `openfactory init` and return everything printed to the CLI console."""
     buffer = io.StringIO()
     monkeypatch.setattr(cli, "console", Console(file=buffer, width=100))
     monkeypatch.setattr(cli, "_interactive", lambda: False)
+    if model_check is not None:
+        monkeypatch.setattr(cli, "_verify_model", lambda *a, **k: model_check)
+    else:
+        monkeypatch.setattr(
+            cli, "_verify_model", lambda *a, **k: cli._Check("ok", "stubbed model")
+        )
+    if github_check is not None:
+        monkeypatch.setattr(cli, "_verify_github", lambda *a, **k: github_check)
+    else:
+        monkeypatch.setattr(
+            cli, "_verify_github", lambda *a, **k: cli._Check("ok", "stubbed github")
+        )
     for name in (
         "OPENCODE_API_KEY",
         "OPENFACTORY_OPENAI_API_KEY",
@@ -39,27 +55,28 @@ def _run_init(
     return buffer.getvalue()
 
 
-def test_init_starts_without_any_key(
+def test_init_uses_keyless_free_models(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "project"
-    output = _run_init(monkeypatch, target, [], "\n1\n1\n1\n1\n")
+    output = _run_init(monkeypatch, target, [], "\n3\n1\n1\n2\n1\n1\n")
 
-    assert "Starting without a key is supported" in output
-    assert "Built-in demo agent" in output
+    assert "OpenCode free" in output
+    assert "no key" in output.lower()
     manifest = (target / "openfactory.yaml").read_text(encoding="utf-8")
-    assert "fake: true" in manifest
-    assert "connector: fixture" in manifest
+    assert "connector: opencode-free" in manifest
+    assert "big-pickle" in manifest
+    assert "fake" not in manifest
     env = (target / ".env").read_text(encoding="utf-8")
-    assert "OPENCODE_API_KEY=" in env
-    assert "OPENFACTORY_GITHUB_TOKEN=" in env
+    assert "OPENCODE_API_KEY=\n" in env
+    assert "OPENFACTORY_GITHUB_TOKEN=\n" in env
 
 
 def test_init_explains_where_to_get_opencode_key(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "project"
-    output = _run_init(monkeypatch, target, [], "\n2\nsk-test\n1\n1\n1\n")
+    output = _run_init(monkeypatch, target, [], "\n1\n1\n1\nsk-test\n2\n1\n1\n")
 
     assert "https://opencode.ai/console" in output
     assert "Personal API keys" in output
@@ -70,15 +87,15 @@ def test_init_explains_where_to_get_opencode_key(
     assert "https://opencode.ai/inference/go/v1" in manifest
 
 
-def test_init_without_a_key_falls_back_to_demo(
+def test_init_without_a_key_falls_back_to_free_models(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "project"
-    output = _run_init(monkeypatch, target, [], "\n2\n\n1\n1\n1\n")
+    output = _run_init(monkeypatch, target, [], "\n2\n1\n1\n\n2\n1\n1\n")
 
-    assert "No key entered - using the demo agent" in output
+    assert "free models instead" in output
     manifest = (target / "openfactory.yaml").read_text(encoding="utf-8")
-    assert "fake: true" in manifest
+    assert "connector: opencode-free" in manifest
     assert "OPENCODE_API_KEY=\n" in (target / ".env").read_text(encoding="utf-8")
 
 
@@ -86,7 +103,7 @@ def test_init_explains_where_to_get_openai_key(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "project"
-    output = _run_init(monkeypatch, target, [], "\n4\n2\n\n\nsk-test\n1\n1\n1\n")
+    output = _run_init(monkeypatch, target, [], "\n4\n2\n1\n1\nsk-test\n2\n1\n1\n")
 
     assert "platform.openai.com/api-keys" in output
     assert "OPENFACTORY_OPENAI_API_KEY" in output
@@ -101,7 +118,7 @@ def test_init_records_entered_key_when_env_var_is_empty(
         monkeypatch,
         target,
         [],
-        "\n2\nsk-entered\n1\n1\n1\n",
+        "\n1\n1\n1\nsk-entered\n2\n1\n1\n",
         env={"OPENCODE_API_KEY": ""},
     )
 
@@ -113,13 +130,13 @@ def test_init_can_use_local_ollama_without_a_key(
 ) -> None:
     monkeypatch.setattr(cli, "_ollama_models", lambda: ["qwen2.5-coder:7b"])
     target = tmp_path / "project"
-    _run_init(monkeypatch, target, [], "\n4\n1\n1\n1\n1\n1\n1\n")
+    _run_init(monkeypatch, target, [], "\n4\n1\n1\n1\n2\n1\n1\n")
 
     env = (target / ".env").read_text(encoding="utf-8")
     assert "OPENFACTORY_OPENAI_API_KEY=not-needed" in env
     manifest = (target / "openfactory.yaml").read_text(encoding="utf-8")
     assert "connector: openai-compatible" in manifest
-    assert "fake: false" in manifest
+    assert "fake" not in manifest
     assert "http://localhost:11434/v1" in manifest
     assert "qwen2.5-coder:7b" in manifest
 
@@ -130,7 +147,9 @@ def test_init_explains_where_to_get_github_token(
     monkeypatch.setattr(cli, "_github_repo_from_git", lambda cwd: "acme/widgets")
     monkeypatch.setattr(cli, "_current_branch", lambda cwd: "main")
     target = tmp_path / "project"
-    output = _run_init(monkeypatch, target, [], "\n1\n2\n1\n1\nghp-test\n1\n1\n1\n")
+    output = _run_init(
+        monkeypatch, target, [], "\n3\n1\n1\n1\n1\n1\nghp-test\n1\n1\n1\n"
+    )
 
     assert "Fine-grained tokens" in output
     assert "Metadata read" in output
@@ -139,6 +158,129 @@ def test_init_explains_where_to_get_github_token(
     manifest = (target / "openfactory.yaml").read_text(encoding="utf-8")
     assert "connector: github" in manifest
     assert "default: acme/widgets" in manifest
+
+
+def test_init_never_offers_demo_or_fixture(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "project"
+    output = _run_init(monkeypatch, target, [], "\n3\n1\n1\n2\n1\n1\n")
+
+    lowered = output.lower()
+    assert "demo agent" not in lowered
+    assert "demo repository" not in lowered
+    assert "fixture" not in lowered
+
+
+def test_init_continues_when_a_check_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "project"
+    output = _run_init(
+        monkeypatch,
+        target,
+        [],
+        "\n3\n1\n1\n2\n1\n1\n",
+        model_check=cli._Check("fail", "unreachable"),
+    )
+
+    assert "not verified" in output
+    manifest = (target / "openfactory.yaml").read_text(encoding="utf-8")
+    assert "connector: opencode-free" in manifest
+
+
+class _FakeClient:
+    def __init__(self, responses: dict[str, httpx.Response]) -> None:
+        self.responses = responses
+
+    def __enter__(self) -> _FakeClient:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def get(self, url: str, **kwargs: object) -> httpx.Response:
+        return self.responses[url]
+
+    def post(self, url: str, **kwargs: object) -> httpx.Response:
+        return self.responses[url]
+
+
+def test_verify_model_reports_free_quota_as_a_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    responses = {
+        "https://opencode.test/models": httpx.Response(
+            200, json={"data": [{"id": "big-pickle"}]}
+        ),
+        "https://opencode.test/chat/completions": httpx.Response(
+            429, json={"error": {"message": "free usage limit reached"}}
+        ),
+    }
+    monkeypatch.setattr(cli.httpx, "Client", lambda **kwargs: _FakeClient(responses))
+
+    check = cli._verify_model("https://opencode.test", "big-pickle")
+
+    assert check.level == "warn"
+    assert check.ok is True
+    assert "free usage limit" in check.detail
+    assert "big-pickle" in check.models
+
+
+def test_verify_model_rejects_an_unknown_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    responses = {
+        "https://opencode.test/models": httpx.Response(
+            200, json={"data": [{"id": "other-model"}]}
+        ),
+    }
+    monkeypatch.setattr(cli.httpx, "Client", lambda **kwargs: _FakeClient(responses))
+
+    check = cli._verify_model("https://opencode.test", "big-pickle")
+
+    assert check.level == "fail"
+    assert "not offered" in check.detail
+
+
+def test_verify_github_requires_push_permission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    responses = {
+        "https://api.github.test/user": httpx.Response(200, json={"login": "acme"}),
+        "https://api.github.test/repos/acme/widgets": httpx.Response(
+            200,
+            json={"private": True, "permissions": {"pull": True, "push": False}},
+        ),
+    }
+    monkeypatch.setattr(cli.httpx, "Client", lambda **kwargs: _FakeClient(responses))
+
+    check = cli._verify_github(
+        "acme/widgets", "token", api_url="https://api.github.test"
+    )
+
+    assert check.level == "fail"
+    assert "cannot push" in check.detail
+
+
+def test_verify_github_accepts_a_pushable_repository(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    responses = {
+        "https://api.github.test/user": httpx.Response(200, json={"login": "acme"}),
+        "https://api.github.test/repos/acme/widgets": httpx.Response(
+            200,
+            json={"private": False, "permissions": {"pull": True, "push": True}},
+        ),
+    }
+    monkeypatch.setattr(cli.httpx, "Client", lambda **kwargs: _FakeClient(responses))
+
+    check = cli._verify_github(
+        "acme/widgets", "token", api_url="https://api.github.test"
+    )
+
+    assert check.level == "ok"
+    assert "can push" in check.detail
 
 
 def test_up_explains_stale_registry_login(

@@ -62,7 +62,26 @@ class OpenCodeGoConnector:
         return _opencode_litellm_config(settings)
 
 
-def _opencode_litellm_config(settings: Settings) -> dict[str, Any]:
+@dataclass
+class OpenCodeFreeConnector:
+    """Route aliases to OpenCode's keyless free models.
+
+    Free models are served by the same OpenAI-compatible Zen endpoint but need
+    no API key. They are rate-limited and meant for trying OpenFactory without a
+    subscription; the guided setup verifies reachability and reports the quota.
+    """
+
+    name: str = "opencode-free"
+    description: str = "OpenCode free models (no API key) via LiteLLM"
+
+    def litellm_config(self, settings: Settings) -> dict[str, Any]:
+        return _opencode_litellm_config(settings, keyless=True)
+
+
+def _opencode_litellm_config(
+    settings: Settings, *, keyless: bool = False
+) -> dict[str, Any]:
+    api_key = "not-needed" if keyless else _env_or_placeholder("OPENCODE_API_KEY")
     return {
         "model_list": [
             {
@@ -70,7 +89,7 @@ def _opencode_litellm_config(settings: Settings) -> dict[str, Any]:
                 "litellm_params": {
                     "model": _qualify(settings.zen_coder_model),
                     "api_base": settings.zen_base_url,
-                    "api_key": _env_or_placeholder("OPENCODE_API_KEY"),
+                    "api_key": api_key,
                 },
             },
             {
@@ -78,7 +97,7 @@ def _opencode_litellm_config(settings: Settings) -> dict[str, Any]:
                 "litellm_params": {
                     "model": _qualify(settings.zen_planner_model),
                     "api_base": settings.zen_base_url,
-                    "api_key": _env_or_placeholder("OPENCODE_API_KEY"),
+                    "api_key": api_key,
                 },
             },
         ],
@@ -136,9 +155,17 @@ _CONNECTORS: dict[str, ModelConnector] = {
     for connector in (
         OpenCodeZenConnector(),
         OpenCodeGoConnector(),
+        OpenCodeFreeConnector(),
         OpenAICompatibleConnector(),
     )
 }
+
+KEYLESS_CONNECTORS = frozenset({"opencode-free"})
+
+
+def connector_requires_key(name: str) -> bool:
+    """Whether the connector needs a secret before it can serve a completion."""
+    return name not in KEYLESS_CONNECTORS
 
 
 def available_model_connectors() -> dict[str, ModelConnector]:

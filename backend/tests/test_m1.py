@@ -6,22 +6,19 @@ import httpx
 import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-from openfactory.agents.fake import FakeAgent
 from openfactory.automation.runner import GraphRunner
 from openfactory.config import Settings
 from openfactory.connectors.github import PullRequest
 from openfactory.connectors.models import get_model_connector
 from openfactory.connectors.plugins import load_plugins
-from openfactory.connectors.repos import (
-    FixtureRepoProvider,
-    register_repo_provider,
-)
+from openfactory.connectors.repos import register_repo_provider
 from openfactory.events import EventBus, EventRecorder
 from openfactory.manifest import Manifest, load_manifest, save_manifest, write_env
 from openfactory.models import InterruptStatus, RunCreate, RunStatus
 from openfactory.opencode.gateway import GatewayKeyManager
 from openfactory.sandbox.docker import DockerSandbox
 from openfactory.store import Store
+from openfactory.testing import FakeAgent, FixtureRepoProvider
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -69,7 +66,6 @@ async def test_gateway_issues_and_revokes_virtual_key() -> None:
 
     settings = Settings(
         _env_file=None,
-        fake_agent=False,
         sandbox_virtual_keys=True,
         litellm_master_key="master-key",
         litellm_base_url="https://litellm.test",
@@ -169,8 +165,7 @@ async def test_graph_pr_review_and_merge(tmp_path: Path) -> None:
         workspaces_dir=tmp_path / "workspaces",
         mirrors_dir=tmp_path / "mirrors",
         fixture_repo=REPO_ROOT / "fixtures" / "demo-repo",
-        fake_agent=True,
-        fake_ask=True,
+        testing=True,
         repo_connector="fakepr",
     )
     settings.ensure_dirs()
@@ -214,3 +209,37 @@ async def test_graph_pr_review_and_merge(tmp_path: Path) -> None:
         assert finished.pr_state == "merged"
         assert finished.merged_sha == "merged-sha"
         assert "Merged PR #9" in (finished.summary or "")
+
+
+def test_test_factory_requires_explicit_testing() -> None:
+    from openfactory.testing import FakeAgent, FixtureRepoProvider
+
+    production = Settings(_env_file=None)
+    with pytest.raises(RuntimeError):
+        FakeAgent(production)
+    with pytest.raises(RuntimeError):
+        FixtureRepoProvider(production)
+
+
+def test_production_agent_is_opencode() -> None:
+    from openfactory.agents import OpenCodeAgent, get_agent_runner
+
+    runner = get_agent_runner(Settings(_env_file=None))
+    assert isinstance(runner, OpenCodeAgent)
+
+
+def test_opencode_free_connector_is_keyless() -> None:
+    from openfactory.connectors.models import connector_requires_key
+
+    settings = Settings(
+        _env_file=None,
+        model_connector="opencode-free",
+        zen_coder_model="big-pickle",
+        zen_planner_model="deepseek-v4.1-flash-free",
+    )
+    config = get_model_connector("opencode-free").litellm_config(settings)
+
+    assert config["model_list"][0]["litellm_params"]["api_key"] == "not-needed"
+    assert config["model_list"][1]["litellm_params"]["api_key"] == "not-needed"
+    assert connector_requires_key("opencode-free") is False
+    assert connector_requires_key("opencode-go") is True

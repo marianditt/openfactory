@@ -35,9 +35,13 @@ pick from a list instead of typing values. It writes a project manifest (`openfa
 local settings; re-run it any time to change your configuration. Every prompt explains where to
 get the value it asks for, including API keys and tokens.
 
-A model key is optional: the built-in demo agent needs no key, and a local Ollama endpoint works
-without one. Choose OpenCode Go, OpenCode Console, or another provider when you want hosted models.
-Add `--help` for non-interactive options.
+Setup runs strict connectivity checks and reports the model the agent will actually use. On a
+failed check you can correct the value, retry, or knowingly continue; the summary lets you go back
+and change any section. Existing keys are shown as `***` and can be kept or replaced.
+
+A model key is optional: **OpenCode free models** need no key (rate-limited), and a local Ollama
+endpoint works without one. Choose OpenCode Go or OpenCode Console when you want hosted models and
+higher limits. Add `--help` for non-interactive options, or `--no-verify` for offline setup.
 
 ```bash
 openfactory init
@@ -53,8 +57,8 @@ openfactory up
 | --- | --- |
 | `openfactory init` | Guided setup for a project. |
 | `openfactory up` | Start OpenFactory and print the cockpit and API addresses. |
-| `openfactory status` | Show services, health, and pending decisions. |
-| `openfactory doctor` | Check the system, configuration, credentials, and running services. |
+| `openfactory status` | Show services, health, the active model, and pending decisions. |
+| `openfactory doctor` | Check the system, configuration, credentials, model/GitHub connections, and running services. |
 | `openfactory logs` | Follow service logs. |
 | `openfactory down` | Stop OpenFactory. |
 

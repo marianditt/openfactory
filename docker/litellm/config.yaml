@@ -1,15 +1,17 @@
 model_list:
 - model_name: coder
   litellm_params:
-    model: openai/gpt-5.3-codex
+    model: openai/claude-opus-5
     api_base: https://opencode.ai/zen/v1
     api_key: os.environ/OPENCODE_API_KEY
 - model_name: planner
   litellm_params:
-    model: openai/claude-haiku-4-5
+    model: openai/claude-haiku-5-5
     api_base: https://opencode.ai/zen/v1
     api_key: os.environ/OPENCODE_API_KEY
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
 litellm_settings:
   drop_params: true
+  num_retries: 2
+  request_timeout: 600

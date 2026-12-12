@@ -32,14 +32,12 @@ services:
       OPENFACTORY_MIRRORS_DIR: /data/mirrors
       # Host path Docker must bind-mount into job containers.
       OPENFACTORY_HOST_WORKSPACES_DIR: ${PWD}/data/workspaces
-      OPENFACTORY_FIXTURE_REPO: /fixtures/demo-repo
       OPENFACTORY_LITELLM_BASE_URL: http://litellm:4000
       OPENFACTORY_SANDBOX_NETWORK: openfactory-sandbox
       OPENFACTORY_SANDBOX_LITELLM_BASE_URL: http://litellm:4000/v1
       OPENFACTORY_PLUGIN_PATH: /plugins
     volumes:
       - ./data:/data
-      - ./fixtures:/fixtures:ro
       - ./openfactory_plugins:/plugins:ro
       - /var/run/docker.sock:/var/run/docker.sock
     ports:

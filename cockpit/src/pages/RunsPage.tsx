@@ -18,7 +18,7 @@ export default function RunsPage() {
         <div>
           <h1 className="text-lg font-semibold tracking-tight text-ink">Dispatch</h1>
           <p className="text-[11px] text-ink-faint">
-            {config.data?.fake_agent ? "deterministic agent" : "sandboxed OpenCode"} · one job at a time
+            sandboxed OpenCode · {config.data?.model ?? "…"} · one job at a time
           </p>
         </div>
         {config.data && (

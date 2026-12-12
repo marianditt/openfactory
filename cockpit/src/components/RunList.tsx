@@ -126,7 +126,7 @@ export function RunList({
                       </span>
                     )}
                     <span className="ml-auto truncate font-mono text-[9px] uppercase tracking-wider">
-                      {run.repo || "fixture"}
+                      {run.repo || "no repo"}
                     </span>
                   </div>
                 </div>

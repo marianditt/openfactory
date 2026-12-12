@@ -62,11 +62,12 @@ export interface DiffResponse {
 }
 
 export interface PublicConfig {
-  fake_agent: boolean;
-  coder_model: string;
+  agent: string;
+  model: string;
   planner_model: string;
   sandbox_enabled: boolean;
   model_connector: string;
+  model_requires_key: boolean;
   repo_connector: string;
   repo_default: string | null;
   github_configured: boolean;

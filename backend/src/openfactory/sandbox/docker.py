@@ -36,8 +36,9 @@ class DockerSandbox:
         docker = shutil.which("docker")
         if docker is None:
             raise SandboxError(
-                "docker was not found. The real agent path needs Docker; "
-                "set OPENFACTORY_FAKE_AGENT=1 to use the deterministic agent."
+                "docker was not found. OpenFactory needs Docker to run the "
+                "sandboxed OpenCode agent. For local development without Docker, "
+                "enable the test factory with OPENFACTORY_TESTING=1."
             )
         return docker
 

@@ -55,8 +55,6 @@ def settings(tmp_path: Path) -> Settings:
         checkpoints_path=tmp_path / "checkpoints.sqlite",
         workspaces_dir=tmp_path / "workspaces",
         mirrors_dir=tmp_path / "mirrors",
-        fixture_repo=tmp_path / "fixture",
-        fake_agent=True,
         github_token="test-token",
         github_git_url=f"file://{tmp_path / 'remotes'}",
         github_api_url="https://api.github.test",

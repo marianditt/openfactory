@@ -1,16 +1,19 @@
-"""Agent runners: the fake deterministic agent and the real OpenCode agent."""
+"""Agent runners: the real OpenCode agent and its result protocol.
+
+The deterministic test agent lives in ``openfactory.testing`` and is never
+exported from production code.
+"""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
 from .base import AgentResult, AgentRunner, EmitFn, get_agent_runner
-from .fake import FakeAgent
 
 if TYPE_CHECKING:
     from .opencode import OpenCodeAgent
 
-__all__ = ["AgentResult", "AgentRunner", "EmitFn", "FakeAgent", "OpenCodeAgent", "get_agent_runner"]
+__all__ = ["AgentResult", "AgentRunner", "EmitFn", "OpenCodeAgent", "get_agent_runner"]
 
 
 def __getattr__(name: str) -> object:

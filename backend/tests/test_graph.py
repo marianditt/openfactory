@@ -3,15 +3,18 @@ from pathlib import Path
 import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-from openfactory.agents.fake import FakeAgent
 from openfactory.automation.runner import GraphRunner
 from openfactory.config import Settings
-from openfactory.connectors.repos import FixtureRepoProvider
+from openfactory.connectors.repos import register_repo_provider
 from openfactory.events import EventBus, EventRecorder
 from openfactory.models import InterruptStatus, RunCreate, RunStatus
 from openfactory.store import Store
+from openfactory.testing import FakeAgent, FixtureRepoProvider
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+register_repo_provider("fixture", FixtureRepoProvider)
 
 
 @pytest.fixture
@@ -22,8 +25,8 @@ def settings(tmp_path: Path) -> Settings:
         checkpoints_path=tmp_path / "checkpoints.db",
         workspaces_dir=tmp_path / "workspaces",
         fixture_repo=REPO_ROOT / "fixtures" / "demo-repo",
-        fake_agent=True,
-        fake_ask=True,
+        repo_connector="fixture",
+        testing=True,
     )
 
 

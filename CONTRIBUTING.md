@@ -22,8 +22,9 @@ OpenFactory, start with the [README](README.md).
 | git | Of course |
 
 The cockpit image pins `pnpm@12.8.2`; for local work use a recent pnpm (`npm install -g pnpm`).
-The fake agent needs no model key and no Docker sandbox, so you can do most backend work with only
-Python and `uv`.
+The **test factory** (deterministic agent + fixture repository) needs no model key and no Docker
+sandbox, so you can do most backend work with only Python and `uv`. It is opt-in and never part of
+a production configuration.
 
 ## Repository layout
 
@@ -32,7 +33,8 @@ backend/            Python control plane
   src/openfactory/
     api/            FastAPI routes + SSE
     automation/     LangGraph graph, runner, state
-    agents/         fake (deterministic) and OpenCode agent runners
+    agents/         production OpenCode agent runner
+    testing/        test-only deterministic agent, fixture provider, test-mode installer
     connectors/     repo providers, model connectors, GitHub client, plugin loader
     opencode/       bundle injection, NDJSON parsing, LiteLLM virtual keys
     sandbox/        hardened Docker invocation
@@ -49,7 +51,7 @@ cockpit/            React + TypeScript cockpit
     hooks/          TanStack Query + SSE
     lib/            API client, types, formatting
 docker/             LiteLLM config and the sandbox image
-fixtures/           Demo repo used by the fake agent
+fixtures/           Fixture repo used only by the test factory
 docs/               Architecture, API, OpenCode integration, models, roadmap, ADRs
 scripts/            Demo, smoke test, sandbox verification
 ```
@@ -63,7 +65,7 @@ make install          # uv sync --all-packages --all-extras + pnpm install
 ```
 
 `make install` installs the backend workspace and cockpit dependencies. A local `.env` is optional
-for fake-agent work; copy `.env.example` to `.env` when you need overrides. The `openfactory`
+for test-factory work; copy `.env.example` to `.env` when you need overrides. The `openfactory`
 console script is installed into the workspace virtualenv, so run it as `uv run openfactory …` (or
 activate `.venv`). Check your setup with:
 
@@ -73,9 +75,15 @@ uv run openfactory doctor
 
 ## Run locally with hot reload
 
+The production path needs a real model and repository configuration. For backend work without
+either, run the explicit test factory:
+
 ```bash
-make dev-backend      # terminal 1 → http://localhost:8000 (fake agent by default)
-make dev-cockpit      # terminal 2 → http://localhost:5173
+# terminal 1: deterministic agent + fixture repository
+OPENFACTORY_TESTING=1 OPENFACTORY_REPO_CONNECTOR=fixture make dev-backend
+
+# terminal 2
+make dev-cockpit      # → http://localhost:5173
 ```
 
 Dispatch a run and follow it from the terminal:
@@ -85,11 +93,14 @@ make demo
 OPENFACTORY_DEMO_ANSWER="Yes, add a test" make demo   # answer the clarify interrupt automatically
 ```
 
-The backend runs the deterministic fake agent unless `OPENFACTORY_FAKE_AGENT=0`. For the real
-OpenCode agent you also need a model key, a rendered LiteLLM config, and the sandbox image (see
-below).
+Without `OPENFACTORY_TESTING=1`, `make dev-backend` runs the real OpenCode agent. You then need a
+model key (or keyless free models / a local endpoint), a rendered LiteLLM config, and the sandbox
+image (see below).
 
 ## Tests and checks
+
+See [`docs/testing.md`](docs/testing.md) for the production/test-factory split and the unit,
+component, integration, acceptance, and end-to-end tiers.
 
 Run these before opening a pull request:
 
@@ -112,7 +123,9 @@ Guidelines:
   especially valuable.
 - GitHub provider tests use a local bare remote plus a mocked API, so they need **no PAT** and no
   network. Follow that pattern for network-facing code.
-- Keep the fake agent deterministic so tests stay stable.
+- Keep the test agent deterministic so tests stay stable.
+- Never import `openfactory.testing` from production modules. The test factory is guarded by
+  `Settings(testing=True)` and production startup rejects fixture/fake defaults.
 
 ## Build images
 

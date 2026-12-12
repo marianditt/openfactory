@@ -27,7 +27,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  health: () => request<{ status: string; fake_agent: boolean; version: string }>("/health"),
+  health: () =>
+    request<{
+      status: string;
+      version: string;
+      agent: string;
+      model: string;
+      planner_model: string;
+      model_connector: string;
+    }>("/health"),
   config: () => request<PublicConfig>("/config"),
   runs: () => request<Run[]>("/runs"),
   run: (id: string) => request<Run>(`/runs/${id}`),
