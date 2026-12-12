@@ -245,7 +245,11 @@ Details, exact config, and the result protocol: [`opencode-integration.md`](open
   `0600`), the copied `compose.yaml`, `docker/litellm/config.yaml`, `openfactory_plugins/`, and
   runtime `data/`. The directory is gitignored; `openfactory reset` deletes it (optionally keeping
   `data/`). Compose runs from the generated file with the project root as its working directory, so
-  all relative paths resolve inside `.openfactory/`.
+  all relative paths resolve inside `.openfactory/`. `init` and `up` create the directory (and the
+  bind-mounted `data/` paths) **as the invoking user before Docker sees them**: Docker auto-creates
+  missing bind-mount hosts as root, and a root-owned `.openfactory/` would break every later
+  write. If it still happens (for example after running Compose by hand first), `doctor` reports
+  it and the fix is `sudo chown -R $(id -u):$(id -g) .openfactory` or `sudo rm -rf .openfactory`.
 
 ## 12. Explicit non-goals through Milestone 1
 

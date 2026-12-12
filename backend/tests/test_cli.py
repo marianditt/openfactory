@@ -260,6 +260,61 @@ def test_init_writes_stack_files_under_openfactory(
     assert not (target / "openfactory_plugins").exists()
 
 
+def test_state_dir_writable_probe(tmp_path: Path) -> None:
+    assert cli._state_dir_writable(tmp_path / "fresh") is True
+
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o555)
+    try:
+        assert cli._state_dir_writable(locked) is False
+    finally:
+        locked.chmod(0o755)
+
+
+def test_ensure_state_dir_precreates_bind_paths(tmp_path: Path) -> None:
+    cli._ensure_state_dir(tmp_path)
+    # Docker auto-creates missing bind-mount paths as root; OpenFactory must
+    # own them first.
+    assert (tmp_path / ".openfactory" / "data" / "postgres").is_dir()
+
+
+def test_ensure_state_dir_exits_with_guidance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    locked = tmp_path / ".openfactory"
+    locked.mkdir()
+    locked.chmod(0o555)
+    buffer = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=buffer, width=100))
+    try:
+        with pytest.raises(typer.Exit) as exit_info:
+            cli._ensure_state_dir(tmp_path)
+        assert exit_info.value.exit_code == 1
+        assert "sudo chown" in buffer.getvalue()
+    finally:
+        locked.chmod(0o755)
+
+
+def test_reset_reports_undeletable_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / ".openfactory"
+    (state / "data").mkdir(parents=True)
+    (state / "data" / "run.db").write_text("data", encoding="utf-8")
+    state.chmod(0o555)
+    monkeypatch.chdir(tmp_path)
+    buffer = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=buffer, width=100))
+    try:
+        with pytest.raises(typer.Exit) as exit_info:
+            cli.reset(force=True)
+        assert exit_info.value.exit_code == 1
+        assert "sudo rm -rf .openfactory" in buffer.getvalue()
+    finally:
+        state.chmod(0o755)
+
+
 def test_up_refreshes_the_generated_compose_stack(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -283,7 +338,7 @@ def test_reset_removes_generated_state(
     target = tmp_path / "project"
     _run_init(monkeypatch, target, [], "\n1\n1\nsk-x\n2\n1\n1\n")
     state = target / ".openfactory"
-    (state / "data").mkdir()
+    (state / "data").mkdir(parents=True, exist_ok=True)
     (state / "data" / "run.db").write_text("data", encoding="utf-8")
     monkeypatch.chdir(target)
     monkeypatch.setattr(cli, "console", Console(file=io.StringIO(), width=100))
@@ -300,7 +355,7 @@ def test_reset_can_keep_runtime_data(
     target = tmp_path / "project"
     _run_init(monkeypatch, target, [], "\n1\n1\nsk-x\n2\n1\n1\n")
     state = target / ".openfactory"
-    (state / "data").mkdir()
+    (state / "data").mkdir(parents=True, exist_ok=True)
     (state / "data" / "run.db").write_text("data", encoding="utf-8")
     monkeypatch.chdir(target)
     monkeypatch.setattr(cli, "console", Console(file=io.StringIO(), width=100))
@@ -410,7 +465,7 @@ def test_init_non_interactive_requires_both_keys(
     )
     assert missing_token.exit_code == 1
     assert "A GitHub token is required" in missing_token.output
-    assert not (tmp_path / ".openfactory").exists()
+    assert not (tmp_path / ".openfactory" / "openfactory.yaml").exists()
 
     monkeypatch.setenv("OPENFACTORY_GITHUB_TOKEN", "ghp-x")
     complete = CliRunner().invoke(

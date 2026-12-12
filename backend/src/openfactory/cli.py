@@ -134,6 +134,53 @@ def _stack_root() -> Path | None:
     return None
 
 
+def _state_dir_writable(state: Path) -> bool:
+    """True if new files can be created under the state directory."""
+    if not state.exists():
+        # Nothing there yet; init/up create it as the invoking user.
+        return True
+    try:
+        probe = state / ".write-test"
+        probe.write_text("", encoding="utf-8")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _ensure_state_dir(target: Path) -> Path:
+    """Create the state directory tree as the invoking user, or exit with a fix.
+
+    Docker creates missing bind-mount host paths as root. If Compose is brought
+    up before OpenFactory creates `.openfactory/`, the directory (and
+    `.openfactory/data`) ends up root-owned and every later write fails with a
+    bare PermissionError. Create the tree here — before Docker ever sees it —
+    and fail with actionable guidance when the directory is not writable.
+    """
+    state = target / STATE_DIR
+    data = state / "data"
+    for path in (state, data, data / "postgres"):
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except PermissionError:
+            break
+    if not _state_dir_writable(state):
+        console.print(
+            f"[red]{STATE_DIR_NAME}/ exists but the current user cannot write "
+            "to it.[/red] It is probably owned by root, which happens when "
+            "Docker creates missing bind-mount paths. Fix it with one of:"
+        )
+        console.print(
+            f"  [bold]sudo chown -R $(id -u):$(id -g) {STATE_DIR_NAME}[/bold]"
+        )
+        console.print(
+            f"  [bold]sudo rm -rf {STATE_DIR_NAME}[/bold] [dim](then run "
+            "openfactory init again)[/dim]"
+        )
+        raise typer.Exit(1)
+    return state
+
+
 def _ensure_stack_files(target: Path) -> Path | None:
     """Copy the current Compose stack into the project's `.openfactory/`."""
     root = _stack_root()
@@ -1246,6 +1293,11 @@ def init(
         )
         raise typer.Exit(1)
 
+    # Create the state directory as the invoking user before anything else
+    # touches it, and refuse early when it is not writable — otherwise the
+    # wizard would only fail at the very end, after every question.
+    _ensure_state_dir(target)
+
     if model_connector not in available_model_connectors():
         choices = ", ".join(sorted(available_model_connectors()))
         console.print(f"[red]unknown model connector {model_connector!r}[/red] (choose from {choices})")
@@ -1484,6 +1536,9 @@ def up(
             )
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1) from exc
+    # Pre-create the bind-mount host paths as the invoking user so Docker
+    # never auto-creates them root-owned.
+    _ensure_state_dir(target)
     stack = _ensure_stack_files(target)
     if not (target / COMPOSE_PATH).is_file():
         console.print(
@@ -1624,6 +1679,16 @@ def doctor() -> None:
     for binary in ("docker", "git"):
         add("ok" if shutil.which(binary) else "fail", binary, shutil.which(binary) or "not on PATH")
 
+    writable = _state_dir_writable(target / STATE_DIR)
+    add(
+        "ok" if writable else "fail",
+        "state dir",
+        f"{STATE_DIR_NAME}/ writable"
+        if writable
+        else f"{STATE_DIR_NAME}/ not writable by the current user (root-owned? "
+        "fix with sudo chown -R $(id -u):$(id -g) .openfactory)",
+    )
+
     if shutil.which("docker"):
         try:
             compose = subprocess.run(
@@ -1746,22 +1811,32 @@ def reset(
         if not typer.confirm(f"Delete {what} under {STATE_DIR_NAME}/?", default=False):
             console.print("[yellow]Cancelled.[/yellow]")
             raise typer.Exit(1)
-    if keep_data:
-        data_dir = (target / DATA_PATH).resolve()
-        for child in state_dir.iterdir():
-            if child.resolve() == data_dir:
-                continue
-            if child.is_dir() and not child.is_symlink():
-                shutil.rmtree(child)
-            else:
-                child.unlink()
+    try:
+        if keep_data:
+            data_dir = (target / DATA_PATH).resolve()
+            for child in state_dir.iterdir():
+                if child.resolve() == data_dir:
+                    continue
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+            console.print(
+                f"[green]Removed[/green] generated config from {STATE_DIR_NAME}/ "
+                f"[dim](kept {DATA_PATH})[/dim]"
+            )
+        else:
+            shutil.rmtree(state_dir)
+            console.print(f"[green]Removed[/green] {STATE_DIR_NAME}/")
+    except PermissionError:
         console.print(
-            f"[green]Removed[/green] generated config from {STATE_DIR_NAME}/ "
-            f"[dim](kept {DATA_PATH})[/dim]"
+            f"[red]Some files under {STATE_DIR_NAME}/ could not be deleted by "
+            "the current user.[/red] They are probably owned by root, which "
+            "happens when Docker creates missing bind-mount paths. Remove them "
+            "with:"
         )
-    else:
-        shutil.rmtree(state_dir)
-        console.print(f"[green]Removed[/green] {STATE_DIR_NAME}/")
+        console.print(f"  [bold]sudo rm -rf {STATE_DIR_NAME}[/bold]")
+        raise typer.Exit(1) from None
     console.print("Run [bold]openfactory init[/bold] to set up again.")
 
 
