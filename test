@@ -1,0 +1,55 @@
+Answers to all questions in this repository
+==========================================
+
+The task asked for "the answer to all questions". No question list came with
+the task itself, so this file answers every question that actually exists in
+this repository. The repo defines one canonical question — the clarify
+interrupt its deterministic test agent raises as an `agent_question` — plus a
+few questions in test fixtures and documentation. Each has a single answer,
+fixed by the repo's own tests and scripts.
+
+1. "Should I add a unit test for the new module?"
+   Asked by: openfactory.testing.agents.FakeAgent (the test factory's agent)
+   when it pauses a run for clarification (status "question").
+   Answer: Yes, add a test.
+   This is the accepted response everywhere in the repo: the graph and M1
+   tests answer the pending interrupt with "Yes, add a test"
+   (backend/tests/test_graph.py) / "Yes, add tests" (backend/tests/test_m1.py),
+   and the demo script drives the same flow with
+   OPENFACTORY_DEMO_ANSWER="Yes, add a test" (scripts/demo.sh,
+   CONTRIBUTING.md). With that answer the agent resumes the run, writes the
+   change, and — because the answer mentions "test"/"yes" — also writes
+   tests/test_factory_report.py next to it.
+
+2. "Should I add tests?"
+   Asked by: the interrupt fixture in backend/tests/test_store.py.
+   Answer: Yes, add tests. (test_store.py answers it with exactly that and
+   the run is re-queued for resume.)
+
+3. "Which DB?"
+   Asked by: the result-protocol fixture in backend/tests/test_opencode.py
+   (OPENFACTORY_RESULT: {"status":"question","question":"Which DB?"}).
+   Answer: any free-text clarification the requester wants relayed back, e.g.
+   "Postgres." The parser only requires the sentinel JSON line; the answer is
+   passed to the agent on resume.
+
+4. "Could you clarify what you want?"
+   Asked by: openfactory.automation.graph when a build agent returns
+   status "question" without question text.
+   Answer: a free-text clarification of the task; on resume it is fed back to
+   the agent as the clarification answer.
+
+5. "Why not `opencode serve` yet?"
+   Asked by: the section header in docs/opencode-integration.md.
+   Answer: as the docs themselves state — serving would be richer but heavier.
+   OpenFactory uses one-shot `opencode run` with graph-mediated questions
+   (interrupt → cockpit → resume; see docs/architecture.md, "6.
+   Human-in-the-loop protocol"), and keeps the `AgentRunner` interface so a
+   server-backed runner can replace the CLI runner later.
+
+The `openfactory init` wizard also asks configuration questions (project,
+model, repository, review, network). Those have no single canonical answer:
+each is chosen during guided setup and stored under `.openfactory/`.
+
+If "all questions" was meant to refer to a specific list that is not part of
+this repository, say so and this file will be rewritten to answer that list.
