@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 
 from .. import __version__
+from ..automation.graph import PR_REVIEW_REJECT
 from ..connectors.models import connector_requires_key
 from ..connectors.repos import GitError, get_repo_provider
 from ..models import (
@@ -17,6 +18,7 @@ from ..models import (
     Event,
     HealthResponse,
     Interrupt,
+    InterruptKind,
     InterruptResponse,
     InterruptStatus,
     PublicConfig,
@@ -238,6 +240,67 @@ async def sync_pull_request(run_id: str, request: Request) -> Run:
         "run.pr",
         message=f"PR #{pr.number} is {pr.state}",
         data={"pr_url": pr.url, "pr_number": pr.number, "pr_state": pr.state},
+    )
+    return updated or run
+
+
+@router.post("/runs/{run_id}/pull-request/close", response_model=Run)
+async def close_pull_request(run_id: str, request: Request) -> Run:
+    """Reject a run's pull request by closing it without merging.
+
+    While the PR review is still pending, rejection *is* the review decision:
+    the pending `pr_review` interrupt is answered so the graph itself closes
+    the PR on resume. Otherwise the PR is closed directly — for a run that
+    ended with the PR left open.
+    """
+    state = _state(request)
+    run = await state.store.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    if not run.pr_number:
+        raise HTTPException(status_code=409, detail="this run has no pull request")
+    if run.pr_state == "merged":
+        raise HTTPException(
+            status_code=409, detail=f"PR #{run.pr_number} is already merged"
+        )
+
+    if run.awaiting_interrupt_id:
+        interrupt = await state.store.get_interrupt(run.awaiting_interrupt_id)
+        if (
+            interrupt is not None
+            and interrupt.status is InterruptStatus.PENDING
+            and interrupt.kind is InterruptKind.PR_REVIEW
+        ):
+            try:
+                await state.store.answer_interrupt(run_id, interrupt.id, PR_REVIEW_REJECT)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            await state.recorder.emit(
+                run_id,
+                "interrupt.answered",
+                message=PR_REVIEW_REJECT,
+                data={"interrupt_id": interrupt.id, "response": PR_REVIEW_REJECT},
+            )
+            state.worker.wake()
+            return await state.store.get_run(run_id) or run
+
+    provider = get_repo_provider(state.settings, run.repo)
+    if not provider.supports_pull_requests:
+        raise HTTPException(status_code=409, detail="the repository provider has no pull requests")
+    try:
+        pr = await provider.close_pull_request(run.repo, run.pr_number)
+    except GitError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    updated = await state.store.update_run(run_id, pr_state=pr.state or "closed")
+    await state.recorder.emit(
+        run_id,
+        "run.pr",
+        message=f"PR #{run.pr_number} rejected and closed",
+        data={
+            "pr_url": pr.url or run.pr_url,
+            "pr_number": run.pr_number,
+            "pr_state": pr.state or "closed",
+        },
     )
     return updated or run
 

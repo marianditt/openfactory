@@ -3,9 +3,10 @@
     intake → guard → code → commit → publish → review → merge → done
 
 `code` may pause through `clarify` when the agent asks a question, and `review`
-is where pull requests wait for approval. Everything with side effects happens
-before its interrupt, so resuming never repeats a commit or a push. Providers
-that do not support pull requests stop after `commit`.
+is where pull requests wait for the human verdict: approve to merge, reject to
+close, or leave open. Everything with side effects happens before its
+interrupt, so resuming never repeats a commit or a push. Providers that do not
+support pull requests stop after `commit`.
 """
 
 from __future__ import annotations
@@ -25,6 +26,26 @@ from ..store import Store
 from .state import RunState
 
 _APPROVE_PREFIXES = ("approve", "approved", "merge", "lgtm", "ship it", "ship", "yes")
+_REJECT_PREFIXES = (
+    "reject",
+    "rejected",
+    "close",
+    "closed",
+    "deny",
+    "denied",
+    "decline",
+    "declined",
+    "discard",
+    "dismiss",
+    "dismissed",
+)
+
+# Choices offered by the `pr_review` interrupt; the answer text is matched with
+# the prefix lists above, so these strings define what "reject" means.
+PR_REVIEW_APPROVE = "Approve and merge"
+PR_REVIEW_REJECT = "Reject and close"
+PR_REVIEW_LEAVE_OPEN = "Leave open"
+PR_REVIEW_CHOICES = [PR_REVIEW_APPROVE, PR_REVIEW_REJECT, PR_REVIEW_LEAVE_OPEN]
 
 
 class RunCancelled(Exception):
@@ -77,6 +98,11 @@ def _pr_body(state: RunState) -> str:
 def _approved(answer: str) -> bool:
     text = answer.strip().lower()
     return bool(text) and text.startswith(_APPROVE_PREFIXES)
+
+
+def _rejected(answer: str) -> bool:
+    text = answer.strip().lower()
+    return bool(text) and text.startswith(_REJECT_PREFIXES)
 
 
 def build_graph(deps: GraphDeps, checkpointer):
@@ -236,15 +262,15 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "kind": "pr_review",
                 "title": f"Review pull request #{state['pr_number']}",
                 "question": (
-                    f"PR #{state['pr_number']} is ready for review. "
-                    "Approve to merge it, or leave it open for changes."
+                    f"PR #{state['pr_number']} is ready for review. Approve to merge "
+                    "it, reject to close it, or leave it open for changes."
                 ),
                 "pr_url": state.get("pr_url"),
                 "pr_number": state.get("pr_number"),
                 "branch": state.get("branch"),
                 "commit_sha": state.get("commit_sha"),
                 "summary": state.get("summary"),
-                "choices": ["Approve and merge", "Leave open"],
+                "choices": list(PR_REVIEW_CHOICES),
             }
         )
         await emit(run_id, "phase.finished", "Review received", {"phase": "review"})
@@ -257,6 +283,21 @@ def build_graph(deps: GraphDeps, checkpointer):
         run_id = state["run_id"]
         provider = provider_for(state)
         decision = str(state.get("review_decision") or "")
+        if _rejected(decision):
+            await emit(run_id, "phase.started", f"Closing PR #{number}", {"phase": "merge"})
+            pr = await provider.close_pull_request(state.get("repo"), int(number))
+            await store.update_run(run_id, pr_state=pr.state or "closed")
+            await emit(
+                run_id,
+                "phase.finished",
+                f"Rejected PR #{number}",
+                {"phase": "merge", "merged": False, "closed": True, "pr_number": number},
+            )
+            summary = state.get("summary") or "Change implemented"
+            return {
+                "pr_state": pr.state or "closed",
+                "summary": f"{summary} (PR #{number} rejected and closed)",
+            }
         if not _approved(decision):
             summary = state.get("summary") or "Change implemented"
             await store.update_run(run_id, pr_state="open")

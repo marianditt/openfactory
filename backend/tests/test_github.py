@@ -99,6 +99,7 @@ class FakeGitHub:
     def __init__(self) -> None:
         self.pulls: dict[int, dict] = {}
         self.merged = False
+        self.closed = False
         self.last_pull: dict = {}
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -129,11 +130,20 @@ class FakeGitHub:
         if request.method == "GET" and path == "/repos/owner/name/pulls/7":
             return httpx.Response(
                 200,
-                json={**self.pulls[7], "state": "closed", "merged": self.merged},
+                json={
+                    **self.pulls[7],
+                    "state": "closed" if (self.merged or self.closed) else "open",
+                    "merged": self.merged,
+                },
             )
         if request.method == "PUT" and path == "/repos/owner/name/pulls/7/merge":
             self.merged = True
             return httpx.Response(200, json={"merged": True, "sha": "merge-sha"})
+        if request.method == "PATCH" and path == "/repos/owner/name/pulls/7":
+            payload = json.loads(request.content)
+            assert payload == {"state": "closed"}
+            self.closed = True
+            return httpx.Response(200, json={**self.pulls[7], "state": "closed"})
         return httpx.Response(404, json={"message": "not found"})
 
 
@@ -207,3 +217,32 @@ async def test_github_provider_clone_commit_push_and_merge(
     assert merged_sha == "merge-sha"
     state = await provider.sync_pull_request("owner/name", 7)
     assert state.merged is True
+
+
+async def test_github_provider_reject_closes_pull_request(
+    settings: Settings, remote_root: Path
+) -> None:
+    """Rejecting a PR closes it on the remote without merging anything."""
+    settings.ensure_dirs()
+    fake = FakeGitHub()
+    client = GitHubClient(settings, transport=httpx.MockTransport(fake.handler))
+    provider = GitHubRepoProvider(settings, client=client)
+    workspace = settings.workspaces_dir / "run_reject"
+
+    await provider.prepare(workspace, "owner/name")
+    (workspace / "app.py").write_text("VALUE = 3\n", encoding="utf-8")
+    await provider.commit(workspace, "change the value again")
+    pr = await provider.publish(
+        workspace, repo_ref="owner/name", title="Change the value again", body=""
+    )
+    assert pr.number == 7
+    assert fake.merged is False
+
+    closed = await provider.close_pull_request("owner/name", 7)
+    assert closed.number == 7
+    assert closed.state == "closed"
+    assert closed.merged is False
+
+    state = await provider.sync_pull_request("owner/name", 7)
+    assert state.state == "closed"
+    assert state.merged is False

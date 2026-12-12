@@ -55,6 +55,8 @@ export const api = {
   diff: (id: string) => request<DiffResponse>(`/runs/${id}/diff`),
   syncPullRequest: (id: string) =>
     request<Run>(`/runs/${id}/pull-request/sync`, { method: "POST" }),
+  closePullRequest: (id: string) =>
+    request<Run>(`/runs/${id}/pull-request/close`, { method: "POST" }),
 };
 
 export function runEventUrl(id: string, after = 0): string {

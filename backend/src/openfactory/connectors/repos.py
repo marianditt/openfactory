@@ -128,6 +128,9 @@ class RepoProvider(Protocol):
     ) -> str:
         """Merge a pull request; return the merge commit sha."""
 
+    async def close_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
+        """Close a pull request without merging; return the updated pull request."""
+
     async def sync_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
         """Read the current state of a pull request from the provider."""
 
@@ -241,6 +244,9 @@ class DirectoryRepoProvider:
     async def merge_pull_request(
         self, repo_ref: str | None, number: int, *, title: str
     ) -> str:
+        raise GitError("this provider does not support pull requests")
+
+    async def close_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
         raise GitError("this provider does not support pull requests")
 
     async def sync_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
@@ -454,6 +460,10 @@ class GitHubRepoProvider:
             merge_method=self.settings.github_merge_method,
             commit_title=title,
         )
+
+    async def close_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
+        ref = self._ref(repo_ref)
+        return await self.github.close_pull_request(ref, number)
 
     async def sync_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
         ref = self._ref(repo_ref)
