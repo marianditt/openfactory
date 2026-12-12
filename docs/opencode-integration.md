@@ -132,7 +132,7 @@ docker run --rm --init \
   --tmpfs /tmp:rw,noexec,nosuid,size=256m \
   --tmpfs /run:rw,noexec,nosuid,size=64m \
   --tmpfs /home/agent:rw,noexec,nosuid,size=256m \
-  --volume <host-workspace>:/workspace \
+  --volume <host-workspace>:/workspace \  # work tree only: git metadata stays outside the mount
   --workdir /workspace \
   --user 1000:1000 \
   --cap-drop ALL \
@@ -154,6 +154,12 @@ LiteLLM master key (unless virtual keys are explicitly disabled for local develo
 The workspace bind source must be the **host** path; when the backend itself runs in a container,
 `OPENFACTORY_HOST_WORKSPACES_DIR` bridges container path → host path (the legacy
 `OPENFACTORY_HOST_WORKSPACES` alias is also accepted).
+
+Only the work tree is mounted. The run's git metadata lives in a separate git dir
+(`OPENFACTORY_GIT_DIRS_DIR`, default `.openfactory/data/gitdirs/<run>.git`) that the sandbox never
+sees, and the workspace contains no `.git` at all — a compromised agent cannot rewrite config or
+hooks that the backend would later execute. The backend addresses the repo explicitly
+(`git --git-dir … --work-tree …`) for clone/commit/diff/push.
 
 ## Why not `opencode serve` yet?
 

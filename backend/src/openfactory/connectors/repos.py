@@ -50,19 +50,28 @@ async def _git(
     *args: str,
     home: Path | None = None,
     token: str | None = None,
+    git_dir: Path | None = None,
+    work_tree: Path | None = None,
 ) -> str:
     home = home or (cwd / ".git-home")
     home.mkdir(parents=True, exist_ok=True)
     auth = git_auth_args(token)
+    # Address repos explicitly when the git dir lives outside the work tree:
+    # nothing inside the (agent-owned) work tree can then redirect git — not a
+    # rewritten `.git` pointer, config, or hooks.
+    scope: tuple[str, ...] = ()
+    if git_dir is not None:
+        scope = ("--git-dir", str(git_dir), "--work-tree", str(work_tree or cwd))
     process = await asyncio.create_subprocess_exec(
         "git",
+        *scope,
         *GIT_IDENTITY,
         # The sandbox chowns each workspace to the agent uid so the agent can
         # edit it; git running as the backend user then sees a repo owned by
         # someone else and refuses to touch it. The backend created these
         # workspaces itself, so declare them safe per invocation.
         "-c",
-        f"safe.directory={cwd}",
+        f"safe.directory={git_dir or cwd}",
         *auth,
         *args,
         cwd=cwd,
@@ -180,7 +189,7 @@ class DirectoryRepoProvider:
 
         home = self.settings.workspaces_dir / ".git-home"
         await _git(workspace, "init", "-b", "main", "--quiet", home=home)
-        await _write_exclude(workspace)
+        _write_exclude(workspace)
         await _git(workspace, "add", "-A", home=home)
         await _git(
             workspace,
@@ -306,14 +315,23 @@ class GitHubRepoProvider:
         except GitError:
             return "main"
 
-    async def _branch(self, workspace: Path) -> str:
+    def _git_dir(self, workspace: Path) -> Path:
+        """Git metadata for a run lives outside the sandbox-mounted workspace."""
+        return self.settings.git_dirs_dir / f"{workspace.name}.git"
+
+    async def _wgit(self, workspace: Path, *args: str, token: str | None = None) -> str:
+        """Backend git against a workspace, addressing the git dir explicitly."""
         return await _git(
             workspace,
-            "rev-parse",
-            "--abbrev-ref",
-            "HEAD",
+            *args,
             home=self._workspace_home,
+            token=token,
+            git_dir=self._git_dir(workspace),
+            work_tree=workspace,
         )
+
+    async def _branch(self, workspace: Path) -> str:
+        return await self._wgit(workspace, "rev-parse", "--abbrev-ref", "HEAD")
 
     # ── RepoProvider ────────────────────────────────────────────────────────
 
@@ -324,67 +342,56 @@ class GitHubRepoProvider:
 
         if workspace.exists():
             shutil.rmtree(workspace)
+        git_dir = self._git_dir(workspace)
+        if git_dir.exists():
+            shutil.rmtree(git_dir)
         workspace.parent.mkdir(parents=True, exist_ok=True)
         await _git(
             workspace.parent,
             "clone",
             "--quiet",
             "--no-hardlinks",
+            "--separate-git-dir",
+            str(git_dir),
             str(mirror),
             str(workspace),
             home=self._workspace_home,
         )
+        # The clone leaves a `.git` pointer file inside the mount; drop it so
+        # the agent never sees repo metadata at all. The backend addresses the
+        # git dir explicitly, so the pointer is irrelevant to it.
+        pointer = workspace / ".git"
+        if pointer.is_dir():
+            shutil.rmtree(pointer)
+        else:
+            pointer.unlink(missing_ok=True)
         # The clone's origin is the local mirror: no token, no remote network.
         branch = f"openfactory/{_slug(workspace.name)}"
-        await _git(
-            workspace,
-            "checkout",
-            "-B",
-            branch,
-            f"origin/{default_branch}",
-            home=self._workspace_home,
-        )
-        await _git(
-            workspace,
-            "config",
-            "openfactory.baseBranch",
-            default_branch,
-            home=self._workspace_home,
-        )
-        await _write_exclude(workspace)
-        return await _git(workspace, "rev-parse", "HEAD", home=self._workspace_home)
+        await self._wgit(workspace, "checkout", "-B", branch, f"origin/{default_branch}")
+        await self._wgit(workspace, "config", "openfactory.baseBranch", default_branch)
+        _write_exclude(workspace, git_dir)
+        return await self._wgit(workspace, "rev-parse", "HEAD")
 
     async def commit(self, workspace: Path, message: str) -> tuple[str, str]:
-        await _git(workspace, "add", "-A", home=self._workspace_home)
-        await _git(
+        await self._wgit(workspace, "add", "-A")
+        await self._wgit(
             workspace,
             "commit",
             "--quiet",
             "--allow-empty",
             "-m",
             message,
-            home=self._workspace_home,
         )
         branch = await self._branch(workspace)
-        sha = await _git(workspace, "rev-parse", "HEAD", home=self._workspace_home)
+        sha = await self._wgit(workspace, "rev-parse", "HEAD")
         return branch, sha
 
     async def diff(self, workspace: Path, base_sha: str | None = None) -> tuple[str, list[str]]:
         base = base_sha
         if not base:
-            base = await _git(
-                workspace,
-                "rev-list",
-                "--max-parents=0",
-                "HEAD",
-                home=self._workspace_home,
-            )
-        diff = await _git(
-            workspace, "diff", "--no-color", base, "HEAD", home=self._workspace_home
-        )
-        names = await _git(
-            workspace, "diff", "--name-only", base, "HEAD", home=self._workspace_home
-        )
+            base = await self._wgit(workspace, "rev-list", "--max-parents=0", "HEAD")
+        diff = await self._wgit(workspace, "diff", "--no-color", base, "HEAD")
+        names = await self._wgit(workspace, "diff", "--name-only", base, "HEAD")
         return diff, [line for line in names.splitlines() if line.strip()]
 
     async def issue_context(self, repo_ref: str | None, issue: str | None) -> str:
@@ -420,22 +427,13 @@ class GitHubRepoProvider:
         branch = await self._branch(workspace)
         if not re.match(r"^[A-Za-z0-9._/-]+$", branch):
             raise GitError(f"refusing to push unsafe branch name {branch!r}")
-        base = (
-            await _git(
-                workspace,
-                "config",
-                "openfactory.baseBranch",
-                home=self._workspace_home,
-            )
-            or "main"
-        )
-        await _git(
+        base = await self._wgit(workspace, "config", "openfactory.baseBranch") or "main"
+        await self._wgit(
             workspace,
             "push",
             "--quiet",
             self._remote_url(ref),
             f"HEAD:refs/heads/{branch}",
-            home=self._workspace_home,
             token=self.settings.github_token,
         )
         return await self.github.create_pull_request(
@@ -485,7 +483,9 @@ def get_repo_provider(settings: Settings, repo_ref: str | None) -> RepoProvider:
     return factory(settings)
 
 
-async def _write_exclude(workspace: Path) -> None:
-    exclude = workspace / ".git" / "info" / "exclude"
+def _write_exclude(workspace: Path, git_dir: Path | None = None) -> None:
+    """Keep factory-managed files out of commits, via the repo's local exclude."""
+    repo = git_dir if git_dir is not None else workspace / ".git"
+    exclude = repo / "info" / "exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)
     exclude.write_text(_EXCLUDE_LINES, encoding="utf-8")

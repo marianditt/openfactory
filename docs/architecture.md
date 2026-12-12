@@ -156,8 +156,11 @@ continues without re-running side effects that happened before the pause.
 
 The agent is untrusted. Layered controls:
 
-1. **Container isolation** — one container per job; workspace mounted RW; no other host mounts;
-   read-only root with tmpfs for `/tmp` and `$HOME`; no Docker socket.
+1. **Container isolation** — one container per job; the work tree is mounted RW; no other host
+   mounts; read-only root with tmpfs for `/tmp` and `$HOME`; no Docker socket. The repo's git
+   metadata lives **outside the mount** (`.openfactory/data/gitdirs/<run>.git`): the agent edits
+   files but can never reach `.git` — config, hooks, or refs. The backend addresses the repo with
+   explicit `--git-dir`/`--work-tree`, so nothing inside the agent-owned tree can redirect it.
 2. **Clean environment** — launched with an explicit allowlist of variables; no user session env,
    no SSH keys, no cloud credentials.
 3. **Scoped credentials** — only a per-job LiteLLM virtual key is injected. GitHub tokens never
@@ -168,11 +171,13 @@ The agent is untrusted. Layered controls:
    limits, wall-clock timeout.
 6. **OpenCode permissions** — explicit deny for `external_directory`, `.git/**`, factory-managed
    config, pushes, and network tools. `--auto` resolves any remaining `ask` to allow, while
-   configured `deny` rules still win. The container is the real boundary; permissions are defense
-   in depth.
+   configured `deny` rules still win. The container and the git-dir split are the real
+   boundaries; permissions are defense in depth.
 7. **Git credential isolation** — the backend keeps a token-bearing mirror. Jobs get a
-   credential-free clone. The backend commits in the workspace, then pushes from the backend and
-   opens the PR. The token is passed per git command and never written to config or remotes.
+   credential-free clone (git metadata outside the mount, no `.git` in the workspace). The backend
+   commits via the separate git dir, then pushes from the backend and opens the PR. The token is
+   passed per git command and never written to config or remotes. Because the workspace is chowned
+   to the agent uid, backend git passes `safe.directory` explicitly.
 
 ## 8. Git isolation & credentials
 

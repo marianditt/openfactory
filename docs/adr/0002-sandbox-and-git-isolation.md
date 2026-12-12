@@ -28,6 +28,13 @@ push to remotes. We also want cheap per-job isolation and a clean audit trail.
   `.git/config` never contains a token.
 - After the job, the backend fetches the commit from the workspace and pushes; the sandbox never
   holds a GitHub token. PR creation happens in the backend.
+  **Update (2026-12-12):** the clone now uses `--separate-git-dir` with the git dir stored under
+  `.openfactory/data/gitdirs/<run>.git`, outside the bind mount, and no `.git` pointer remains in
+  the workspace. The agent can edit files but can never reach repo metadata — a compromised agent
+  cannot rewrite `.git/config` or hooks that the backend would later execute as root. The backend
+  addresses every workspace repo with explicit `--git-dir`/`--work-tree`, so nothing inside the
+  agent-owned tree can redirect it, and each invocation passes `safe.directory` because the
+  workspace is chowned to the agent uid.
 
 ## Consequences
 

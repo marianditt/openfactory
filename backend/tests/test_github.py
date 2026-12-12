@@ -86,6 +86,7 @@ def settings(tmp_path: Path) -> Settings:
         db_path=tmp_path / "db.sqlite",
         checkpoints_path=tmp_path / "checkpoints.sqlite",
         workspaces_dir=tmp_path / "workspaces",
+        git_dirs_dir=tmp_path / "gitdirs",
         mirrors_dir=tmp_path / "mirrors",
         github_token="test-token",
         github_git_url=f"file://{tmp_path / 'remotes'}",
@@ -164,17 +165,27 @@ async def test_github_provider_clone_commit_push_and_merge(
 
     base_sha = await provider.prepare(workspace, "owner/name")
     assert base_sha
-    assert _git("config", "openfactory.baseBranch", cwd=workspace) == "release"
-    config = (workspace / ".git" / "config").read_text(encoding="utf-8")
+    git_dir = settings.git_dirs_dir / "run_test.git"
+    assert _git("--git-dir", str(git_dir), "config", "openfactory.baseBranch") == "release"
+    config = (git_dir / "config").read_text(encoding="utf-8")
     assert "test-token" not in config
     assert str(settings.mirrors_dir) in config  # origin is the backend mirror
+
+    # The sandbox mounts only the workspace, so it must not contain git
+    # metadata: nothing the agent owns can repoint git or rewrite hooks/config.
+    assert not (workspace / ".git").exists()
+    assert (git_dir / "HEAD").is_file()
 
     issue = await provider.issue_context("owner/name", "3")
     assert "Add pagination" in issue
     assert "feature" in issue
 
+    # Even a planted `.git` inside the agent-owned work tree cannot redirect
+    # the backend: it addresses the git dir explicitly on every invocation.
+    (workspace / ".git").write_text("gitdir: /tmp/attacker.git", encoding="utf-8")
     (workspace / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
     branch, sha = await provider.commit(workspace, "change value")
+    (workspace / ".git").unlink()
     assert branch.startswith("openfactory/")
     diff, files = await provider.diff(workspace, base_sha)
     assert "app.py" in files

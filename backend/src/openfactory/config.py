@@ -52,6 +52,13 @@ class Settings(BaseSettings):
             "host_workspaces_dir",
         ),
     )
+    # Git metadata for run checkouts lives OUTSIDE the workspace that is mounted
+    # into the sandbox: the agent edits files but can never reach .git (config,
+    # hooks, refs). The backend addresses it with explicit --git-dir/--work-tree.
+    git_dirs_dir: Path = Field(
+        default=DATA_PATH / "gitdirs",
+        validation_alias=AliasChoices("OPENFACTORY_GIT_DIRS_DIR", "git_dirs_dir"),
+    )
     # Test factory only. Production code never reads this flag; test agents and
     # providers refuse to construct unless it is enabled explicitly.
     testing: bool = False
@@ -137,6 +144,7 @@ class Settings(BaseSettings):
         for path in (
             self.db_path.parent,
             self.workspaces_dir,
+            self.git_dirs_dir,
             self.mirrors_dir,
             self.checkpoints_db.parent,
         ):

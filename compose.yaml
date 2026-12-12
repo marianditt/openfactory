@@ -53,6 +53,7 @@ services:
     environment:
       OPENFACTORY_DB_PATH: /data/openfactory.db
       OPENFACTORY_WORKSPACES_DIR: /data/workspaces
+      OPENFACTORY_GIT_DIRS_DIR: /data/gitdirs
       OPENFACTORY_MIRRORS_DIR: /data/mirrors
       # Host path Docker must bind-mount into job containers.
       OPENFACTORY_HOST_WORKSPACES_DIR: ${PWD}/.openfactory/data/workspaces
