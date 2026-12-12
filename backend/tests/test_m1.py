@@ -279,23 +279,17 @@ def test_production_agent_is_opencode() -> None:
     assert isinstance(runner, OpenCodeAgent)
 
 
-def test_opencode_free_connector_is_keyless() -> None:
-    from openfactory.connectors.models import connector_requires_key
+def test_opencode_free_connector_is_removed() -> None:
+    from openfactory.connectors.models import available_model_connectors
+    from openfactory.manifest import ModelsConfig
 
-    settings = Settings(
-        _env_file=None,
-        model_connector="opencode-free",
-        zen_coder_model="big-pickle",
-        zen_planner_model="deepseek-v4.1-flash-free",
-    )
-    config = get_model_connector("opencode-free").litellm_config(settings)
-
-    for entry in config["model_list"]:
-        params = entry["litellm_params"]
-        assert params["api_key"] == "not-needed"
-        assert params["extra_headers"] == {"Authorization": ""}
-    assert connector_requires_key("opencode-free") is False
-    assert connector_requires_key("opencode-go") is True
+    # The free tier is served to the OpenCode app only, so the connector cannot
+    # work through the gateway and is gone. Legacy values upgrade to Console.
+    assert "opencode-free" not in available_model_connectors()
+    settings = Settings(_env_file=None, model_connector="opencode-free")
+    assert settings.model_connector == "opencode-zen"
+    manifest = Manifest(models=ModelsConfig(connector="opencode-free"))
+    assert manifest.models.connector == "opencode-zen"
 
 
 def test_opencode_go_connector_sends_session_header() -> None:

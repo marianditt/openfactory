@@ -11,7 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .config import Settings
 from .paths import (  # noqa: F401 - re-exported for callers of this module
@@ -51,6 +51,13 @@ class ModelsConfig(BaseModel):
     openai_base_url: str = "https://api.openai.com/v1"
     openai_coder_model: str = "gpt-4.1"
     openai_planner_model: str = "gpt-4.1-mini"
+
+    @field_validator("connector")
+    @classmethod
+    def _normalize_connector(cls, value: str) -> str:
+        # The free-tier connector was removed: OpenCode serves free models only
+        # to its own app. Legacy manifests are upgraded to the Console connector.
+        return "opencode-zen" if value == "opencode-free" else value
 
 
 class RepositoryConfig(BaseModel):

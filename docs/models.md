@@ -42,7 +42,6 @@ key (`OPENFACTORY_LLM_KEY`) scoped to `coder`/`planner`, issued and revoked per 
 | --- | --- | --- | --- |
 | `opencode-zen` (default) | OpenCode Console pay-as-you-go, `https://opencode.ai/inference/openai/v1` | required | `coder`, `planner` |
 | `opencode-go` | OpenCode Go, `https://opencode.ai/inference/go/openai/v1` (adds `x-opencode-session`) | required | `coder`, `planner` |
-| `opencode-free` | OpenCode free models, `https://opencode.ai/zen/v1` — served to the OpenCode app only, not usable through the gateway | not required | `coder`, `planner` |
 | `openai-compatible` | any OpenAI-compatible endpoint (vLLM, OpenRouter, Ollama, internal gateway) | optional | `coder`, `planner` |
 
 Configure with:
@@ -63,16 +62,6 @@ OPENFACTORY_ZEN_BASE_URL=https://opencode.ai/inference/go/openai/v1
 OPENFACTORY_ZEN_CODER_MODEL=kimi-k3
 OPENFACTORY_ZEN_PLANNER_MODEL=glm-5.3-flash
 OPENCODE_API_KEY=...
-```
-
-For OpenCode's free models (no key is sent, but these are served to the OpenCode app only and
-will be refused through the gateway):
-
-```dotenv
-OPENFACTORY_MODEL_CONNECTOR=opencode-free
-OPENFACTORY_ZEN_BASE_URL=https://opencode.ai/zen/v1
-OPENFACTORY_ZEN_CODER_MODEL=big-pickle
-OPENFACTORY_ZEN_PLANNER_MODEL=deepseek-v4.1-flash-free
 ```
 
 or:
@@ -106,11 +95,14 @@ choice in `.openfactory/openfactory.yaml`, and `openfactory up` re-renders the g
   then use the account menu (top right) → **Account → Personal API keys → Add API key**. Console
   personal keys look like `oc_sk_...`; older `sk-...` keys are not renewed by signing in again.
 - OpenCode only serves **free-tier chat models to its own app**. Other clients — LiteLLM included —
-  are refused with the free-limit message even when they hold a Console key, so `opencode-free`
-  cannot back production runs through the gateway. The connector remains for reachability checks;
-  failed runs surface the upstream `429 Free usage limit reached` message unchanged.
-- The genuinely keyless option is a local OpenAI-compatible endpoint (Ollama, vLLM) via the
-  `openai-compatible` connector.
+  are refused with the free-limit message even when they hold a Console key, so the former
+  `opencode-free` connector was removed; legacy manifests are upgraded to `opencode-zen`, which
+  needs a key.
+- The only keyless path is a local OpenAI-compatible endpoint (Ollama, vLLM) via the
+  `openai-compatible` connector. The OpenCode API key and the GitHub token are mandatory
+  everywhere else.
+- During setup, model choices are listed from the endpoint's `/models` response (paged with
+  "show more..."); there is no free-typed model id. If listing fails, built-in presets are shown.
 - OpenCode Go uses the same personal API key with the
   `https://opencode.ai/inference/go/openai/v1` endpoint and **requires** an `x-opencode-session`
   header on every chat request. The `opencode-go` connector adds it automatically; the guided
@@ -126,8 +118,8 @@ configuration:
   still proves reachability.
 - **GitHub** — call `/user` when a token is present, read the repository, and check that the token
   can push. A token without push access cannot open or merge pull requests.
-- **No key** — keyless free models and local OpenAI-compatible endpoints are verified without an
-  API key.
+- **No key** — local OpenAI-compatible endpoints are verified without an API key. Hosted
+  OpenCode connectors always require one; setup refuses to continue without it.
 
 `openfactory status` and `openfactory doctor` always print the concrete model behind the stable
 `factory/coder` alias, plus the connector that supplies it. The cockpit shows the same model in the

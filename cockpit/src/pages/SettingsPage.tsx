@@ -89,7 +89,7 @@ export default function SettingsPage() {
               data
                 ? data.model_requires_key
                   ? "required"
-                  : "not required (free models)"
+                  : "not required"
                 : "…"
             }
             tone={data && !data.model_requires_key ? "ok" : "default"}

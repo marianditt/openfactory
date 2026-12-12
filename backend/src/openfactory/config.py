@@ -86,6 +86,15 @@ class Settings(BaseSettings):
         # set". Production now always requires a real provider.
         return "github" if value == "auto" else value
 
+    @field_validator("model_connector")
+    @classmethod
+    def _normalize_model_connector(cls, value: str) -> str:
+        # OpenCode serves its free-tier models only to its own app, so the
+        # ``opencode-free`` connector never worked through the gateway and was
+        # removed. Legacy manifests are upgraded to the Console connector,
+        # which requires an API key.
+        return "opencode-zen" if value == "opencode-free" else value
+
     # Agent and model aliases. The factory currently drives OpenCode's default
     # agent; agent orchestration is a later milestone.
     coder_model: str = "factory/coder"
@@ -138,7 +147,7 @@ class Settings(BaseSettings):
 
     @property
     def uses_opencode_connector(self) -> bool:
-        return self.model_connector in {"opencode-zen", "opencode-go", "opencode-free"}
+        return self.model_connector in {"opencode-zen", "opencode-go"}
 
     @property
     def coder_model_id(self) -> str:

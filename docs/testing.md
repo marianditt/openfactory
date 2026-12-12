@@ -20,7 +20,7 @@ The suite is organized by what a test proves, even when a few tests live in the 
 
 | Tier | What it proves | Where |
 | --- | --- | --- |
-| **Unit** | Pure helpers and parsers: setup prompts, connection checks, OpenCode event parsing, manifest/env rendering, keyless connector config. | `backend/tests/test_cli.py`, `test_opencode.py`, `test_m1.py` |
+| **Unit** | Pure helpers and parsers: setup prompts, paged model selection, connection checks, OpenCode event parsing, manifest/env rendering, connector config. | `backend/tests/test_cli.py`, `test_opencode.py`, `test_m1.py` |
 | **Component** | One collaborator in isolation: SQLite store/queue, virtual-key gateway, Docker sandbox command construction, GitHub client auth/ref parsing. | `backend/tests/test_store.py`, `test_github.py`, `test_m1.py` |
 | **Integration** | Collaborators wired together: GitHub provider against a local bare remote + mocked API, plugin registry loading, the full LangGraph with the test agent and fixture repository. | `backend/tests/test_github.py`, `test_graph.py`, `test_m1.py` |
 | **Acceptance** | User-visible flows: `openfactory init` writes a valid `.openfactory/` manifest, `.env`, and gateway config; `reset` removes generated state; a run reaches PR review and merge. | `backend/tests/test_cli.py`, `test_m1.py` |

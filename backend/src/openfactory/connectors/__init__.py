@@ -3,7 +3,6 @@
 from .models import (
     ModelConnector,
     OpenAICompatibleConnector,
-    OpenCodeFreeConnector,
     OpenCodeGoConnector,
     OpenCodeZenConnector,
     available_model_connectors,
@@ -24,7 +23,6 @@ __all__ = [
     "ModelConnector",
     "OpenCodeZenConnector",
     "OpenCodeGoConnector",
-    "OpenCodeFreeConnector",
     "OpenAICompatibleConnector",
     "RepoProvider",
     "available_model_connectors",

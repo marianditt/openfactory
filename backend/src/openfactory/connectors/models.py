@@ -68,25 +68,6 @@ class OpenCodeGoConnector:
         return _opencode_litellm_config(settings, session=True)
 
 
-@dataclass
-class OpenCodeFreeConnector:
-    """Route aliases to OpenCode's keyless free models.
-
-    OpenCode only serves free-tier chat models to its own app; other clients
-    (LiteLLM included) are refused with the free-limit message, even with a
-    Console key. This connector exists for reachability checks and honest error
-    reporting, not as a reliable production path. Prefer a Console/Go key or a
-    local OpenAI-compatible endpoint.
-    """
-
-    name: str = "opencode-free"
-    description: str = "OpenCode free models (no API key) via LiteLLM"
-
-    def litellm_config(self, settings: Settings) -> dict[str, Any]:
-        return _opencode_litellm_config(settings, keyless=True)
-
-
-_KEYLESS_API_KEY = "not-needed"
 _SESSION_HEADER = "x-opencode-session"
 # OpenCode Console routes and prompt-caches per conversation using this header;
 # Go rejects chat requests without it. One stable id per deployment is enough
@@ -95,20 +76,11 @@ _SESSION_ID = "ses_openfactory"
 
 
 def _opencode_litellm_config(
-    settings: Settings, *, keyless: bool = False, session: bool = False
+    settings: Settings, *, session: bool = False
 ) -> dict[str, Any]:
-    # LiteLLM's openai provider refuses an empty key client-side, and sending a
-    # placeholder makes OpenCode Zen reject the request as an invalid credential.
-    # A placeholder satisfies the client, while the explicit empty Authorization
-    # header keeps the keyless request actually keyless.
     params: dict[str, Any] = {"api_key": _env_or_placeholder("OPENCODE_API_KEY")}
-    if keyless:
-        params = {"api_key": _KEYLESS_API_KEY, "extra_headers": {"Authorization": ""}}
-    elif session:
-        params = {
-            "api_key": _env_or_placeholder("OPENCODE_API_KEY"),
-            "extra_headers": {_SESSION_HEADER: _SESSION_ID},
-        }
+    if session:
+        params["extra_headers"] = {_SESSION_HEADER: _SESSION_ID}
     return {
         "model_list": [
             {
@@ -182,12 +154,13 @@ _CONNECTORS: dict[str, ModelConnector] = {
     for connector in (
         OpenCodeZenConnector(),
         OpenCodeGoConnector(),
-        OpenCodeFreeConnector(),
         OpenAICompatibleConnector(),
     )
 }
 
-KEYLESS_CONNECTORS = frozenset({"opencode-free"})
+# No built-in connector is keyless anymore (OpenCode's free tier is app-only).
+# Plugin connectors can register here to opt out of the mandatory-key checks.
+KEYLESS_CONNECTORS = frozenset()
 
 
 def connector_requires_key(name: str) -> bool:

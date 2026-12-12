@@ -97,8 +97,8 @@ OPENFACTORY_DEMO_ANSWER="Yes, add a test" make demo   # answer the clarify inter
 ```
 
 Without `OPENFACTORY_TESTING=1`, `make dev-backend` runs the real OpenCode agent. You then need a
-model key (or keyless free models / a local endpoint), a rendered LiteLLM config, and the sandbox
-image (see below).
+model key (a local endpoint can be keyless), a rendered LiteLLM config, and the sandbox image
+(see below).
 
 ## Tests and checks
 

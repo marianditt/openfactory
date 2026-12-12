@@ -396,7 +396,8 @@ def _prompt_secret(
     """Prompt for a secret, masking values as ``***`` and allowing a reset.
 
     Existing values are never echoed. The user can keep them, or choose to paste
-    a replacement (useful after rotating a key).
+    a replacement (useful after rotating a key). Required secrets re-prompt
+    until a value is entered; optional ones accept Enter to skip.
     """
     if hints:
         _note(hints)
@@ -404,14 +405,21 @@ def _prompt_secret(
         console.print(f"{label}: [green]{_mask(default)}[/green] [dim](already set)[/dim]")
         if not allow_reset or _confirm(f"Keep the existing {label}?", default=True):
             return default
-        console.print(f"[dim]Paste a new {label}, or leave blank to remove it.[/dim]")
+        if optional:
+            console.print(f"[dim]Paste a new {label}, or leave blank to remove it.[/dim]")
+        else:
+            console.print(f"[dim]Paste a new {label}.[/dim]")
     suffix = " (optional, Enter to skip)" if optional else ""
-    value = typer.prompt(
-        f"{label}{suffix}", hide_input=True, default="", show_default=False
-    ).strip()
-    if value:
-        console.print(f"{label}: [green]{_mask(value)}[/green]")
-    return value
+    while True:
+        value = typer.prompt(
+            f"{label}{suffix}", hide_input=True, default="", show_default=False
+        ).strip()
+        if value:
+            console.print(f"{label}: [green]{_mask(value)}[/green]")
+            return value
+        if optional:
+            return value
+        console.print(f"[red]{label} is required.[/red]")
 
 
 def _git_output(*args: str, cwd: Path | None = None) -> str | None:
@@ -484,9 +492,6 @@ def _health(base: str) -> dict | None:
 
 _OPENCODE_ZEN_URL = "https://opencode.ai/inference/openai/v1"
 _OPENCODE_GO_URL = "https://opencode.ai/inference/go/openai/v1"
-# The free-tier surface is a different endpoint from Console pay-as-you-go, and
-# OpenCode only serves it to its own app (see docs/models.md).
-_OPENCODE_FREE_URL = "https://opencode.ai/zen/v1"
 # Console routes and prompt-caches per conversation via this header; Go rejects
 # chat requests without it. Kept in sync with connectors.models._SESSION_ID.
 _OPENCODE_SESSION_ID = "ses_openfactory"
@@ -502,11 +507,6 @@ _MODEL_PRESETS: dict[str, dict[str, str]] = {
         "coder": "claude-opus-5",
         "planner": "claude-haiku-5-5",
     },
-    "opencode-free": {
-        "base": _OPENCODE_FREE_URL,
-        "coder": "big-pickle",
-        "planner": "deepseek-v4.1-flash-free",
-    },
     "openai-compatible": {
         "base": "https://api.openai.com/v1",
         "coder": "gpt-4.1",
@@ -514,6 +514,7 @@ _MODEL_PRESETS: dict[str, dict[str, str]] = {
     },
 }
 
+# Fallbacks when an endpoint cannot list its models during setup.
 _CODER_PRESETS: dict[str, list[str]] = {
     "opencode-go": [
         "kimi-k3",
@@ -528,12 +529,6 @@ _CODER_PRESETS: dict[str, list[str]] = {
         "claude-opus-4-8",
         "claude-haiku-5-5",
         "claude-haiku-4-5",
-    ],
-    "opencode-free": [
-        "big-pickle",
-        "deepseek-v4.1-flash-free",
-        "mimo-v2.6-flash-free",
-        "nemotron-3.5-lightning-free",
     ],
 }
 
@@ -550,17 +545,11 @@ _PLANNER_PRESETS: dict[str, list[str]] = {
         "claude-haiku-4-5",
         "claude-opus-5",
     ],
-    "opencode-free": [
-        "deepseek-v4.1-flash-free",
-        "mimo-v2.6-flash-free",
-        "big-pickle",
-    ],
 }
 
 _CONNECTOR_LABELS = {
     "opencode-go": "OpenCode Go",
     "opencode-zen": "OpenCode Console (pay-as-you-go)",
-    "opencode-free": "OpenCode free",
     "openai-compatible": "OpenAI-compatible",
 }
 
@@ -814,15 +803,66 @@ def _model_label(state: _SetupState) -> str:
     return f"{state.coder_model} via {label}"
 
 
-def _select_model(prompt: str, presets: list[str], default: str) -> str:
-    choices = [_Choice(model, model) for model in presets]
-    if default not in presets:
-        choices.insert(0, _Choice(default, default, "current"))
-    choices.append(_Choice("__other__", "Other model id"))
-    answer = _select(prompt, choices, default=default)
-    if answer == "__other__":
-        return typer.prompt("Model id", default=default).strip() or default
-    return answer
+def _fetch_model_ids(
+    base_url: str, key: str | None = None, *, session_id: str | None = None
+) -> list[str]:
+    """List model ids from an OpenAI-compatible ``/models`` endpoint.
+
+    Returns an empty list on any failure; callers fall back to preset lists so
+    setup never blocks on a listing problem.
+    """
+    base = base_url.rstrip("/")
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    if session_id:
+        headers["x-opencode-session"] = session_id
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            response = client.get(f"{base}/models", headers=headers)
+        if response.status_code != 200:
+            return []
+        items = response.json().get("data", [])
+    except (httpx.HTTPError, ValueError):
+        return []
+    return sorted(
+        {str(item["id"]) for item in items if isinstance(item, dict) and item.get("id")}
+    )
+
+
+_MODEL_PAGE_SIZE = 10
+
+
+def _select_model(prompt: str, models: list[str], default: str) -> str:
+    """Pick a model id from a list — paged, never free-typed.
+
+    The recommended default is pinned to the first page. ``show more...``
+    reveals the next page and wraps back to the start after the last one, so
+    every offered model stays reachable without typing an id.
+    """
+    ordered = [default, *[model for model in models if model != default]]
+    if len(ordered) <= _MODEL_PAGE_SIZE:
+        return _select(
+            prompt,
+            [_Choice(model, model, "recommended" if model == default else "") for model in ordered],
+            default=default,
+        )
+
+    start = 0
+    while True:
+        page = ordered[start : start + _MODEL_PAGE_SIZE]
+        last_page = start + _MODEL_PAGE_SIZE >= len(ordered)
+        choices = [
+            _Choice(model, model, "recommended" if model == default else "")
+            for model in page
+        ]
+        choices.append(
+            _Choice("__more__", "start over..." if last_page else "show more...")
+        )
+        answer = _select(
+            prompt, choices, default=default if default in page else page[0]
+        )
+        if answer != "__more__":
+            return answer
+        start = 0 if last_page else start + _MODEL_PAGE_SIZE
 
 
 def _configure_model(state: _SetupState, *, verify: bool = True) -> None:
@@ -832,11 +872,6 @@ def _configure_model(state: _SetupState, *, verify: bool = True) -> None:
             [
                 _Choice("opencode-go", "OpenCode Go", "API key — subscription models"),
                 _Choice("opencode-zen", "OpenCode Console", "API key — pay-as-you-go"),
-                _Choice(
-                    "opencode-free",
-                    "OpenCode free models",
-                    "no key — served to the OpenCode app only",
-                ),
                 _Choice(
                     "openai-compatible",
                     "Local or OpenAI-compatible",
@@ -853,51 +888,44 @@ def _configure_model(state: _SetupState, *, verify: bool = True) -> None:
 
         defaults = _MODEL_PRESETS[preset]
         state.zen_base_url = defaults["base"]
+        available = _fetch_model_ids(
+            state.zen_base_url,
+            state.secret("OPENCODE_API_KEY") or None,
+            session_id=_OPENCODE_SESSION_ID,
+        )
+        if available:
+            coder_models = available
+            planner_models = available
+        else:
+            coder_models = _CODER_PRESETS[preset]
+            planner_models = _PLANNER_PRESETS[preset]
+            _note(
+                f"Could not list models from {state.zen_base_url}; "
+                "showing built-in presets."
+            )
         state.zen_coder_model = _select_model(
-            "Coder model", _CODER_PRESETS[preset], defaults["coder"]
+            "Coder model", coder_models, defaults["coder"]
         )
         state.zen_planner_model = _select_model(
-            "Planner model", _PLANNER_PRESETS[preset], defaults["planner"]
+            "Planner model", planner_models, defaults["planner"]
         )
 
-        if preset == "opencode-free":
-            state.model_key = ""
-            _note(
-                "Free models need no key, but OpenCode serves them only to its "
-                "own app: requests from this gateway are refused with the "
-                "free-limit message. Prefer a Console/Go key or a local "
-                "OpenAI-compatible endpoint."
-            )
-        else:
-            _note(
-                [
-                    "OpenCode Go and Console are hosted OpenAI-compatible endpoints.",
-                    "Go is included with a subscription; Console is pay-as-you-go.",
-                    "Go requires a session header; OpenFactory sends it automatically.",
-                ]
-            )
-            state.model_key = _prompt_secret(
-                "OpenCode API key",
-                state.secret("OPENCODE_API_KEY"),
-                hints=[
-                    "Sign in at https://opencode.ai/console and open the account menu (top right).",
-                    "Account -> Personal API keys -> Add API key.",
-                    "The same key works for Go and Zen. Stored as OPENCODE_API_KEY in .openfactory/.env.",
-                ],
-                optional=True,
-            )
-            if not state.model_key:
-                console.print(
-                    "[yellow]No key entered — OpenCode serves free models only to "
-                    "its own app, so the gateway will be refused. Falling back to "
-                    "free models anyway; consider a Console key or a local "
-                    "endpoint.[/yellow]"
-                )
-                state.model_connector = "opencode-free"
-                free = _MODEL_PRESETS["opencode-free"]
-                state.zen_base_url = free["base"]
-                state.zen_coder_model = free["coder"]
-                state.zen_planner_model = free["planner"]
+        _note(
+            [
+                "OpenCode Go and Console are hosted OpenAI-compatible endpoints.",
+                "Go is included with a subscription; Console is pay-as-you-go.",
+                "Go requires a session header; OpenFactory sends it automatically.",
+            ]
+        )
+        state.model_key = _prompt_secret(
+            "OpenCode API key",
+            state.secret("OPENCODE_API_KEY"),
+            hints=[
+                "Sign in at https://opencode.ai/console and open the account menu (top right).",
+                "Account -> Personal API keys -> Add API key.",
+                "The same key works for Go and Console. Stored as OPENCODE_API_KEY in .openfactory/.env.",
+            ],
+        )
 
         state.model_label = _model_label(state)
         console.print(f"[bold]Agent model:[/bold] {state.model_label}")
@@ -933,45 +961,28 @@ def _configure_openai_endpoint(state: _SetupState, *, verify: bool = True) -> No
 
         if endpoint == "ollama":
             state.openai_base_url = "http://localhost:11434/v1"
-            available = _ollama_models()
-            if available:
-                state.openai_coder_model = _select_model(
-                    "Coder model", available, available[0]
+            available = _ollama_models() or _fetch_model_ids(state.openai_base_url)
+            if not available:
+                _note(
+                    "No models listed by Ollama. Start it and pull a model first, "
+                    "for example: ollama pull qwen2.5-coder:7b"
                 )
-                planner = _select(
-                    "Planner model",
-                    [_Choice("__same__", "Same as the coder model", state.openai_coder_model)]
-                    + [_Choice(model, model) for model in available],
-                    default="__same__",
-                )
-                state.openai_planner_model = (
-                    state.openai_coder_model if planner == "__same__" else planner
-                )
-            else:
-                _note("No Ollama models found; enter one you have pulled.")
-                state.openai_coder_model = (
-                    typer.prompt("Coder model", default=state.openai_coder_model).strip()
-                    or state.openai_coder_model
-                )
-                state.openai_planner_model = (
-                    typer.prompt(
-                        "Planner model", default=state.openai_coder_model
-                    ).strip()
-                    or state.openai_coder_model
-                )
+                continue
+            state.openai_coder_model = _select_model(
+                "Coder model", available, available[0]
+            )
+            planner = _select(
+                "Planner model",
+                [_Choice("__same__", "Same as the coder model", state.openai_coder_model)]
+                + [_Choice(model, model) for model in available],
+                default="__same__",
+            )
+            state.openai_planner_model = (
+                state.openai_coder_model if planner == "__same__" else planner
+            )
             state.model_key = "not-needed"
         elif endpoint == "openai":
             state.openai_base_url = "https://api.openai.com/v1"
-            state.openai_coder_model = _select_model(
-                "Coder model",
-                ["gpt-4.1", "gpt-4.1-mini", "o4-mini"],
-                state.openai_coder_model,
-            )
-            state.openai_planner_model = _select_model(
-                "Planner model",
-                ["gpt-4.1-mini", "gpt-4.1", "o4-mini"],
-                state.openai_planner_model,
-            )
             state.model_key = _prompt_secret(
                 "OpenAI API key",
                 state.secret("OPENFACTORY_OPENAI_API_KEY"),
@@ -979,21 +990,22 @@ def _configure_openai_endpoint(state: _SetupState, *, verify: bool = True) -> No
                     "Create a key at https://platform.openai.com/api-keys.",
                     "Stored as OPENFACTORY_OPENAI_API_KEY in .openfactory/.env, never in the sandbox.",
                 ],
-                optional=True,
+            )
+            available = _fetch_model_ids(state.openai_base_url, state.model_key)
+            if not available:
+                available = ["gpt-4.1", "gpt-4.1-mini", "o4-mini"]
+                _note("Could not list models from the OpenAI endpoint; showing presets.")
+            state.openai_coder_model = _select_model(
+                "Coder model", available, state.openai_coder_model or available[0]
+            )
+            state.openai_planner_model = _select_model(
+                "Planner model", available, state.openai_planner_model or available[-1]
             )
         else:
             _note("Include the full path, for example http://localhost:8080/v1.")
             state.openai_base_url = (
                 typer.prompt("Base URL", default=state.openai_base_url).strip()
                 or state.openai_base_url
-            )
-            state.openai_coder_model = (
-                typer.prompt("Coder model", default=state.openai_coder_model).strip()
-                or state.openai_coder_model
-            )
-            state.openai_planner_model = (
-                typer.prompt("Planner model", default=state.openai_planner_model).strip()
-                or state.openai_planner_model
             )
             needs_key = _confirm("Does this endpoint require an API key?", default=False)
             state.model_key = (
@@ -1004,10 +1016,25 @@ def _configure_openai_endpoint(state: _SetupState, *, verify: bool = True) -> No
                         "Paste the key your endpoint expects. Stored as "
                         "OPENFACTORY_OPENAI_API_KEY in .openfactory/.env."
                     ],
-                    optional=False,
                 )
                 if needs_key
                 else "not-needed"
+            )
+            available = _fetch_model_ids(
+                state.openai_base_url,
+                None if state.model_key == "not-needed" else state.model_key,
+            )
+            if not available:
+                _note(
+                    f"Could not list models from {state.openai_base_url}. "
+                    "Check the URL and key, then try again."
+                )
+                continue
+            state.openai_coder_model = _select_model(
+                "Coder model", available, available[0]
+            )
+            state.openai_planner_model = _select_model(
+                "Planner model", available, available[0]
             )
 
         state.model_label = _model_label(state)
@@ -1116,7 +1143,6 @@ def _configure_repo(state: _SetupState, *, verify: bool = True) -> None:
                 "Classic tokens need the 'repo' scope. Stored as "
                 "OPENFACTORY_GITHUB_TOKEN in .openfactory/.env, never in the sandbox.",
             ],
-            optional=True,
         )
         state.repo_label = f"GitHub · {state.repo}"
         console.print(f"[bold]Repository:[/bold] {state.repo} (branch {state.branch})")
@@ -1214,7 +1240,7 @@ def init(
     model_connector: Annotated[
         str,
         typer.Option(
-            help="Model connector (opencode-go, opencode-zen, opencode-free, "
+            help="Model connector (opencode-go, opencode-zen, "
             "openai-compatible, or a plugin)"
         ),
     ] = "opencode-zen",
@@ -1313,8 +1339,8 @@ def init(
 
         _section(
             "Model",
-            "Choose how OpenFactory writes code. Every option is a real connection; "
-            "free models need no API key.",
+            "Choose how OpenFactory writes code. Hosted options need an "
+            "OpenCode API key; a local endpoint may not.",
         )
         _configure_model(state, verify=verify)
 
@@ -1361,26 +1387,31 @@ def init(
                     "Cockpit port", default=state.cockpit_port, type=int
                 )
     else:
-        if connector_requires_key(state.model_connector) and not state.model_key:
+        if state.model_connector == "openai-compatible":
+            if not state.model_key:
+                # Local endpoints are usually keyless; verification reports
+                # hosted endpoints that actually need a key.
+                state.model_key = "not-needed"
+        elif connector_requires_key(state.model_connector) and not state.model_key:
             console.print(
-                "[yellow]No model API key found — using OpenCode free models, "
-                "which OpenCode serves only to its own app. Gateway runs will "
-                "be refused until a key or local endpoint is configured.[/yellow]"
+                "[red]An OpenCode API key is required. Create one at "
+                "https://opencode.ai/console (Account -> Personal API keys), "
+                "then set OPENCODE_API_KEY and run again, or use the "
+                "interactive setup.[/red]"
             )
-            state.model_connector = "opencode-free"
-            free = _MODEL_PRESETS["opencode-free"]
-            state.zen_base_url = free["base"]
-            state.zen_coder_model = free["coder"]
-            state.zen_planner_model = free["planner"]
+            raise typer.Exit(1)
         state.model_label = _model_label(state)
         state.repo_label = (
             f"GitHub · {state.repo}" if state.repo else "Configure a repository before running jobs"
         )
         if state.repo and not state.github_token:
             console.print(
-                "[yellow]No GitHub token found. Repository runs will be rejected until "
-                "OPENFACTORY_GITHUB_TOKEN is set.[/yellow]"
+                "[red]A GitHub token is required. Create a fine-grained token "
+                "with Contents and Pull requests read/write, then set "
+                "OPENFACTORY_GITHUB_TOKEN and run again, or use the "
+                "interactive setup.[/red]"
             )
+            raise typer.Exit(1)
         if verify:
             model_check = _verify_model(
                 state.model_base,
@@ -1406,9 +1437,6 @@ def init(
     if state.model_connector == "openai-compatible":
         opencode_key = state.secret("OPENCODE_API_KEY")
         openai_key = state.model_key
-    elif state.model_connector == "opencode-free":
-        opencode_key = state.secret("OPENCODE_API_KEY")
-        openai_key = state.secret("OPENFACTORY_OPENAI_API_KEY")
     else:
         opencode_key = state.model_key
         openai_key = state.secret("OPENFACTORY_OPENAI_API_KEY")
@@ -1691,7 +1719,7 @@ def doctor() -> None:
             add("ok" if key else "fail", "model key", "configured" if key else "missing")
         else:
             key = None
-            add("ok", "model key", "not required (free models)")
+            add("ok", "model key", "not required")
         check = _verify_model(
             base_url,
             model,

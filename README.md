@@ -44,10 +44,12 @@ Setup runs strict connectivity checks and reports the model the agent will actua
 failed check you can correct the value, retry, or knowingly continue; the summary lets you go back
 and change any section. Existing keys are shown as `***` and can be kept or replaced.
 
-A model key is optional: a local Ollama or vLLM endpoint works without one. Hosted OpenCode
-models need a Console key — OpenCode serves its free models only to its own app, not to
-gateways. Choose OpenCode Go or OpenCode Console when you want hosted models and higher limits.
-Add `--help` for non-interactive options, or `--no-verify` for offline setup.
+Setup asks for an OpenCode API key (create one in the Console: account menu → **Account →
+Personal API keys**) and a GitHub token with Contents and Pull requests read/write — both are
+required. The one path without a model key is a local Ollama or vLLM endpoint: OpenCode serves
+its free models only to its own app, not to gateways. The wizard lists every model your endpoint
+offers, paged with "show more...", so there is nothing to type. Add `--help` for non-interactive
+options, or `--no-verify` for offline setup.
 
 ```bash
 openfactory init
