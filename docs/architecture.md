@@ -19,8 +19,8 @@ Milestone 1. It is the source of truth for how the pieces fit together.
   under work is a per-run parameter.
 - **Model connector** — the source of models behind the stable aliases (`factory/coder`,
   `factory/planner`). Exactly like a repo connector is the source of code, a model connector decides
-  what the aliases resolve to (OpenCode Zen, an OpenAI-compatible gateway, later Anthropic/AWS…).
-  See [`models.md`](models.md).
+  what the aliases resolve to (OpenCode Console/Go, an OpenAI-compatible gateway, later
+  Anthropic/AWS…). See [`models.md`](models.md).
 - **Sandbox** — an ephemeral container that runs headless OpenCode against a credential-free clone.
 - **Gateway** — the LiteLLM proxy. All model traffic flows through it; it owns retries, fallbacks,
   virtual keys, and error signals.

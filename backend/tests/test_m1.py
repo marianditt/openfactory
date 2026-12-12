@@ -296,3 +296,39 @@ def test_opencode_free_connector_is_keyless() -> None:
         assert params["extra_headers"] == {"Authorization": ""}
     assert connector_requires_key("opencode-free") is False
     assert connector_requires_key("opencode-go") is True
+
+
+def test_opencode_go_connector_sends_session_header() -> None:
+    from openfactory.connectors.models import connector_requires_key
+
+    settings = Settings(
+        _env_file=None,
+        model_connector="opencode-go",
+        zen_base_url="https://opencode.ai/inference/go/openai/v1",
+        zen_coder_model="kimi-k3",
+        zen_planner_model="glm-5.3-flash",
+    )
+    config = get_model_connector("opencode-go").litellm_config(settings)
+
+    for entry in config["model_list"]:
+        params = entry["litellm_params"]
+        assert params["api_base"] == "https://opencode.ai/inference/go/openai/v1"
+        assert params["api_key"] == "os.environ/OPENCODE_API_KEY"
+        assert params["extra_headers"] == {"x-opencode-session": "ses_openfactory"}
+    assert connector_requires_key("opencode-go") is True
+
+
+def test_opencode_zen_connector_targets_console_inference() -> None:
+    settings = Settings(
+        _env_file=None,
+        model_connector="opencode-zen",
+        zen_coder_model="claude-opus-5",
+        zen_planner_model="claude-haiku-5-5",
+    )
+    config = get_model_connector("opencode-zen").litellm_config(settings)
+
+    for entry in config["model_list"]:
+        params = entry["litellm_params"]
+        assert params["api_base"] == "https://opencode.ai/inference/openai/v1"
+        assert params["api_key"] == "os.environ/OPENCODE_API_KEY"
+        assert "extra_headers" not in params

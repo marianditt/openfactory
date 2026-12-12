@@ -37,10 +37,15 @@ class ModelConnector(Protocol):
 
 @dataclass
 class OpenCodeZenConnector:
-    """Route aliases to OpenCode Zen's OpenAI-compatible endpoint."""
+    """Route aliases to OpenCode Console's pay-as-you-go endpoint.
+
+    Console serves every paid model over an OpenAI-compatible API; LiteLLM
+    appends `/chat/completions` to the configured base URL, so the base ends in
+    `/openai/v1`. The personal API key (`oc_sk_...`) is created in the Console.
+    """
 
     name: str = "opencode-zen"
-    description: str = "OpenCode Zen (https://opencode.ai/zen) via LiteLLM"
+    description: str = "OpenCode Console pay-as-you-go (https://opencode.ai/inference) via LiteLLM"
 
     def litellm_config(self, settings: Settings) -> dict[str, Any]:
         return _opencode_litellm_config(settings)
@@ -50,25 +55,28 @@ class OpenCodeZenConnector:
 class OpenCodeGoConnector:
     """Route aliases to OpenCode Go's OpenAI-compatible endpoint.
 
-    Go uses a different base URL and model IDs from Zen, but the same personal
-    API key. `openfactory init` sets the Go base URL and model defaults when this
-    connector is selected.
+    Go uses a different base URL and model IDs from Console, but the same
+    personal API key. Go also requires a stable `x-opencode-session` header on
+    every chat request, which this connector adds. `openfactory init` sets the
+    Go base URL and model defaults when this connector is selected.
     """
 
     name: str = "opencode-go"
     description: str = "OpenCode Go (https://opencode.ai/inference/go) via LiteLLM"
 
     def litellm_config(self, settings: Settings) -> dict[str, Any]:
-        return _opencode_litellm_config(settings)
+        return _opencode_litellm_config(settings, session=True)
 
 
 @dataclass
 class OpenCodeFreeConnector:
     """Route aliases to OpenCode's keyless free models.
 
-    Free models are served by the same OpenAI-compatible Zen endpoint but need
-    no API key. They are rate-limited and meant for trying OpenFactory without a
-    subscription; the guided setup verifies reachability and reports the quota.
+    OpenCode only serves free-tier chat models to its own app; other clients
+    (LiteLLM included) are refused with the free-limit message, even with a
+    Console key. This connector exists for reachability checks and honest error
+    reporting, not as a reliable production path. Prefer a Console/Go key or a
+    local OpenAI-compatible endpoint.
     """
 
     name: str = "opencode-free"
@@ -79,10 +87,15 @@ class OpenCodeFreeConnector:
 
 
 _KEYLESS_API_KEY = "not-needed"
+_SESSION_HEADER = "x-opencode-session"
+# OpenCode Console routes and prompt-caches per conversation using this header;
+# Go rejects chat requests without it. One stable id per deployment is enough
+# for the single-job factory.
+_SESSION_ID = "ses_openfactory"
 
 
 def _opencode_litellm_config(
-    settings: Settings, *, keyless: bool = False
+    settings: Settings, *, keyless: bool = False, session: bool = False
 ) -> dict[str, Any]:
     # LiteLLM's openai provider refuses an empty key client-side, and sending a
     # placeholder makes OpenCode Zen reject the request as an invalid credential.
@@ -91,6 +104,11 @@ def _opencode_litellm_config(
     params: dict[str, Any] = {"api_key": _env_or_placeholder("OPENCODE_API_KEY")}
     if keyless:
         params = {"api_key": _KEYLESS_API_KEY, "extra_headers": {"Authorization": ""}}
+    elif session:
+        params = {
+            "api_key": _env_or_placeholder("OPENCODE_API_KEY"),
+            "extra_headers": {_SESSION_HEADER: _SESSION_ID},
+        }
     return {
         "model_list": [
             {

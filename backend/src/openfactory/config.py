@@ -93,7 +93,9 @@ class Settings(BaseSettings):
 
     # Models / connectors
     model_connector: str = "opencode-zen"
-    zen_base_url: str = "https://opencode.ai/zen/v1"
+    # Console pay-as-you-go serves OpenAI chat completions under /openai/v1;
+    # LiteLLM appends /chat/completions to this base.
+    zen_base_url: str = "https://opencode.ai/inference/openai/v1"
     zen_coder_model: str = "claude-opus-5"
     zen_planner_model: str = "claude-haiku-5-5"
     openai_base_url: str = "https://api.openai.com/v1"

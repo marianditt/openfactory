@@ -86,7 +86,7 @@ def test_init_explains_where_to_get_opencode_key(
     assert "sk-test" in (target / ".openfactory" / ".env").read_text(encoding="utf-8")
     manifest = (target / ".openfactory" / "openfactory.yaml").read_text(encoding="utf-8")
     assert "connector: opencode-go" in manifest
-    assert "https://opencode.ai/inference/go/v1" in manifest
+    assert "https://opencode.ai/inference/go/openai/v1" in manifest
 
 
 def test_init_without_a_key_falls_back_to_free_models(
@@ -95,7 +95,7 @@ def test_init_without_a_key_falls_back_to_free_models(
     target = tmp_path / "project"
     output = _run_init(monkeypatch, target, [], "\n2\n1\n1\n\n2\n1\n1\n")
 
-    assert "free models instead" in output
+    assert "Falling back to free models" in output
     manifest = (target / ".openfactory" / "openfactory.yaml").read_text(encoding="utf-8")
     assert "connector: opencode-free" in manifest
     assert "OPENCODE_API_KEY=\n" in (target / ".openfactory" / ".env").read_text(encoding="utf-8")

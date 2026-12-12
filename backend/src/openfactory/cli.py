@@ -482,8 +482,14 @@ def _health(base: str) -> dict | None:
 
 # ── guided setup: presets, verification, and state ───────────────────────────
 
-_OPENCODE_ZEN_URL = "https://opencode.ai/zen/v1"
-_OPENCODE_GO_URL = "https://opencode.ai/inference/go/v1"
+_OPENCODE_ZEN_URL = "https://opencode.ai/inference/openai/v1"
+_OPENCODE_GO_URL = "https://opencode.ai/inference/go/openai/v1"
+# The free-tier surface is a different endpoint from Console pay-as-you-go, and
+# OpenCode only serves it to its own app (see docs/models.md).
+_OPENCODE_FREE_URL = "https://opencode.ai/zen/v1"
+# Console routes and prompt-caches per conversation via this header; Go rejects
+# chat requests without it. Kept in sync with connectors.models._SESSION_ID.
+_OPENCODE_SESSION_ID = "ses_openfactory"
 
 _MODEL_PRESETS: dict[str, dict[str, str]] = {
     "opencode-go": {
@@ -497,7 +503,7 @@ _MODEL_PRESETS: dict[str, dict[str, str]] = {
         "planner": "claude-haiku-5-5",
     },
     "opencode-free": {
-        "base": _OPENCODE_ZEN_URL,
+        "base": _OPENCODE_FREE_URL,
         "coder": "big-pickle",
         "planner": "deepseek-v4.1-flash-free",
     },
@@ -553,7 +559,7 @@ _PLANNER_PRESETS: dict[str, list[str]] = {
 
 _CONNECTOR_LABELS = {
     "opencode-go": "OpenCode Go",
-    "opencode-zen": "OpenCode Console (Zen)",
+    "opencode-zen": "OpenCode Console (pay-as-you-go)",
     "opencode-free": "OpenCode free",
     "openai-compatible": "OpenAI-compatible",
 }
@@ -588,11 +594,19 @@ def _response_detail(response: httpx.Response) -> str:
 
 
 def _verify_model(
-    base_url: str, model: str, key: str | None = None, *, timeout: float = 45.0
+    base_url: str,
+    model: str,
+    key: str | None = None,
+    *,
+    timeout: float = 45.0,
+    session_id: str | None = None,
 ) -> _Check:
     """Strictly verify an OpenAI-compatible endpoint and one tiny completion."""
     base = base_url.rstrip("/")
     headers = {"Authorization": f"Bearer {key}"} if key else {}
+    if session_id:
+        # Console recommends a stable session id; Go rejects requests without it.
+        headers["x-opencode-session"] = session_id
     models: tuple[str, ...] = ()
 
     try:
@@ -817,8 +831,12 @@ def _configure_model(state: _SetupState, *, verify: bool = True) -> None:
             "Model setup",
             [
                 _Choice("opencode-go", "OpenCode Go", "API key — subscription models"),
-                _Choice("opencode-zen", "OpenCode Console (Zen)", "API key — pay-as-you-go"),
-                _Choice("opencode-free", "OpenCode free models", "no key — rate limited"),
+                _Choice("opencode-zen", "OpenCode Console", "API key — pay-as-you-go"),
+                _Choice(
+                    "opencode-free",
+                    "OpenCode free models",
+                    "no key — served to the OpenCode app only",
+                ),
                 _Choice(
                     "openai-compatible",
                     "Local or OpenAI-compatible",
@@ -845,14 +863,17 @@ def _configure_model(state: _SetupState, *, verify: bool = True) -> None:
         if preset == "opencode-free":
             state.model_key = ""
             _note(
-                "Free models need no key. They are rate limited and can be "
-                "unavailable at peak times."
+                "Free models need no key, but OpenCode serves them only to its "
+                "own app: requests from this gateway are refused with the "
+                "free-limit message. Prefer a Console/Go key or a local "
+                "OpenAI-compatible endpoint."
             )
         else:
             _note(
                 [
-                    "OpenCode Go and Zen are hosted OpenAI-compatible endpoints.",
-                    "Go is included with a subscription; Zen is pay-as-you-go.",
+                    "OpenCode Go and Console are hosted OpenAI-compatible endpoints.",
+                    "Go is included with a subscription; Console is pay-as-you-go.",
+                    "Go requires a session header; OpenFactory sends it automatically.",
                 ]
             )
             state.model_key = _prompt_secret(
@@ -867,7 +888,10 @@ def _configure_model(state: _SetupState, *, verify: bool = True) -> None:
             )
             if not state.model_key:
                 console.print(
-                    "[yellow]No key entered — checking OpenCode's free models instead.[/yellow]"
+                    "[yellow]No key entered — OpenCode serves free models only to "
+                    "its own app, so the gateway will be refused. Falling back to "
+                    "free models anyway; consider a Console key or a local "
+                    "endpoint.[/yellow]"
                 )
                 state.model_connector = "opencode-free"
                 free = _MODEL_PRESETS["opencode-free"]
@@ -882,7 +906,10 @@ def _configure_model(state: _SetupState, *, verify: bool = True) -> None:
             return
 
         check = _verify_model(
-            state.model_base, state.coder_model, state.model_key_for_check
+            state.model_base,
+            state.coder_model,
+            state.model_key_for_check,
+            session_id=_OPENCODE_SESSION_ID,
         )
         action = _handle_check(check, f"Model · {state.coder_model}")
         if action in {"ok", "continue"}:
@@ -1336,7 +1363,9 @@ def init(
     else:
         if connector_requires_key(state.model_connector) and not state.model_key:
             console.print(
-                "[yellow]No model API key found — using OpenCode free models.[/yellow]"
+                "[yellow]No model API key found — using OpenCode free models, "
+                "which OpenCode serves only to its own app. Gateway runs will "
+                "be refused until a key or local endpoint is configured.[/yellow]"
             )
             state.model_connector = "opencode-free"
             free = _MODEL_PRESETS["opencode-free"]
@@ -1354,7 +1383,14 @@ def init(
             )
         if verify:
             model_check = _verify_model(
-                state.model_base, state.coder_model, state.model_key_for_check
+                state.model_base,
+                state.coder_model,
+                state.model_key_for_check,
+                session_id=(
+                    _OPENCODE_SESSION_ID
+                    if state.model_connector.startswith("opencode")
+                    else None
+                ),
             )
             _handle_check(model_check, f"Model · {state.coder_model}")
             state.model_verified = model_check.ok
@@ -1656,7 +1692,12 @@ def doctor() -> None:
         else:
             key = None
             add("ok", "model key", "not required (free models)")
-        check = _verify_model(base_url, model, key)
+        check = _verify_model(
+            base_url,
+            model,
+            key,
+            session_id=_OPENCODE_SESSION_ID if connector.startswith("opencode") else None,
+        )
         level = {"ok": "ok", "warn": "warn", "fail": "fail"}[check.level]
         add(level, "model connection", check.detail)
 
@@ -1841,7 +1882,14 @@ def render(
     settings = get_settings()
     load_plugins(settings)
     if connector:
-        settings = settings.model_copy(update={"model_connector": connector})
+        update: dict[str, str] = {"model_connector": connector}
+        preset = _MODEL_PRESETS.get(connector)
+        if preset and "base" in preset and connector != "openai-compatible":
+            # The endpoint belongs to the connector: switching to opencode-go
+            # must not keep the Console base (Go needs its own URL, and it
+            # requires the session header this connector adds).
+            update["zen_base_url"] = preset["base"]
+        settings = settings.model_copy(update=update)
     try:
         content = render_litellm_config(settings)
     except ValueError as exc:

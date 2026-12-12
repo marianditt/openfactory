@@ -45,7 +45,7 @@ class ModelsConfig(BaseModel):
     connector: str = "opencode-zen"
     coder_alias: str = "factory/coder"
     planner_alias: str = "factory/planner"
-    zen_base_url: str = "https://opencode.ai/zen/v1"
+    zen_base_url: str = "https://opencode.ai/inference/openai/v1"
     zen_coder_model: str = "claude-opus-5"
     zen_planner_model: str = "claude-haiku-5-5"
     openai_base_url: str = "https://api.openai.com/v1"
