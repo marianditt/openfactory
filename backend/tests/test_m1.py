@@ -159,6 +159,23 @@ def test_compose_gives_litellm_a_key_database() -> None:
     assert services["litellm-db"]["networks"] == ["default"]
 
 
+def test_compose_never_clobbers_env_file_secrets() -> None:
+    import yaml
+
+    stack = yaml.safe_load((REPO_ROOT / "compose.yaml").read_text(encoding="utf-8"))
+    for service in ("litellm", "backend", "cockpit"):
+        env = stack["services"][service].get("environment", {})
+        # `environment:` overrides env_file; re-declaring a secret here would
+        # resolve ${VAR:-} from the compose process and replace the real key
+        # with an empty string when the shell does not export it.
+        assert "OPENCODE_API_KEY" not in env, service
+        assert "OPENFACTORY_OPENAI_API_KEY" not in env, service
+        assert "LITELLM_MASTER_KEY" not in env, service
+    # The services that need secrets load them from the generated env file.
+    for service in ("litellm", "backend"):
+        assert "env_file" in stack["services"][service], service
+
+
 def test_plugin_registry_loads_model_connector(tmp_path: Path) -> None:
     plugins = tmp_path / "plugins"
     plugins.mkdir()

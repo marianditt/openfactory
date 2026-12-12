@@ -92,12 +92,23 @@ def _require_binary(name: str) -> str:
 
 
 def _compose_base(cwd: Path | None = None) -> list[str]:
-    """Compose invocation rooted at the project, using the generated stack file."""
+    """Compose invocation rooted at the project, using the generated stack file.
+
+    ``--env-file`` makes ``${VAR}`` interpolations inside the Compose file
+    resolve from the generated secrets file. Without it, Compose only reads
+    the invoking shell (and a root ``.env`` if one exists), so ``environment:``
+    entries such as ``OPENCODE_API_KEY: ${OPENCODE_API_KEY:-}`` would override
+    the service's ``env_file`` value with an empty string — the gateway would
+    then authenticate with nothing.
+    """
     project = (cwd or Path.cwd()).resolve()
     command = ["docker", "compose"]
     compose_file = project / COMPOSE_PATH
     if compose_file.is_file():
         command += ["-f", str(compose_file), "--project-directory", str(project)]
+        env_file = project / ENV_PATH
+        if env_file.is_file():
+            command += ["--env-file", str(env_file)]
     return command
 
 
@@ -682,6 +693,33 @@ def _verify_model(
     if completion.status_code in {401, 403}:
         return _Check("fail", f"the endpoint rejected the API key: {detail}", models)
     return _Check("fail", f"{completion.status_code}: {detail}", models)
+
+
+def _verify_gateway(base_url: str, master_key: str, alias: str) -> tuple[str, str]:
+    """One tiny completion through the local LiteLLM gateway.
+
+    The upstream model check proves the key works against the provider; this
+    proves the running stack actually hands that key to the gateway (env_file
+    wiring, rendered config, and alias all in one request).
+    """
+    base = base_url.rstrip("/")
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            response = client.post(
+                f"{base}/v1/chat/completions",
+                headers={"Authorization": f"Bearer {master_key}"},
+                json={
+                    "model": alias,
+                    "messages": [{"role": "user", "content": "Reply with OK"}],
+                    "max_tokens": 8,
+                },
+            )
+    except httpx.HTTPError as exc:
+        return "warn", f"gateway not reachable at {base}: {exc} (is the stack up?)"
+    if response.status_code == 200:
+        return "ok", f"answered through {base}"
+    detail = _response_detail(response)
+    return "fail", f"{response.status_code} from the gateway: {detail}"
 
 
 def _verify_github(
@@ -1751,6 +1789,13 @@ def doctor() -> None:
         )
         level = {"ok": "ok", "warn": "warn", "fail": "fail"}[check.level]
         add(level, "model connection", check.detail)
+
+        gateway_level, gateway_detail = _verify_gateway(
+            settings.litellm_base_url,
+            settings.litellm_master_key,
+            from_manifest.coder_model.split("/")[-1],
+        )
+        add(gateway_level, "gateway connection", gateway_detail)
 
         if manifest.repository.default:
             token = settings.github_token

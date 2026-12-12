@@ -28,9 +28,10 @@ services:
       - path: ./.openfactory/.env
         required: false
     environment:
-      OPENCODE_API_KEY: ${OPENCODE_API_KEY:-}
-      OPENFACTORY_OPENAI_API_KEY: ${OPENFACTORY_OPENAI_API_KEY:-}
-      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-openfactory-master}
+      # Secrets come from env_file (.openfactory/.env) and must NOT be
+      # re-declared here: `environment:` overrides env_file, and ${VAR:-}
+      # interpolation reads the compose process (or --env-file), so a missing
+      # shell export would clobber the real key with an empty string.
       # Virtual keys are stored in Postgres; without it LiteLLM refuses
       # /key/generate with "DB not connected".
       DATABASE_URL: postgresql://litellm:${LITELLM_DB_PASSWORD:-openfactory-local}@litellm-db:5432/litellm

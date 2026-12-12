@@ -477,6 +477,41 @@ def test_init_non_interactive_requires_both_keys(
     assert "default: acme/widgets" in manifest
 
 
+def test_compose_base_reads_the_generated_env_file(tmp_path: Path) -> None:
+    state = tmp_path / ".openfactory"
+    state.mkdir()
+    (state / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    assert "--env-file" not in cli._compose_base(tmp_path)
+
+    (state / ".env").write_text("X=1\n", encoding="utf-8")
+    base = cli._compose_base(tmp_path)
+    assert "--env-file" in base
+    assert str(state / ".env") in base
+
+
+def test_verify_gateway_reports_a_broken_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    responses = {
+        "http://localhost:4000/v1/chat/completions": httpx.Response(200, json={}),
+    }
+    monkeypatch.setattr(cli.httpx, "Client", lambda **kwargs: _FakeClient(responses))
+    level, detail = cli._verify_gateway("http://localhost:4000", "master", "coder")
+    assert level == "ok"
+    assert "answered" in detail
+
+    responses = {
+        "http://localhost:4000/v1/chat/completions": httpx.Response(
+            401,
+            json={"error": {"message": "The api_key client option must be set"}},
+        ),
+    }
+    monkeypatch.setattr(cli.httpx, "Client", lambda **kwargs: _FakeClient(responses))
+    level, detail = cli._verify_gateway("http://localhost:4000", "", "coder")
+    assert level == "fail"
+    assert "api_key client option" in detail
+
+
 def test_verify_github_requires_push_permission(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
