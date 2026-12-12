@@ -44,7 +44,7 @@ together.
 ```
 back · status · id · repo · cancel
 task · issue · branch · sha
-[ pull request card ]                   ← number, state, branch, merged sha, Open, Sync
+[ pull request card ]                   ← number, state, branch, merged sha, Open, Reject, Sync
 [ attention card + answer form ]        ← only while pending, else omitted
 pipeline (intake → clarify → code → commit → publish → review → merge → done)
 [ Stream | Changes ]                    ← segmented tabs
@@ -52,8 +52,11 @@ pipeline (intake → clarify → code → commit → publish → review → merg
   changes: unified diff with per-file stats
 ```
 
-A `pr_review` interrupt shows the PR link and the choices **Approve and merge** / **Leave open**.
-The card's **Sync** button refreshes PR state from GitHub without resuming the run.
+A `pr_review` interrupt shows the PR link and the choices **Approve and merge** /
+**Reject and close** / **Leave open**; the reject choice renders as a destructive button.
+The card's **Sync** button refreshes PR state from GitHub without resuming the run, and its
+**Reject** button closes the PR without merging — through the pending review when there is
+one, or directly when the run already ended with the PR left open.
 
 The stream and diff live in a bounded, internally scrolling region so the page keeps
 its place on mobile.
@@ -93,7 +96,8 @@ Rules:
 - `RunList` — status dots, filters, a `needs you` chip, relative timestamps.
 - `PhaseGraph` — React Flow pipeline: intake → clarify → code → commit → publish → review →
   merge → done. Providers without pull requests stop at commit.
-- `PullRequestCard` — PR number/state/branch/merged sha, an external link, and a state sync action.
+- `PullRequestCard` — PR number/state/branch/merged sha, an external link, a destructive
+  reject action (close without merging), and a state sync action.
 - `LogStream` — SSE-backed, filterable, auto-scrolls only when pinned to the bottom.
 - `InterruptPanel` — typed interrupt cards with textarea/quick choices and a PR link for review;
   inbox cards link back to their run.

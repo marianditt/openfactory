@@ -100,3 +100,19 @@ export function useSyncPullRequest(runId: string | null) {
     },
   });
 }
+
+export function useRejectPullRequest(runId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.closePullRequest(runId!),
+    onSuccess: (run) => {
+      queryClient.setQueryData(["run", run.id], run);
+      queryClient.invalidateQueries({ queryKey: ["run", runId] });
+      queryClient.invalidateQueries({ queryKey: ["runs"] });
+      // Rejecting may resolve a pending `pr_review` interrupt instead of the
+      // respond endpoint, so the inbox must converge too.
+      queryClient.invalidateQueries({ queryKey: ["interrupts", runId] });
+      queryClient.invalidateQueries({ queryKey: ["inbox"] });
+    },
+  });
+}

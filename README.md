@@ -16,8 +16,8 @@ so you stay in control without babysitting a terminal.
 
 1. **You submit a task** in the cockpit (optionally linked to an issue).
 2. **OpenFactory runs it** — planning, coding, and checks happen in an isolated workspace.
-3. **You review the result** — inspect the diff, answer questions, and approve or leave the pull
-   request open.
+3. **You review the result** — inspect the diff, answer questions, and approve, reject, or leave
+   the pull request open.
 
 Under the hood OpenFactory plans and executes the work in an isolated workspace and uses pluggable
 connectors for repositories and models. See [architecture](docs/architecture.md) for the full

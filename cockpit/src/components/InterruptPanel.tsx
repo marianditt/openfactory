@@ -23,6 +23,9 @@ function choicesOf(interrupt: Interrupt): string[] {
   return Array.isArray(raw) ? raw.map(String) : [];
 }
 
+/** Choice labels that reject/close something render as destructive buttons. */
+const REJECT_CHOICE = /^(reject|decline|deny|discard|dismiss|close)\b/i;
+
 function InterruptCard({
   interrupt,
   showRunLink,
@@ -114,7 +117,7 @@ function InterruptCard({
           {choices.map((choice) => (
             <Button
               key={choice}
-              variant="outline"
+              variant={REJECT_CHOICE.test(choice) ? "danger" : "outline"}
               size="sm"
               disabled={respond.isPending}
               onClick={() => submit(choice)}

@@ -11,6 +11,7 @@ const INVALIDATING = new Set([
   "interrupt.created",
   "interrupt.answered",
   "artifact.updated",
+  "run.pr",
 ]);
 
 export function useRunEvents(runId: string | null) {

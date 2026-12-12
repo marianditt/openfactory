@@ -95,5 +95,6 @@ export const EVENT_TYPES = [
   "interrupt.created",
   "interrupt.answered",
   "artifact.updated",
+  "run.pr",
   "error",
 ] as const;

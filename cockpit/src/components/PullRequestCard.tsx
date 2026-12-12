@@ -1,6 +1,6 @@
-import { ExternalLink, GitMerge, GitPullRequest, Loader2, RefreshCw } from "lucide-react";
+import { Ban, ExternalLink, GitMerge, GitPullRequest, Loader2, RefreshCw } from "lucide-react";
 import type { Run } from "../lib/types";
-import { useSyncPullRequest } from "../hooks/useRuns";
+import { useRejectPullRequest, useSyncPullRequest } from "../hooks/useRuns";
 import { shortSha } from "../lib/format";
 import { cn } from "../lib/cn";
 import { Badge } from "./ui/badge";
@@ -15,8 +15,11 @@ function stateTone(state: string | null): "success" | "info" | "warning" | "neut
 
 export function PullRequestCard({ run }: { run: Run }) {
   const sync = useSyncPullRequest(run.id);
+  const reject = useRejectPullRequest(run.id);
   const number = run.pr_number;
   const merged = run.pr_state === "merged";
+  const pendingAction = sync.isPending || reject.isPending;
+  const actionError = (reject.error ?? sync.error) as Error | null | undefined;
 
   return (
     <section className="surface overflow-hidden">
@@ -65,10 +68,26 @@ export function PullRequestCard({ run }: { run: Run }) {
               <ExternalLink className="h-3 w-3" />
             </a>
           )}
+          {run.pr_state !== "merged" && run.pr_state !== "closed" && (
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={pendingAction}
+              onClick={() => reject.mutate()}
+              title="Close this pull request without merging"
+            >
+              {reject.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Ban className="h-3.5 w-3.5" />
+              )}
+              Reject
+            </Button>
+          )}
           <Button
             variant="outline"
             size="sm"
-            disabled={sync.isPending}
+            disabled={pendingAction}
             onClick={() => sync.mutate()}
             title="Refresh pull request state"
           >
@@ -81,8 +100,8 @@ export function PullRequestCard({ run }: { run: Run }) {
           </Button>
         </div>
 
-        {sync.error && (
-          <p className="w-full text-[11px] text-rose-300">{(sync.error as Error).message}</p>
+        {actionError && (
+          <p className="w-full text-[11px] text-rose-300">{actionError.message}</p>
         )}
       </div>
     </section>

@@ -95,8 +95,9 @@ tokens, and component inventory: [`cockpit.md`](cockpit.md).
 9. For pull-request providers, `publish` pushes the branch and opens a PR. The backend owns the
    token; the job workspace was cloned from a local mirror and never had credentials.
 10. When `OPENFACTORY_PR_REVIEW=1`, `review` raises a `pr_review` interrupt. Approving resumes the
-    graph and merges; leaving it open ends the run with the PR still open. The cockpit can re-sync
-    PR state from GitHub at any time.
+    graph and merges; rejecting closes the PR on the provider; leaving it open ends the run
+    with the PR still open. The cockpit can re-sync PR state from GitHub at any time, and can
+    reject an open PR later from the run's PR card (`POST /pull-request/close`).
 11. Run becomes `succeeded` (or `failed` with an error event). Cockpit shows the diff and PR.
 
 Providers without pull requests (a custom directory provider, or the test fixture) stop after
@@ -145,7 +146,7 @@ All human input is an interrupt with a `kind`:
 | --- | --- | --- | --- |
 | `agent_question` | build agent | question text, optional choices | free-text answer |
 | `graph_decision` | LangGraph node | prompt + choices (e.g. retry/abort) | choice buttons |
-| `pr_review` | review step | PR link/number, summary, branch | approve+merge / leave open |
+| `pr_review` | review step | PR link/number, summary, branch | approve+merge / reject+close / leave open |
 
 OpenCode headless is one-shot, so agent questions are mediated by the graph: agents emit a
 structured sentinel, the runner parses it, and a dedicated `clarify` node raises the interrupt

@@ -220,6 +220,10 @@ class FakePRProvider(FixtureRepoProvider):
         assert number == 9
         return "merged-sha"
 
+    async def close_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
+        assert number == 9
+        return PullRequest(number=number, url="https://example.test/pull/9", state="closed")
+
     async def sync_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
         return PullRequest(number=number, url="https://example.test/pull/9", state="merged")
 
@@ -277,6 +281,63 @@ async def test_graph_pr_review_and_merge(tmp_path: Path) -> None:
         assert finished.pr_state == "merged"
         assert finished.merged_sha == "merged-sha"
         assert "Merged PR #9" in (finished.summary or "")
+
+
+async def test_graph_pr_review_reject_closes_pr(tmp_path: Path) -> None:
+    register_repo_provider("fakepr", FakePRProvider)
+    settings = Settings(
+        _env_file=None,
+        db_path=tmp_path / "openfactory.db",
+        checkpoints_path=tmp_path / "checkpoints.db",
+        workspaces_dir=tmp_path / "workspaces",
+        mirrors_dir=tmp_path / "mirrors",
+        fixture_repo=REPO_ROOT / "fixtures" / "demo-repo",
+        testing=True,
+        repo_connector="fakepr",
+    )
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(settings, store, recorder, FakeAgent(settings), checkpointer)
+        run = await store.create_run(RunCreate(task="Add pagination", repo="owner/name"))
+
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        await store.answer_interrupt(run.id, pending[0].id, "Yes, add tests")
+
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert pending[0].kind.value == "pr_review"
+        assert "Reject and close" in pending[0].payload["choices"]
+
+        await store.answer_interrupt(run.id, pending[0].id, "Reject and close")
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+        assert finished.pr_state == "closed"
+        assert finished.merged_sha is None
+        assert "rejected" in (finished.summary or "")
+
+        merge_events = [
+            event
+            for event in await store.list_events(run.id)
+            if event.type == "phase.finished" and event.data.get("phase") == "merge"
+        ]
+        assert merge_events
+        assert merge_events[-1].data.get("closed") is True
+        assert merge_events[-1].data.get("merged") is False
 
 
 def test_test_factory_requires_explicit_testing() -> None:

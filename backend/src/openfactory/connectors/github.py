@@ -198,6 +198,15 @@ class GitHubClient:
             raise GitHubError(str(payload.get("message") or "GitHub refused the merge"))
         return str(payload.get("sha") or "")
 
+    async def close_pull_request(self, ref: RepoRef, number: int) -> PullRequest:
+        """Close a pull request without merging it (rejection)."""
+        payload = await self._request(
+            "PATCH",
+            ref.api_path(f"/pulls/{number}"),
+            json={"state": "closed"},
+        )
+        return _pull_request(payload)
+
 
 def _pull_request(payload: dict[str, Any]) -> PullRequest:
     number = int(payload.get("number") or 0)

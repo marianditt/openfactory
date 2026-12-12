@@ -38,7 +38,7 @@ Base URL: `/api`. JSON in/out unless noted. The cockpit is the only client.
   "id": 42,
   "run_id": "run_...",
   "seq": 7,
-  "type": "run.created|run.status|phase.started|phase.finished|log|interrupt.created|interrupt.answered|artifact.updated|error",
+  "type": "run.created|run.status|phase.started|phase.finished|log|interrupt.created|interrupt.answered|artifact.updated|run.pr|error",
   "level": "info|warn|error",
   "message": "string|null",
   "data": { },
@@ -157,6 +157,14 @@ commit.
 Refresh `pr_state`/`merged_sha` from the repository provider (GitHub). Response: `200` + `Run`.
 `409` if the run has no PR or the provider has no pull requests; `502` if GitHub rejects the call.
 
+### `POST /api/runs/{run_id}/pull-request/close`
+Reject the run's pull request: close it without merging. While a `pr_review` interrupt is
+pending, rejection is the review decision — the interrupt is answered with
+`Reject and close` and the graph closes the PR when the run resumes. Otherwise the PR is
+closed directly (e.g. a run that ended with the PR left open). Response: `200` + `Run`.
+`404` unknown run; `409` no PR, already merged, or no pull-request support; `502` if GitHub
+rejects the call.
+
 ### `POST /api/runs/{run_id}/cancel`
 Request cancellation. `202` + `Run`.
 
@@ -174,5 +182,7 @@ Standard FastAPI status codes (400/404/409/503).
 - `repo` accepts `owner/name`, a GitHub HTTPS URL, or `git@github.com:owner/name`. `issue` accepts
   `#123` or an issue URL. If `repo` is omitted, the backend uses `OPENFACTORY_REPO_DEFAULT`.
 - `pr_review` interrupts carry `pr_url`, `pr_number`, `branch`, `commit_sha`, `summary`, and
-  `choices` (`Approve and merge`, `Leave open`).
+  `choices` (`Approve and merge`, `Reject and close`, `Leave open`). Answering with a
+  rejection (the button, or free text starting with reject/close/decline/…) makes the graph
+  close the PR instead of merging or leaving it open.
 - The backend enforces one running job; extra runs stay `queued`.

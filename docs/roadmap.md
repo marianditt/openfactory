@@ -34,7 +34,7 @@ Out of scope: GitHub, PRs, push, guided setup, multi-repo, auth, parallelism.
 
 - `RepoProvider` interface finalized; GitHub implementation (PAT).
 - Backend mirror + credential-free job clone + backend fetch/push (no token in sandbox).
-- Push branch, open PR, `pr_review` interrupt, cockpit review + merge.
+- Push branch, open PR, `pr_review` interrupt, cockpit review + merge or reject.
 - Sandbox hardening pass: internal network verified, egress allowlist tested, resource limits,
   permission regression tests.
 - LiteLLM per-job virtual keys + retry/fallback policy + error surfacing.
@@ -48,7 +48,8 @@ Acceptance criteria:
   *Verified from a checkout; publishing versioned images is the remaining distribution step.*
 - [x] A GitHub issue produces a PR; the sandbox never sees the PAT (mirror + credential-free clone;
   covered by provider/graph tests against a local remote and a mocked API).
-- [x] Cockpit can approve and merge; status round-trips from GitHub (`pr_review` interrupt + Sync).
+- [x] Cockpit can approve and merge, reject and close, or leave a PR open; status round-trips
+  from GitHub (`pr_review` interrupt + Sync).
 - [x] `openfactory add connector` produces a documented scaffold that is imported at startup.
 
 Also delivered: `.openfactory/` state generation (manifest, `.env`, stack, gateway, plugins, data),
