@@ -57,6 +57,12 @@ async def _git(
     process = await asyncio.create_subprocess_exec(
         "git",
         *GIT_IDENTITY,
+        # The sandbox chowns each workspace to the agent uid so the agent can
+        # edit it; git running as the backend user then sees a repo owned by
+        # someone else and refuses to touch it. The backend created these
+        # workspaces itself, so declare them safe per invocation.
+        "-c",
+        f"safe.directory={cwd}",
         *auth,
         *args,
         cwd=cwd,

@@ -16,6 +16,7 @@ from openfactory.connectors.github import (
     parse_repo_ref,
 )
 from openfactory.connectors.repos import GitHubRepoProvider
+from openfactory.connectors.repos import _git as provider_git
 
 
 def _git(*args: str, cwd: Path | None = None) -> str:
@@ -26,6 +27,37 @@ def _git(*args: str, cwd: Path | None = None) -> str:
         capture_output=True,
         text=True,
     ).stdout.strip()
+
+
+async def test_git_declares_the_workspace_safe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The sandbox owns workspaces as the agent uid; backend git must cope.
+
+    DockerSandbox chowns each workspace to the agent's uid so the agent can edit
+    it. Git running as the backend user would refuse with "dubious ownership";
+    every provider invocation must declare the workspace safe.
+    """
+    from openfactory.connectors import repos
+
+    recorded: dict[str, tuple] = {}
+
+    class FakeProcess:
+        returncode = 0
+
+        async def communicate(self):
+            return b"ok", b""
+
+    async def fake_exec(*argv: object, **kwargs: object):
+        recorded["argv"] = tuple(argv)
+        return FakeProcess()
+
+    monkeypatch.setattr(repos.asyncio, "create_subprocess_exec", fake_exec)
+    await provider_git(tmp_path, "status", home=tmp_path / "home")
+
+    argv = recorded["argv"]
+    assert argv[0] == "git"
+    assert f"safe.directory={tmp_path}" in argv
 
 
 @pytest.fixture
