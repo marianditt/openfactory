@@ -15,8 +15,10 @@ provider side) and "downstream" (the consumer side) must be unambiguous.
 - Introduce a **model connector**: the source of models, mirroring repo connectors. M0 ships
   `opencode-zen` (default) and `openai-compatible`.
 - Agents/OpenCode always request stable aliases `factory/coder` and `factory/planner`.
+  **Update (2026-12-12):** the planner agent was removed — one builder agent implements the task
+  directly, so the single stable alias is `factory/coder`.
 - A connector renders a LiteLLM `model_list` (`openfactory models render`), mapping aliases
-  (`coder`, `planner`) to upstream models.
+  (`coder`, `planner`) to upstream models. **Update (2026-12-12):** `model_list` maps only `coder`.
 - All model traffic flows through **LiteLLM**. Only the proxy holds upstream keys. In M0 the sandbox
   gets the LiteLLM master key as `OPENFACTORY_LLM_KEY`; M1 replaces it with per-job virtual keys.
 - Direction is defined relative to the gateway: upstream = provider, downstream = consumer.

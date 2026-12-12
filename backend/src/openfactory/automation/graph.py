@@ -1,10 +1,11 @@
 """The run graph.
 
-    intake → plan → clarify → guard → code → commit → publish → review → merge → done
+    intake → guard → code → commit → publish → review → merge → done
 
-`clarify` and `review` are the only places that pause. Everything with side
-effects happens before its interrupt, so resuming never repeats a push or a PR.
-Providers that do not support pull requests stop after `commit`.
+`code` may pause through `clarify` when the agent asks a question, and `review`
+is where pull requests wait for approval. Everything with side effects happens
+before its interrupt, so resuming never repeats a commit or a push. Providers
+that do not support pull requests stop after `commit`.
 """
 
 from __future__ import annotations
@@ -66,8 +67,6 @@ def _pr_body(state: RunState) -> str:
     parts: list[str] = []
     if state.get("summary"):
         parts.append(str(state["summary"]))
-    if state.get("plan"):
-        parts.extend(["## Plan", str(state["plan"])])
     number = _issue_number(state.get("issue"))
     if number:
         parts.append(f"Closes #{number}")
@@ -115,29 +114,6 @@ def build_graph(deps: GraphDeps, checkpointer):
             "repo_context": context,
         }
 
-    async def plan(state: RunState) -> RunState:
-        run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Planning", {"phase": "plan"})
-        result = await agent.plan(
-            task=state["task"],
-            workspace=Path(state["workspace"]),
-            repo_context=state.get("repo_context") or "",
-            emit=lambda *args, **kwargs: emit(run_id, *args, **kwargs),
-            run_id=run_id,
-        )
-        if result.status == "error":
-            raise RuntimeError(result.error or "the planner failed")
-        question = result.question if result.status == "question" else None
-        if result.status == "question" and not question:
-            question = "Could you clarify what you want?"
-        await emit(
-            run_id,
-            "phase.finished",
-            "Plan ready" if not question else "Waiting for clarification",
-            {"phase": "plan", "status": result.status},
-        )
-        return {"plan": result.plan or result.text, "question": question}
-
     async def clarify(state: RunState) -> RunState:
         question = state.get("question")
         if not question:
@@ -149,7 +125,6 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "kind": "agent_question",
                 "title": "The agent needs a clarification",
                 "question": question,
-                "plan": state.get("plan"),
             }
         )
         await emit(run_id, "phase.finished", "Clarified", {"phase": "clarify"})
@@ -165,7 +140,6 @@ def build_graph(deps: GraphDeps, checkpointer):
         await emit(run_id, "phase.started", "Implementing", {"phase": "code"})
         result = await agent.implement(
             task=state["task"],
-            plan=state.get("plan"),
             answer=state.get("answer"),
             workspace=Path(state["workspace"]),
             repo_context=state.get("repo_context") or "",
@@ -174,13 +148,20 @@ def build_graph(deps: GraphDeps, checkpointer):
         )
         if result.status == "error":
             raise RuntimeError(result.error or "the builder failed")
+        if result.status == "question" and not result.question:
+            result.question = "Could you clarify what you want?"
         await emit(
             run_id,
             "phase.finished",
-            "Implementation ready",
+            "Implementation ready"
+            if result.status != "question"
+            else "Waiting for clarification",
             {"phase": "code", "status": result.status},
         )
-        return {"summary": result.summary or result.text or "Change implemented"}
+        return {
+            "summary": result.summary or result.text or "Change implemented",
+            "question": result.question if result.status == "question" else None,
+        }
 
     async def commit(state: RunState) -> RunState:
         run_id = state["run_id"]
@@ -263,7 +244,6 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "branch": state.get("branch"),
                 "commit_sha": state.get("commit_sha"),
                 "summary": state.get("summary"),
-                "plan": state.get("plan"),
                 "choices": ["Approve and merge", "Leave open"],
             }
         )
@@ -311,6 +291,9 @@ def build_graph(deps: GraphDeps, checkpointer):
         await emit(run_id, "phase.finished", "Done", {"phase": "done"})
         return {}
 
+    def after_code(state: RunState) -> str:
+        return "clarify" if state.get("question") else "commit"
+
     def after_commit(state: RunState) -> str:
         provider = provider_for(state)
         if provider.supports_pull_requests and state.get("repo"):
@@ -322,7 +305,6 @@ def build_graph(deps: GraphDeps, checkpointer):
 
     graph = StateGraph(RunState)
     graph.add_node("intake", intake)
-    graph.add_node("plan", plan)
     graph.add_node("clarify", clarify)
     graph.add_node("guard", guard)
     graph.add_node("code", code)
@@ -333,11 +315,13 @@ def build_graph(deps: GraphDeps, checkpointer):
     graph.add_node("done", done)
 
     graph.add_edge(START, "intake")
-    graph.add_edge("intake", "plan")
-    graph.add_edge("plan", "clarify")
-    graph.add_edge("clarify", "guard")
+    graph.add_edge("intake", "guard")
     graph.add_edge("guard", "code")
-    graph.add_edge("code", "commit")
+    graph.add_conditional_edges(
+        "code", after_code, {"clarify": "clarify", "commit": "commit"}
+    )
+    # A clarified answer re-enters guard so cancellation is re-checked first.
+    graph.add_edge("clarify", "guard")
     graph.add_conditional_edges(
         "commit", after_commit, {"publish": "publish", "done": "done"}
     )

@@ -64,7 +64,6 @@ export interface DiffResponse {
 export interface PublicConfig {
   agent: string;
   model: string;
-  planner_model: string;
   sandbox_enabled: boolean;
   model_connector: string;
   model_requires_key: boolean;

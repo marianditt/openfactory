@@ -98,7 +98,6 @@ class Settings(BaseSettings):
     # Agent and model aliases. The factory currently drives OpenCode's default
     # agent; agent orchestration is a later milestone.
     coder_model: str = "factory/coder"
-    planner_model: str = "factory/planner"
 
     # Models / connectors
     model_connector: str = "opencode-zen"
@@ -106,10 +105,8 @@ class Settings(BaseSettings):
     # LiteLLM appends /chat/completions to this base.
     zen_base_url: str = "https://opencode.ai/inference/openai/v1"
     zen_coder_model: str = "claude-opus-5"
-    zen_planner_model: str = "claude-haiku-5-5"
     openai_base_url: str = "https://api.openai.com/v1"
     openai_coder_model: str = "gpt-4.1"
-    openai_planner_model: str = "gpt-4.1-mini"
 
     # Sandbox
     sandbox_image: str = "openfactory-sandbox:dev"
@@ -155,12 +152,6 @@ class Settings(BaseSettings):
         if self.uses_opencode_connector:
             return self.zen_coder_model
         return self.openai_coder_model
-
-    @property
-    def planner_model_id(self) -> str:
-        if self.uses_opencode_connector:
-            return self.zen_planner_model
-        return self.openai_planner_model
 
     def host_workspace_for(self, local_workspace: Path) -> Path:
         """Map a container-side workspace path to the host path Docker must mount."""

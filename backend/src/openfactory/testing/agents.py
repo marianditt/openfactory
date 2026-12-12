@@ -29,10 +29,11 @@ class FakeAgent:
         await emit("log", message, {"stream": "agent", **data})
         await asyncio.sleep(0.12)
 
-    async def plan(
+    async def implement(
         self,
         *,
         task: str,
+        answer: str | None,
         workspace: Path,
         repo_context: str,
         emit: EmitFn,
@@ -40,40 +41,16 @@ class FakeAgent:
     ) -> AgentResult:
         await self._log(emit, "Reading the repository and the task…")
         await self._log(emit, f"Repository context: {repo_context or 'empty'}")
-        await self._log(emit, "Drafting an implementation plan…")
 
-        plan = textwrap.dedent(
-            f"""\
-            1. Inspect the current modules and tests.
-            2. Implement the requested change: {task.strip()}
-            3. Add or update tests where it makes sense.
-            4. Verify the result and summarise the change.
-            """
-        ).strip()
-
-        if self.ask:
+        if self.ask and not answer:
             await self._log(emit, "I need one clarification before writing code.")
             return AgentResult(
                 status="question",
-                text=f"{plan}\n\nQuestion: Should I add a unit test for the new module?",
-                plan=plan,
+                text="Question: Should I add a unit test for the new module?",
                 question="Should I add a unit test for the new module?",
             )
 
-        return AgentResult(status="plan", text=plan, plan=plan)
-
-    async def implement(
-        self,
-        *,
-        task: str,
-        plan: str | None,
-        answer: str | None,
-        workspace: Path,
-        repo_context: str,
-        emit: EmitFn,
-        run_id: str = "",
-    ) -> AgentResult:
-        await self._log(emit, "Applying the plan…")
+        await self._log(emit, "Applying the change…")
         if answer:
             await self._log(emit, f"Using your answer: {answer}")
 

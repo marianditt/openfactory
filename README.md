@@ -77,7 +77,7 @@ openfactory up
 The cockpit is the single place to work with OpenFactory:
 
 - **Runs** — submit a task and follow its progress.
-- **Run detail** — see the plan, live activity, changes, and the resulting pull request.
+- **Run detail** — see live activity, changes, and the resulting pull request.
 - **Inbox** — answer questions and review decisions that are waiting on you.
 - **Settings** — see the active runtime and connector configuration.
 

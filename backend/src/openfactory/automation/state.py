@@ -13,7 +13,6 @@ class RunState(TypedDict, total=False):
     workspace: str
     repo_context: str | None
     base_sha: str | None
-    plan: str | None
     question: str | None
     answer: str | None
     summary: str | None

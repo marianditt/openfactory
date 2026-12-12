@@ -43,10 +43,10 @@ together.
 
 ```
 back · status · id · repo · cancel
-task · issue · branch · sha · plan
+task · issue · branch · sha
 [ pull request card ]                   ← number, state, branch, merged sha, Open, Sync
 [ attention card + answer form ]        ← only while pending, else omitted
-pipeline (intake → plan → clarify → code → commit → publish → review → merge → done)
+pipeline (intake → clarify → code → commit → publish → review → merge → done)
 [ Stream | Changes ]                    ← segmented tabs
   stream: live SSE event log (filterable)
   changes: unified diff with per-file stats
@@ -91,7 +91,7 @@ Rules:
 - `AppNav` (`SideNav`, `MobileNav`) — routed navigation with the pending badge.
 - `Composer` — task, optional repo/issue, ⌘↵ dispatch.
 - `RunList` — status dots, filters, a `needs you` chip, relative timestamps.
-- `PhaseGraph` — React Flow pipeline: intake → plan → clarify → code → commit → publish → review →
+- `PhaseGraph` — React Flow pipeline: intake → clarify → code → commit → publish → review →
   merge → done. Providers without pull requests stop at commit.
 - `PullRequestCard` — PR number/state/branch/merged sha, an external link, and a state sync action.
 - `LogStream` — SSE-backed, filterable, auto-scrolls only when pinned to the bottom.

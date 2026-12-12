@@ -17,9 +17,9 @@ Milestone 1. It is the source of truth for how the pieces fit together.
   the GitHub provider; plugins can register more. The test factory adds a fixture provider, which
   production never registers. Connectors are selected by configuration, not hardcoded, and the repo
   under work is a per-run parameter.
-- **Model connector** — the source of models behind the stable aliases (`factory/coder`,
-  `factory/planner`). Exactly like a repo connector is the source of code, a model connector decides
-  what the aliases resolve to (OpenCode Console/Go, an OpenAI-compatible gateway, later
+- **Model connector** — the source of models behind the stable alias (`factory/coder`). Exactly
+  like a repo connector is the source of code, a model connector decides
+  what the alias resolves to (OpenCode Console/Go, an OpenAI-compatible gateway, later
   Anthropic/AWS…). See [`models.md`](models.md).
 - **Sandbox** — an ephemeral container that runs headless OpenCode against a credential-free clone.
 - **Gateway** — the LiteLLM proxy. All model traffic flows through it; it owns retries, fallbacks,
@@ -84,7 +84,7 @@ tokens, and component inventory: [`cockpit.md`](cockpit.md).
 1. User submits `{task, repo?, issue?}` in the cockpit → `POST /api/runs`.
 2. Backend inserts a `queued` run and emits `run.created`.
 3. Worker claims it (atomically `queued → running`) and emits `run.status` + `phase.started`.
-4. LangGraph runs `intake → plan`. The planner may return a clarifying question.
+4. LangGraph runs `intake → code`. The builder may return a clarifying question.
 5. If a question exists, the `clarify` node calls LangGraph `interrupt()`; the run becomes
    `needs_input` and an `agent_question` interrupt is stored/emitted. The worker stops.
 6. Cockpit shows the card; user answers → `POST /api/runs/{id}/interrupts/{iid}/respond`.
@@ -143,7 +143,7 @@ All human input is an interrupt with a `kind`:
 
 | kind | Raised by | Payload | Cockpit affordance |
 | --- | --- | --- | --- |
-| `agent_question` | planner/build agent | question text, optional choices | free-text answer |
+| `agent_question` | build agent | question text, optional choices | free-text answer |
 | `graph_decision` | LangGraph node | prompt + choices (e.g. retry/abort) | choice buttons |
 | `pr_review` | review step | PR link/number, summary, branch | approve+merge / leave open |
 
@@ -198,7 +198,7 @@ Per job the backend writes a factory-managed bundle into the workspace:
 
 ```
 opencode.json                 providers → LiteLLM, permissions, model/agent defaults
-.opencode/agents/*.md         planner + builder agent definitions
+.opencode/agents/*.md         builder agent definition
 .opencode/skills/*/SKILL.md   injected skills
 AGENTS.md                     repository instructions
 ```
@@ -215,11 +215,11 @@ Details, exact config, and the result protocol: [`opencode-integration.md`](open
 ## 10. LiteLLM gateway
 
 - Compose service exposing an OpenAI-compatible API.
-- `model_list` maps friendly names (`coder`, `planner`) to upstream models. It is **rendered from the
+- `model_list` maps the friendly name (`coder`) to the upstream model. It is **rendered from the
   selected model connector** (`openfactory models render` / `make models`) instead of hand-edited.
-- Agents and OpenCode reference stable aliases (`factory/coder`, `factory/planner`); swapping the
+- Agents and OpenCode reference the stable alias (`factory/coder`); swapping the
   connector or upstream model does not touch prompts or agent config.
-- Per-invocation virtual keys scope the sandbox to the `coder`/`planner` aliases with a short TTL;
+- Per-invocation virtual keys scope the sandbox to the `coder` alias with a short TTL;
   the backend issues and revokes them. If virtual keys are disabled, the master key is the local
   development fallback and `/api/config` reports it.
 - Virtual keys need LiteLLM's key database. Compose runs a private `postgres:16-alpine` sidecar

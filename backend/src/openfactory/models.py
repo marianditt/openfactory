@@ -108,14 +108,12 @@ class HealthResponse(BaseModel):
     version: str
     agent: str = "opencode"
     model: str
-    planner_model: str
     model_connector: str
 
 
 class PublicConfig(BaseModel):
     agent: str = "opencode"
     model: str
-    planner_model: str
     sandbox_enabled: bool
     model_connector: str
     model_requires_key: bool = True

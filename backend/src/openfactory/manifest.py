@@ -44,13 +44,10 @@ class RuntimeConfig(BaseModel):
 class ModelsConfig(BaseModel):
     connector: str = "opencode-zen"
     coder_alias: str = "factory/coder"
-    planner_alias: str = "factory/planner"
     zen_base_url: str = "https://opencode.ai/inference/openai/v1"
     zen_coder_model: str = "claude-opus-5"
-    zen_planner_model: str = "claude-haiku-5-5"
     openai_base_url: str = "https://api.openai.com/v1"
     openai_coder_model: str = "gpt-4.1"
-    openai_planner_model: str = "gpt-4.1-mini"
 
     @field_validator("connector")
     @classmethod
@@ -96,14 +93,11 @@ class Manifest(BaseModel):
         return Settings(
             env=self.runtime.env,
             coder_model=models.coder_alias,
-            planner_model=models.planner_alias,
             model_connector=models.connector,
             zen_base_url=models.zen_base_url,
             zen_coder_model=models.zen_coder_model,
-            zen_planner_model=models.zen_planner_model,
             openai_base_url=models.openai_base_url,
             openai_coder_model=models.openai_coder_model,
-            openai_planner_model=models.openai_planner_model,
             repo_connector=self.repository.connector,
             repo_default=self.repository.default,
             repo_default_branch=self.repository.default_branch,
@@ -142,13 +136,10 @@ class Manifest(BaseModel):
             "# Models",
             f"OPENFACTORY_MODEL_CONNECTOR={models.connector}",
             f"OPENFACTORY_CODER_MODEL={models.coder_alias}",
-            f"OPENFACTORY_PLANNER_MODEL={models.planner_alias}",
             f"OPENFACTORY_ZEN_BASE_URL={models.zen_base_url}",
             f"OPENFACTORY_ZEN_CODER_MODEL={models.zen_coder_model}",
-            f"OPENFACTORY_ZEN_PLANNER_MODEL={models.zen_planner_model}",
             f"OPENFACTORY_OPENAI_BASE_URL={models.openai_base_url}",
             f"OPENFACTORY_OPENAI_CODER_MODEL={models.openai_coder_model}",
-            f"OPENFACTORY_OPENAI_PLANNER_MODEL={models.openai_planner_model}",
             "",
             "# Sandbox",
             f"OPENFACTORY_SANDBOX_IMAGE={sandbox.image}",

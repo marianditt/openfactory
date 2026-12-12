@@ -164,7 +164,7 @@ Select your connector with `OPENFACTORY_MODEL_CONNECTOR` / `OPENFACTORY_REPO_CON
 
 Agent definitions and skills are bundled into the job workspace per run (`.opencode/agents/`,
 `.opencode/skills/`); tools can be OpenCode built-ins, MCP servers, or plugins. Agents reference
-the stable aliases `factory/coder` and `factory/planner`, so changing upstream models does not
+the stable alias `factory/coder`, so changing upstream models does not
 require touching prompts. See [`docs/opencode-integration.md`](docs/opencode-integration.md).
 
 ### Larger changes

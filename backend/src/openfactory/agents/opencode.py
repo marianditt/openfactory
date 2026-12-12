@@ -120,52 +120,12 @@ class OpenCodeAgent:
             await emit("log", message, {"stream": "system"})
             return AgentResult(status="error", error=message, text=result.stdout)
 
-        return parse_result(result.stdout, phase="plan" if "planner" in agent else "code")
-
-    async def plan(
-        self,
-        *,
-        task: str,
-        workspace: Path,
-        repo_context: str,
-        emit: EmitFn,
-        run_id: str = "",
-    ) -> AgentResult:
-        prompt = textwrap.dedent(
-            f"""\
-            Plan the following engineering task for this repository.
-
-            <task>
-            {task.strip()}
-            </task>
-
-            <repository_context>
-            {repo_context or "No additional context."}
-            </repository_context>
-
-            Read what you need. Do not edit files. If one clarification is genuinely
-            required, ask exactly one question. End with the OPENFACTORY_RESULT line.
-            """
-        )
-        result = await self._run(
-            agent="factory-planner",
-            model=self.settings.planner_model,
-            prompt=prompt,
-            workspace=workspace,
-            run_id=run_id,
-            emit=emit,
-        )
-        if result.status == "done":
-            result.status = "plan"
-        if result.status == "plan" and not result.plan:
-            result.plan = result.text.strip() or None
-        return result
+        return parse_result(result.stdout)
 
     async def implement(
         self,
         *,
         task: str,
-        plan: str | None,
         answer: str | None,
         workspace: Path,
         repo_context: str,
@@ -180,9 +140,9 @@ class OpenCodeAgent:
             {task.strip()}
             </task>
 
-            <plan>
-            {plan or "No plan was produced; decide on a sensible approach."}
-            </plan>
+            <repository_context>
+            {repo_context or "No additional context."}
+            </repository_context>
 
             <clarification>
             {answer or "No clarification was needed."}

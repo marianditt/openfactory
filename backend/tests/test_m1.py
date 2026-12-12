@@ -59,7 +59,7 @@ async def test_gateway_issues_and_revokes_virtual_key() -> None:
             import json
 
             payload = json.loads(request.content)
-            assert payload["models"] == ["coder", "planner"]
+            assert payload["models"] == ["coder"]
             assert payload["metadata"]["run_id"] == "run_1"
             return httpx.Response(200, json={"key": "sk-virtual"})
         return httpx.Response(200, json={})
@@ -300,7 +300,6 @@ def test_opencode_go_connector_sends_session_header() -> None:
         model_connector="opencode-go",
         zen_base_url="https://opencode.ai/inference/go/openai/v1",
         zen_coder_model="kimi-k3",
-        zen_planner_model="glm-5.3-flash",
     )
     config = get_model_connector("opencode-go").litellm_config(settings)
 
@@ -317,7 +316,6 @@ def test_opencode_zen_connector_targets_console_inference() -> None:
         _env_file=None,
         model_connector="opencode-zen",
         zen_coder_model="claude-opus-5",
-        zen_planner_model="claude-haiku-5-5",
     )
     config = get_model_connector("opencode-zen").litellm_config(settings)
 

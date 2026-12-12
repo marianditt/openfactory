@@ -14,9 +14,8 @@ EmitFn = Callable[..., Awaitable[None]]
 
 @dataclass
 class AgentResult:
-    status: str = "done"  # plan | question | done | error
+    status: str = "done"  # question | done | error
     text: str = ""
-    plan: str | None = None
     question: str | None = None
     summary: str | None = None
     changed_files: list[str] = field(default_factory=list)
@@ -24,21 +23,10 @@ class AgentResult:
 
 
 class AgentRunner(Protocol):
-    async def plan(
-        self,
-        *,
-        task: str,
-        workspace: Path,
-        repo_context: str,
-        emit,
-        run_id: str = "",
-    ) -> AgentResult: ...
-
     async def implement(
         self,
         *,
         task: str,
-        plan: str | None,
         answer: str | None,
         workspace: Path,
         repo_context: str,

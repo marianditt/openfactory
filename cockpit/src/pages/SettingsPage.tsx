@@ -1,6 +1,5 @@
 import {
   Cpu,
-  Gauge,
   GitBranch,
   GitPullRequest,
   KeyRound,
@@ -75,7 +74,6 @@ export default function SettingsPage() {
           />
           <Row icon={Waypoints} label="gateway" value={data?.model_connector ?? "…"} />
           <Row icon={Layers} label="model" value={data?.model ?? "…"} tone="ok" />
-          <Row icon={Gauge} label="planner" value={data?.planner_model ?? "…"} />
           <Row
             icon={ShieldCheck}
             label="sandbox"
@@ -139,9 +137,8 @@ export default function SettingsPage() {
           <li className="flex gap-2">
             <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-glow/70" />
             <span className="min-w-0 flex-1">
-              Agents request stable aliases (<span className="font-mono text-ink">factory/coder</span>,{" "}
-              <span className="font-mono text-ink">factory/planner</span>); a model connector decides
-              what they point at.
+              Agents request a stable alias (<span className="font-mono text-ink">factory/coder</span>);
+              a model connector decides what it points at.
             </span>
           </li>
           <li className="flex gap-2">

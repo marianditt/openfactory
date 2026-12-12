@@ -33,7 +33,6 @@ export const api = {
       version: string;
       agent: string;
       model: string;
-      planner_model: string;
       model_connector: string;
     }>("/health"),
   config: () => request<PublicConfig>("/config"),

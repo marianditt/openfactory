@@ -72,20 +72,18 @@ Base URL: `/api`. JSON in/out unless noted. The cockpit is the only client.
   "version": "0.1.0",
   "agent": "opencode",
   "model": "claude-opus-5",
-  "planner_model": "claude-haiku-5-5",
   "model_connector": "opencode-zen"
 }
 ```
 
 ### `GET /api/config`
-Non-secret runtime info for the cockpit: the concrete agent model and planner, active model
+Non-secret runtime info for the cockpit: the concrete agent model, active model
 connector, whether that connector needs a key, sandbox enabled, repo connector/default, PR review,
 and virtual-key mode.
 ```json
 {
   "agent": "opencode",
   "model": "claude-opus-5",
-  "planner_model": "claude-haiku-5-5",
   "sandbox_enabled": true,
   "model_connector": "opencode-zen",
   "model_requires_key": true,
@@ -175,6 +173,6 @@ Standard FastAPI status codes (400/404/409/503).
 - All timestamps are UTC ISO-8601.
 - `repo` accepts `owner/name`, a GitHub HTTPS URL, or `git@github.com:owner/name`. `issue` accepts
   `#123` or an issue URL. If `repo` is omitted, the backend uses `OPENFACTORY_REPO_DEFAULT`.
-- `pr_review` interrupts carry `pr_url`, `pr_number`, `branch`, `commit_sha`, `summary`, `plan`, and
+- `pr_review` interrupts carry `pr_url`, `pr_number`, `branch`, `commit_sha`, `summary`, and
   `choices` (`Approve and merge`, `Leave open`).
 - The backend enforces one running job; extra runs stay `queued`.

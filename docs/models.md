@@ -1,8 +1,8 @@
 # Models and connectors
 
-OpenFactory does not hardcode a model provider. Agents ask for stable aliases
-(`factory/coder`, `factory/planner`); a **model connector** decides what those
-aliases point at. This mirrors repository connectors: the connector is the
+OpenFactory does not hardcode a model provider. The agent asks for a stable alias
+(`factory/coder`); a **model connector** decides what that alias
+points at. This mirrors repository connectors: the connector is the
 source, the alias is the stable handle.
 
 ## Upstream vs downstream
@@ -21,7 +21,7 @@ OpenCode (sandbox)  ──request──▶  LiteLLM  ──request──▶  mod
 Because the alias is stable, we can swap providers or models, add retries/fallbacks, and
 scope keys **without touching agent prompts or OpenCode config**.
 
-In a pipeline sense "upstream" can also mean an earlier stage (planner before coder). Here it
+In a pipeline sense "upstream" can also mean an earlier stage of processing. Here it
 always refers to the provider side unless stated otherwise.
 
 ## Request path
@@ -34,15 +34,15 @@ agent (factory/coder)
 ```
 
 Only LiteLLM holds the upstream API key. The sandbox sees a LiteLLM URL and a short-lived virtual
-key (`OPENFACTORY_LLM_KEY`) scoped to `coder`/`planner`, issued and revoked per agent invocation.
+key (`OPENFACTORY_LLM_KEY`) scoped to `coder`, issued and revoked per agent invocation.
 
 ## Connectors
 
-| Connector | Upstream | Key | Aliases |
+| Connector | Upstream | Key | Alias |
 | --- | --- | --- | --- |
-| `opencode-zen` (default) | OpenCode Console pay-as-you-go, `https://opencode.ai/inference/openai/v1` | required | `coder`, `planner` |
-| `opencode-go` | OpenCode Go, `https://opencode.ai/inference/go/openai/v1` (adds `x-opencode-session`) | required | `coder`, `planner` |
-| `openai-compatible` | any OpenAI-compatible endpoint (vLLM, OpenRouter, Ollama, internal gateway) | optional | `coder`, `planner` |
+| `opencode-zen` (default) | OpenCode Console pay-as-you-go, `https://opencode.ai/inference/openai/v1` | required | `coder` |
+| `opencode-go` | OpenCode Go, `https://opencode.ai/inference/go/openai/v1` (adds `x-opencode-session`) | required | `coder` |
+| `openai-compatible` | any OpenAI-compatible endpoint (vLLM, OpenRouter, Ollama, internal gateway) | optional | `coder` |
 
 Configure with:
 
@@ -50,7 +50,6 @@ Configure with:
 OPENFACTORY_MODEL_CONNECTOR=opencode-zen
 OPENFACTORY_ZEN_BASE_URL=https://opencode.ai/inference/openai/v1
 OPENFACTORY_ZEN_CODER_MODEL=claude-opus-5
-OPENFACTORY_ZEN_PLANNER_MODEL=claude-haiku-5-5
 OPENCODE_API_KEY=...
 ```
 
@@ -60,7 +59,6 @@ For OpenCode Go, use the Go endpoint and Go model IDs with the same key:
 OPENFACTORY_MODEL_CONNECTOR=opencode-go
 OPENFACTORY_ZEN_BASE_URL=https://opencode.ai/inference/go/openai/v1
 OPENFACTORY_ZEN_CODER_MODEL=kimi-k3
-OPENFACTORY_ZEN_PLANNER_MODEL=glm-5.3-flash
 OPENCODE_API_KEY=...
 ```
 
@@ -70,7 +68,6 @@ or:
 OPENFACTORY_MODEL_CONNECTOR=openai-compatible
 OPENFACTORY_OPENAI_BASE_URL=http://my-gateway/v1
 OPENFACTORY_OPENAI_CODER_MODEL=my-coder
-OPENFACTORY_OPENAI_PLANNER_MODEL=my-planner
 OPENFACTORY_OPENAI_API_KEY=...
 ```
 
@@ -90,7 +87,7 @@ choice in `.openfactory/openfactory.yaml`, and `openfactory up` re-renders the g
   completions under `/openai/v1`; LiteLLM appends `/chat/completions` to the configured base.
 - Model IDs evolve. Check `https://opencode.ai/inference/openai/v1/models` (Console) or
   `https://opencode.ai/inference/go/v1/models` (Go), then update
-  `OPENFACTORY_ZEN_CODER_MODEL` / `OPENFACTORY_ZEN_PLANNER_MODEL` and re-render.
+  `OPENFACTORY_ZEN_CODER_MODEL` and re-render.
 - Keys are created in the [OpenCode Console](https://opencode.ai/console): sign in, add credits,
   then use the account menu (top right) → **Account → Personal API keys → Add API key**. Console
   personal keys look like `oc_sk_...`; older `sk-...` keys are not renewed by signing in again.

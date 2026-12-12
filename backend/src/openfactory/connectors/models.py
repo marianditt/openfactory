@@ -2,7 +2,7 @@
 
 A connector is the "source of models" — exactly like a repo connector is the
 source of code. Swapping the connector changes where LiteLLM forwards requests,
-while the aliases OpenCode sees (`factory/coder`, `factory/planner`) stay stable.
+while the alias OpenCode sees (`factory/coder`) stays stable.
 """
 
 from __future__ import annotations
@@ -91,14 +91,6 @@ def _opencode_litellm_config(
                     **params,
                 },
             },
-            {
-                "model_name": "planner",
-                "litellm_params": {
-                    "model": _qualify(settings.zen_planner_model),
-                    "api_base": settings.zen_base_url,
-                    **params,
-                },
-            },
         ],
         "general_settings": {
             "master_key": _env_or_placeholder("LITELLM_MASTER_KEY"),
@@ -125,14 +117,6 @@ class OpenAICompatibleConnector:
                     "model_name": "coder",
                     "litellm_params": {
                         "model": _qualify(settings.openai_coder_model),
-                        "api_base": settings.openai_base_url,
-                        "api_key": _env_or_placeholder("OPENFACTORY_OPENAI_API_KEY"),
-                    },
-                },
-                {
-                    "model_name": "planner",
-                    "litellm_params": {
-                        "model": _qualify(settings.openai_planner_model),
                         "api_base": settings.openai_base_url,
                         "api_key": _env_or_placeholder("OPENFACTORY_OPENAI_API_KEY"),
                     },

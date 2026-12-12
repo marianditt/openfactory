@@ -49,7 +49,6 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         paused = await store.get_run(run.id)
         assert paused is not None
         assert paused.status is RunStatus.NEEDS_INPUT
-        assert paused.plan
 
         pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
         assert len(pending) == 1
@@ -80,4 +79,4 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         assert "interrupt.created" in types
         assert "artifact.updated" in types
         phases = {event.data.get("phase") for event in events if event.type == "phase.started"}
-        assert {"intake", "plan", "clarify", "code", "commit", "done"} <= phases
+        assert {"intake", "clarify", "code", "commit", "done"} <= phases

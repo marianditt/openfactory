@@ -32,7 +32,6 @@ Per job, written into the cloned workspace before the container starts:
 ```
 opencode.json
 AGENTS.md
-.opencode/agents/factory-planner.md
 .opencode/agents/factory-builder.md
 .opencode/skills/openfactory/SKILL.md
 ```
@@ -68,8 +67,7 @@ AGENTS.md
         "apiKey": "{env:OPENFACTORY_LLM_KEY}"
       },
       "models": {
-        "coder":   { "modelID": "coder",   "name": "Factory Coder" },
-        "planner": { "modelID": "planner", "name": "Factory Planner" }
+        "coder":   { "modelID": "coder",   "name": "Factory Coder" }
       }
     }
   }
@@ -86,22 +84,19 @@ Notes:
 
 ### Agent files
 
-`.opencode/agents/factory-planner.md`:
+`.opencode/agents/factory-builder.md`:
 
 ```markdown
 ---
-description: Plans a coding task and asks at most one clarifying question.
+description: Implements a coding task inside the workspace.
 mode: primary
-model: factory/planner
+model: factory/coder
 ---
 
-You are the OpenFactory planner. Read the repository, understand the task, and produce a concise
-implementation plan. If a single clarification is genuinely required, ask exactly one question.
+You are the OpenFactory builder. Understand the task and the repository, then implement it.
+If a single clarification is genuinely required, ask exactly one question and stop.
 ...
 ```
-
-`.opencode/agents/factory-builder.md` is similar, with edits allowed and instructions to implement
-the plan.
 
 ### Skills
 
@@ -114,17 +109,15 @@ Headless agents cannot block on interactive `question`/permission prompts, so Op
 sentinel the agent must emit as its **final line**:
 
 ```text
-OPENFACTORY_RESULT: {"status":"plan","plan":"…"}
 OPENFACTORY_RESULT: {"status":"question","question":"…"}
 OPENFACTORY_RESULT: {"status":"done","summary":"…","changed_files":["…"]}
 ```
 
 The driver parses the **last** occurrence of `OPENFACTORY_RESULT:` (falling back to the last fenced
-JSON block). Malformed output degrades gracefully: the planner treats the whole reply as the plan;
-the builder treats the reply as a summary.
+JSON block). Malformed output degrades gracefully: the builder treats the whole reply as a summary.
 
-The graph maps `status=question` from the planner into a LangGraph `interrupt()`. On resume the
-answer is passed into the builder prompt. This keeps OpenCode one-shot while still supporting
+The graph maps `status=question` from the builder into a LangGraph `interrupt()`. On resume the
+answer is passed back into the builder prompt. This keeps OpenCode one-shot while still supporting
 human-in-the-loop through the cockpit.
 
 ## Sandbox invocation
@@ -154,7 +147,7 @@ docker run --rm --init \
     --agent factory-builder --model factory/coder "<prompt>"
 ```
 
-The backend issues a short-lived LiteLLM virtual key scoped to `coder`/`planner`, sets it in the
+The backend issues a short-lived LiteLLM virtual key scoped to `coder`, sets it in the
 `docker run` process environment, and revokes it after the invocation. The sandbox never sees the
 LiteLLM master key (unless virtual keys are explicitly disabled for local development).
 

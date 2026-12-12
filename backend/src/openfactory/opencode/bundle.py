@@ -16,43 +16,28 @@ _FENCED_JSON = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
 def _agent_files(settings: Settings) -> dict[str, str]:
     return {
-        ".opencode/agents/factory-planner.md": textwrap.dedent(
-            f"""\
-            ---
-            description: Plans a coding task and asks at most one clarifying question.
-            mode: primary
-            model: {settings.planner_model}
-            ---
-
-            You are the OpenFactory planner. Read the repository, understand the task, and
-            produce a concise, ordered implementation plan. Do not edit files.
-
-            If — and only if — a single clarification is genuinely required to implement the
-            task, ask exactly one question.
-
-            Your final line MUST be one of:
-
-            OPENFACTORY_RESULT: {{"status":"plan","plan":"<ordered plan>"}}
-            OPENFACTORY_RESULT: {{"status":"question","question":"<one question>","plan":"<plan so far>"}}
-            """
-        ),
         ".opencode/agents/factory-builder.md": textwrap.dedent(
             f"""\
             ---
-            description: Implements a planned coding task inside the workspace.
+            description: Implements a coding task inside the workspace.
             mode: primary
             model: {settings.coder_model}
             ---
 
-            You are the OpenFactory builder. Implement the plan in the repository. Work only
-            inside the current workspace. Do not push, do not change factory-managed files
-            (opencode.json, .opencode/**), and do not access anything outside the workspace.
+            You are the OpenFactory builder. Understand the task and the repository, then
+            implement it. Work only inside the current workspace. Do not push, do not
+            change factory-managed files (opencode.json, .opencode/**), and do not access
+            anything outside the workspace.
+
+            If — and only if — a single clarification is genuinely required before you can
+            implement, ask exactly one question and stop.
 
             Keep the change focused. Run the relevant tests if they exist.
 
-            Your final line MUST be:
+            Your final line MUST be one of:
 
             OPENFACTORY_RESULT: {{"status":"done","summary":"<what changed>","changed_files":["<path>"]}}
+            OPENFACTORY_RESULT: {{"status":"question","question":"<one question>"}}
             """
         ),
         ".opencode/skills/openfactory/SKILL.md": textwrap.dedent(
@@ -113,7 +98,6 @@ def _opencode_config(settings: Settings) -> dict:
                 },
                 "models": {
                     "coder": {"modelID": "coder", "name": "Factory Coder"},
-                    "planner": {"modelID": "planner", "name": "Factory Planner"},
                 },
             }
         },
@@ -178,14 +162,12 @@ def _extract_json(text: str) -> dict | None:
     return None
 
 
-def parse_result(text: str, *, phase: str) -> AgentResult:
+def parse_result(text: str) -> AgentResult:
     streamed = _stream_text(text)
     readable = streamed or text
     payload = _extract_json(readable) or _extract_json(text)
     if payload is None:
-        # Degrade gracefully: treat prose as the plan/summary.
-        if phase == "plan":
-            return AgentResult(status="plan", text=readable, plan=readable.strip() or None)
+        # Degrade gracefully: treat prose as the summary.
         return AgentResult(
             status="done", text=readable, summary=readable.strip() or "Agent finished"
         )
@@ -196,7 +178,6 @@ def parse_result(text: str, *, phase: str) -> AgentResult:
     return AgentResult(
         status=str(payload.get("status", "done")),
         text=readable,
-        plan=payload.get("plan"),
         question=payload.get("question"),
         summary=payload.get("summary"),
         changed_files=[str(item) for item in changed],

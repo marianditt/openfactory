@@ -9,7 +9,7 @@ Milestones are vertical slices. Each one ends in something demonstrable, not jus
 Scope:
 - Monorepo scaffold, Compose (LiteLLM + backend + cockpit), sandbox image.
 - SQLite state/event/queue schema; single-worker execution; SSE stream with replay.
-- LangGraph graph: `intake → plan → (clarify interrupt) → code → commit → done`, SQLite
+- LangGraph graph: `intake → code (clarify interrupt) → commit → done`, SQLite
   checkpointer, resume via `Command(resume=…)`.
 - Deterministic test agent (no key/Docker, test factory only) **and** a real OpenCode runner
   wired to the sandbox.

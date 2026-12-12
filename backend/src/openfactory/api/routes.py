@@ -40,7 +40,6 @@ async def health(request: Request) -> HealthResponse:
         version=__version__,
         agent="test" if settings.testing else "opencode",
         model=settings.coder_model_id,
-        planner_model=settings.planner_model_id,
         model_connector=settings.model_connector,
     )
 
@@ -51,7 +50,6 @@ async def config(request: Request) -> PublicConfig:
     return PublicConfig(
         agent="test" if settings.testing else "opencode",
         model=settings.coder_model_id,
-        planner_model=settings.planner_model_id,
         sandbox_enabled=not settings.testing,
         model_connector=settings.model_connector,
         model_requires_key=connector_requires_key(settings.model_connector),

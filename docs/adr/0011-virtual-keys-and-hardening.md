@@ -14,6 +14,7 @@ read-only root, no-new-privileges, and a network that can reach only the gateway
 - The backend asks LiteLLM for a **short-lived virtual key** before each agent invocation
   (`POST /key/generate`) scoped to the `coder` and `planner` models, with a TTL and metadata
   (`run_id`, phase). It revokes the key after the invocation (`POST /key/delete`).
+  **Update (2026-12-12):** with the planner agent removed, keys are scoped to `coder` only.
 - Virtual keys require LiteLLM's key database. Compose runs a private Postgres sidecar
   (`litellm-db`) and sets `DATABASE_URL` on the gateway. The database is attached only to the
   default network, never to the sandbox network or the host.

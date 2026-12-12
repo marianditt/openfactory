@@ -23,7 +23,7 @@ merge it. The cockpit must remain the only place where a human approves the merg
 - The backend creates a branch named `openfactory/<run-slug>`, commits, and pushes to GitHub only
   after the agent has finished. It then opens the PR through the REST API.
 - Issue context is fetched by the backend (`GET /repos/{owner}/{name}/issues/{n}`) and injected
-  into the planner prompt. Links and `#123` references are accepted.
+  into the agent prompt. Links and `#123` references are accepted.
 - When `OPENFACTORY_PR_REVIEW=1`, the graph raises a `pr_review` interrupt after publishing.
   Approving resumes the graph and merges; leaving it open ends the run with the PR still open.
   The cockpit can re-sync PR state from GitHub at any time.

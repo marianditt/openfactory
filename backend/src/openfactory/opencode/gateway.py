@@ -1,7 +1,7 @@
 """Short-lived LiteLLM virtual keys for sandboxed agent calls.
 
 The sandbox never receives the master key. Each agent invocation gets a key
-scoped to the two model aliases and a short TTL, and the backend revokes it
+scoped to the coder model alias and a short TTL, and the backend revokes it
 afterwards.
 """
 
@@ -59,7 +59,7 @@ class GatewayKeyManager:
             )
         alias = f"openfactory-{run_id}-{phase}"[:64]
         payload = {
-            "models": ["coder", "planner"],
+            "models": ["coder"],
             "duration": self.settings.sandbox_virtual_key_ttl,
             "key_alias": alias,
             "metadata": {"run_id": run_id, "phase": phase},

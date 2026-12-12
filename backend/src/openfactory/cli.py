@@ -500,17 +500,14 @@ _MODEL_PRESETS: dict[str, dict[str, str]] = {
     "opencode-go": {
         "base": _OPENCODE_GO_URL,
         "coder": "kimi-k3",
-        "planner": "glm-5.3-flash",
     },
     "opencode-zen": {
         "base": _OPENCODE_ZEN_URL,
         "coder": "claude-opus-5",
-        "planner": "claude-haiku-5-5",
     },
     "openai-compatible": {
         "base": "https://api.openai.com/v1",
         "coder": "gpt-4.1",
-        "planner": "gpt-4.1-mini",
     },
 }
 
@@ -539,26 +536,6 @@ _CODER_PRESETS: dict[str, list[str]] = {
         "deepseek-v4.1-flash-free",
         "mimo-v2.6-flash-free",
         "nemotron-3.5-lightning-free",
-    ],
-}
-
-_PLANNER_PRESETS: dict[str, list[str]] = {
-    "opencode-go": [
-        "glm-5.3-flash",
-        "kimi-k3",
-        "deepseek-v4.1-flash",
-        "claude-haiku-5-5",
-        "qwen3.8-flash",
-        "subq-savant-1.4-free",
-        "iceman-contributor-free",
-    ],
-    "opencode-zen": [
-        "claude-haiku-5-5",
-        "claude-haiku-4-5",
-        "claude-opus-5",
-        "deepseek-v4.1-flash-free",
-        "big-pickle",
-        "mimo-v2.6-flash-free",
     ],
 }
 
@@ -764,10 +741,8 @@ class _SetupState:
     model_connector: str = "opencode-zen"
     zen_base_url: str = _OPENCODE_ZEN_URL
     zen_coder_model: str = "claude-opus-5"
-    zen_planner_model: str = "claude-haiku-5-5"
     openai_base_url: str = "https://api.openai.com/v1"
     openai_coder_model: str = "gpt-4.1"
-    openai_planner_model: str = "gpt-4.1-mini"
     model_key: str = ""
     model_label: str = ""
     model_verified: bool = False
@@ -796,14 +771,6 @@ class _SetupState:
             self.zen_coder_model
             if self.model_connector != "openai-compatible"
             else self.openai_coder_model
-        )
-
-    @property
-    def planner_model(self) -> str:
-        return (
-            self.zen_planner_model
-            if self.model_connector != "openai-compatible"
-            else self.openai_planner_model
         )
 
     @property
@@ -908,21 +875,14 @@ def _configure_model(state: _SetupState, *, verify: bool = True) -> None:
             state.secret("OPENCODE_API_KEY") or None,
             session_id=_OPENCODE_SESSION_ID,
         )
-        if available:
-            coder_models = available
-            planner_models = available
-        else:
-            coder_models = _CODER_PRESETS[preset]
-            planner_models = _PLANNER_PRESETS[preset]
+        if not available:
+            available = _CODER_PRESETS[preset]
             _note(
                 f"Could not list models from {state.zen_base_url}; "
                 "showing built-in presets."
             )
         state.zen_coder_model = _select_model(
-            "Coder model", coder_models, defaults["coder"]
-        )
-        state.zen_planner_model = _select_model(
-            "Planner model", planner_models, defaults["planner"]
+            "Coder model", available, defaults["coder"]
         )
 
         _note(
@@ -988,15 +948,6 @@ def _configure_openai_endpoint(state: _SetupState, *, verify: bool = True) -> No
             state.openai_coder_model = _select_model(
                 "Coder model", available, available[0]
             )
-            planner = _select(
-                "Planner model",
-                [_Choice("__same__", "Same as the coder model", state.openai_coder_model)]
-                + [_Choice(model, model) for model in available],
-                default="__same__",
-            )
-            state.openai_planner_model = (
-                state.openai_coder_model if planner == "__same__" else planner
-            )
             state.model_key = "not-needed"
         elif endpoint == "openai":
             state.openai_base_url = "https://api.openai.com/v1"
@@ -1014,9 +965,6 @@ def _configure_openai_endpoint(state: _SetupState, *, verify: bool = True) -> No
                 _note("Could not list models from the OpenAI endpoint; showing presets.")
             state.openai_coder_model = _select_model(
                 "Coder model", available, state.openai_coder_model or available[0]
-            )
-            state.openai_planner_model = _select_model(
-                "Planner model", available, state.openai_planner_model or available[-1]
             )
         else:
             _note("Include the full path, for example http://localhost:8080/v1.")
@@ -1049,9 +997,6 @@ def _configure_openai_endpoint(state: _SetupState, *, verify: bool = True) -> No
                 continue
             state.openai_coder_model = _select_model(
                 "Coder model", available, available[0]
-            )
-            state.openai_planner_model = _select_model(
-                "Planner model", available, available[0]
             )
 
         state.model_label = _model_label(state)
@@ -1327,10 +1272,8 @@ def init(
         model_connector=model_connector,
         zen_base_url=defaults["base"],
         zen_coder_model=defaults["coder"],
-        zen_planner_model=defaults["planner"],
         openai_base_url="https://api.openai.com/v1",
         openai_coder_model="gpt-4.1",
-        openai_planner_model="gpt-4.1-mini",
         model_key=os.getenv("OPENCODE_API_KEY") or existing.get("OPENCODE_API_KEY", ""),
         repo_connector=repo_connector,
         repo=repo,
@@ -1467,10 +1410,8 @@ def init(
             connector=state.model_connector,
             zen_base_url=state.zen_base_url,
             zen_coder_model=state.zen_coder_model,
-            zen_planner_model=state.zen_planner_model,
             openai_base_url=state.openai_base_url,
             openai_coder_model=state.openai_coder_model,
-            openai_planner_model=state.openai_planner_model,
         ),
         repository=RepositoryConfig(
             connector=state.repo_connector,
