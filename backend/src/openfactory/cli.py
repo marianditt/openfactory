@@ -514,7 +514,9 @@ _MODEL_PRESETS: dict[str, dict[str, str]] = {
     },
 }
 
-# Fallbacks when an endpoint cannot list its models during setup.
+# Fallbacks when an endpoint cannot list its models during setup. Free models
+# (Big Pickle, DeepSeek V4.1 Flash Free, ...) are ordinary models on these
+# listings and work with the same API key — only keyless access does not exist.
 _CODER_PRESETS: dict[str, list[str]] = {
     "opencode-go": [
         "kimi-k3",
@@ -523,12 +525,20 @@ _CODER_PRESETS: dict[str, list[str]] = {
         "glm-5.3",
         "qwen3.8-max",
         "gpt-6-luna",
+        "beam-contributor",
+        "iceman-contributor-free",
+        "muse-ember-1.1-free",
+        "subq-savant-1.4-free",
     ],
     "opencode-zen": [
         "claude-opus-5",
         "claude-opus-4-8",
         "claude-haiku-5-5",
         "claude-haiku-4-5",
+        "big-pickle",
+        "deepseek-v4.1-flash-free",
+        "mimo-v2.6-flash-free",
+        "nemotron-3.5-lightning-free",
     ],
 }
 
@@ -539,11 +549,16 @@ _PLANNER_PRESETS: dict[str, list[str]] = {
         "deepseek-v4.1-flash",
         "claude-haiku-5-5",
         "qwen3.8-flash",
+        "subq-savant-1.4-free",
+        "iceman-contributor-free",
     ],
     "opencode-zen": [
         "claude-haiku-5-5",
         "claude-haiku-4-5",
         "claude-opus-5",
+        "deepseek-v4.1-flash-free",
+        "big-pickle",
+        "mimo-v2.6-flash-free",
     ],
 }
 
@@ -914,6 +929,8 @@ def _configure_model(state: _SetupState, *, verify: bool = True) -> None:
             [
                 "OpenCode Go and Console are hosted OpenAI-compatible endpoints.",
                 "Go is included with a subscription; Console is pay-as-you-go.",
+                "Their model lists include free models such as Big Pickle; "
+                "the same key covers them.",
                 "Go requires a session header; OpenFactory sends it automatically.",
             ]
         )

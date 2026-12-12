@@ -46,10 +46,10 @@ and change any section. Existing keys are shown as `***` and can be kept or repl
 
 Setup asks for an OpenCode API key (create one in the Console: account menu → **Account →
 Personal API keys**) and a GitHub token with Contents and Pull requests read/write — both are
-required. The one path without a model key is a local Ollama or vLLM endpoint: OpenCode serves
-its free models only to its own app, not to gateways. The wizard lists every model your endpoint
-offers, paged with "show more...", so there is nothing to type. Add `--help` for non-interactive
-options, or `--no-verify` for offline setup.
+required. Hosted OpenCode always needs the key, including for free models like Big Pickle; the
+one path without a model key is a local Ollama or vLLM endpoint. The wizard lists every model
+your endpoint offers, paged with "show more...", so there is nothing to type. Add `--help` for
+non-interactive options, or `--no-verify` for offline setup.
 
 ```bash
 openfactory init

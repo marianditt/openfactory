@@ -129,6 +129,16 @@ def test_select_model_short_list_has_no_paging(
     assert all(choice.value != "__more__" for choice in calls[0])
 
 
+def test_fallback_presets_include_free_models() -> None:
+    # Free models such as Big Pickle are ordinary models once a key is set.
+    # The fallback lists used when /models is unreachable must offer them too.
+    assert "big-pickle" in cli._CODER_PRESETS["opencode-zen"]
+    assert "big-pickle" in cli._PLANNER_PRESETS["opencode-zen"]
+    assert "deepseek-v4.1-flash-free" in cli._PLANNER_PRESETS["opencode-zen"]
+    assert "subq-savant-1.4-free" in cli._CODER_PRESETS["opencode-go"]
+    assert "iceman-contributor-free" in cli._PLANNER_PRESETS["opencode-go"]
+
+
 def test_init_explains_where_to_get_opencode_key(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

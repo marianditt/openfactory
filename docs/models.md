@@ -94,11 +94,11 @@ choice in `.openfactory/openfactory.yaml`, and `openfactory up` re-renders the g
 - Keys are created in the [OpenCode Console](https://opencode.ai/console): sign in, add credits,
   then use the account menu (top right) → **Account → Personal API keys → Add API key**. Console
   personal keys look like `oc_sk_...`; older `sk-...` keys are not renewed by signing in again.
-- OpenCode only serves **free-tier chat models to its own app**. Other clients — LiteLLM included —
-  are refused with the free-limit message even when they hold a Console key, so the former
-  `opencode-free` connector was removed; legacy manifests are upgraded to `opencode-zen`, which
-  needs a key.
-- The only keyless path is a local OpenAI-compatible endpoint (Ollama, vLLM) via the
+- Free models such as **Big Pickle** are ordinary models on the Console/Go listings and work
+  through the gateway like any other model — **with an API key**. What does not exist is keyless
+  access: without a key, OpenCode refuses requests with the free-limit message, which is why the
+  keyless `opencode-free` connector was removed; legacy manifests are upgraded to `opencode-zen`.
+- The only path without a model key is a local OpenAI-compatible endpoint (Ollama, vLLM) via the
   `openai-compatible` connector. The OpenCode API key and the GitHub token are mandatory
   everywhere else.
 - During setup, model choices are listed from the endpoint's `/models` response (paged with

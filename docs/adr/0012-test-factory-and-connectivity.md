@@ -33,13 +33,13 @@ same graph, store, and API.
 - A model key is optional. `opencode-free` sends no key to the Zen endpoint; an exhausted free
   quota is reported as a warning because reachability is proven. Local OpenAI-compatible endpoints
   may also be keyless.
-  **Update (2026-12-12):** OpenCode only serves free-tier chat models to its own app; other
-  clients, LiteLLM included, are refused with the free-limit message even when they hold a Console
-  key. `opencode-free` therefore cannot back production runs through the gateway and has been
-  removed; legacy manifests upgrade to `opencode-zen`. The only keyless path is a local
-  OpenAI-compatible endpoint. The OpenCode API key and the GitHub token are now mandatory, model
-  choices are listed from the endpoint (paged, no free-typed ids), and the Console/Go base URLs
-  were corrected to `/inference/openai/v1` and `/inference/go/openai/v1` (Go requires an
+  **Update (2026-12-12):** keyless access does not exist — without an API key, OpenCode refuses
+  gateway requests with the free-limit message, so the keyless `opencode-free` connector cannot
+  back production runs and has been removed; legacy manifests upgrade to `opencode-zen`. Free
+  models such as Big Pickle remain ordinary models on the Console/Go listings and work through the
+  gateway with a key. The OpenCode API key and the GitHub token are now mandatory, model choices
+  are listed from the endpoint (paged, no free-typed ids), and the Console/Go base URLs were
+  corrected to `/inference/openai/v1` and `/inference/go/openai/v1` (Go requires an
   `x-opencode-session` header, added automatically).
 - `status`, `doctor`, `/api/health`, `/api/config`, and the cockpit report the concrete model the
   agent will run, plus the connector that supplies it. "fake agent" flags are gone.
