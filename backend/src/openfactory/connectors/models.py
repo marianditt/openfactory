@@ -78,10 +78,19 @@ class OpenCodeFreeConnector:
         return _opencode_litellm_config(settings, keyless=True)
 
 
+_KEYLESS_API_KEY = "not-needed"
+
+
 def _opencode_litellm_config(
     settings: Settings, *, keyless: bool = False
 ) -> dict[str, Any]:
-    api_key = "not-needed" if keyless else _env_or_placeholder("OPENCODE_API_KEY")
+    # LiteLLM's openai provider refuses an empty key client-side, and sending a
+    # placeholder makes OpenCode Zen reject the request as an invalid credential.
+    # A placeholder satisfies the client, while the explicit empty Authorization
+    # header keeps the keyless request actually keyless.
+    params: dict[str, Any] = {"api_key": _env_or_placeholder("OPENCODE_API_KEY")}
+    if keyless:
+        params = {"api_key": _KEYLESS_API_KEY, "extra_headers": {"Authorization": ""}}
     return {
         "model_list": [
             {
@@ -89,7 +98,7 @@ def _opencode_litellm_config(
                 "litellm_params": {
                     "model": _qualify(settings.zen_coder_model),
                     "api_base": settings.zen_base_url,
-                    "api_key": api_key,
+                    **params,
                 },
             },
             {
@@ -97,7 +106,7 @@ def _opencode_litellm_config(
                 "litellm_params": {
                     "model": _qualify(settings.zen_planner_model),
                     "api_base": settings.zen_base_url,
-                    "api_key": api_key,
+                    **params,
                 },
             },
         ],

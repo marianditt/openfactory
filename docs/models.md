@@ -103,8 +103,11 @@ choice in `.openfactory/openfactory.yaml`, and `openfactory up` re-renders the g
   then use the account menu (top right) → **Account → Personal API keys → Add API key**.
 - Free models such as Big Pickle are reachable through the Zen endpoint **without an API key**,
   but they are rate-limited and can be unavailable at peak times. The `opencode-free` connector
-  sends no key and the guided setup verifies reachability; an exhausted free quota is reported as
-  a warning, not hidden.
+  sends no Authorization header and the guided setup verifies reachability; an exhausted free
+  quota is reported as a warning, not hidden.
+- If the free quota is exhausted, runs fail with the gateway's `429 Free usage limit reached`
+  message. Add an OpenCode Go or Zen key (or wait for the quota to reset), then re-run
+  `openfactory init --force` to switch connectors.
 - OpenCode Go uses the same personal API key with the
   `https://opencode.ai/inference/go/v1` endpoint. The `opencode-go` connector sets that endpoint
   and Go model defaults.

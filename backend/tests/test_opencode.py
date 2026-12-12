@@ -1,6 +1,20 @@
 import json
 
+from openfactory.agents.opencode import _error_message
 from openfactory.opencode.bundle import parse_result
+
+
+def test_extracts_ndjson_error_message() -> None:
+    payload = {
+        "type": "error",
+        "error": {
+            "type": "provider.auth",
+            "message": "litellm.AuthenticationError: Invalid credential",
+        },
+    }
+    assert _error_message(payload) == "litellm.AuthenticationError: Invalid credential"
+    assert _error_message({"type": "text", "part": {"type": "text", "text": "hi"}}) is None
+    assert _error_message({"type": "error", "error": "plain message"}) == "plain message"
 
 
 def test_parses_json_event_stream() -> None:

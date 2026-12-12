@@ -290,7 +290,9 @@ def test_opencode_free_connector_is_keyless() -> None:
     )
     config = get_model_connector("opencode-free").litellm_config(settings)
 
-    assert config["model_list"][0]["litellm_params"]["api_key"] == "not-needed"
-    assert config["model_list"][1]["litellm_params"]["api_key"] == "not-needed"
+    for entry in config["model_list"]:
+        params = entry["litellm_params"]
+        assert params["api_key"] == "not-needed"
+        assert params["extra_headers"] == {"Authorization": ""}
     assert connector_requires_key("opencode-free") is False
     assert connector_requires_key("opencode-go") is True

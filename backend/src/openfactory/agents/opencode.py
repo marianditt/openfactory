@@ -13,6 +13,17 @@ from ..sandbox import DockerSandbox, SandboxError
 from .base import AgentResult, EmitFn
 
 
+def _error_message(payload: object) -> str | None:
+    """Return the message from an OpenCode NDJSON error event, if any."""
+    if not isinstance(payload, dict) or payload.get("type") != "error":
+        return None
+    detail = payload.get("error")
+    message = detail.get("message") if isinstance(detail, dict) else detail
+    if isinstance(message, str) and message.strip():
+        return message.strip()
+    return None
+
+
 class OpenCodeAgent:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -53,6 +64,8 @@ class OpenCodeAgent:
             {"stream": "system", "command": " ".join(command[:-1]) + " <prompt>"},
         )
 
+        errors: list[str] = []
+
         async def on_line(line: str) -> None:
             if not line.strip():
                 return
@@ -61,6 +74,13 @@ class OpenCodeAgent:
                 payload = json.loads(line)
             except json.JSONDecodeError:
                 await emit("log", line, {"stream": "opencode"})
+                return
+            error = _error_message(payload)
+            if error:
+                errors.append(error)
+                await emit("error", error, {"stream": "opencode"})
+                return
+            if payload.get("type") == "error":
                 return
             part = payload.get("part")
             text = None
@@ -94,7 +114,10 @@ class OpenCodeAgent:
             await emit("log", result.stderr.strip()[-4000:], {"stream": "stderr"})
         if result.returncode != 0:
             message = f"opencode exited with code {result.returncode}"
-            await emit("log", message, {"stream": "system"}, )
+            detail = errors[-1] if errors else result.stderr.strip()[-4000:]
+            if detail:
+                message = f"{message}: {detail}"
+            await emit("log", message, {"stream": "system"})
             return AgentResult(status="error", error=message, text=result.stdout)
 
         return parse_result(result.stdout, phase="plan" if "planner" in agent else "code")
