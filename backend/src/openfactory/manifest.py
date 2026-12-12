@@ -154,6 +154,7 @@ class Manifest(BaseModel):
             "",
             "# Gateway",
             f"LITELLM_MASTER_KEY={secrets.get('LITELLM_MASTER_KEY', 'sk-openfactory-master')}",
+            f"LITELLM_DB_PASSWORD={secrets.get('LITELLM_DB_PASSWORD', 'openfactory-local')}",
             f"OPENCODE_API_KEY={secrets.get('OPENCODE_API_KEY', '')}",
             f"OPENFACTORY_OPENAI_API_KEY={secrets.get('OPENFACTORY_OPENAI_API_KEY', '')}",
             f"OPENFACTORY_GITHUB_TOKEN={secrets.get('OPENFACTORY_GITHUB_TOKEN', '')}",

@@ -222,6 +222,10 @@ Details, exact config, and the result protocol: [`opencode-integration.md`](open
 - Per-invocation virtual keys scope the sandbox to the `coder`/`planner` aliases with a short TTL;
   the backend issues and revokes them. If virtual keys are disabled, the master key is the local
   development fallback and `/api/config` reports it.
+- Virtual keys need LiteLLM's key database. Compose runs a private `postgres:16-alpine` sidecar
+  (`litellm-db`) and sets `DATABASE_URL` on the gateway; its data lives under
+  `.openfactory/data/postgres`. The sidecar joins only the internal default network, never the
+  sandbox network or the host.
 - Retries/fallbacks and error mapping live at the proxy; the backend observes failures through
   exit codes, agent output, and proxy health/logs.
 - OpenCode reaches it through a custom OpenAI-compatible provider whose `baseURL` points at the

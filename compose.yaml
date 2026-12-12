@@ -1,6 +1,23 @@
 name: ${OPENFACTORY_PROJECT_NAME:-openfactory}
 
 services:
+  litellm-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${LITELLM_DB_PASSWORD:-openfactory-local}
+      POSTGRES_DB: litellm
+    volumes:
+      - ./.openfactory/data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks:
+      - default
+
   litellm:
     image: ghcr.io/berriai/litellm:main-stable
     restart: unless-stopped
@@ -14,8 +31,14 @@ services:
       OPENCODE_API_KEY: ${OPENCODE_API_KEY:-}
       OPENFACTORY_OPENAI_API_KEY: ${OPENFACTORY_OPENAI_API_KEY:-}
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-openfactory-master}
+      # Virtual keys are stored in Postgres; without it LiteLLM refuses
+      # /key/generate with "DB not connected".
+      DATABASE_URL: postgresql://litellm:${LITELLM_DB_PASSWORD:-openfactory-local}@litellm-db:5432/litellm
     ports:
       - "4000:4000"
+    depends_on:
+      litellm-db:
+        condition: service_healthy
     networks:
       - default
       - sandbox

@@ -135,14 +135,15 @@ def _stack_root() -> Path | None:
 
 
 def _ensure_stack_files(target: Path) -> Path | None:
-    """Copy the Compose stack into the project's `.openfactory/` directory."""
+    """Copy the current Compose stack into the project's `.openfactory/`."""
     root = _stack_root()
     if root is None:
         return None
     compose_file = target / COMPOSE_PATH
-    if not compose_file.exists():
-        compose_file.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(root / "compose.yaml", compose_file)
+    compose_file.parent.mkdir(parents=True, exist_ok=True)
+    # The generated file is managed state, not a user-editable copy. Refreshing
+    # it on every init/up lets new Compose requirements reach existing projects.
+    shutil.copy2(root / "compose.yaml", compose_file)
     return root
 
 
@@ -1402,6 +1403,8 @@ def init(
     secrets = {
         "LITELLM_MASTER_KEY": os.getenv("LITELLM_MASTER_KEY")
         or existing.get("LITELLM_MASTER_KEY", "sk-openfactory-master"),
+        "LITELLM_DB_PASSWORD": os.getenv("LITELLM_DB_PASSWORD")
+        or existing.get("LITELLM_DB_PASSWORD", "openfactory-local"),
         "OPENCODE_API_KEY": opencode_key,
         "OPENFACTORY_OPENAI_API_KEY": openai_key,
         "OPENFACTORY_GITHUB_TOKEN": state.github_token,

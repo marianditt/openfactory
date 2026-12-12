@@ -141,7 +141,22 @@ def test_manifest_roundtrip_and_env(tmp_path: Path) -> None:
     assert "OPENFACTORY_GITHUB_TOKEN=tok" in text
     assert "OPENFACTORY_MODEL_CONNECTOR=opencode-zen" in text
     assert "OPENFACTORY_API_PORT=8000" in text
+    assert "LITELLM_DB_PASSWORD=openfactory-local" in text
     assert oct(env.stat().st_mode & 0o777) == "0o600"
+
+
+def test_compose_gives_litellm_a_key_database() -> None:
+    import yaml
+
+    stack = yaml.safe_load((REPO_ROOT / "compose.yaml").read_text(encoding="utf-8"))
+    services = stack["services"]
+    assert services["litellm-db"]["image"].startswith("postgres:")
+    litellm = services["litellm"]
+    assert "litellm-db" in litellm["depends_on"]
+    assert "DATABASE_URL" in litellm["environment"]
+    assert "5432" in litellm["environment"]["DATABASE_URL"]
+    # The key database must never be reachable from job sandboxes.
+    assert services["litellm-db"]["networks"] == ["default"]
 
 
 def test_plugin_registry_loads_model_connector(tmp_path: Path) -> None:

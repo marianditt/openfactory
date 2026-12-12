@@ -14,6 +14,9 @@ read-only root, no-new-privileges, and a network that can reach only the gateway
 - The backend asks LiteLLM for a **short-lived virtual key** before each agent invocation
   (`POST /key/generate`) scoped to the `coder` and `planner` models, with a TTL and metadata
   (`run_id`, phase). It revokes the key after the invocation (`POST /key/delete`).
+- Virtual keys require LiteLLM's key database. Compose runs a private Postgres sidecar
+  (`litellm-db`) and sets `DATABASE_URL` on the gateway. The database is attached only to the
+  default network, never to the sandbox network or the host.
 - The virtual key is forwarded to `docker run` as `--env OPENFACTORY_LLM_KEY` **without the value**.
   Docker reads the value from the backend process environment, so the secret never appears in the
   sandbox's argv. The sandbox still sees only this scoped key.

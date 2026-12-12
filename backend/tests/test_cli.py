@@ -208,6 +208,23 @@ def test_init_writes_stack_files_under_openfactory(
     assert not (target / "openfactory_plugins").exists()
 
 
+def test_up_refreshes_the_generated_compose_stack(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source = tmp_path / "checkout"
+    (source / "backend").mkdir(parents=True)
+    (source / "backend" / "Dockerfile").write_text("", encoding="utf-8")
+    (source / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    target = tmp_path / "project"
+    state = target / ".openfactory"
+    state.mkdir(parents=True)
+    (state / "compose.yaml").write_text("services: {stale: {}}\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "_stack_root", lambda: source)
+
+    assert cli._ensure_stack_files(target) == source
+    assert (state / "compose.yaml").read_text(encoding="utf-8") == "services: {}\n"
+
+
 def test_reset_removes_generated_state(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
