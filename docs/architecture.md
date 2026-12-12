@@ -59,8 +59,8 @@ time, this is simple and adequate.
 - `connectors` — repo providers (GitHub plus the shared local-directory base) and model connectors
   (LiteLLM config), plus the local plugin registry.
 - `opencode` — bundle injection and per-invocation LiteLLM key management.
-- `manifest` / `cli` / `scaffold` — `openfactory.yaml`, guided setup, lifecycle commands, and
-  connector scaffolding.
+- `paths` / `manifest` / `cli` / `scaffold` — canonical `.openfactory/` layout, manifest schema,
+  guided setup, lifecycle commands, and connector scaffolding.
 - `api` — FastAPI routes + SSE.
 
 ### Packaging
@@ -236,8 +236,12 @@ Details, exact config, and the result protocol: [`opencode-integration.md`](open
 - **Tools** — OpenCode built-ins, MCP servers, or plugins (`mcp` / `plugins` config).
 - **Models** — add a model connector that renders LiteLLM `model_list` entries; agents keep the
   stable aliases.
-- **Project config** — `openfactory.yaml` (`apiVersion: openfactory/v1`) records non-secret choices;
-  `.env` holds secrets and is written with mode `0600`.
+- **Generated project state** — `openfactory init` writes everything under `.openfactory/`:
+  `openfactory.yaml` (`apiVersion: openfactory/v1`, non-secret choices), `.env` (secrets, mode
+  `0600`), the copied `compose.yaml`, `docker/litellm/config.yaml`, `openfactory_plugins/`, and
+  runtime `data/`. The directory is gitignored; `openfactory reset` deletes it (optionally keeping
+  `data/`). Compose runs from the generated file with the project root as its working directory, so
+  all relative paths resolve inside `.openfactory/`.
 
 ## 12. Explicit non-goals through Milestone 1
 

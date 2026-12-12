@@ -23,7 +23,7 @@ The suite is organized by what a test proves, even when a few tests live in the 
 | **Unit** | Pure helpers and parsers: setup prompts, connection checks, OpenCode event parsing, manifest/env rendering, keyless connector config. | `backend/tests/test_cli.py`, `test_opencode.py`, `test_m1.py` |
 | **Component** | One collaborator in isolation: SQLite store/queue, virtual-key gateway, Docker sandbox command construction, GitHub client auth/ref parsing. | `backend/tests/test_store.py`, `test_github.py`, `test_m1.py` |
 | **Integration** | Collaborators wired together: GitHub provider against a local bare remote + mocked API, plugin registry loading, the full LangGraph with the test agent and fixture repository. | `backend/tests/test_github.py`, `test_graph.py`, `test_m1.py` |
-| **Acceptance** | User-visible flows: `openfactory init` writes a valid manifest, `.env`, and gateway config; a run reaches PR review and merge. | `backend/tests/test_cli.py`, `test_m1.py` |
+| **Acceptance** | User-visible flows: `openfactory init` writes a valid `.openfactory/` manifest, `.env`, and gateway config; `reset` removes generated state; a run reaches PR review and merge. | `backend/tests/test_cli.py`, `test_m1.py` |
 | **End-to-end** | A real process boundary: smoke run against a running backend, sandbox egress check, and live `init`/`doctor` connectivity checks. | `scripts/smoke_backend.py`, `scripts/verify_sandbox.sh`, `openfactory doctor` |
 
 ## Running the suite

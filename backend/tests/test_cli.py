@@ -63,13 +63,15 @@ def test_init_uses_keyless_free_models(
 
     assert "OpenCode free" in output
     assert "no key" in output.lower()
-    manifest = (target / "openfactory.yaml").read_text(encoding="utf-8")
+    manifest = (target / ".openfactory" / "openfactory.yaml").read_text(encoding="utf-8")
     assert "connector: opencode-free" in manifest
     assert "big-pickle" in manifest
     assert "fake" not in manifest
-    env = (target / ".env").read_text(encoding="utf-8")
+    env = (target / ".openfactory" / ".env").read_text(encoding="utf-8")
     assert "OPENCODE_API_KEY=\n" in env
     assert "OPENFACTORY_GITHUB_TOKEN=\n" in env
+    assert not (target / "openfactory.yaml").exists()
+    assert not (target / ".env").exists()
 
 
 def test_init_explains_where_to_get_opencode_key(
@@ -81,8 +83,8 @@ def test_init_explains_where_to_get_opencode_key(
     assert "https://opencode.ai/console" in output
     assert "Personal API keys" in output
     assert "OPENCODE_API_KEY" in output
-    assert "sk-test" in (target / ".env").read_text(encoding="utf-8")
-    manifest = (target / "openfactory.yaml").read_text(encoding="utf-8")
+    assert "sk-test" in (target / ".openfactory" / ".env").read_text(encoding="utf-8")
+    manifest = (target / ".openfactory" / "openfactory.yaml").read_text(encoding="utf-8")
     assert "connector: opencode-go" in manifest
     assert "https://opencode.ai/inference/go/v1" in manifest
 
@@ -94,9 +96,9 @@ def test_init_without_a_key_falls_back_to_free_models(
     output = _run_init(monkeypatch, target, [], "\n2\n1\n1\n\n2\n1\n1\n")
 
     assert "free models instead" in output
-    manifest = (target / "openfactory.yaml").read_text(encoding="utf-8")
+    manifest = (target / ".openfactory" / "openfactory.yaml").read_text(encoding="utf-8")
     assert "connector: opencode-free" in manifest
-    assert "OPENCODE_API_KEY=\n" in (target / ".env").read_text(encoding="utf-8")
+    assert "OPENCODE_API_KEY=\n" in (target / ".openfactory" / ".env").read_text(encoding="utf-8")
 
 
 def test_init_explains_where_to_get_openai_key(
@@ -107,7 +109,7 @@ def test_init_explains_where_to_get_openai_key(
 
     assert "platform.openai.com/api-keys" in output
     assert "OPENFACTORY_OPENAI_API_KEY" in output
-    assert "sk-test" in (target / ".env").read_text(encoding="utf-8")
+    assert "sk-test" in (target / ".openfactory" / ".env").read_text(encoding="utf-8")
 
 
 def test_init_records_entered_key_when_env_var_is_empty(
@@ -122,7 +124,7 @@ def test_init_records_entered_key_when_env_var_is_empty(
         env={"OPENCODE_API_KEY": ""},
     )
 
-    assert "sk-entered" in (target / ".env").read_text(encoding="utf-8")
+    assert "sk-entered" in (target / ".openfactory" / ".env").read_text(encoding="utf-8")
 
 
 def test_init_can_use_local_ollama_without_a_key(
@@ -132,9 +134,9 @@ def test_init_can_use_local_ollama_without_a_key(
     target = tmp_path / "project"
     _run_init(monkeypatch, target, [], "\n4\n1\n1\n1\n2\n1\n1\n")
 
-    env = (target / ".env").read_text(encoding="utf-8")
+    env = (target / ".openfactory" / ".env").read_text(encoding="utf-8")
     assert "OPENFACTORY_OPENAI_API_KEY=not-needed" in env
-    manifest = (target / "openfactory.yaml").read_text(encoding="utf-8")
+    manifest = (target / ".openfactory" / "openfactory.yaml").read_text(encoding="utf-8")
     assert "connector: openai-compatible" in manifest
     assert "fake" not in manifest
     assert "http://localhost:11434/v1" in manifest
@@ -154,8 +156,8 @@ def test_init_explains_where_to_get_github_token(
     assert "Fine-grained tokens" in output
     assert "Metadata read" in output
     assert "OPENFACTORY_GITHUB_TOKEN" in output
-    assert "ghp-test" in (target / ".env").read_text(encoding="utf-8")
-    manifest = (target / "openfactory.yaml").read_text(encoding="utf-8")
+    assert "ghp-test" in (target / ".openfactory" / ".env").read_text(encoding="utf-8")
+    manifest = (target / ".openfactory" / "openfactory.yaml").read_text(encoding="utf-8")
     assert "connector: github" in manifest
     assert "default: acme/widgets" in manifest
 
@@ -185,8 +187,61 @@ def test_init_continues_when_a_check_fails(
     )
 
     assert "not verified" in output
-    manifest = (target / "openfactory.yaml").read_text(encoding="utf-8")
+    manifest = (target / ".openfactory" / "openfactory.yaml").read_text(encoding="utf-8")
     assert "connector: opencode-free" in manifest
+
+
+def test_init_writes_stack_files_under_openfactory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "project"
+    _run_init(monkeypatch, target, [], "\n3\n1\n1\n2\n1\n1\n")
+
+    state = target / ".openfactory"
+    assert (state / "openfactory.yaml").is_file()
+    assert (state / ".env").is_file()
+    assert (state / "docker" / "litellm" / "config.yaml").is_file()
+    assert (state / "openfactory_plugins" / "README.md").is_file()
+    assert (state / "compose.yaml").is_file()
+    assert not (target / "compose.yaml").exists()
+    assert not (target / "docker").exists()
+    assert not (target / "openfactory_plugins").exists()
+
+
+def test_reset_removes_generated_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "project"
+    _run_init(monkeypatch, target, [], "\n3\n1\n1\n2\n1\n1\n")
+    state = target / ".openfactory"
+    (state / "data").mkdir()
+    (state / "data" / "run.db").write_text("data", encoding="utf-8")
+    monkeypatch.chdir(target)
+    monkeypatch.setattr(cli, "console", Console(file=io.StringIO(), width=100))
+
+    result = CliRunner().invoke(cli.app, ["reset", "--force"])
+
+    assert result.exit_code == 0
+    assert not state.exists()
+
+
+def test_reset_can_keep_runtime_data(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "project"
+    _run_init(monkeypatch, target, [], "\n3\n1\n1\n2\n1\n1\n")
+    state = target / ".openfactory"
+    (state / "data").mkdir()
+    (state / "data" / "run.db").write_text("data", encoding="utf-8")
+    monkeypatch.chdir(target)
+    monkeypatch.setattr(cli, "console", Console(file=io.StringIO(), width=100))
+
+    result = CliRunner().invoke(cli.app, ["reset", "--force", "--keep-data"])
+
+    assert result.exit_code == 0
+    assert (state / "data" / "run.db").is_file()
+    assert not (state / "openfactory.yaml").exists()
+    assert not (state / ".env").exists()
 
 
 class _FakeClient:

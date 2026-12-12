@@ -38,8 +38,9 @@ backend/            Python control plane
     connectors/     repo providers, model connectors, GitHub client, plugin loader
     opencode/       bundle injection, NDJSON parsing, LiteLLM virtual keys
     sandbox/        hardened Docker invocation
-    manifest.py     openfactory.yaml schema + .env rendering
-    cli.py          lifecycle, guided setup, diagnostics, scaffolds
+    manifest.py     manifest schema + generated .env rendering
+    paths.py        canonical `.openfactory/` locations for generated files
+    cli.py          lifecycle, guided setup, diagnostics, scaffolds, reset
     scaffold.py     connector templates
     config.py       pydantic settings
     db.py/store.py  SQLite schema, migrations, persistence
@@ -64,10 +65,12 @@ cd openfactory
 make install          # uv sync --all-packages --all-extras + pnpm install
 ```
 
-`make install` installs the backend workspace and cockpit dependencies. A local `.env` is optional
-for test-factory work; copy `.env.example` to `.env` when you need overrides. The `openfactory`
-console script is installed into the workspace virtualenv, so run it as `uv run openfactory …` (or
-activate `.venv`). Check your setup with:
+`make install` installs the backend workspace and cockpit dependencies. A local env file is
+optional for test-factory work; copy `.env.example` to `.openfactory/.env` (or a root `.env` for
+quick overrides) when you need non-default settings. Generated project state — manifest, secrets,
+Compose stack, gateway config, plugins, and data — all lives under `.openfactory/`; delete it with
+`uv run openfactory reset`. The `openfactory` console script is installed into the workspace
+virtualenv, so run it as `uv run openfactory …` (or activate `.venv`). Check your setup with:
 
 ```bash
 uv run openfactory doctor
@@ -146,9 +149,9 @@ uv run openfactory add connector model my-gateway
 uv run openfactory add connector repo my-forge
 ```
 
-Scaffolds are written to `openfactory_plugins/` (or `plugins.path` in `openfactory.yaml`) and are
-imported at backend startup. Each plugin registers itself with `register_model_connector` or
-`register_repo_provider`. Inspect what is loaded with:
+Scaffolds are written to `.openfactory/openfactory_plugins/` (or `plugins.path` in
+`.openfactory/openfactory.yaml`) and are imported at backend startup. Each plugin registers itself
+with `register_model_connector` or `register_repo_provider`. Inspect what is loaded with:
 
 ```bash
 uv run openfactory models connectors
@@ -178,8 +181,8 @@ decisions, and review steps must surface there as interrupts.
 - **Security boundaries** — the sandbox is untrusted. Keep mounts workspace-only, pass secrets only
   through the backend, and never hand the sandbox a GitHub token or the LiteLLM master key. See
   [`docs/architecture.md#7-security-model`](docs/architecture.md#7-security-model).
-- **Generated/runtime files** — do not commit `.env`, `data/`, databases, or `openfactory_plugins/`;
-  they are gitignored.
+- **Generated/runtime files** — do not commit `.openfactory/`; it contains the generated manifest,
+  secrets, Compose stack, gateway config, plugins, and databases, and is gitignored.
 
 ## Pull request workflow
 

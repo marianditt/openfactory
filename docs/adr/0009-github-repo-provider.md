@@ -14,7 +14,7 @@ merge it. The cockpit must remain the only place where a human approves the merg
 - A `RepoProvider` protocol owns where code comes from and where commits go. `fixture` is the
   no-network provider; `github` is the real one. Providers that support pull requests advertise
   `supports_pull_requests = True`.
-- The backend keeps a **bare mirror** per repository under `data/mirrors`. It refreshes the mirror
+- The backend keeps a **bare mirror** per repository under `.openfactory/data/mirrors`. It refreshes the mirror
   with the PAT and clones each job from the mirror over a local path. The job workspace's `origin`
   is the mirror, so `.git/config` never contains a token or a network remote.
 - Git authentication is passed **per command** as

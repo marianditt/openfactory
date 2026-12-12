@@ -1,8 +1,12 @@
 # ADR 0010 — Manifest, guided setup, and local connector plugins
 
 - Status: Accepted; the agent-mode and demo-fixture parts are superseded by
-  [ADR 0012](0012-test-factory-and-connectivity.md)
+  [ADR 0012](0012-test-factory-and-connectivity.md); generated-file locations are superseded by
+  [ADR 0013](0013-openfactory-state-directory.md)
 - Date: 2026-12-10
+
+> Paths named below are historical. Everything generated now lives under `.openfactory/`, and the
+> directory is gitignored rather than committed.
 
 ## Context
 

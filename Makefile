@@ -1,9 +1,11 @@
 SHELL := /bin/bash
 UV ?= uv
 MODEL_CONNECTOR ?= opencode-zen
-LITELLM_CONFIG ?= docker/litellm/config.yaml
+STATE_DIR ?= .openfactory
+COMPOSE ?= docker compose -f $(if $(wildcard $(STATE_DIR)/compose.yaml),$(STATE_DIR)/compose.yaml,compose.yaml) --project-directory .
+LITELLM_CONFIG ?= $(STATE_DIR)/docker/litellm/config.yaml
 
-.PHONY: help install dev-backend dev-cockpit sandbox-image up down logs test lint models demo smoke sandbox-check init status doctor
+.PHONY: help install dev-backend dev-cockpit sandbox-image up down logs test lint models demo smoke sandbox-check init reset status doctor
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -25,13 +27,13 @@ models: ## Render the LiteLLM config from the selected model connector
 	$(UV) run openfactory models render --connector $(MODEL_CONNECTOR) --output $(LITELLM_CONFIG)
 
 up: models ## Start the full stack with Docker Compose
-	docker compose up --build
+	$(COMPOSE) up --build
 
 down: ## Stop the stack
-	docker compose down
+	$(COMPOSE) down
 
 logs: ## Tail stack logs
-	docker compose logs -f
+	$(COMPOSE) logs -f
 
 test: ## Run backend tests
 	$(UV) run pytest backend/tests
@@ -49,8 +51,11 @@ smoke: ## Run the end-to-end backend smoke test
 sandbox-check: ## Verify the sandbox network blocks public egress
 	./scripts/verify_sandbox.sh
 
-init: ## Guided setup: write openfactory.yaml, .env, and gateway config
+init: ## Guided setup: write .openfactory/ manifest, secrets, and gateway config
 	$(UV) run openfactory init
+
+reset: ## Delete generated .openfactory/ configuration and data
+	$(UV) run openfactory reset
 
 status: ## Show stack health and pending decisions
 	$(UV) run openfactory status

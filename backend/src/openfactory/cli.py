@@ -36,7 +36,6 @@ from .connectors.models import (
 from .connectors.plugins import load_plugins
 from .connectors.repos import available_repo_providers
 from .manifest import (
-    MANIFEST_NAME,
     Manifest,
     ModelsConfig,
     PluginsConfig,
@@ -47,6 +46,16 @@ from .manifest import (
     load_manifest,
     save_manifest,
     write_env,
+)
+from .paths import (
+    COMPOSE_PATH,
+    DATA_PATH,
+    ENV_PATH,
+    GATEWAY_PATH,
+    MANIFEST_PATH,
+    PLUGINS_PATH,
+    STATE_DIR,
+    STATE_DIR_NAME,
 )
 from .scaffold import (
     PLUGIN_README,
@@ -68,7 +77,7 @@ app.add_typer(models_app)
 app.add_typer(add_app)
 
 console = Console()
-MANIFEST = Path(MANIFEST_NAME)
+MANIFEST = MANIFEST_PATH
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -82,6 +91,16 @@ def _require_binary(name: str) -> str:
     return found
 
 
+def _compose_base(cwd: Path | None = None) -> list[str]:
+    """Compose invocation rooted at the project, using the generated stack file."""
+    project = (cwd or Path.cwd()).resolve()
+    command = ["docker", "compose"]
+    compose_file = project / COMPOSE_PATH
+    if compose_file.is_file():
+        command += ["-f", str(compose_file), "--project-directory", str(project)]
+    return command
+
+
 def _compose(
     args: list[str],
     *,
@@ -90,7 +109,7 @@ def _compose(
     env: dict[str, str] | None = None,
 ) -> int:
     _require_binary("docker")
-    command = ["docker", "compose", *args]
+    command = [*_compose_base(cwd), *args]
     try:
         completed = subprocess.run(
             command, cwd=cwd or Path.cwd(), check=False, env=env
@@ -116,12 +135,14 @@ def _stack_root() -> Path | None:
 
 
 def _ensure_stack_files(target: Path) -> Path | None:
-    """Copy the Compose stack into a fresh project directory."""
+    """Copy the Compose stack into the project's `.openfactory/` directory."""
     root = _stack_root()
     if root is None:
         return None
-    if not (target / "compose.yaml").exists():
-        shutil.copy2(root / "compose.yaml", target / "compose.yaml")
+    compose_file = target / COMPOSE_PATH
+    if not compose_file.exists():
+        compose_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / "compose.yaml", compose_file)
     return root
 
 
@@ -143,7 +164,7 @@ def _registry_images(cwd: Path, env: dict[str, str]) -> list[str]:
     """List registry images referenced by the stack (built services excluded)."""
     try:
         completed = subprocess.run(
-            ["docker", "compose", "config", "--format", "json"],
+            [*_compose_base(cwd), "config", "--format", "json"],
             cwd=cwd,
             env=env,
             capture_output=True,
@@ -249,9 +270,12 @@ def _ensure_sandbox_image(manifest: Manifest, stack: Path | None) -> None:
 
 def _render_gateway(manifest: Manifest, target: Path) -> Path:
     settings = manifest.settings()
+    plugin_path = Path(manifest.plugins.path)
+    if not plugin_path.is_absolute():
+        settings = settings.model_copy(update={"plugin_path": target / plugin_path})
     load_plugins(settings)
     content = render_litellm_config(settings)
-    output = target / "docker" / "litellm" / "config.yaml"
+    output = target / GATEWAY_PATH
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(content, encoding="utf-8")
     return output
@@ -836,7 +860,7 @@ def _configure_model(state: _SetupState, *, verify: bool = True) -> None:
                 hints=[
                     "Sign in at https://opencode.ai/console and open the account menu (top right).",
                     "Account -> Personal API keys -> Add API key.",
-                    "The same key works for Go and Zen. Stored as OPENCODE_API_KEY in .env.",
+                    "The same key works for Go and Zen. Stored as OPENCODE_API_KEY in .openfactory/.env.",
                 ],
                 optional=True,
             )
@@ -925,7 +949,7 @@ def _configure_openai_endpoint(state: _SetupState, *, verify: bool = True) -> No
                 state.secret("OPENFACTORY_OPENAI_API_KEY"),
                 hints=[
                     "Create a key at https://platform.openai.com/api-keys.",
-                    "Stored as OPENFACTORY_OPENAI_API_KEY in .env, never in the sandbox.",
+                    "Stored as OPENFACTORY_OPENAI_API_KEY in .openfactory/.env, never in the sandbox.",
                 ],
                 optional=True,
             )
@@ -950,7 +974,7 @@ def _configure_openai_endpoint(state: _SetupState, *, verify: bool = True) -> No
                     state.secret("OPENFACTORY_OPENAI_API_KEY"),
                     hints=[
                         "Paste the key your endpoint expects. Stored as "
-                        "OPENFACTORY_OPENAI_API_KEY in .env."
+                        "OPENFACTORY_OPENAI_API_KEY in .openfactory/.env."
                     ],
                     optional=False,
                 )
@@ -1062,7 +1086,7 @@ def _configure_repo(state: _SetupState, *, verify: bool = True) -> None:
                 "Grant access to the repository above with Contents read/write, "
                 "Pull requests read/write, and Metadata read.",
                 "Classic tokens need the 'repo' scope. Stored as "
-                "OPENFACTORY_GITHUB_TOKEN in .env, never in the sandbox.",
+                "OPENFACTORY_GITHUB_TOKEN in .openfactory/.env, never in the sandbox.",
             ],
             optional=True,
         )
@@ -1188,19 +1212,20 @@ def init(
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Non-interactive, accept defaults")] = False,
     force: Annotated[bool, typer.Option(help="Overwrite an existing manifest and .env")] = False,
 ) -> None:
-    """Guided setup: write openfactory.yaml, .env, and the gateway config.
+    """Guided setup: write the manifest, secrets, and gateway config.
 
-    Setup only configures the production factory: a real OpenCode model and,
-    optionally, a real GitHub repository. Test fixtures and demo agents are
-    never offered.
+    Everything is written under `.openfactory/`, so setup can be reset by
+    deleting one directory. Setup only configures the production factory: a real
+    OpenCode model and, optionally, a real GitHub repository. Test fixtures and
+    demo agents are never offered.
     """
     target = directory.resolve()
     target.mkdir(parents=True, exist_ok=True)
-    manifest_path = target / MANIFEST_NAME
-    env_path = target / ".env"
+    manifest_path = target / MANIFEST_PATH
+    env_path = target / ENV_PATH
     if not force and (manifest_path.exists() or env_path.exists()):
         console.print(
-            "[red]openfactory.yaml or .env already exists.[/red] "
+            f"[red]{MANIFEST_PATH} or {ENV_PATH} already exists.[/red] "
             "Use --force to overwrite, or edit them directly."
         )
         raise typer.Exit(1)
@@ -1215,6 +1240,14 @@ def init(
         raise typer.Exit(1)
 
     existing = _read_env_file(env_path)
+    if not existing:
+        legacy_env = target / ".env"
+        if legacy_env.is_file():
+            existing = _read_env_file(legacy_env)
+            console.print(
+                "[dim]Using existing secrets from the legacy root .env; "
+                "they will be written to .openfactory/.env.[/dim]"
+            )
     defaults = _MODEL_PRESETS.get(model_connector, _MODEL_PRESETS["opencode-zen"])
     state = _SetupState(
         target=target,
@@ -1364,7 +1397,7 @@ def init(
             pr_review=state.pr_review if state.repo else False,
         ),
         sandbox=SandboxConfig(image=state.sandbox_image),
-        plugins=PluginsConfig(path="./openfactory_plugins"),
+        plugins=PluginsConfig(path=str(PLUGINS_PATH)),
     )
     secrets = {
         "LITELLM_MASTER_KEY": os.getenv("LITELLM_MASTER_KEY")
@@ -1386,15 +1419,18 @@ def init(
 
     console.print(
         Panel.fit(
-            f"[green]Wrote[/green] {manifest_path.name}, {env_path.name}, {gateway.relative_to(target)}\n"
+            f"[green]Wrote[/green] [cyan]{manifest_path.relative_to(target)}[/cyan], "
+            f"[cyan]{env_path.relative_to(target)}[/cyan], "
+            f"[cyan]{gateway.relative_to(target)}[/cyan]\n"
             f"Agent model: [bold]{state.model_label}[/bold]\n"
             f"Repository: [bold]{state.repo_label}[/bold]\n"
             f"Connector plugins: [cyan]{plugin_dir.relative_to(target)}[/cyan]\n"
-            f"Compose stack: [cyan]{'ready' if (target / 'compose.yaml').is_file() else 'not found'}[/cyan]\n\n"
+            f"Compose stack: [cyan]{'ready' if (target / COMPOSE_PATH).is_file() else 'not found'}[/cyan]\n\n"
             "Next:\n"
             "  [bold]openfactory up[/bold]        start the stack\n"
             "  [bold]openfactory status[/bold]    check health and the active model\n"
-            "  [bold]openfactory doctor[/bold]    diagnose prerequisites",
+            "  [bold]openfactory doctor[/bold]    diagnose prerequisites\n"
+            f"  [bold]openfactory reset[/bold]     delete [cyan]{STATE_DIR_NAME}/[/cyan]",
             title="OpenFactory is configured",
         )
     )
@@ -1416,13 +1452,18 @@ def up(
     try:
         manifest = load_manifest(target / MANIFEST)
     except (FileNotFoundError, ValueError) as exc:
+        if (target / "openfactory.yaml").is_file():
+            console.print(
+                "[yellow]Found a legacy root openfactory.yaml.[/yellow] "
+                "Move it into .openfactory/ or re-run [bold]openfactory init[/bold]."
+            )
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1) from exc
     stack = _ensure_stack_files(target)
-    if not (target / "compose.yaml").is_file():
+    if not (target / COMPOSE_PATH).is_file():
         console.print(
-            "[red]compose.yaml is missing.[/red] Run `openfactory init` from the "
-            "OpenFactory checkout, or copy the Compose stack into this directory."
+            f"[red]{COMPOSE_PATH} is missing.[/red] Run `openfactory init` from the "
+            "OpenFactory checkout, or copy the Compose stack into this project."
         )
         raise typer.Exit(1)
     gateway = _render_gateway(manifest, target)
@@ -1487,7 +1528,7 @@ def status() -> None:
     _require_binary("docker")
     try:
         completed = subprocess.run(
-            ["docker", "compose", "ps", "--format", "json"],
+            [*_compose_base(target), "ps", "--format", "json"],
             cwd=target,
             capture_output=True,
             text=True,
@@ -1577,17 +1618,17 @@ def doctor() -> None:
     manifest: Manifest | None = None
     try:
         manifest = load_manifest(target / MANIFEST)
-        add("ok", MANIFEST_NAME, "present")
+        add("ok", str(MANIFEST_PATH), "present")
     except (FileNotFoundError, ValueError) as exc:
-        add("fail", MANIFEST_NAME, str(exc))
+        add("fail", str(MANIFEST_PATH), str(exc))
 
-    if (target / ".env").is_file():
-        add("ok", ".env", "present")
+    if (target / ENV_PATH).is_file():
+        add("ok", str(ENV_PATH), "present")
     else:
-        add("fail", ".env", "missing (run `openfactory init`)")
+        add("fail", str(ENV_PATH), "missing (run `openfactory init`)")
 
-    if (target / "compose.yaml").is_file():
-        add("ok", "compose stack", "present")
+    if (target / COMPOSE_PATH).is_file():
+        add("ok", "compose stack", str(COMPOSE_PATH))
     else:
         add("fail", "compose stack", "missing (run `openfactory init`)")
 
@@ -1648,6 +1689,53 @@ def doctor() -> None:
 
 
 @app.command()
+def reset(
+    force: Annotated[
+        bool, typer.Option("--force", "-f", help="Delete without confirmation")
+    ] = False,
+    keep_data: Annotated[
+        bool,
+        typer.Option("--keep-data", help="Keep runtime data and workspaces"),
+    ] = False,
+) -> None:
+    """Delete generated configuration and runtime state."""
+    target = Path.cwd()
+    state_dir = target / STATE_DIR
+    if not state_dir.exists():
+        console.print(
+            f"[dim]Nothing to reset: {STATE_DIR_NAME}/ does not exist.[/dim]"
+        )
+        return
+    if (target / COMPOSE_PATH).is_file():
+        console.print(
+            "[dim]If the stack is running, stop it first with "
+            "`openfactory down`.[/dim]"
+        )
+    if not force:
+        what = "configuration and runtime data" if not keep_data else "configuration"
+        if not typer.confirm(f"Delete {what} under {STATE_DIR_NAME}/?", default=False):
+            console.print("[yellow]Cancelled.[/yellow]")
+            raise typer.Exit(1)
+    if keep_data:
+        data_dir = (target / DATA_PATH).resolve()
+        for child in state_dir.iterdir():
+            if child.resolve() == data_dir:
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+        console.print(
+            f"[green]Removed[/green] generated config from {STATE_DIR_NAME}/ "
+            f"[dim](kept {DATA_PATH})[/dim]"
+        )
+    else:
+        shutil.rmtree(state_dir)
+        console.print(f"[green]Removed[/green] {STATE_DIR_NAME}/")
+    console.print("Run [bold]openfactory init[/bold] to set up again.")
+
+
+@app.command()
 def migrate() -> None:
     """Apply additive schema migrations to the local database."""
     from .store import Store
@@ -1680,7 +1768,7 @@ def add_connector(
             manifest = load_manifest(target / MANIFEST)
             directory = target / manifest.plugins.path
         except (FileNotFoundError, ValueError):
-            directory = target / "openfactory_plugins"
+            directory = target / PLUGINS_PATH
     directory = directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
     readme = directory / "README.md"
@@ -1712,7 +1800,7 @@ def add_connector(
     else:
         console.print(
             f"Then select it with [bold]OPENFACTORY_REPO_CONNECTOR={name}[/bold] "
-            "in openfactory.yaml/.env."
+            "in .openfactory/openfactory.yaml/.env."
         )
 
 
@@ -1743,7 +1831,7 @@ def list_connectors() -> None:
 def render(
     connector: Annotated[str | None, typer.Option(help="Model connector name")] = None,
     output: Annotated[Path, typer.Option(help="Where to write the LiteLLM config")] = Path(
-        "docker/litellm/config.yaml"
+        GATEWAY_PATH
     ),
 ) -> None:
     """Render the LiteLLM gateway config for a model connector."""

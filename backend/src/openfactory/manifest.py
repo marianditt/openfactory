@@ -1,7 +1,9 @@
-"""`openfactory.yaml` manifest: non-secret project configuration.
+"""Project state written by `openfactory init`.
 
-Secrets stay in `.env`; the manifest records the choices `openfactory init` made and
-lets `openfactory up` render the gateway config deterministically.
+Everything OpenFactory generates lives under `.openfactory/`: the manifest, the
+`.env` file, the copied Compose stack, the rendered gateway config, runtime data,
+and connector plugin scaffolds. That keeps the host project clean and makes a
+full reset a single directory delete.
 """
 
 from __future__ import annotations
@@ -12,8 +14,20 @@ import yaml
 from pydantic import BaseModel, Field
 
 from .config import Settings
+from .paths import (  # noqa: F401 - re-exported for callers of this module
+    COMPOSE_NAME,
+    COMPOSE_PATH,
+    DATA_PATH,
+    ENV_NAME,
+    ENV_PATH,
+    GATEWAY_PATH,
+    MANIFEST_NAME,
+    MANIFEST_PATH,
+    PLUGINS_PATH,
+    STATE_DIR,
+    STATE_DIR_NAME,
+)
 
-MANIFEST_NAME = "openfactory.yaml"
 MANIFEST_VERSION = "openfactory/v1"
 
 
@@ -56,7 +70,7 @@ class SandboxConfig(BaseModel):
 
 
 class PluginsConfig(BaseModel):
-    path: str = "./openfactory_plugins"
+    path: str = str(PLUGINS_PATH)
 
 
 class Manifest(BaseModel):
@@ -151,7 +165,7 @@ class Manifest(BaseModel):
         return lines
 
 
-def load_manifest(path: Path | str = MANIFEST_NAME) -> Manifest:
+def load_manifest(path: Path | str = str(MANIFEST_PATH)) -> Manifest:
     file = Path(path)
     if not file.is_file():
         raise FileNotFoundError(
@@ -168,8 +182,9 @@ def load_manifest(path: Path | str = MANIFEST_NAME) -> Manifest:
     return Manifest.model_validate(raw)
 
 
-def save_manifest(manifest: Manifest, path: Path | str = MANIFEST_NAME) -> Path:
+def save_manifest(manifest: Manifest, path: Path | str = str(MANIFEST_PATH)) -> Path:
     file = Path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
     file.write_text(
         yaml.safe_dump(manifest.model_dump(mode="json"), sort_keys=False),
         encoding="utf-8",
@@ -179,6 +194,7 @@ def save_manifest(manifest: Manifest, path: Path | str = MANIFEST_NAME) -> Path:
 
 def write_env(path: Path | str, manifest: Manifest, *, secrets: dict[str, str] | None = None) -> Path:
     file = Path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
     file.write_text("\n".join(manifest.env_lines(secrets=secrets)), encoding="utf-8")
     try:
         file.chmod(0o600)

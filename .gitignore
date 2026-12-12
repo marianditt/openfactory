@@ -15,22 +15,23 @@ dist-ssr/
 .vite/
 *.local
 
-# Secrets & local env
+# Generated project state (manifest, secrets, Compose stack, data, plugins).
+# Delete with `openfactory reset`; safe to remove the whole directory.
+.openfactory/
+*.db
+*.db-*
+*.sqlite3
+
+# Local env overrides when developing OpenFactory itself
+# (generated projects use .openfactory/.env, which is covered above).
 .env
 .env.*
 !.env.example
 
-# Runtime data (SQLite db, job workspaces, logs)
-data/
-*.db
-*.db-*
-
-# Generated connector plugins (`openfactory init` / `add connector`)
-openfactory_plugins/
-*.sqlite3
-
-# Local project config when running OpenFactory from this checkout
-/openfactory.yaml
+# Legacy generated paths from builds before the .openfactory/ layout.
+# Kept ignored so upgrading users never commit runtime data or scaffolds.
+/data/
+/openfactory_plugins/
 
 # OS / editor
 .DS_Store

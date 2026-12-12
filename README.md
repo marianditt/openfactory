@@ -31,9 +31,14 @@ Install the OpenFactory CLI (see [Contributing](CONTRIBUTING.md) to build from s
 
 Run `openfactory init` and follow the prompts. Setup is split into clear sections — project,
 model, repository, review, network, and a summary — and uses selectable presets, so you mostly
-pick from a list instead of typing values. It writes a project manifest (`openfactory.yaml`) and
-local settings; re-run it any time to change your configuration. Every prompt explains where to
+pick from a list instead of typing values. It writes `.openfactory/openfactory.yaml` and local
+settings; re-run it any time to change your configuration. Every prompt explains where to
 get the value it asks for, including API keys and tokens.
+
+Everything OpenFactory generates lives under a single `.openfactory/` directory: the manifest,
+the `.env` file with secrets, the Compose stack, the rendered model gateway config, connector
+plugins, and runtime data. That makes it easy to identify, back up, Git-ignore, or delete. The
+directory is safe to remove at any time — `openfactory reset` does exactly that.
 
 Setup runs strict connectivity checks and reports the model the agent will actually use. On a
 failed check you can correct the value, retry, or knowingly continue; the summary lets you go back
@@ -49,7 +54,8 @@ openfactory up
 ```
 
 `openfactory up` starts OpenFactory and prints the cockpit address (default
-`http://localhost:5173`).
+`http://localhost:5173`). When you want to start over, `openfactory reset` removes the
+`.openfactory/` directory; add `--keep-data` to keep run history and workspaces.
 
 ### Commands
 
@@ -61,6 +67,7 @@ openfactory up
 | `openfactory doctor` | Check the system, configuration, credentials, model/GitHub connections, and running services. |
 | `openfactory logs` | Follow service logs. |
 | `openfactory down` | Stop OpenFactory. |
+| `openfactory reset` | Delete generated `.openfactory/` configuration and data. |
 
 ## Using the cockpit
 

@@ -87,12 +87,12 @@ OPENFACTORY_OPENAI_API_KEY=...
 Then render the gateway config and start the stack:
 
 ```bash
-make models                       # writes docker/litellm/config.yaml
-docker compose up --build
+make models                       # writes .openfactory/docker/litellm/config.yaml
+make up                           # renders, then starts the Compose stack
 ```
 
 `make models` is also a dependency of `make up`. With guided setup, `openfactory init` records the
-choice in `openfactory.yaml`, and `openfactory up` re-renders the gateway from it.
+choice in `.openfactory/openfactory.yaml`, and `openfactory up` re-renders the gateway from it.
 
 ### OpenCode notes
 

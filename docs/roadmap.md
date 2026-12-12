@@ -39,9 +39,9 @@ Out of scope: GitHub, PRs, push, guided setup, multi-repo, auth, parallelism.
   permission regression tests.
 - LiteLLM per-job virtual keys + retry/fallback policy + error surfacing.
 - `openfactory` CLI (Typer + Rich): `init` (guided setup, keys, connectors, endpoints),
-  `up/down/status/doctor`, `add connector` (scaffolds boilerplate + extension point),
+  `up/down/status/doctor/reset`, `add connector` (scaffolds boilerplate + extension point),
   `migrate`. Wraps Docker Compose.
-- Manifest (`openfactory.yaml`) + `.env` generation; connector registry.
+- Generated `.openfactory/` state: manifest, `.env`, Compose stack, gateway config, plugins, data.
 
 Acceptance criteria:
 - [ ] From a clean machine, `openfactory init && openfactory up` yields a working stack.
@@ -51,8 +51,9 @@ Acceptance criteria:
 - [x] Cockpit can approve and merge; status round-trips from GitHub (`pr_review` interrupt + Sync).
 - [x] `openfactory add connector` produces a documented scaffold that is imported at startup.
 
-Also delivered: `openfactory.yaml` + `.env` generation, connector registry, hardened Docker
-sandbox (virtual keys, network boundary, resource limits), and ADRs 0009–0011.
+Also delivered: `.openfactory/` state generation (manifest, `.env`, stack, gateway, plugins, data),
+connector registry, hardened Docker sandbox (virtual keys, network boundary, resource limits), and
+ADRs 0009–0013.
 
 ## Milestone 2 — Extensibility & operations
 

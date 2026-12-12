@@ -1,7 +1,7 @@
 """Environment-driven configuration.
 
 `OPENFACTORY_*` variables map to snake_case fields. Compose sets absolute paths;
-local development uses repo-relative defaults.
+local development defaults to `.openfactory/` so generated state stays together.
 """
 
 from __future__ import annotations
@@ -12,11 +12,16 @@ from pathlib import Path
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from .paths import DATA_PATH, ENV_PATH, PLUGINS_PATH
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="OPENFACTORY_",
-        env_file=(".env", "../.env"),
+        # `.openfactory/.env` is the canonical generated config and wins over a
+        # legacy root `.env`. Parent-directory entries support running from
+        # backend/; loading them first keeps the nearest canonical file on top.
+        env_file=("../.env", f"../{ENV_PATH}", ".env", str(ENV_PATH)),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -25,14 +30,14 @@ class Settings(BaseSettings):
 
     # Persistence
     db_path: Path = Field(
-        default=Path("./data/openfactory.db"),
+        default=DATA_PATH / "openfactory.db",
         validation_alias=AliasChoices("OPENFACTORY_DB_PATH", "OPENFACTORY_DB", "db_path"),
     )
     checkpoints_path: Path | None = None
 
     # Workspaces
     workspaces_dir: Path = Field(
-        default=Path("./data/workspaces"),
+        default=DATA_PATH / "workspaces",
         validation_alias=AliasChoices(
             "OPENFACTORY_WORKSPACES_DIR", "OPENFACTORY_WORKSPACES", "workspaces_dir"
         ),
@@ -57,7 +62,7 @@ class Settings(BaseSettings):
     repo_default: str | None = None
     repo_default_branch: str | None = None
     mirrors_dir: Path = Field(
-        default=Path("./data/mirrors"),
+        default=DATA_PATH / "mirrors",
         validation_alias=AliasChoices(
             "OPENFACTORY_MIRRORS_DIR", "OPENFACTORY_MIRRORS", "mirrors_dir"
         ),
@@ -72,7 +77,7 @@ class Settings(BaseSettings):
     pr_review: bool = True
 
     # Local connector plugins (scaffolded by `openfactory add connector`).
-    plugin_path: Path = Path("./openfactory_plugins")
+    plugin_path: Path = PLUGINS_PATH
 
     @field_validator("repo_connector")
     @classmethod

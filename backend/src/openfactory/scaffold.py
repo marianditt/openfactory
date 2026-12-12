@@ -16,8 +16,8 @@ PLUGIN_README = """# OpenFactory connector plugins
 Files whose names start with `_` are ignored. A broken plugin is logged and
 skipped rather than crashing the factory.
 
-Set `OPENFACTORY_PLUGIN_PATH` (or `plugins.path` in `openfactory.yaml`) to load
-a different directory.
+Set `OPENFACTORY_PLUGIN_PATH` (or `plugins.path` in
+`.openfactory/openfactory.yaml`) to load a different directory.
 """
 
 

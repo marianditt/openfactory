@@ -1,6 +1,7 @@
 """Load local connector plugins.
 
-`openfactory add connector` scaffolds a Python file into `openfactory_plugins/`.
+`openfactory add connector` scaffolds a Python file into
+`.openfactory/openfactory_plugins/`.
 Each file registers itself on import, so the backend only needs to load the
 directory once at startup. Built-in connectors live in this package; plugins use
 the same registry.

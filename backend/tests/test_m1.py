@@ -95,6 +95,42 @@ def test_container_path_env_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
     assert str(Settings(_env_file=None).db_path) == "/data/canonical.db"
 
 
+def test_defaults_live_under_state_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        "OPENFACTORY_DB_PATH",
+        "OPENFACTORY_DB",
+        "OPENFACTORY_WORKSPACES_DIR",
+        "OPENFACTORY_WORKSPACES",
+        "OPENFACTORY_MIRRORS_DIR",
+        "OPENFACTORY_MIRRORS",
+        "OPENFACTORY_PLUGIN_PATH",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    settings = Settings(_env_file=None)
+    assert str(settings.db_path) == ".openfactory/data/openfactory.db"
+    assert str(settings.workspaces_dir) == ".openfactory/data/workspaces"
+    assert str(settings.mirrors_dir) == ".openfactory/data/mirrors"
+    assert str(settings.plugin_path) == ".openfactory/openfactory_plugins"
+    assert Manifest().plugins.path == ".openfactory/openfactory_plugins"
+
+
+def test_generated_env_beats_legacy_root_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name in ("OPENFACTORY_DB_PATH", "OPENFACTORY_DB"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "OPENFACTORY_DB_PATH=legacy.db\n", encoding="utf-8"
+    )
+    (tmp_path / ".openfactory").mkdir()
+    (tmp_path / ".openfactory" / ".env").write_text(
+        "OPENFACTORY_DB_PATH=generated.db\n", encoding="utf-8"
+    )
+
+    assert Settings().db_path == Path("generated.db")
+
+
 def test_manifest_roundtrip_and_env(tmp_path: Path) -> None:
     manifest = Manifest()
     file = save_manifest(manifest, tmp_path / "openfactory.yaml")
