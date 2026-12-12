@@ -1,18 +1,20 @@
 """Test factory components.
 
 Production code never imports this package, except behind an explicit
-``Settings.testing`` guard. The deterministic agent and the fixture repository
-exist only so unit, component, integration, acceptance, and end-to-end suites can
-exercise the same graph and API without Docker, network, or real credentials.
+``Settings.testing`` guard. The deterministic agent, gate, and fixture
+repository exist only so unit, component, integration, acceptance, and
+end-to-end suites can exercise the same graph and API without Docker,
+network, or real credentials.
 """
 
 from __future__ import annotations
 
 from ..config import Settings
 from .agents import FakeAgent
+from .gate import FakeGate
 from .repos import FixtureRepoProvider
 
-__all__ = ["FakeAgent", "FixtureRepoProvider", "install_test_factory"]
+__all__ = ["FakeAgent", "FakeGate", "FixtureRepoProvider", "install_test_factory"]
 
 
 def install_test_factory(settings: Settings) -> None:

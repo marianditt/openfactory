@@ -17,6 +17,7 @@ opencode run \
   --archived \          # keep scripted sessions out of inbox/session lists
   --auto \              # auto-approve remaining `ask` rules (denies still win)
   --format json \       # newline-delimited JSON events
+  --session <id> \      # continue this session, or create it on first use
   --agent factory-builder \
   --model factory/coder \
   "<prompt>"
@@ -117,8 +118,65 @@ The driver parses the **last** occurrence of `OPENFACTORY_RESULT:` (falling back
 JSON block). Malformed output degrades gracefully: the builder treats the whole reply as a summary.
 
 The graph maps `status=question` from the builder into a LangGraph `interrupt()`. On resume the
-answer is passed back into the builder prompt. This keeps OpenCode one-shot while still supporting
-human-in-the-loop through the cockpit.
+answer is passed back into the builder prompt. This keeps OpenCode one-shot per send while still
+supporting human-in-the-loop through the cockpit.
+
+## Persistent sessions
+
+Each run owns **one OpenCode session that lives on disk, not in memory**. The graph state carries
+only a small handle — `{instance_id, session_id, attempts}` — so restarts, interrupts, and idle
+waits are harmless:
+
+- **open** — the backend creates `data/agents/<run>/`, mints a per-instance LiteLLM key
+  (`OPENFACTORY_AGENT_KEY_TTL`, default `24h`), and returns the handle. When the directory
+  already exists (backend restart, resumed run) it **reattaches** instead.
+- **send** — every message (initial task, clarification answer, or check report) runs a fresh
+  `docker run --rm` container that continues the same session:
+
+  ```bash
+  opencode run --standalone --archived --auto --format json \
+    --session <session-id> "<message>"
+  ```
+
+  `--session` continues the id or creates it on the first send, so the backend can mint the id
+  upfront. Session state persists because the per-instance directory is mounted at OpenCode's
+  data home; nothing else about the container survives.
+- **close** — revokes the key and deletes the instance directory. The graph's final node closes
+  on success; the runner closes on failure or cancellation; a **startup reconciler** closes
+  anything left behind (keeping sessions of runs that can still resume) and force-removes stray
+  containers by their `openfactory.managed` label.
+
+The per-instance key is stored in `meta.json` **next to** (never inside) the mounted session
+directory, mode `0600`. A key that expires while the run waits on a human interrupt is re-minted
+transparently on the next send; a rejected key is retried once with a fresh one. Rate-limited
+sends (`429`) surface as a structured result and are retried with backoff
+(`OPENFACTORY_AGENT_RATE_LIMIT_RETRIES`, `…_BACKOFF`) before the run fails.
+
+## The checks gate
+
+Before committing, and again before pushing, the graph runs the configured **static checks** in a
+gate container — the same hardened sandbox image with the workspace mounted, but no model key and
+no session mount. Commands run with `bash -lc`; the image must contain the toolchain (the stock
+image ships `ruff`-ready Python, `pytest`, `git`, `ripgrep`, and Node).
+
+- **precommit** (`checks` phase) runs after every coding round — lint, format, typecheck.
+- **prepush** (`verify` phase) runs once before the push/PR — heavyweight suites that should not
+  slow every fix round. A fix after `verify` becomes a new commit.
+
+Every check runs (no early exit); failures are aggregated into a short report that is sent back
+into the persistent session with fix instructions. After `OPENFACTORY_CHECKS_ATTEMPTS` failed fix
+rounds the run pauses on a `graph_decision` interrupt: **Keep fixing** or **Fail the run**.
+
+Where the checks come from (merged by name, human input first):
+
+1. `OPENFACTORY_STATIC_CHECK_COMMAND` — the simple single-command input.
+2. `checks:` in `openfactory.yaml` (or `OPENFACTORY_CHECKS`) — named entries with a stage, for
+   multi-language repos.
+3. Opt-in per-repo discovery (`OPENFACTORY_CHECKS_AUTO=1`): ruff config → `ruff check .` and
+   `ruff format --check .`; `Makefile` `lint:`/`test:` targets; `package.json` `lint`/`typecheck`
+   scripts; a `tests/` directory → `python3 -m pytest -q` (prepush).
+
+Nothing configured — the default — means no checks are executed.
 
 ## Sandbox invocation
 
@@ -126,13 +184,17 @@ The backend launches a sibling container via the Docker socket:
 
 ```bash
 docker run --rm --init \
-  --name openfactory-job-<run> \
+  --name openfactory-job-<run>-s<n> \
+  --label openfactory.managed=true \
+  --label openfactory.run=<run> \
+  --label openfactory.role=agent \
   --network openfactory-sandbox \        # internal network; only LiteLLM is reachable
   --read-only \
   --tmpfs /tmp:rw,noexec,nosuid,size=256m \
   --tmpfs /run:rw,noexec,nosuid,size=64m \
   --tmpfs /home/agent:rw,noexec,nosuid,size=256m \
   --volume <host-workspace>:/workspace \  # work tree only: git metadata stays outside the mount
+  --volume <host-agents-dir>/<run>/session:/home/agent/.local/share/opencode \
   --workdir /workspace \
   --user 1000:1000 \
   --cap-drop ALL \
@@ -141,19 +203,23 @@ docker run --rm --init \
   --pids-limit 256 --memory 2g --memory-swap 2g --cpus 2 \
   --ulimit nofile=1024:2048 \
   --env HOME=/home/agent \
-  --env OPENFACTORY_LLM_KEY \           # forwards the backend's per-invocation key, value not in argv
+  --env OPENFACTORY_LLM_KEY \           # forwards the backend's per-instance key, value not in argv
   openfactory-sandbox:dev \
   opencode run --standalone --archived --auto --format json \
+    --session <session-id> \
     --agent factory-builder --model factory/coder "<prompt>"
 ```
 
-The backend issues a short-lived LiteLLM virtual key scoped to `coder`, sets it in the
-`docker run` process environment, and revokes it after the invocation. The sandbox never sees the
-LiteLLM master key (unless virtual keys are explicitly disabled for local development).
+Gate containers use the same shape with `--label openfactory.role=gate`, no key, and
+`bash -lc <check-command>` instead of OpenCode.
+
+The backend issues a per-instance LiteLLM virtual key scoped to `coder` when the session opens
+and revokes it on close. The sandbox never sees the LiteLLM master key (unless virtual keys are
+explicitly disabled for local development).
 
 The workspace bind source must be the **host** path; when the backend itself runs in a container,
-`OPENFACTORY_HOST_WORKSPACES_DIR` bridges container path → host path (the legacy
-`OPENFACTORY_HOST_WORKSPACES` alias is also accepted).
+`OPENFACTORY_HOST_WORKSPACES_DIR` bridges container path → host path, and
+`OPENFACTORY_HOST_AGENTS_DIR` does the same for session directories.
 
 Only the work tree is mounted. The run's git metadata lives in a separate git dir
 (`OPENFACTORY_GIT_DIRS_DIR`, default `.openfactory/data/gitdirs/<run>.git`) that the sandbox never
@@ -164,6 +230,7 @@ hooks that the backend would later execute. The backend addresses the repo expli
 ## Why not `opencode serve` yet?
 
 `opencode serve` + the HTTP API would let us answer native permission/question prompts live and
-stream structured events. That is richer but heavier. OpenFactory uses one-shot `run` with
+stream structured events. That is richer but heavier. OpenFactory uses one-shot `run` per send,
+with the session persisted on disk so every send continues the same conversation, and
 graph-mediated questions (`docs/architecture.md#6-human-in-the-loop-protocol`). We keep the
 `AgentRunner` interface so a server-backed runner can replace the CLI runner later.

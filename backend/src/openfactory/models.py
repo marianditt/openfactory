@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -103,6 +103,19 @@ class DiffResponse(BaseModel):
     files: list[str] = Field(default_factory=list)
 
 
+class CheckSpec(BaseModel):
+    """One static check the gate container runs against the workspace.
+
+    `precommit` checks gate every commit (fast feedback while the agent fixes
+    findings); `prepush` checks gate the push/PR and run once per run at the
+    end, so heavyweight suites do not slow every fix round.
+    """
+
+    name: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+    command: str = Field(min_length=1, max_length=2000)
+    stage: Literal["precommit", "prepush"] = "precommit"
+
+
 class HealthResponse(BaseModel):
     status: str = "ok"
     version: str
@@ -122,3 +135,6 @@ class PublicConfig(BaseModel):
     github_configured: bool = False
     pr_review: bool = False
     virtual_keys: bool = False
+    static_check_command: str = ""
+    checks_auto: bool = False
+    checks_attempts: int = 3

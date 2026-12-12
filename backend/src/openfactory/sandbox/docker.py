@@ -6,6 +6,7 @@ import asyncio
 import os
 import re
 import shutil
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +23,11 @@ class SandboxResult:
     stdout: str
     stderr: str
     command: list[str]
+
+
+# Every container the backend launches carries this label so a startup
+# reconciler can find and remove strays after a crash (`docker rm -f`).
+MANAGED_LABEL = "openfactory.managed"
 
 
 def _safe_name(value: str) -> str:
@@ -49,7 +55,15 @@ class DockerSandbox:
         *,
         name: str,
         llm_key: str | None = None,
+        labels: dict[str, str] | None = None,
+        volumes: list[tuple[str, str]] = (),
     ) -> list[str]:
+        """Assemble a hardened `docker run` invocation.
+
+        `volumes` are extra `(host_path, container_path)` bind mounts such as
+        the per-instance OpenCode session directory; `labels` mark the
+        container for the startup reconciler (`MANAGED_LABEL` is always set).
+        """
         uid = self.settings.sandbox_uid
         gid = self.settings.sandbox_gid
         argv = [
@@ -59,6 +73,10 @@ class DockerSandbox:
             "--init",
             "--name",
             name,
+        ]
+        for key, value in {MANAGED_LABEL: "true", **(labels or {})}.items():
+            argv.extend(["--label", f"{key}={value}"])
+        argv += [
             "--network",
             self.settings.sandbox_network,
             "--read-only",
@@ -70,6 +88,10 @@ class DockerSandbox:
             "/home/agent:rw,noexec,nosuid,size=256m,mode=1777",
             "--volume",
             f"{host_workspace}:/workspace",
+        ]
+        for host_path, target in volumes:
+            argv.extend(["--volume", f"{host_path}:{target}"])
+        argv += [
             "--workdir",
             "/workspace",
             "--user",
@@ -122,12 +144,24 @@ class DockerSandbox:
         run_id: str,
         on_line=None,
         llm_key: str | None = None,
+        labels: dict[str, str] | None = None,
+        volumes: list[tuple[str, str]] = (),
+        name: str | None = None,
     ) -> SandboxResult:
         if os.geteuid() == 0:
             self._chown_tree(workspace)
         host_workspace = self.settings.host_workspace_for(workspace)
-        name = _safe_name(f"openfactory-job-{run_id}")
-        argv = self.build_command(host_workspace, command, name=name, llm_key=llm_key)
+        # One run now performs several sends and gate rounds; a short unique
+        # suffix keeps container names collision-free across them.
+        name = name or _safe_name(f"openfactory-job-{run_id}-{uuid.uuid4().hex[:8]}")
+        argv = self.build_command(
+            host_workspace,
+            command,
+            name=name,
+            llm_key=llm_key,
+            labels=labels,
+            volumes=volumes,
+        )
         env = dict(os.environ)
         if llm_key:
             env["OPENFACTORY_LLM_KEY"] = llm_key

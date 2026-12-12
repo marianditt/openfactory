@@ -37,6 +37,12 @@ async def lifespan(app: FastAPI):
 
     store = Store(settings.db_path)
     await store.init()
+    # Close orphaned agent sessions (crashed runs) and remove stray sandbox
+    # containers before the worker claims anything; sessions of runs that can
+    # still resume are kept on disk.
+    from ..agents.runtime import reconcile_instances
+
+    await reconcile_instances(settings, store)
     bus = EventBus()
     recorder = EventRecorder(store, bus)
     agent = get_agent_runner(settings)

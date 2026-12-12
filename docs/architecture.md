@@ -33,9 +33,11 @@ Cockpit ──REST + SSE──▶ Backend ──SQLite──▶ runs / events / 
                           ├─ Worker (1 job at a time) ──▶ LangGraph graph
                           │                                  │
                           │                                  ├─ AgentRunner (OpenCode; test: FakeAgent)
+                          │                                  ├─ GateRunner (checks container; test: FakeGate)
                           │                                  └─ RepoProvider (GitHub; test: fixture)
                           │
-                          ├─ SandboxDriver ──docker run──▶ sandbox container (OpenCode)
+                          ├─ SandboxDriver ──docker run──▶ sandbox container (OpenCode, persistent session)
+                          │                          └──▶ gate container (static checks)
                           │
                           └─ LiteLLM client ──▶ LiteLLM proxy ──▶ upstream provider(s)
 ```
@@ -51,10 +53,15 @@ time, this is simple and adequate.
 - `events` — append-only event log + in-process pub/sub for SSE.
 - `worker` — claims queued runs, executes/resumes the graph, marks results.
 - `automation` — LangGraph state, graph, nodes, runner.
-- `agents` — the production OpenCode AgentRunner.
-- `testing` — test-only FakeAgent, fixture provider, and explicit test-mode installer. Produced
-  code never imports it unless `Settings.testing` is on.
-- `sandbox` — Docker invocation with security flags.
+- `agents` — the production OpenCode AgentRunner plus the persistent-session
+  runtime (`open` / `send` / `close`, per-instance directories and gateway
+  keys, startup reconciliation).
+- `checks` — the static-checks gate: spec resolution, per-repo discovery, and
+  the containerized gate runner.
+- `testing` — test-only FakeAgent, FakeGate, fixture provider, and explicit test-mode installer.
+  Produced code never imports it unless `Settings.testing` is on.
+- `sandbox` — Docker invocation with security flags; labels every container it
+  manages for the startup reconciler.
 - `opencode` — config injection, command building, result-protocol parsing.
 - `connectors` — repo providers (GitHub plus the shared local-directory base) and model connectors
   (LiteLLM config), plus the local plugin registry.
@@ -84,24 +91,33 @@ tokens, and component inventory: [`cockpit.md`](cockpit.md).
 1. User submits `{task, repo?, issue?}` in the cockpit → `POST /api/runs`.
 2. Backend inserts a `queued` run and emits `run.created`.
 3. Worker claims it (atomically `queued → running`) and emits `run.status` + `phase.started`.
-4. LangGraph runs `intake → code`. The builder may return a clarifying question.
+4. LangGraph runs `intake → code`. The `code` node opens the run's **persistent
+   agent session** on disk and sends the task; the builder may return a
+   clarifying question.
 5. If a question exists, the `clarify` node calls LangGraph `interrupt()`; the run becomes
    `needs_input` and an `agent_question` interrupt is stored/emitted. The worker stops.
 6. Cockpit shows the card; user answers → `POST /api/runs/{id}/interrupts/{iid}/respond`.
 7. Backend marks the interrupt answered, re-queues the run for resume. The worker calls the graph
-   with `Command(resume=answer)`; `clarify` returns and the graph continues.
-8. `code` runs the agent (OpenCode in the sandbox; the test factory substitutes a deterministic
-   agent). `commit` records branch/sha and diff.
+   with `Command(resume=answer)`; `clarify` returns and the graph continues — with the *same*
+   agent session, so the answer arrives with the full conversation in context.
+8. `checks` runs the configured **static checks** in a gate container. Failures
+   are reported back into the agent session as a fix prompt; after the
+   configured attempts (`OPENFACTORY_CHECKS_ATTEMPTS`) a `graph_decision`
+   interrupt asks the human to keep fixing or fail the run. `commit` records
+   branch/sha and diff, and `verify` runs the heavier pre-push checks the same
+   way (a fix after `verify` produces a new commit).
 9. For pull-request providers, `publish` pushes the branch and opens a PR. The backend owns the
    token; the job workspace was cloned from a local mirror and never had credentials.
 10. When `OPENFACTORY_PR_REVIEW=1`, `review` raises a `pr_review` interrupt. Approving resumes the
     graph and merges; rejecting closes the PR on the provider; leaving it open ends the run
     with the PR still open. The cockpit can re-sync PR state from GitHub at any time, and can
     reject an open PR later from the run's PR card (`POST /pull-request/close`).
-11. Run becomes `succeeded` (or `failed` with an error event). Cockpit shows the diff and PR.
+11. The `done` node closes the agent session (key revoked, directory deleted).
+    Run becomes `succeeded` (or `failed` with an error event — the runner
+    closes the session on that path too). Cockpit shows the diff and PR.
 
 Providers without pull requests (a custom directory provider, or the test fixture) stop after
-`commit`.
+`verify`.
 
 ## 4. State machine
 
@@ -136,6 +152,10 @@ interrupts(id, run_id, kind, title, body, payload, status, response, created_at,
 
 - `events` is append-only and drives SSE replay (`Last-Event-ID`).
 - LangGraph checkpoints live in a separate SQLite database managed by the checkpointer.
+- Persistent agent sessions live on disk under `.openfactory/data/agents/<run>/`:
+  `session/` (the OpenCode session store, mounted per send) and `meta.json`
+  (backend-private: session id, per-instance key). A small handle
+  `{instance_id, session_id, attempts}` rides in the LangGraph state.
 - JSON payloads are stored as TEXT and (de)serialized at the repository boundary.
 
 ## 6. Human-in-the-loop protocol
@@ -157,15 +177,21 @@ continues without re-running side effects that happened before the pause.
 
 The agent is untrusted. Layered controls:
 
-1. **Container isolation** — one container per job; the work tree is mounted RW; no other host
-   mounts; read-only root with tmpfs for `/tmp` and `$HOME`; no Docker socket. The repo's git
+1. **Container isolation** — one container per send and per gate round; the work tree is
+   mounted RW; read-only root with tmpfs for `/tmp` and `$HOME`; no Docker socket. The repo's git
    metadata lives **outside the mount** (`.openfactory/data/gitdirs/<run>.git`): the agent edits
    files but can never reach `.git` — config, hooks, or refs. The backend addresses the repo with
    explicit `--git-dir`/`--work-tree`, so nothing inside the agent-owned tree can redirect it.
+   The persistent session store (`data/agents/<run>/session`) is the one additional mount: it
+   holds only the run's own OpenCode session, and the backend-private `meta.json` beside it (with
+   the per-instance gateway key) is never mounted. Every container the backend launches carries
+   an `openfactory.managed` label; a startup reconciler removes strays after a crash.
 2. **Clean environment** — launched with an explicit allowlist of variables; no user session env,
    no SSH keys, no cloud credentials.
-3. **Scoped credentials** — only a per-job LiteLLM virtual key is injected. GitHub tokens never
-   enter the sandbox.
+3. **Scoped credentials** — only a per-run LiteLLM virtual key is injected,
+   minted when the run's session opens and revoked when it closes. A key that
+   expires while the run is paused on an interrupt is re-minted on the next
+   send. GitHub tokens never enter the sandbox (or the gate).
 4. **Network egress** — the sandbox joins an `internal` Docker network whose only other member is
    LiteLLM. It cannot reach the backend, the internet, or the host.
 5. **Process hardening** — non-root user, `--cap-drop ALL`, `no-new-privileges`, pids/memory/CPU
@@ -216,7 +242,24 @@ opencode run --standalone --archived --auto --format json \
   --agent factory-builder --model factory/coder "<prompt>"
 ```
 
-Details, exact config, and the result protocol: [`opencode-integration.md`](opencode-integration.md).
+The run keeps **one persistent OpenCode session** on disk (see
+[`opencode-integration.md`](opencode-integration.md#persistent-sessions));
+each send starts a fresh container that continues it via `--session <id>`.
+Details, exact config, and the result protocol:
+[`opencode-integration.md`](opencode-integration.md).
+
+### Static checks gate
+
+The `checks` node runs **precommit** checks after every coding round and the
+`verify` node runs **prepush** checks once before the push/PR — each in a
+short-lived gate container (same hardened sandbox image, workspace mounted, no
+model access, no egress). A failing report is sent back into the same agent
+session with instructions to fix; when the configured fix attempts are
+exhausted, a `graph_decision` interrupt lets the human continue or fail the
+run. Checks come from settings, the manifest, or opt-in per-repo discovery
+(ruff, make targets, npm scripts, pytest); nothing configured means nothing
+runs. Commands execute with `bash -lc`, so the image must contain the
+toolchain.
 
 ## 10. LiteLLM gateway
 

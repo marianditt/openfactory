@@ -8,12 +8,14 @@ full reset a single directory delete.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
 
 from .config import Settings
+from .models import CheckSpec
 from .paths import (  # noqa: F401 - re-exported for callers of this module
     COMPOSE_NAME,
     COMPOSE_PATH,
@@ -73,6 +75,18 @@ class SandboxConfig(BaseModel):
     virtual_keys: bool = True
 
 
+class ChecksConfig(BaseModel):
+    """Static checks the gate container runs before committing and pushing.
+
+    `checks` are named commands with a stage; the human's entries override
+    auto-discovered ones by name. With nothing configured, no checks run.
+    """
+
+    auto: bool = False
+    attempts: int = Field(default=3, ge=1)
+    checks: list[CheckSpec] = Field(default_factory=list)
+
+
 class PluginsConfig(BaseModel):
     path: str = str(PLUGINS_PATH)
 
@@ -84,12 +98,14 @@ class Manifest(BaseModel):
     models: ModelsConfig = Field(default_factory=ModelsConfig)
     repository: RepositoryConfig = Field(default_factory=RepositoryConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
+    checks: ChecksConfig = Field(default_factory=ChecksConfig)
     plugins: PluginsConfig = Field(default_factory=PluginsConfig)
 
     def settings(self) -> Settings:
         """Build settings from the manifest (without reading the current env file)."""
         models = self.models
         sandbox = self.sandbox
+        checks = self.checks
         return Settings(
             env=self.runtime.env,
             coder_model=models.coder_alias,
@@ -108,6 +124,9 @@ class Manifest(BaseModel):
             sandbox_uid=sandbox.uid,
             sandbox_gid=sandbox.gid,
             sandbox_virtual_keys=sandbox.virtual_keys,
+            checks_auto=checks.auto,
+            checks_attempts=checks.attempts,
+            checks=list(checks.checks),
             plugin_path=Path(self.plugins.path),
         )
 
@@ -140,6 +159,21 @@ class Manifest(BaseModel):
             f"OPENFACTORY_ZEN_CODER_MODEL={models.zen_coder_model}",
             f"OPENFACTORY_OPENAI_BASE_URL={models.openai_base_url}",
             f"OPENFACTORY_OPENAI_CODER_MODEL={models.openai_coder_model}",
+            "",
+            "# Static checks (gate container before commit and push)",
+            f"OPENFACTORY_CHECKS_AUTO={1 if self.checks.auto else 0}",
+            f"OPENFACTORY_CHECKS_ATTEMPTS={self.checks.attempts}",
+        ]
+        if self.checks.checks:
+            # The named list is the full-featured source (see docs); the JSON
+            # encoding keeps the .env file self-contained.
+            lines.append(
+                "OPENFACTORY_CHECKS="
+                + json.dumps(
+                    [check.model_dump(mode="json") for check in self.checks.checks]
+                )
+            )
+        lines += [
             "",
             "# Sandbox",
             f"OPENFACTORY_SANDBOX_IMAGE={sandbox.image}",

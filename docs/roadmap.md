@@ -59,11 +59,14 @@ ADRs 0009–0013.
 ## Milestone 2 — Extensibility & operations
 
 - Connector packages for Jira/AWS/Grafana (manifest-driven, entry points).
-- Agent/skill bundles; reviewer agent; multi-step test/fix loop.
+- Agent/skill bundles; reviewer agent.
 - Metrics (duration, tokens, cost), richer status visualizations, run history.
 - Migrations, backup/restore, `doctor` diagnostics.
 - Optional worker split (separate process) and Postgres/Redis backends behind interfaces.
 - Multi-repo runs and, later, concurrency.
+
+Delivered early (see ADR 0014): persistent agent sessions per run and the static-checks gate
+with a fix loop and human escalation (`checks`/`verify` phases).
 
 ## Non-goals (for now)
 

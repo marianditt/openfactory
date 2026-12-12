@@ -65,7 +65,7 @@ def test_init_requires_an_opencode_key(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "project"
-    output = _run_init(monkeypatch, target, [], "\n2\n1\n\nsk-test\n2\n1\n1\n")
+    output = _run_init(monkeypatch, target, [], "\n2\n1\n\nsk-test\n2\n\n1\n1\n")
 
     assert "OpenCode API key is required" in output
     assert "connector: opencode-zen" in (
@@ -79,7 +79,7 @@ def test_init_requires_a_github_token(
 ) -> None:
     monkeypatch.setattr(cli, "_github_repo_from_git", lambda cwd: "acme/widgets")
     target = tmp_path / "project"
-    output = _run_init(monkeypatch, target, [], "\n1\n1\nsk-test\n1\n1\n\n\nghp-x\n1\n1\n1\n")
+    output = _run_init(monkeypatch, target, [], "\n1\n1\nsk-test\n1\n1\n\n\nghp-x\n1\n\n1\n1\n")
 
     assert "GitHub token (Contents + Pull requests) is required" in output
     assert "ghp-x" in (target / ".openfactory" / ".env").read_text(encoding="utf-8")
@@ -142,7 +142,7 @@ def test_init_explains_where_to_get_opencode_key(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "project"
-    output = _run_init(monkeypatch, target, [], "\n1\n1\nsk-test\n2\n1\n1\n")
+    output = _run_init(monkeypatch, target, [], "\n1\n1\nsk-test\n2\n\n1\n1\n")
 
     assert "https://opencode.ai/console" in output
     assert "Personal API keys" in output
@@ -157,7 +157,7 @@ def test_init_explains_where_to_get_openai_key(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "project"
-    output = _run_init(monkeypatch, target, [], "\n3\n2\nsk-test\n1\n2\n1\n1\n")
+    output = _run_init(monkeypatch, target, [], "\n3\n2\nsk-test\n1\n2\n\n1\n1\n")
 
     assert "platform.openai.com/api-keys" in output
     assert "OPENFACTORY_OPENAI_API_KEY" in output
@@ -172,7 +172,7 @@ def test_init_records_entered_key_when_env_var_is_empty(
         monkeypatch,
         target,
         [],
-        "\n1\n1\nsk-entered\n2\n1\n1\n",
+        "\n1\n1\nsk-entered\n2\n\n1\n1\n",
         env={"OPENCODE_API_KEY": ""},
     )
 
@@ -184,7 +184,7 @@ def test_init_can_use_local_ollama_without_a_key(
 ) -> None:
     monkeypatch.setattr(cli, "_ollama_models", lambda: ["qwen2.5-coder:7b"])
     target = tmp_path / "project"
-    _run_init(monkeypatch, target, [], "\n3\n1\n1\n2\n1\n1\n")
+    _run_init(monkeypatch, target, [], "\n3\n1\n1\n2\n\n1\n1\n")
 
     env = (target / ".openfactory" / ".env").read_text(encoding="utf-8")
     assert "OPENFACTORY_OPENAI_API_KEY=not-needed" in env
@@ -202,7 +202,7 @@ def test_init_explains_where_to_get_github_token(
     monkeypatch.setattr(cli, "_current_branch", lambda cwd: "main")
     target = tmp_path / "project"
     output = _run_init(
-        monkeypatch, target, [], "\n1\n1\nsk-x\n1\n1\n1\nghp-test\n1\n1\n1\n"
+        monkeypatch, target, [], "\n1\n1\nsk-x\n1\n1\n1\nghp-test\n1\n\n1\n1\n"
     )
 
     assert "Fine-grained tokens" in output
@@ -218,7 +218,7 @@ def test_init_never_offers_demo_or_fixture(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "project"
-    output = _run_init(monkeypatch, target, [], "\n1\n1\nsk-x\n2\n1\n1\n")
+    output = _run_init(monkeypatch, target, [], "\n1\n1\nsk-x\n2\n\n1\n1\n")
 
     lowered = output.lower()
     assert "demo agent" not in lowered
@@ -234,7 +234,7 @@ def test_init_continues_when_a_check_fails(
         monkeypatch,
         target,
         [],
-        "\n1\n1\nsk-x\n2\n1\n1\n",
+        "\n1\n1\nsk-x\n2\n\n1\n1\n",
         model_check=cli._Check("fail", "unreachable"),
     )
 
@@ -247,7 +247,7 @@ def test_init_writes_stack_files_under_openfactory(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "project"
-    _run_init(monkeypatch, target, [], "\n1\n1\nsk-x\n2\n1\n1\n")
+    _run_init(monkeypatch, target, [], "\n1\n1\nsk-x\n2\n\n1\n1\n")
 
     state = target / ".openfactory"
     assert (state / "openfactory.yaml").is_file()
@@ -336,7 +336,7 @@ def test_reset_removes_generated_state(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "project"
-    _run_init(monkeypatch, target, [], "\n1\n1\nsk-x\n2\n1\n1\n")
+    _run_init(monkeypatch, target, [], "\n1\n1\nsk-x\n2\n\n1\n1\n")
     state = target / ".openfactory"
     (state / "data").mkdir(parents=True, exist_ok=True)
     (state / "data" / "run.db").write_text("data", encoding="utf-8")
@@ -353,7 +353,7 @@ def test_reset_can_keep_runtime_data(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "project"
-    _run_init(monkeypatch, target, [], "\n1\n1\nsk-x\n2\n1\n1\n")
+    _run_init(monkeypatch, target, [], "\n1\n1\nsk-x\n2\n\n1\n1\n")
     state = target / ".openfactory"
     (state / "data").mkdir(parents=True, exist_ok=True)
     (state / "data" / "run.db").write_text("data", encoding="utf-8")
@@ -475,6 +475,42 @@ def test_init_non_interactive_requires_both_keys(
     assert complete.exit_code == 0, complete.output
     manifest = (tmp_path / ".openfactory" / "openfactory.yaml").read_text(encoding="utf-8")
     assert "default: acme/widgets" in manifest
+
+
+def test_init_configures_the_checks_gate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name in ("OPENCODE_API_KEY", "OPENFACTORY_GITHUB_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OPENCODE_API_KEY", "sk-x")
+    monkeypatch.setenv("OPENFACTORY_GITHUB_TOKEN", "ghp-x")
+    base = ["init", "--directory", str(tmp_path), "--yes", "--no-verify", "--repo", "acme/widgets"]
+
+    # Without the option the gate stays off: nothing runs before commit/push.
+    plain = CliRunner().invoke(cli.app, base)
+    assert plain.exit_code == 0, plain.output
+    manifest = (tmp_path / ".openfactory" / "openfactory.yaml").read_text(encoding="utf-8")
+    assert "auto: false" in manifest
+    assert "ruff check ." not in manifest
+    env = (tmp_path / ".openfactory" / ".env").read_text(encoding="utf-8")
+    assert "OPENFACTORY_CHECKS_AUTO=0" in env
+    assert "OPENFACTORY_CHECKS=" not in env
+
+    # With a command it becomes the named "static" precommit check.
+    gated = CliRunner().invoke(
+        cli.app, [*base, "--force", "--static-check-command", "ruff check ."]
+    )
+    assert gated.exit_code == 0, gated.output
+    manifest = (tmp_path / ".openfactory" / "openfactory.yaml").read_text(encoding="utf-8")
+    assert "auto: false" in manifest
+    assert "command: ruff check ." in manifest
+    assert "name: static" in manifest
+    env = (tmp_path / ".openfactory" / ".env").read_text(encoding="utf-8")
+    assert "OPENFACTORY_CHECKS_AUTO=0" in env
+    assert "OPENFACTORY_CHECKS_ATTEMPTS=3" in env
+    # The named list is rendered as one JSON line for pydantic-settings.
+    assert '"name": "static"' in env
+    assert '"command": "ruff check ."' in env
 
 
 def test_compose_base_reads_the_generated_env_file(tmp_path: Path) -> None:

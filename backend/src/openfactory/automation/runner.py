@@ -6,6 +6,8 @@ import logging
 
 from langgraph.types import Command
 
+from ..agents.base import AgentHandle, AgentRunner
+from ..checks import GateRunner, get_gate_runner
 from ..config import Settings
 from ..events import EventRecorder
 from ..models import InterruptKind, Run, RunStatus
@@ -16,12 +18,28 @@ logger = logging.getLogger(__name__)
 
 
 class GraphRunner:
-    def __init__(self, settings: Settings, store: Store, recorder: EventRecorder, agent, checkpointer):
+    def __init__(
+        self,
+        settings: Settings,
+        store: Store,
+        recorder: EventRecorder,
+        agent: AgentRunner,
+        checkpointer,
+        gate: GateRunner | None = None,
+    ) -> None:
         self.settings = settings
         self.store = store
         self.recorder = recorder
+        self.agent = agent
+        self.gate = gate or get_gate_runner(settings)
         self.graph = build_graph(
-            GraphDeps(settings=settings, store=store, recorder=recorder, agent=agent),
+            GraphDeps(
+                settings=settings,
+                store=store,
+                recorder=recorder,
+                agent=agent,
+                gate=self.gate,
+            ),
             checkpointer,
         )
 
@@ -55,6 +73,7 @@ class GraphRunner:
         try:
             result = await self.graph.ainvoke(graph_input, config)
         except RunCancelled:
+            await self._close_session(run)
             await self.store.cancel_pending_interrupts(run.id)
             updated = await self.store.finish_run(
                 run.id, RunStatus.CANCELLED, error="cancelled by user"
@@ -66,11 +85,13 @@ class GraphRunner:
             return
         except Exception as exc:  # noqa: BLE001 - surface any failure to the cockpit
             logger.exception("run %s failed", run.id)
+            await self._close_session(run)
             await self._fail(run, str(exc) or exc.__class__.__name__)
             return
 
         interrupts = result.get("__interrupt__") if isinstance(result, dict) else None
         if interrupts:
+            # A paused run keeps its session on disk; the next send reattaches.
             await self._pause(run, result, interrupts[-1])
             return
 
@@ -102,6 +123,35 @@ class GraphRunner:
                 },
             )
             await self._emit_status(run.id, updated)
+
+    async def _close_session(self, run: Run) -> None:
+        """Best-effort close of the run's persistent agent session.
+
+        Success closes it in the graph's final node; failure, cancellation,
+        and crashes land here so the session's key and directory never
+        outlive the run. One documented invariant makes this robust even when
+        the graph raised before checkpointing the handle: the instance id IS
+        the run id, and close is idempotent. Anything still left over is
+        reconciled at startup.
+        """
+        handle: AgentHandle | None = None
+        try:
+            snapshot = await self.graph.aget_state(
+                {"configurable": {"thread_id": run.id}}
+            )
+            handle = AgentHandle.from_dict(
+                snapshot.values.get("agent_handle") if snapshot else None
+            )
+        except Exception:  # noqa: BLE001 - the handle is a nicety, not a need
+            handle = None
+        if handle is None or handle.instance_id != run.id:
+            handle = AgentHandle(instance_id=run.id, session_id="")
+        try:
+            await self.agent.close(handle)
+        except Exception:  # noqa: BLE001 - cleanup must not mask the failure
+            logger.warning(
+                "could not close the agent session for run %s", run.id, exc_info=True
+            )
 
     async def _pause(self, run: Run, result: dict, pending) -> None:
         value = pending.value if hasattr(pending, "value") else pending

@@ -12,6 +12,7 @@ from pathlib import Path
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from .models import CheckSpec
 from .paths import DATA_PATH, ENV_PATH, PLUGINS_PATH
 
 
@@ -52,12 +53,30 @@ class Settings(BaseSettings):
             "host_workspaces_dir",
         ),
     )
+    # Host-side path that mirrors agents_dir, for the same containerized setup.
+    host_agents_dir: Path | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "OPENFACTORY_HOST_AGENTS_DIR",
+            "OPENFACTORY_HOST_SESSIONS",
+            "host_agents_dir",
+        ),
+    )
     # Git metadata for run checkouts lives OUTSIDE the workspace that is mounted
     # into the sandbox: the agent edits files but can never reach .git (config,
     # hooks, refs). The backend addresses it with explicit --git-dir/--work-tree.
     git_dirs_dir: Path = Field(
         default=DATA_PATH / "gitdirs",
         validation_alias=AliasChoices("OPENFACTORY_GIT_DIRS_DIR", "git_dirs_dir"),
+    )
+    # Persistent OpenCode sessions, one directory per run. Only the `session`
+    # subdirectory is ever mounted into a sandbox container; `meta.json` beside
+    # it (with the per-instance gateway key) stays backend-private.
+    agents_dir: Path = Field(
+        default=DATA_PATH / "agents",
+        validation_alias=AliasChoices(
+            "OPENFACTORY_AGENTS_DIR", "OPENFACTORY_SESSIONS_DIR", "agents_dir"
+        ),
     )
     # Test factory only. Production code never reads this flag; test agents and
     # providers refuse to construct unless it is enabled explicitly.
@@ -68,6 +87,18 @@ class Settings(BaseSettings):
     repo_connector: str = "github"
     repo_default: str | None = None
     repo_default_branch: str | None = None
+    # Static checks run in a gate container before committing and pushing.
+    # The simple single-command input; empty means "not set". When neither
+    # this nor `checks` nor discovery yields anything, no checks are executed.
+    static_check_command: str = ""
+    # Named checks for multi-language repos (lint, format, typecheck, tests…).
+    # Entries override auto-discovered checks with the same name.
+    checks: list[CheckSpec] = Field(default_factory=list)
+    # Best-effort per-repository check discovery (ruff, make targets, npm
+    # scripts, pytest). Explicitly configured checks always win by name.
+    checks_auto: bool = False
+    # Fix rounds the agent gets before the human is asked to continue or fail.
+    checks_attempts: int = Field(default=3, ge=1)
     mirrors_dir: Path = Field(
         default=DATA_PATH / "mirrors",
         validation_alias=AliasChoices(
@@ -136,6 +167,14 @@ class Settings(BaseSettings):
     sandbox_virtual_keys: bool = True
     sandbox_virtual_key_ttl: str = "2h"
 
+    # Persistent agent sessions. One OpenCode session per run: each send starts a
+    # fresh sandbox container that mounts the per-run session directory and
+    # continues the same conversation, so restarts, interrupts, and idle waits
+    # are harmless. The per-instance key is revoked when the run closes.
+    agent_key_ttl: str = "24h"
+    agent_rate_limit_retries: int = 2
+    agent_rate_limit_backoff: int = 60
+
     @property
     def checkpoints_db(self) -> Path:
         return self.checkpoints_path or self.db_path.with_name("checkpoints.db")
@@ -145,6 +184,7 @@ class Settings(BaseSettings):
             self.db_path.parent,
             self.workspaces_dir,
             self.git_dirs_dir,
+            self.agents_dir,
             self.mirrors_dir,
             self.checkpoints_db.parent,
         ):
@@ -170,6 +210,16 @@ class Settings(BaseSettings):
         except ValueError:
             return local_workspace.resolve()
         return (self.host_workspaces_dir / rel).resolve()
+
+    def host_agent_dir_for(self, local_agent_dir: Path) -> Path:
+        """Map a container-side session-directory path to the host mount path."""
+        if self.host_agents_dir is None:
+            return local_agent_dir.resolve()
+        try:
+            rel = local_agent_dir.resolve().relative_to(self.agents_dir.resolve())
+        except ValueError:
+            return local_agent_dir.resolve()
+        return (self.host_agents_dir / rel).resolve()
 
 
 @lru_cache

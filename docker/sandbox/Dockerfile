@@ -10,7 +10,9 @@ RUN apt-get update \
         python3 \
         python3-pip \
         ripgrep \
-    && pip3 install --break-system-packages pytest \
+    # pytest and ruff back the static-checks gate (`checks`/`verify` phases);
+    # the gate has no network egress, so the toolchain must live in the image.
+    && pip3 install --break-system-packages pytest ruff \
     && npm install -g @opencode/cli \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*

@@ -8,12 +8,19 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .base import AgentResult, AgentRunner, EmitFn, get_agent_runner
+from .base import AgentHandle, AgentResult, AgentRunner, EmitFn, get_agent_runner
 
 if TYPE_CHECKING:
     from .opencode import OpenCodeAgent
 
-__all__ = ["AgentResult", "AgentRunner", "EmitFn", "OpenCodeAgent", "get_agent_runner"]
+__all__ = [
+    "AgentHandle",
+    "AgentResult",
+    "AgentRunner",
+    "EmitFn",
+    "OpenCodeAgent",
+    "get_agent_runner",
+]
 
 
 def __getattr__(name: str) -> object:

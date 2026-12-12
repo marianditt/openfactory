@@ -1,4 +1,17 @@
-"""Agent runner interface and result protocol."""
+"""Agent runner interface, session handles, and result protocol.
+
+An agent runner owns one persistent OpenCode session per run:
+
+- ``open`` creates (or reattaches to) the on-disk session and returns a small
+  handle that is safe to keep in LangGraph state.
+- ``send`` continues that session with a message — the initial task, a
+  clarification answer, or a failing check report — each time in a fresh
+  sandbox container that mounts the same session directory.
+- ``close`` revokes the session's gateway key and deletes the session state.
+
+The deterministic test agent lives in ``openfactory.testing`` and implements
+the same protocol without Docker.
+"""
 
 from __future__ import annotations
 
@@ -13,8 +26,44 @@ EmitFn = Callable[..., Awaitable[None]]
 
 
 @dataclass
+class AgentHandle:
+    """A small, checkpointable reference to a persistent agent session.
+
+    Only identifiers live here — never secrets — so LangGraph can checkpoint
+    the handle and a restarted backend can reattach through the instance
+    directory on disk. ``attempts`` counts the fix rounds the agent has used
+    for the current failing gate.
+    """
+
+    instance_id: str
+    session_id: str
+    attempts: int = 0
+
+    def to_dict(self) -> dict:
+        return {
+            "instance_id": self.instance_id,
+            "session_id": self.session_id,
+            "attempts": self.attempts,
+        }
+
+    @classmethod
+    def from_dict(cls, value: dict | None) -> AgentHandle | None:
+        if not isinstance(value, dict) or not value.get("instance_id"):
+            return None
+        try:
+            attempts = int(value.get("attempts") or 0)
+        except (TypeError, ValueError):
+            attempts = 0
+        return cls(
+            instance_id=str(value["instance_id"]),
+            session_id=str(value.get("session_id") or ""),
+            attempts=attempts,
+        )
+
+
+@dataclass
 class AgentResult:
-    status: str = "done"  # question | done | error
+    status: str = "done"  # question | done | error | rate_limited
     text: str = ""
     question: str | None = None
     summary: str | None = None
@@ -23,16 +72,24 @@ class AgentResult:
 
 
 class AgentRunner(Protocol):
-    async def implement(
+    async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
+        """Create or reattach the run's persistent session; return its handle."""
+
+    async def send(
         self,
+        handle: AgentHandle,
         *,
         task: str,
         answer: str | None,
+        check_report: str | None,
         workspace: Path,
         repo_context: str,
-        emit,
+        emit: EmitFn,
         run_id: str = "",
     ) -> AgentResult: ...
+
+    async def close(self, handle: AgentHandle, *, emit: EmitFn | None = None) -> None:
+        """Revoke the session key and delete the session state. Idempotent."""
 
 
 def get_agent_runner(settings: Settings) -> AgentRunner:

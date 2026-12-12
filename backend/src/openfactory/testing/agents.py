@@ -1,8 +1,9 @@
 """Deterministic in-process agent for the test factory.
 
 It needs no model, no network, and no Docker, but exercises the same graph,
-interrupt, commit, and diff paths as the real OpenCode agent. Production code
-never imports it; constructing it requires ``Settings.testing``.
+interrupt, commit, and diff paths as the real OpenCode agent — including the
+persistent-session protocol (``open`` / ``send`` / ``close``). Production
+code never imports it; constructing it requires ``Settings.testing``.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ import asyncio
 import textwrap
 from pathlib import Path
 
-from ..agents.base import AgentResult, EmitFn
+from ..agents.base import AgentHandle, AgentResult, EmitFn
 from ..config import Settings
 
 
@@ -24,23 +25,54 @@ class FakeAgent:
             )
         self.settings = settings
         self.ask = ask
+        # Observability for tests: what the graph actually sent.
+        self.opened: list[str] = []
+        self.closed: list[str] = []
+        self.sent_reports: list[str | None] = []
+        self.sent_answers: list[str | None] = []
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
         await emit("log", message, {"stream": "agent", **data})
         await asyncio.sleep(0.12)
 
-    async def implement(
+    async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
+        self.opened.append(run_id)
+        handle = AgentHandle(instance_id=run_id, session_id=f"ses_fake_{run_id}")
+        await self._log(emit, f"Fake session opened: {handle.session_id}")
+        return handle
+
+    async def close(self, handle: AgentHandle, *, emit: EmitFn | None = None) -> None:
+        self.closed.append(handle.instance_id)
+        if emit is not None:
+            await self._log(emit, f"Fake session closed: {handle.session_id}")
+
+    async def send(
         self,
+        handle: AgentHandle,
         *,
         task: str,
         answer: str | None,
+        check_report: str | None,
         workspace: Path,
         repo_context: str,
         emit: EmitFn,
         run_id: str = "",
     ) -> AgentResult:
+        self.sent_reports.append(check_report)
+        self.sent_answers.append(answer)
         await self._log(emit, "Reading the repository and the task…")
         await self._log(emit, f"Repository context: {repo_context or 'empty'}")
+
+        if check_report:
+            # A fix round: the report came back through the same session.
+            await self._log(
+                emit, f"Fixing the reported checks: {check_report.strip()[:120]}"
+            )
+            return AgentResult(
+                status="done",
+                text="Fixed the checks.",
+                summary="Fixed the failing static checks",
+            )
 
         if self.ask and not answer:
             await self._log(emit, "I need one clarification before writing code.")

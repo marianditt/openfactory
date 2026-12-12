@@ -45,6 +45,7 @@ function messageTone(event: RunEvent): string {
   const stream = event.data.stream;
   if (stream === "stderr") return "text-rose-200";
   if (stream === "system" || stream === "opencode") return "text-sky-100/80";
+  if (stream === "checks") return "text-violet-200/90";
   return "text-ink-muted";
 }
 

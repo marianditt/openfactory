@@ -5,9 +5,9 @@ OpenFactory keeps a sharp line between the **production factory** and the **test
 - Production code always uses the sandboxed OpenCode agent and the configured repository
   connector (GitHub by default). It never constructs a fake agent, a demo repository, or a
   simulated run.
-- The test factory lives in `openfactory.testing`: a deterministic `FakeAgent`, a
-  `FixtureRepoProvider`, and an explicit installer. These refuse to construct unless
-  `Settings(testing=True)` is set.
+- The test factory lives in `openfactory.testing`: a deterministic `FakeAgent`, a `FakeGate`
+  for the checks stages, a `FixtureRepoProvider`, and an explicit installer. These refuse to
+  construct unless `Settings(testing=True)` is set.
 - `OPENFACTORY_TESTING=1` is the only switch that enables the test factory. Production startup
   never registers the fixture provider or imports the fake agent.
 
@@ -20,9 +20,9 @@ The suite is organized by what a test proves, even when a few tests live in the 
 
 | Tier | What it proves | Where |
 | --- | --- | --- |
-| **Unit** | Pure helpers and parsers: setup prompts, paged model selection, connection checks, OpenCode event parsing, manifest/env rendering, connector config. | `backend/tests/test_cli.py`, `test_opencode.py`, `test_m1.py` |
-| **Component** | One collaborator in isolation: SQLite store/queue, virtual-key gateway, Docker sandbox command construction, GitHub client auth/ref parsing. | `backend/tests/test_store.py`, `test_github.py`, `test_m1.py` |
-| **Integration** | Collaborators wired together: GitHub provider against a local bare remote + mocked API, plugin registry loading, the full LangGraph with the test agent and fixture repository. | `backend/tests/test_github.py`, `test_graph.py`, `test_m1.py` |
+| **Unit** | Pure helpers and parsers: setup prompts, paged model selection, connection checks, OpenCode event parsing, manifest/env rendering, connector config, checks discovery/resolution. | `backend/tests/test_cli.py`, `test_opencode.py`, `test_checks.py`, `test_m1.py` |
+| **Component** | One collaborator in isolation: SQLite store/queue, virtual-key gateway, Docker sandbox command construction, the persistent-session runtime (`open`/`send`/`close`), the containerized gate, GitHub client auth/ref parsing. | `backend/tests/test_store.py`, `test_github.py`, `test_opencode.py`, `test_checks.py`, `test_m1.py` |
+| **Integration** | Collaborators wired together: GitHub provider against a local bare remote + mocked API, plugin registry loading, the full LangGraph with the test agent, test gate, and fixture repository — including the check-fix loop and the human escalation interrupt. | `backend/tests/test_github.py`, `test_graph.py`, `test_m1.py` |
 | **Acceptance** | User-visible flows: `openfactory init` writes a valid `.openfactory/` manifest, `.env`, and gateway config; `reset` removes generated state; a run reaches PR review and merge. | `backend/tests/test_cli.py`, `test_m1.py` |
 | **End-to-end** | A real process boundary: smoke run against a running backend, sandbox egress check, and live `init`/`doctor` connectivity checks. | `scripts/smoke_backend.py`, `scripts/verify_sandbox.sh`, `openfactory doctor` |
 

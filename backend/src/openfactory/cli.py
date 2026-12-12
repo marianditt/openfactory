@@ -36,6 +36,7 @@ from .connectors.models import (
 from .connectors.plugins import load_plugins
 from .connectors.repos import available_repo_providers
 from .manifest import (
+    ChecksConfig,
     Manifest,
     ModelsConfig,
     PluginsConfig,
@@ -47,6 +48,7 @@ from .manifest import (
     save_manifest,
     write_env,
 )
+from .models import CheckSpec
 from .paths import (
     COMPOSE_PATH,
     DATA_PATH,
@@ -839,6 +841,12 @@ class _SetupState:
     repo_label: str = "Configure a repository before running jobs"
     github_token: str = ""
     repo_verified: bool = False
+    # Static checks gate (see `openfactory.checks`). Disabled by default: no
+    # command, no discovery — nothing runs before commit and push.
+    checks_enabled: bool = False
+    checks_command: str = ""
+    checks_auto: bool = False
+    checks_attempts: int = 3
     api_port: int = 8000
     cockpit_port: int = 5173
     sandbox_image: str = "openfactory-sandbox:dev"
@@ -1209,6 +1217,55 @@ def _configure_repo(state: _SetupState, *, verify: bool = True) -> None:
         return
 
 
+def _configure_checks(state: _SetupState) -> None:
+    """Static checks run in the gate container before committing and pushing."""
+    state.checks_enabled = _confirm(
+        "Run static checks before committing and pushing?", default=state.checks_enabled
+    )
+    if not state.checks_enabled:
+        state.checks_auto = False
+        return
+    _note(
+        [
+            "Checks run with `bash -lc` in the sandbox image, workspace mounted,",
+            "no network egress — the image must contain the toolchain (ruff,",
+            "pytest, node, make…). Failures are reported back to the agent.",
+        ]
+    )
+    state.checks_command = (
+        typer.prompt(
+            "Static check command (empty = discover per repository)",
+            default="",
+            show_default=False,
+        ).strip()
+    )
+    if state.checks_command:
+        state.checks_auto = _confirm(
+            "Also auto-discover per-repository checks?", default=False
+        )
+    else:
+        state.checks_auto = _confirm(
+            "Auto-discover checks from each repository?", default=True
+        )
+    state.checks_attempts = typer.prompt(
+        "Fix attempts before asking a human to continue or fail",
+        default=state.checks_attempts,
+        type=int,
+    )
+
+
+def _checks_label(state: _SetupState) -> str:
+    if not state.checks_enabled:
+        return "disabled"
+    if state.checks_command:
+        label = state.checks_command
+    elif state.checks_auto:
+        label = "auto-discovered"
+    else:
+        label = "none configured"
+    return f"{label} · {state.checks_attempts} fix attempt(s)"
+
+
 def _print_summary(state: _SetupState) -> None:
     summary = Table(show_header=False, box=None, padding=(0, 2))
     summary.add_column(style="dim", no_wrap=True)
@@ -1240,6 +1297,7 @@ def _print_summary(state: _SetupState) -> None:
         if state.repo
         else "Configure a repository first",
     )
+    summary.add_row("Checks", _checks_label(state))
     summary.add_row(
         "Ports", f"{state.api_port} (API) / {state.cockpit_port} (cockpit)"
     )
@@ -1303,6 +1361,14 @@ def init(
     api_port: Annotated[int, typer.Option(help="Backend port")] = 8000,
     cockpit_port: Annotated[int, typer.Option(help="Cockpit port")] = 5173,
     sandbox_image: Annotated[str, typer.Option(help="Sandbox image tag")] = "openfactory-sandbox:dev",
+    static_check_command: Annotated[
+        str | None,
+        typer.Option(
+            "--static-check-command",
+            help="Static check command for the gate before commit and push. "
+            "Pass an empty string to enable only auto-discovery; omit for no checks.",
+        ),
+    ] = None,
     verify: Annotated[
         bool,
         typer.Option(
@@ -1375,6 +1441,11 @@ def init(
         github_token=os.getenv("OPENFACTORY_GITHUB_TOKEN")
         or existing.get("OPENFACTORY_GITHUB_TOKEN", ""),
     )
+    if static_check_command is not None:
+        # Non-interactive configuration of the checks gate.
+        state.checks_enabled = True
+        state.checks_command = static_check_command.strip()
+        state.checks_auto = not state.checks_command
     if model_connector == "openai-compatible":
         state.model_key = os.getenv("OPENFACTORY_OPENAI_API_KEY") or existing.get(
             "OPENFACTORY_OPENAI_API_KEY", ""
@@ -1400,6 +1471,12 @@ def init(
         )
         _configure_repo(state, verify=verify)
 
+        _section(
+            "Checks",
+            "Static checks gate commits and pushes; failures go back to the agent.",
+        )
+        _configure_checks(state)
+
         _section("Network", "Local ports for the API and cockpit.")
         _configure_network(state)
 
@@ -1412,6 +1489,7 @@ def init(
                     _Choice("write", "Write configuration", "save and continue"),
                     _Choice("model", "Change model", state.model_label),
                     _Choice("repository", "Change repository", state.repo_label),
+                    _Choice("checks", "Change checks", _checks_label(state)),
                     _Choice("network", "Change ports", f"{state.api_port}/{state.cockpit_port}"),
                     _Choice("cancel", "Cancel", "nothing is written"),
                 ],
@@ -1428,6 +1506,9 @@ def init(
             elif action == "repository":
                 _section("Repository", "Update the repository connection.")
                 _configure_repo(state, verify=verify)
+            elif action == "checks":
+                _section("Checks", "Update the static checks gate.")
+                _configure_checks(state)
             elif action == "network":
                 _section("Network", "Update local ports.")
                 state.api_port = typer.prompt(
@@ -1510,6 +1591,15 @@ def init(
             pr_review=state.pr_review if state.repo else False,
         ),
         sandbox=SandboxConfig(image=state.sandbox_image),
+        checks=ChecksConfig(
+            auto=state.checks_auto if state.checks_enabled else False,
+            attempts=state.checks_attempts,
+            checks=[
+                CheckSpec(name="static", command=state.checks_command)
+            ]
+            if state.checks_enabled and state.checks_command
+            else [],
+        ),
         plugins=PluginsConfig(path=str(PLUGINS_PATH)),
     )
     secrets = {

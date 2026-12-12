@@ -79,7 +79,7 @@ Base URL: `/api`. JSON in/out unless noted. The cockpit is the only client.
 ### `GET /api/config`
 Non-secret runtime info for the cockpit: the concrete agent model, active model
 connector, whether that connector needs a key, sandbox enabled, repo connector/default, PR review,
-and virtual-key mode.
+virtual-key mode, and the static-checks configuration.
 ```json
 {
   "agent": "opencode",
@@ -91,11 +91,16 @@ and virtual-key mode.
   "repo_default": "acme/widgets",
   "github_configured": true,
   "pr_review": true,
-  "virtual_keys": true
+  "virtual_keys": true,
+  "static_check_command": "ruff check .",
+  "checks_auto": false,
+  "checks_attempts": 3
 }
 ```
 
 `model` is the concrete upstream id the agent runs, not the stable `factory/coder` alias.
+`static_check_command` is empty and `checks_auto` false when no checks are configured — the
+gate is skipped entirely in that case.
 
 ### `POST /api/runs`
 Create and enqueue a run.

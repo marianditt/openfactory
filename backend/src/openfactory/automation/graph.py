@@ -1,16 +1,24 @@
 """The run graph.
 
-    intake → guard → code → commit → publish → review → merge → done
+    intake → guard → code → checks → commit → verify → publish → review → merge → done
 
-`code` may pause through `clarify` when the agent asks a question, and `review`
-is where pull requests wait for the human verdict: approve to merge, reject to
-close, or leave open. Everything with side effects happens before its
-interrupt, so resuming never repeats a commit or a push. Providers that do not
-support pull requests stop after `commit`.
+`code` may pause through `clarify` when the agent asks a question. `checks`
+(pre-commit) and `verify` (pre-push) run the static-checks gate: failures go
+back into the same persistent agent session as a report to fix, and once the
+configured fix attempts are exhausted a `gate_pause` interrupt lets the human
+decide between continuing or failing the run. Everything with side effects
+happens before its interrupt, so resuming never repeats a commit or a push;
+a fix after `verify` produces a *new* commit. Providers that do not support
+pull requests stop after `verify`.
+
+The agent session itself lives on disk (see `agents.runtime`); the graph
+state carries only a small handle, so restarts, interrupts, and idle waits
+are harmless.
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +26,8 @@ from pathlib import Path
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from ..agents.base import AgentRunner
+from ..agents.base import AgentHandle, AgentRunner
+from ..checks import PRECOMMIT, PREPUSH, GateRunner, resolve_checks
 from ..config import Settings
 from ..connectors.repos import RepoProvider, get_repo_provider
 from ..events import EventRecorder
@@ -47,6 +56,14 @@ PR_REVIEW_REJECT = "Reject and close"
 PR_REVIEW_LEAVE_OPEN = "Leave open"
 PR_REVIEW_CHOICES = [PR_REVIEW_APPROVE, PR_REVIEW_REJECT, PR_REVIEW_LEAVE_OPEN]
 
+# Choices offered by the `gate_pause` interrupt when the agent cannot make the
+# static checks pass within the configured fix attempts.
+GATE_CONTINUE = "Keep fixing"
+GATE_FAIL = "Fail the run"
+GATE_CHOICES = [GATE_CONTINUE, GATE_FAIL]
+
+_REPORT_IN_EVENT = 2000
+
 
 class RunCancelled(Exception):
     """Raised by a guard node when the user asks to cancel a running job."""
@@ -58,6 +75,7 @@ class GraphDeps:
     store: Store
     recorder: EventRecorder
     agent: AgentRunner
+    gate: GateRunner
 
 
 def _repo_context(workspace: Path) -> str:
@@ -105,17 +123,28 @@ def _rejected(answer: str) -> bool:
     return bool(text) and text.startswith(_REJECT_PREFIXES)
 
 
+def _wants_gate_fail(answer: str) -> bool:
+    """Anything that reads as 'give up' fails the run; the rest continues."""
+    return bool(re.match(r"^(fail|abort|stop|no|cancel)", answer.strip().lower()))
+
+
 def build_graph(deps: GraphDeps, checkpointer):
     settings = deps.settings
     store = deps.store
     recorder = deps.recorder
     agent = deps.agent
+    gate = deps.gate
 
     async def emit(run_id: str, type: str, message: str | None = None, data: dict | None = None):
         return await recorder.emit(run_id, type, message=message, data=data or {})
 
     def provider_for(state: RunState) -> RepoProvider:
         return get_repo_provider(settings, state.get("repo"))
+
+    def handle_of(state: RunState) -> AgentHandle:
+        return AgentHandle.from_dict(state.get("agent_handle")) or AgentHandle(
+            instance_id=state["run_id"], session_id=""
+        )
 
     async def intake(state: RunState) -> RunState:
         run_id = state["run_id"]
@@ -164,14 +193,44 @@ def build_graph(deps: GraphDeps, checkpointer):
     async def code(state: RunState) -> RunState:
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Implementing", {"phase": "code"})
-        result = await agent.implement(
-            task=state["task"],
-            answer=state.get("answer"),
-            workspace=Path(state["workspace"]),
-            repo_context=state.get("repo_context") or "",
-            emit=lambda *args, **kwargs: emit(run_id, *args, **kwargs),
-            run_id=run_id,
-        )
+
+        async def agent_emit(*args, **kwargs):
+            return await emit(run_id, *args, **kwargs)
+
+        # Open (or reattach to) the run's persistent session; the fix-attempt
+        # counter is graph state, so it survives restarts with the handle.
+        previous = handle_of(state)
+        handle = await agent.open(run_id, emit=agent_emit)
+        handle.attempts = previous.attempts
+
+        check_report = state.get("check_report")
+        result = None
+        for attempt in range(settings.agent_rate_limit_retries + 1):
+            result = await agent.send(
+                handle,
+                task=state["task"],
+                answer=state.get("answer"),
+                check_report=check_report,
+                workspace=Path(state["workspace"]),
+                repo_context=state.get("repo_context") or "",
+                emit=agent_emit,
+                run_id=run_id,
+            )
+            if result.status != "rate_limited":
+                break
+            if attempt < settings.agent_rate_limit_retries:
+                wait = settings.agent_rate_limit_backoff * (attempt + 1)
+                await emit(
+                    run_id,
+                    "log",
+                    f"Rate limited; retrying in {wait}s",
+                    {"stream": "system", "retry": attempt + 1},
+                )
+                await asyncio.sleep(wait)
+        if result is not None and result.status == "rate_limited":
+            raise RuntimeError(
+                result.error or "the builder stayed rate-limited; try again later"
+            )
         if result.status == "error":
             raise RuntimeError(result.error or "the builder failed")
         if result.status == "question" and not result.question:
@@ -185,9 +244,127 @@ def build_graph(deps: GraphDeps, checkpointer):
             {"phase": "code", "status": result.status},
         )
         return {
+            "agent_handle": handle.to_dict(),
+            # The report was consumed by this send; the session keeps the
+            # context even if the agent asks a question instead of fixing.
+            "check_report": None,
+            "check_stage": None,
             "summary": result.summary or result.text or "Change implemented",
             "question": result.question if result.status == "question" else None,
         }
+
+    async def _gate(state: RunState, phase: str, stage: str) -> RunState:
+        """Run one gate stage; on failure authorize a fix round or pause."""
+        run_id = state["run_id"]
+        workspace = Path(state["workspace"])
+        specs = resolve_checks(settings, workspace, stage)
+        if not specs:
+            await emit(
+                run_id, "phase.started", "Checks skipped", {"phase": phase, "skipped": True}
+            )
+            await emit(
+                run_id,
+                "phase.finished",
+                "No checks configured",
+                {"phase": phase, "skipped": True},
+            )
+            return {"check_report": None, "check_stage": None}
+        label = "static" if stage == PRECOMMIT else "final"
+        await emit(
+            run_id,
+            "phase.started",
+            f"Running {label} checks ({len(specs)})",
+            {"phase": phase, "checks": [spec.name for spec in specs], "stage": stage},
+        )
+
+        async def agent_emit(*args, **kwargs):
+            return await emit(run_id, *args, **kwargs)
+
+        outcome = await gate.run(workspace, specs, run_id=run_id, emit=agent_emit)
+        handle = handle_of(state)
+        if outcome.passed:
+            await emit(
+                run_id,
+                "phase.finished",
+                "Checks passed",
+                {"phase": phase, "passed": True, "failed": []},
+            )
+            return {
+                "check_report": None,
+                "check_stage": None,
+                "agent_handle": {**handle.to_dict(), "attempts": 0},
+            }
+
+        report = outcome.report
+        failed = [result.name for result in outcome.failures]
+        exhausted = handle.attempts >= settings.checks_attempts
+        if not exhausted:
+            handle.attempts += 1
+        await emit(
+            run_id,
+            "phase.finished",
+            "Checks failed"
+            if not exhausted
+            else f"Checks failed after {handle.attempts} fix attempts",
+            {
+                "phase": phase,
+                "passed": False,
+                "failed": failed,
+                "attempts": handle.attempts,
+                "report": report[:_REPORT_IN_EVENT],
+            },
+        )
+        return {
+            "check_report": report,
+            "check_stage": phase,
+            "agent_handle": handle.to_dict(),
+        }
+
+    async def checks(state: RunState) -> RunState:
+        return await _gate(state, "checks", PRECOMMIT)
+
+    async def verify(state: RunState) -> RunState:
+        return await _gate(state, "verify", PREPUSH)
+
+    async def gate_pause(state: RunState) -> RunState:
+        """The agent cannot make the checks pass: the human decides."""
+        run_id = state["run_id"]
+        phase = state.get("check_stage") or "checks"
+        report = state.get("check_report") or ""
+        handle = handle_of(state)
+        await emit(
+            run_id,
+            "phase.started",
+            "Waiting for a checks decision",
+            {"phase": phase},
+        )
+        answer = interrupt(
+            {
+                "kind": "graph_decision",
+                "title": "Static checks keep failing",
+                "question": (
+                    f"The agent could not make the {phase} checks pass after "
+                    f"{settings.checks_attempts} fix attempts. Keep trying, or "
+                    f"fail the run?\n\n{report.strip()[:_REPORT_IN_EVENT]}"
+                ),
+                "stage": phase,
+                "choices": list(GATE_CHOICES),
+            }
+        )
+        if _wants_gate_fail(str(answer)):
+            raise RuntimeError(
+                f"the human failed the run: {phase} checks did not pass after "
+                f"{handle.attempts} fix attempts:\n{report.strip()[:_REPORT_IN_EVENT]}"
+            )
+        await emit(
+            run_id,
+            "phase.finished",
+            f"Continuing after {phase} failures",
+            {"phase": phase, "decision": GATE_CONTINUE},
+        )
+        # The report stays in state so the next code round sends it back into
+        # the session; a fresh batch of fix attempts is authorized.
+        return {"agent_handle": {**handle.to_dict(), "attempts": 0}}
 
     async def commit(state: RunState) -> RunState:
         run_id = state["run_id"]
@@ -329,17 +506,44 @@ def build_graph(deps: GraphDeps, checkpointer):
     async def done(state: RunState) -> RunState:
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Finishing", {"phase": "done"})
+        # Success path: the graph itself closes the persistent session so the
+        # checkpointed workflow owns the cleanup. Failure and cancellation
+        # paths close it in the runner.
+        handle = AgentHandle.from_dict(state.get("agent_handle"))
+        if handle is not None:
+            try:
+                await agent.close(handle)
+            except Exception:  # noqa: BLE001 - never fail a finished run here
+                await emit(
+                    run_id,
+                    "log",
+                    "Could not close the agent session; the startup reconciler "
+                    "will clean it up.",
+                    {"stream": "system"},
+                )
         await emit(run_id, "phase.finished", "Done", {"phase": "done"})
         return {}
 
     def after_code(state: RunState) -> str:
-        return "clarify" if state.get("question") else "commit"
+        return "clarify" if state.get("question") else "checks"
 
-    def after_commit(state: RunState) -> str:
+    def after_gate(state: RunState, phase: str, next_ok: str) -> str:
+        if state.get("check_report"):
+            handle = AgentHandle.from_dict(state.get("agent_handle"))
+            attempts = handle.attempts if handle else 0
+            if attempts >= settings.checks_attempts:
+                return "gate_pause"
+            return "guard"
+        return next_ok
+
+    def after_checks(state: RunState) -> str:
+        return after_gate(state, "checks", "commit")
+
+    def after_verify(state: RunState) -> str:
         provider = provider_for(state)
         if provider.supports_pull_requests and state.get("repo"):
-            return "publish"
-        return "done"
+            return after_gate(state, "verify", "publish")
+        return after_gate(state, "verify", "done")
 
     def after_review(state: RunState) -> str:
         return "merge" if state.get("pr_number") else "done"
@@ -349,7 +553,10 @@ def build_graph(deps: GraphDeps, checkpointer):
     graph.add_node("clarify", clarify)
     graph.add_node("guard", guard)
     graph.add_node("code", code)
+    graph.add_node("checks", checks)
     graph.add_node("commit", commit)
+    graph.add_node("verify", verify)
+    graph.add_node("gate_pause", gate_pause)
     graph.add_node("publish", publish)
     graph.add_node("review", review)
     graph.add_node("merge", merge)
@@ -359,13 +566,24 @@ def build_graph(deps: GraphDeps, checkpointer):
     graph.add_edge("intake", "guard")
     graph.add_edge("guard", "code")
     graph.add_conditional_edges(
-        "code", after_code, {"clarify": "clarify", "commit": "commit"}
+        "code", after_code, {"clarify": "clarify", "checks": "checks"}
     )
     # A clarified answer re-enters guard so cancellation is re-checked first.
     graph.add_edge("clarify", "guard")
     graph.add_conditional_edges(
-        "commit", after_commit, {"publish": "publish", "done": "done"}
+        "checks",
+        after_checks,
+        {"guard": "guard", "gate_pause": "gate_pause", "commit": "commit"},
     )
+    graph.add_edge("commit", "verify")
+    graph.add_conditional_edges(
+        "verify",
+        after_verify,
+        {"guard": "guard", "gate_pause": "gate_pause", "publish": "publish", "done": "done"},
+    )
+    # The human chose to keep fixing; the report is still in state and the
+    # next code round sends it back into the same session.
+    graph.add_edge("gate_pause", "guard")
     graph.add_edge("publish", "review")
     graph.add_conditional_edges("review", after_review, {"merge": "merge", "done": "done"})
     graph.add_edge("merge", "done")

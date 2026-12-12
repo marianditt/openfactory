@@ -14,11 +14,13 @@ import {
   Code2,
   Eye,
   Flag,
+  FlaskConical,
   GitCommitHorizontal,
   GitMerge,
   GitPullRequestArrow,
   Map,
   MessageSquareDot,
+  ShieldCheck,
   type LucideIcon,
 } from "lucide-react";
 import { PHASES, type Run, type RunEvent } from "../lib/types";
@@ -66,7 +68,9 @@ const ICONS: Record<string, LucideIcon> = {
   plan: Map,
   clarify: MessageSquareDot,
   code: Code2,
+  checks: ShieldCheck,
   commit: GitCommitHorizontal,
+  verify: FlaskConical,
   publish: GitPullRequestArrow,
   review: Eye,
   merge: GitMerge,

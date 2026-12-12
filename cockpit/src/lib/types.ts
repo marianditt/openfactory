@@ -72,6 +72,9 @@ export interface PublicConfig {
   github_configured: boolean;
   pr_review: boolean;
   virtual_keys: boolean;
+  static_check_command: string;
+  checks_auto: boolean;
+  checks_attempts: number;
 }
 
 export const PHASES = [
@@ -79,7 +82,9 @@ export const PHASES = [
   { id: "plan", label: "Plan" },
   { id: "clarify", label: "Clarify" },
   { id: "code", label: "Code" },
+  { id: "checks", label: "Checks" },
   { id: "commit", label: "Commit" },
+  { id: "verify", label: "Verify" },
   { id: "publish", label: "Publish" },
   { id: "review", label: "Review" },
   { id: "merge", label: "Merge" },

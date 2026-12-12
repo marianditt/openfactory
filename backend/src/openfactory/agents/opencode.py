@@ -1,4 +1,10 @@
-"""Headless OpenCode agent executed inside the Docker sandbox."""
+"""Headless OpenCode agent executed inside the Docker sandbox.
+
+One persistent session per run. The runner protocol (``open`` / ``send`` /
+``close``) maps onto the ``AgentRuntime``: each send starts a fresh container
+that continues the same OpenCode session, so a clarification answer or a
+failing check report arrives with the full conversation still in context.
+"""
 
 from __future__ import annotations
 
@@ -8,9 +14,9 @@ from pathlib import Path
 
 from ..config import Settings
 from ..opencode.bundle import parse_result, write_bundle
-from ..opencode.gateway import GatewayKeyError, GatewayKeyManager
-from ..sandbox import DockerSandbox, SandboxError
-from .base import AgentResult, EmitFn
+from ..sandbox import SandboxError
+from .base import AgentHandle, AgentResult, EmitFn
+from .runtime import AgentRuntime, AgentRuntimeError, SendOutcome
 
 
 def _error_message(payload: object) -> str | None:
@@ -24,13 +30,54 @@ def _error_message(payload: object) -> str | None:
     return None
 
 
+def implement_prompt(task: str, answer: str | None, repo_context: str) -> str:
+    return textwrap.dedent(
+        f"""\
+        Implement the following engineering task in this repository.
+
+        <task>
+        {task.strip()}
+        </task>
+
+        <repository_context>
+        {repo_context or "No additional context."}
+        </repository_context>
+
+        <clarification>
+        {answer or "No clarification was needed."}
+        </clarification>
+
+        Stay inside the workspace. Do not commit or push. Do not modify
+        factory-managed files. Run relevant tests if present. End with the
+        OPENFACTORY_RESULT line.
+        """
+    )
+
+
+def fix_prompt(report: str) -> str:
+    return textwrap.dedent(
+        f"""\
+        The static checks below failed for the change you just made.
+        Fix the failures in this workspace.
+
+        <check_report>
+        {report.strip()}
+        </check_report>
+
+        The same checks will re-run after your reply. Make them pass without
+        breaking the original task. Stay inside the workspace. Do not commit
+        or push. Do not modify factory-managed files. End with the
+        OPENFACTORY_RESULT line.
+        """
+    )
+
+
 class OpenCodeAgent:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self.sandbox = DockerSandbox(settings)
-        self.keys = GatewayKeyManager(settings)
+        self.runtime = AgentRuntime(settings)
 
-    def _command(self, agent: str, model: str, prompt: str) -> list[str]:
+    def _command(self, agent: str, model: str, session_id: str, prompt: str) -> list[str]:
         return [
             "opencode",
             "run",
@@ -39,6 +86,8 @@ class OpenCodeAgent:
             "--auto",
             "--format",
             "json",
+            "--session",
+            session_id,
             "--agent",
             agent,
             "--model",
@@ -46,22 +95,37 @@ class OpenCodeAgent:
             prompt,
         ]
 
-    async def _run(
+    async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
+        return await self.runtime.open(run_id, emit=emit)
+
+    async def send(
         self,
+        handle: AgentHandle,
         *,
-        agent: str,
-        model: str,
-        prompt: str,
+        task: str,
+        answer: str | None,
+        check_report: str | None,
         workspace: Path,
-        run_id: str,
+        repo_context: str,
         emit: EmitFn,
+        run_id: str = "",
     ) -> AgentResult:
         write_bundle(workspace, self.settings)
-        command = self._command(agent, model, prompt)
+        if check_report:
+            prompt = fix_prompt(check_report)
+        else:
+            prompt = implement_prompt(task, answer, repo_context)
+        command = self._command(
+            "factory-builder", self.settings.coder_model, handle.session_id, prompt
+        )
         await emit(
             "log",
-            f"Starting sandboxed OpenCode ({agent})",
-            {"stream": "system", "command": " ".join(command[:-1]) + " <prompt>"},
+            f"Continuing sandboxed OpenCode session {handle.session_id[:18]}",
+            {
+                "stream": "system",
+                "command": " ".join(command[:-1]) + " <prompt>",
+                "fix_round": bool(check_report),
+            },
         )
 
         errors: list[str] = []
@@ -92,72 +156,37 @@ class OpenCodeAgent:
                 await emit("log", text.strip(), {"stream": "opencode"})
 
         try:
-            gateway_key = await self.keys.issue(run_id or "run", agent)
-        except GatewayKeyError as exc:
-            await emit("log", str(exc), {"stream": "system"})
-            return AgentResult(status="error", error=str(exc), text=str(exc))
-
-        try:
-            result = await self.sandbox.run(
-                workspace,
+            outcome = await self.runtime.send(
+                handle,
                 command,
-                run_id=run_id,
+                workspace,
+                run_id=run_id or handle.instance_id,
+                emit=emit,
                 on_line=on_line,
-                llm_key=gateway_key.key,
             )
-        except SandboxError as exc:
+        except (AgentRuntimeError, SandboxError) as exc:
             return AgentResult(status="error", error=str(exc), text=str(exc))
-        finally:
-            await self.keys.revoke(gateway_key)
 
-        if result.stderr.strip():
-            await emit("log", result.stderr.strip()[-4000:], {"stream": "stderr"})
-        if result.returncode != 0:
-            message = f"opencode exited with code {result.returncode}"
-            detail = errors[-1] if errors else result.stderr.strip()[-4000:]
+        if outcome.stderr.strip():
+            await emit("log", outcome.stderr.strip()[-4000:], {"stream": "stderr"})
+        return self._result(outcome, errors)
+
+    def _result(self, outcome: SendOutcome, errors: list[str]) -> AgentResult:
+        stderr_tail = outcome.stderr.strip()[-4000:]
+        if outcome.rate_limited:
+            detail = (
+                errors[-1]
+                if errors
+                else (stderr_tail or "the gateway rate limited the agent")
+            )
+            return AgentResult(status="rate_limited", error=detail, text=outcome.stdout)
+        if outcome.returncode != 0:
+            message = f"opencode exited with code {outcome.returncode}"
+            detail = errors[-1] if errors else stderr_tail
             if detail:
                 message = f"{message}: {detail}"
-            await emit("log", message, {"stream": "system"})
-            return AgentResult(status="error", error=message, text=result.stdout)
+            return AgentResult(status="error", error=message, text=outcome.stdout)
+        return parse_result(outcome.stdout)
 
-        return parse_result(result.stdout)
-
-    async def implement(
-        self,
-        *,
-        task: str,
-        answer: str | None,
-        workspace: Path,
-        repo_context: str,
-        emit: EmitFn,
-        run_id: str = "",
-    ) -> AgentResult:
-        prompt = textwrap.dedent(
-            f"""\
-            Implement the following engineering task in this repository.
-
-            <task>
-            {task.strip()}
-            </task>
-
-            <repository_context>
-            {repo_context or "No additional context."}
-            </repository_context>
-
-            <clarification>
-            {answer or "No clarification was needed."}
-            </clarification>
-
-            Stay inside the workspace. Do not commit or push. Do not modify
-            factory-managed files. Run relevant tests if present. End with the
-            OPENFACTORY_RESULT line.
-            """
-        )
-        return await self._run(
-            agent="factory-builder",
-            model=self.settings.coder_model,
-            prompt=prompt,
-            workspace=workspace,
-            run_id=run_id,
-            emit=emit,
-        )
+    async def close(self, handle: AgentHandle, *, emit: EmitFn | None = None) -> None:
+        await self.runtime.close(handle, emit=emit)

@@ -25,3 +25,11 @@ class RunState(TypedDict, total=False):
     merged_sha: str | None
     review_decision: str | None
     error: str | None
+    # Persistent agent session: a small handle (instance id, session id, fix
+    # attempts) that survives restarts because the session itself lives on
+    # disk. Never put secrets here — the checkpointer stores this state.
+    agent_handle: dict | None
+    # A failing gate report waiting to be sent back into the session, and
+    # which stage ("checks" | "verify") produced it.
+    check_report: str | None
+    check_stage: str | None

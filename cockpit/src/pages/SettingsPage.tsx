@@ -126,6 +126,31 @@ export default function SettingsPage() {
             label="pull requests"
             value={data ? (data.pr_review ? "pause for review" : "merge on completion") : "…"}
           />
+          <Row
+            icon={ShieldCheck}
+            label="static checks"
+            value={
+              data
+                ? data.static_check_command
+                  ? data.static_check_command
+                  : data.checks_auto
+                    ? "auto-discovered"
+                    : "off"
+                : "…"
+            }
+            tone={data && (data.static_check_command || data.checks_auto) ? "ok" : "default"}
+          />
+          <Row
+            icon={ShieldCheck}
+            label="check escalation"
+            value={
+              data
+                ? data.static_check_command || data.checks_auto
+                  ? `${data.checks_attempts} fix attempts, then you decide`
+                  : "not configured"
+                : "…"
+            }
+          />
         </div>
       </section>
 
@@ -150,7 +175,15 @@ export default function SettingsPage() {
           <li className="flex gap-2">
             <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-glow/70" />
             <span className="min-w-0 flex-1">
-              Each run gets an isolated clone; the agent runs in a sandbox with no host secrets.
+              Each run gets an isolated clone; the agent runs in a sandbox with no host secrets,
+              and keeps one persistent session across every fix round.
+            </span>
+          </li>
+          <li className="flex gap-2">
+            <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-glow/70" />
+            <span className="min-w-0 flex-1">
+              Static checks run in a gate container before committing and pushing; failures
+              are reported back to the agent to fix.
             </span>
           </li>
           <li className="flex gap-2">

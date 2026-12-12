@@ -57,6 +57,9 @@ services:
       OPENFACTORY_MIRRORS_DIR: /data/mirrors
       # Host path Docker must bind-mount into job containers.
       OPENFACTORY_HOST_WORKSPACES_DIR: ${PWD}/.openfactory/data/workspaces
+      # Same bridge for persistent agent sessions (mounted per send).
+      OPENFACTORY_AGENTS_DIR: /data/agents
+      OPENFACTORY_HOST_AGENTS_DIR: ${PWD}/.openfactory/data/agents
       OPENFACTORY_LITELLM_BASE_URL: http://litellm:4000
       OPENFACTORY_SANDBOX_NETWORK: openfactory-sandbox
       OPENFACTORY_SANDBOX_LITELLM_BASE_URL: http://litellm:4000/v1

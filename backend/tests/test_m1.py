@@ -341,11 +341,13 @@ async def test_graph_pr_review_reject_closes_pr(tmp_path: Path) -> None:
 
 
 def test_test_factory_requires_explicit_testing() -> None:
-    from openfactory.testing import FakeAgent, FixtureRepoProvider
+    from openfactory.testing import FakeAgent, FakeGate, FixtureRepoProvider
 
     production = Settings(_env_file=None)
     with pytest.raises(RuntimeError):
         FakeAgent(production)
+    with pytest.raises(RuntimeError):
+        FakeGate(production)
     with pytest.raises(RuntimeError):
         FixtureRepoProvider(production)
 

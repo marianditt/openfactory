@@ -2,19 +2,34 @@
 
 The sandbox never receives the master key. Each agent invocation gets a key
 scoped to the coder model alias and a short TTL, and the backend revokes it
-afterwards.
+afterwards. Persistent sessions use one longer-lived key per instance
+(``settings.agent_key_ttl``) that is revoked when the run closes the session.
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 import httpx
 
 from ..config import Settings
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_expires_at(value: object) -> datetime | None:
+    """Parse LiteLLM's `expires_at` defensively; None means "unknown"."""
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    return None
 
 
 class GatewayKeyError(RuntimeError):
@@ -26,6 +41,7 @@ class GatewayKey:
     key: str
     alias: str
     virtual: bool = True
+    expires_at: datetime | None = None
 
 
 class GatewayKeyManager:
@@ -50,7 +66,19 @@ class GatewayKeyManager:
             transport=self._transport,
         )
 
-    async def issue(self, run_id: str, phase: str) -> GatewayKey:
+    async def issue(
+        self,
+        run_id: str,
+        phase: str,
+        *,
+        duration: str | None = None,
+    ) -> GatewayKey:
+        """Mint a virtual key scoped to the coder alias.
+
+        ``duration`` overrides the short per-invocation TTL, e.g. with
+        ``settings.agent_key_ttl`` for keys that live as long as a persistent
+        agent session instead of a single send.
+        """
         if not self.enabled:
             return GatewayKey(
                 key=self.settings.litellm_master_key,
@@ -60,7 +88,7 @@ class GatewayKeyManager:
         alias = f"openfactory-{run_id}-{phase}"[:64]
         payload = {
             "models": ["coder"],
-            "duration": self.settings.sandbox_virtual_key_ttl,
+            "duration": duration or self.settings.sandbox_virtual_key_ttl,
             "key_alias": alias,
             "metadata": {"run_id": run_id, "phase": phase},
         }
@@ -75,12 +103,17 @@ class GatewayKeyManager:
                 f"{response.text.strip()[:300]}"
             )
         try:
-            key = response.json().get("key")
+            body = response.json()
+            key = body.get("key")
         except ValueError as exc:
             raise GatewayKeyError("LiteLLM returned a non-JSON key response") from exc
         if not key:
             raise GatewayKeyError("LiteLLM returned no key")
-        return GatewayKey(key=str(key), alias=alias)
+        return GatewayKey(
+            key=str(key),
+            alias=alias,
+            expires_at=_parse_expires_at(body.get("expires_at")),
+        )
 
     async def revoke(self, key: GatewayKey) -> None:
         if not key.virtual:

@@ -60,6 +60,9 @@ async def config(request: Request) -> PublicConfig:
         github_configured=bool(settings.github_token),
         pr_review=settings.pr_review,
         virtual_keys=settings.sandbox_virtual_keys,
+        static_check_command=settings.static_check_command,
+        checks_auto=settings.checks_auto,
+        checks_attempts=settings.checks_attempts,
     )
 
 
