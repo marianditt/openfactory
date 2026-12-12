@@ -61,6 +61,11 @@ export interface DiffResponse {
   files: string[];
 }
 
+export interface AgentInfo {
+  name: string;
+  skill: string;
+}
+
 export interface PublicConfig {
   agent: string;
   model: string;
@@ -75,6 +80,7 @@ export interface PublicConfig {
   static_check_command: string;
   checks_auto: boolean;
   checks_attempts: number;
+  agents: AgentInfo[];
 }
 
 export const PHASES = [

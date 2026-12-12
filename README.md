@@ -30,10 +30,11 @@ Install the OpenFactory CLI (see [Contributing](CONTRIBUTING.md) to build from s
 ### Guided setup
 
 Run `openfactory init` and follow the prompts. Setup is split into clear sections — project,
-model, repository, checks, review, network, and a summary — and uses selectable presets, so you
-mostly pick from a list instead of typing values. It writes `.openfactory/openfactory.yaml` and
-local settings; re-run it any time to change your configuration. Every prompt explains where to
-get the value it asks for, including API keys and tokens.
+model, repository, checks, agents, review, network, and a summary — and uses selectable
+presets, so you mostly pick from a list instead of typing values. It writes
+`.openfactory/openfactory.yaml` and local settings; re-run it any time to change your
+configuration. Every prompt explains where to get the value it asks for, including API keys
+and tokens.
 
 Everything OpenFactory generates lives under a single `.openfactory/` directory: the manifest,
 the `.env` file with secrets, the Compose stack, the rendered model gateway config, connector

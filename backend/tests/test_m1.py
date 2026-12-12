@@ -13,7 +13,7 @@ from openfactory.connectors.models import get_model_connector
 from openfactory.connectors.plugins import load_plugins
 from openfactory.connectors.repos import register_repo_provider
 from openfactory.events import EventBus, EventRecorder
-from openfactory.manifest import Manifest, load_manifest, save_manifest, write_env
+from openfactory.manifest import AgentConfig, Manifest, load_manifest, save_manifest, write_env
 from openfactory.models import InterruptStatus, RunCreate, RunStatus
 from openfactory.opencode.gateway import GatewayKeyManager
 from openfactory.sandbox.docker import DockerSandbox
@@ -143,6 +143,30 @@ def test_manifest_roundtrip_and_env(tmp_path: Path) -> None:
     assert "OPENFACTORY_API_PORT=8000" in text
     assert "LITELLM_DB_PASSWORD=openfactory-local" in text
     assert oct(env.stat().st_mode & 0o777) == "0o600"
+
+
+def test_manifest_agents_skill_roundtrip(tmp_path: Path) -> None:
+    from openfactory.opencode.bundle import DEFAULT_BUILDER_SKILL
+
+    # Defaults: one agent (the builder) with the factory skill.
+    manifest = Manifest()
+    assert set(manifest.agents) == {"builder"}
+    assert manifest.agents["builder"].skill == DEFAULT_BUILDER_SKILL
+
+    # A save/load roundtrip preserves the skill exactly, default or custom,
+    # and the YAML keeps it as a readable literal block.
+    file = save_manifest(manifest, tmp_path / "openfactory.yaml")
+    raw = file.read_text(encoding="utf-8")
+    assert "agents:" in raw
+    assert "builder:" in raw
+    assert "skill: |" in raw
+    assert load_manifest(file).agents["builder"].skill == DEFAULT_BUILDER_SKILL
+
+    custom = Manifest(
+        agents={"builder": AgentConfig(skill="# Custom skill\n\nStay terse.\n")}
+    )
+    file = save_manifest(custom, tmp_path / "custom.yaml")
+    assert load_manifest(file).agents["builder"].skill == "# Custom skill\n\nStay terse.\n"
 
 
 def test_compose_gives_litellm_a_key_database() -> None:

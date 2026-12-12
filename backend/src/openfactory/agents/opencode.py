@@ -48,8 +48,10 @@ def implement_prompt(task: str, answer: str | None, repo_context: str) -> str:
         </clarification>
 
         Stay inside the workspace. Do not commit or push. Do not modify
-        factory-managed files. Run relevant tests if present. End with the
-        OPENFACTORY_RESULT line.
+        factory-managed files. Do not run static checks or test suites
+        yourself — the factory's automation runs them after you finish and
+        delivers the results back to you. Focus on the implementation and
+        end with the OPENFACTORY_RESULT line.
         """
     )
 
@@ -64,10 +66,10 @@ def fix_prompt(report: str) -> str:
         {report.strip()}
         </check_report>
 
-        The same checks will re-run after your reply. Make them pass without
-        breaking the original task. Stay inside the workspace. Do not commit
-        or push. Do not modify factory-managed files. End with the
-        OPENFACTORY_RESULT line.
+        The same checks will re-run after your reply; you do not need to run
+        them yourself. Make them pass without breaking the original task.
+        Stay inside the workspace. Do not commit or push. Do not modify
+        factory-managed files. End with the OPENFACTORY_RESULT line.
         """
     )
 

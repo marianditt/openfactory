@@ -36,6 +36,7 @@ from .connectors.models import (
 from .connectors.plugins import load_plugins
 from .connectors.repos import available_repo_providers
 from .manifest import (
+    AgentConfig,
     ChecksConfig,
     Manifest,
     ModelsConfig,
@@ -49,6 +50,7 @@ from .manifest import (
     write_env,
 )
 from .models import CheckSpec
+from .opencode.bundle import DEFAULT_BUILDER_SKILL
 from .paths import (
     COMPOSE_PATH,
     DATA_PATH,
@@ -56,6 +58,7 @@ from .paths import (
     GATEWAY_PATH,
     MANIFEST_PATH,
     PLUGINS_PATH,
+    SKILLS_PATH,
     STATE_DIR,
     STATE_DIR_NAME,
 )
@@ -172,7 +175,7 @@ def _ensure_state_dir(target: Path) -> Path:
     """
     state = target / STATE_DIR
     data = state / "data"
-    for path in (state, data, data / "postgres"):
+    for path in (state, data, data / "postgres", state / "skills"):
         try:
             path.mkdir(parents=True, exist_ok=True)
         except PermissionError:
@@ -340,6 +343,26 @@ def _render_gateway(manifest: Manifest, target: Path) -> Path:
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(content, encoding="utf-8")
     return output
+
+
+def _render_agent_skills(manifest: Manifest, target: Path) -> list[Path]:
+    """Write each agent's skill where the backend picks it up.
+
+    Mirrors the gateway render: the manifest holds the source of truth
+    (`agents.<name>.skill`), and this file is the runtime artifact the backend
+    reads (mounted at /skills in Compose). Editing the file directly applies
+    on the next run; editing the manifest requires re-running `up` or `init`.
+    """
+    written: list[Path] = []
+    for name, config in manifest.agents.items():
+        output = target / SKILLS_PATH / name / "SKILL.md"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        content = config.skill
+        if not content.endswith("\n"):
+            content += "\n"
+        output.write_text(content, encoding="utf-8")
+        written.append(output)
+    return written
 
 
 def _read_env_file(path: Path) -> dict[str, str]:
@@ -847,6 +870,9 @@ class _SetupState:
     checks_command: str = ""
     checks_auto: bool = False
     checks_attempts: int = 3
+    # Per-agent subsettings. The builder's skill is injected into every
+    # workspace; operators can customize it here or in the rendered file.
+    builder_skill: str = DEFAULT_BUILDER_SKILL
     api_port: int = 8000
     cockpit_port: int = 5173
     sandbox_image: str = "openfactory-sandbox:dev"
@@ -1254,6 +1280,32 @@ def _configure_checks(state: _SetupState) -> None:
     )
 
 
+def _agents_label(state: _SetupState) -> str:
+    if state.builder_skill.strip() == DEFAULT_BUILDER_SKILL.strip():
+        return "factory default"
+    return f"customized ({len(state.builder_skill.splitlines())} lines)"
+
+
+def _configure_agents(state: _SetupState) -> None:
+    """Per-agent subsettings; today the builder's skill."""
+    _note(
+        [
+            "The skill is injected into every workspace. It tells the agent it",
+            "runs inside a factory, and that static checks are run by the",
+            "automation — the agent only fixes reported findings.",
+            f"Rendered later to {SKILLS_PATH}/builder/SKILL.md; edit either there",
+            "or in openfactory.yaml (agents.builder.skill) and re-run `openfactory up`.",
+        ]
+    )
+    if not _confirm("Customize the builder agent's skill?", default=False):
+        return
+    edited = typer.edit(text=state.builder_skill, extension=".md")
+    if edited is not None and edited.strip():
+        state.builder_skill = edited if edited.endswith("\n") else edited + "\n"
+    else:
+        console.print("[dim]Keeping the current skill.[/dim]")
+
+
 def _checks_label(state: _SetupState) -> str:
     if not state.checks_enabled:
         return "disabled"
@@ -1298,6 +1350,7 @@ def _print_summary(state: _SetupState) -> None:
         else "Configure a repository first",
     )
     summary.add_row("Checks", _checks_label(state))
+    summary.add_row("Builder skill", _agents_label(state))
     summary.add_row(
         "Ports", f"{state.api_port} (API) / {state.cockpit_port} (cockpit)"
     )
@@ -1477,6 +1530,12 @@ def init(
         )
         _configure_checks(state)
 
+        _section(
+            "Agents",
+            "One subsetting per agent. The builder's skill steers its behavior.",
+        )
+        _configure_agents(state)
+
         _section("Network", "Local ports for the API and cockpit.")
         _configure_network(state)
 
@@ -1490,6 +1549,7 @@ def init(
                     _Choice("model", "Change model", state.model_label),
                     _Choice("repository", "Change repository", state.repo_label),
                     _Choice("checks", "Change checks", _checks_label(state)),
+                    _Choice("agents", "Change agent skill", _agents_label(state)),
                     _Choice("network", "Change ports", f"{state.api_port}/{state.cockpit_port}"),
                     _Choice("cancel", "Cancel", "nothing is written"),
                 ],
@@ -1509,6 +1569,9 @@ def init(
             elif action == "checks":
                 _section("Checks", "Update the static checks gate.")
                 _configure_checks(state)
+            elif action == "agents":
+                _section("Agents", "Update the builder skill.")
+                _configure_agents(state)
             elif action == "network":
                 _section("Network", "Update local ports.")
                 state.api_port = typer.prompt(
@@ -1600,6 +1663,7 @@ def init(
             if state.checks_enabled and state.checks_command
             else [],
         ),
+        agents={"builder": AgentConfig(skill=state.builder_skill)},
         plugins=PluginsConfig(path=str(PLUGINS_PATH)),
     )
     secrets = {
@@ -1614,6 +1678,7 @@ def init(
     save_manifest(manifest, manifest_path)
     write_env(env_path, manifest, secrets=secrets)
     gateway = _render_gateway(manifest, target)
+    skills = _render_agent_skills(manifest, target)
     plugin_dir = target / manifest.plugins.path
     plugin_dir.mkdir(parents=True, exist_ok=True)
     readme = plugin_dir / "README.md"
@@ -1629,6 +1694,8 @@ def init(
             f"[cyan]{gateway.relative_to(target)}[/cyan]\n"
             f"Agent model: [bold]{state.model_label}[/bold]\n"
             f"Repository: [bold]{state.repo_label}[/bold]\n"
+            f"Agent skills: [cyan]{skills[0].relative_to(target)}[/cyan] "
+            f"({_agents_label(state)})\n"
             f"Connector plugins: [cyan]{plugin_dir.relative_to(target)}[/cyan]\n"
             f"Compose stack: [cyan]{'ready' if (target / COMPOSE_PATH).is_file() else 'not found'}[/cyan]\n\n"
             "Next:\n"
@@ -1676,6 +1743,8 @@ def up(
         raise typer.Exit(1)
     gateway = _render_gateway(manifest, target)
     console.print(f"[dim]rendered[/dim] {gateway.relative_to(target)}")
+    for skill in _render_agent_skills(manifest, target):
+        console.print(f"[dim]rendered[/dim] {skill.relative_to(target)}")
     _ensure_sandbox_image(manifest, stack)
     compose_env = _compose_env(manifest, stack)
     _preflight_registry(target, compose_env)

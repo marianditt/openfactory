@@ -231,9 +231,18 @@ Per job the backend writes a factory-managed bundle into the workspace:
 ```
 opencode.json                 providers → LiteLLM, permissions, model/agent defaults
 .opencode/agents/*.md         builder agent definition
-.opencode/skills/*/SKILL.md   injected skills
+.opencode/skills/*/SKILL.md   injected skills (factory context, checks policy)
 AGENTS.md                     repository instructions
 ```
+
+The skill is operator-editable: the manifest's per-agent subsettings
+(`agents.<name>.skill`) are the source of truth; `init`/`up` render them to
+`.openfactory/skills/<name>/SKILL.md` (mounted read-only into the backend),
+and the bundle writer injects that file — or the built-in default when absent.
+The default skill tells the agent it operates inside a factory, that the
+factory runs the static checks for it (results arrive as a check report), and
+never to run them itself. `/api/config` exposes each agent's resolved skill so
+the cockpit settings page can display it.
 
 Then runs:
 
@@ -290,15 +299,18 @@ toolchain.
 - **Models** — add a model connector that renders LiteLLM `model_list` entries; agents keep the
   stable aliases.
 - **Generated project state** — `openfactory init` writes everything under `.openfactory/`:
-  `openfactory.yaml` (`apiVersion: openfactory/v1`, non-secret choices), `.env` (secrets, mode
-  `0600`), the copied `compose.yaml`, `docker/litellm/config.yaml`, `openfactory_plugins/`, and
-  runtime `data/`. The directory is gitignored; `openfactory reset` deletes it (optionally keeping
-  `data/`). Compose runs from the generated file with the project root as its working directory, so
-  all relative paths resolve inside `.openfactory/`. `init` and `up` create the directory (and the
-  bind-mounted `data/` paths) **as the invoking user before Docker sees them**: Docker auto-creates
-  missing bind-mount hosts as root, and a root-owned `.openfactory/` would break every later
-  write. If it still happens (for example after running Compose by hand first), `doctor` reports
-  it and the fix is `sudo chown -R $(id -u):$(id -g) .openfactory` or `sudo rm -rf .openfactory`.
+  `openfactory.yaml` (`apiVersion: openfactory/v1`, non-secret choices — including the
+  per-agent subsettings under `agents:`, each holding its skill), `.env` (secrets, mode
+  `0600`), the copied `compose.yaml`, `docker/litellm/config.yaml`,
+  `openfactory_plugins/`, rendered `skills/`, and runtime `data/`. The directory is
+  gitignored; `openfactory reset` deletes it (optionally keeping
+  `data/`). Compose runs from the generated file with the project root as its working
+  directory, so all relative paths resolve inside `.openfactory/`. `init` and `up` create
+  the directory (and the bind-mounted `data/` and `skills/` paths) **as the invoking user
+  before Docker sees them**: Docker auto-creates missing bind-mount hosts as root, and a
+  root-owned `.openfactory/` would break every later write. If it still happens (for
+  example after running Compose by hand first), `doctor` reports it and the fix is
+  `sudo chown -R $(id -u):$(id -g) .openfactory` or `sudo rm -rf .openfactory`.
 
 ## 12. Explicit non-goals through Milestone 1
 

@@ -1,4 +1,5 @@
 import {
+  Bot,
   Cpu,
   GitBranch,
   GitPullRequest,
@@ -153,6 +154,48 @@ export default function SettingsPage() {
           />
         </div>
       </section>
+
+      {data && data.agents.length > 0 && (
+        <section className="surface overflow-hidden">
+          <div className="flex items-center gap-2 border-b border-midnight-700/50 px-4 py-2.5">
+            <Bot className="h-3.5 w-3.5 text-glow-soft/80" />
+            <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
+              Agents
+            </span>
+            <Badge tone="accent" className="ml-auto">
+              {data.agents.length}
+            </Badge>
+          </div>
+          <div className="space-y-3 p-3">
+            {data.agents.map((agent) => (
+              <div
+                key={agent.name}
+                className="rounded-xl border border-midnight-700/50 bg-midnight-950/40"
+              >
+                <div className="flex items-center gap-2 border-b border-midnight-700/40 px-3 py-2">
+                  <span className="font-mono text-[11px] text-ink">
+                    {agent.name}
+                  </span>
+                  <span className="text-[10px] text-ink-faint">
+                    skill · injected into every workspace
+                  </span>
+                </div>
+                <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap px-3 py-2.5 font-mono text-[10.5px] leading-relaxed text-ink-muted">
+                  {agent.skill}
+                </pre>
+              </div>
+            ))}
+            <p className="px-1 text-[10px] leading-relaxed text-ink-faint/70">
+              Edit a skill in{" "}
+              <span className="font-mono">openfactory.yaml</span> (
+              <span className="font-mono">{"agents.<name>.skill"}</span>) and re-run{" "}
+              <span className="font-mono">openfactory up</span>, or edit the rendered file{" "}
+              <span className="font-mono">{".openfactory/skills/<name>/SKILL.md"}</span>{" "}
+              directly.
+            </p>
+          </div>
+        </section>
+      )}
 
       <section className="surface p-4">
         <h2 className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">

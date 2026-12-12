@@ -13,7 +13,12 @@ from openfactory.agents.runtime import (
     looks_rate_limited,
 )
 from openfactory.config import Settings
-from openfactory.opencode.bundle import parse_result
+from openfactory.opencode.bundle import (
+    DEFAULT_BUILDER_SKILL,
+    agent_skill,
+    parse_result,
+    write_bundle,
+)
 from openfactory.opencode.gateway import GatewayKey
 from openfactory.sandbox.docker import SandboxResult
 
@@ -82,11 +87,62 @@ def test_prompts_carry_the_result_protocol() -> None:
     assert "Add a feature" in implement
     assert "Yes please" in implement
     assert "OPENFACTORY_RESULT" in implement
+    # The factory runs the checks; the agent must not.
+    assert "Do not run static checks" in implement
 
     fix = fix_prompt('Check "lint" failed:\nE501')
     assert "static checks" in fix.lower()
     assert "E501" in fix
+    assert "you do not need to run" in fix
     assert "OPENFACTORY_RESULT" in fix
+
+
+def test_default_skill_sets_the_factory_policy() -> None:
+    assert "OpenFactory" in DEFAULT_BUILDER_SKILL
+    assert "You are an agent operating inside **OpenFactory**" in DEFAULT_BUILDER_SKILL
+    # The core rule: checks belong to the automation, not the agent.
+    assert "Do **not** run static checks" in DEFAULT_BUILDER_SKILL
+    assert "<check_report>" in DEFAULT_BUILDER_SKILL
+    assert "pytest" in DEFAULT_BUILDER_SKILL
+
+
+def test_agent_skill_prefers_the_operator_file(tmp_path: Path) -> None:
+    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
+    assert agent_skill(settings, "builder", DEFAULT_BUILDER_SKILL) == DEFAULT_BUILDER_SKILL
+
+    custom = tmp_path / "skills" / "builder" / "SKILL.md"
+    custom.parent.mkdir(parents=True)
+    custom.write_text("# My own skill\n\nBe terse.\n", encoding="utf-8")
+    assert agent_skill(settings, "builder", DEFAULT_BUILDER_SKILL) == (
+        "# My own skill\n\nBe terse.\n"
+    )
+
+    # An empty file falls back to the default rather than blanking the skill.
+    custom.write_text("   \n", encoding="utf-8")
+    assert agent_skill(settings, "builder", DEFAULT_BUILDER_SKILL) == DEFAULT_BUILDER_SKILL
+
+
+def test_write_bundle_injects_the_resolved_skill(tmp_path: Path) -> None:
+    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
+    custom = tmp_path / "skills" / "builder" / "SKILL.md"
+    custom.parent.mkdir(parents=True)
+    custom.write_text("# Operator skill\n\nNever run tests yourself.\n", encoding="utf-8")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    write_bundle(workspace, settings)
+
+    injected = (workspace / ".opencode" / "skills" / "openfactory" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert injected == "# Operator skill\n\nNever run tests yourself.\n"
+    # The workspace instructions carry the same policy.
+    agents_md = (workspace / "AGENTS.md").read_text(encoding="utf-8")
+    assert "never do those yourself" in agents_md.lower()
+    builder_md = (workspace / ".opencode" / "agents" / "factory-builder.md").read_text(
+        encoding="utf-8"
+    )
+    assert "Never run" in builder_md
 
 
 # ── persistent-session runtime ────────────────────────────────────────────────

@@ -64,9 +64,12 @@ services:
       OPENFACTORY_SANDBOX_NETWORK: openfactory-sandbox
       OPENFACTORY_SANDBOX_LITELLM_BASE_URL: http://litellm:4000/v1
       OPENFACTORY_PLUGIN_PATH: /plugins
+      # Per-agent skills rendered from the manifest (read-only for the backend).
+      OPENFACTORY_SKILLS_DIR: /skills
     volumes:
       - ./.openfactory/data:/data
       - ./.openfactory/openfactory_plugins:/plugins:ro
+      - ./.openfactory/skills:/skills:ro
       - /var/run/docker.sock:/var/run/docker.sock
     ports:
       - "${OPENFACTORY_API_PORT:-8000}:8000"

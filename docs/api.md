@@ -94,13 +94,21 @@ virtual-key mode, and the static-checks configuration.
   "virtual_keys": true,
   "static_check_command": "ruff check .",
   "checks_auto": false,
-  "checks_attempts": 3
+  "checks_attempts": 3,
+  "agents": [
+    {
+      "name": "builder",
+      "skill": "# OpenFactory conventions\n\nYou are an agent operating inside OpenFactory…"
+    }
+  ]
 }
 ```
 
 `model` is the concrete upstream id the agent runs, not the stable `factory/coder` alias.
 `static_check_command` is empty and `checks_auto` false when no checks are configured — the
 gate is skipped entirely in that case.
+`agents` lists every agent the factory runs with its resolved skill (the operator's
+`.openfactory/skills/<name>/SKILL.md`, else the built-in default).
 
 ### `POST /api/runs`
 Create and enqueue a run.

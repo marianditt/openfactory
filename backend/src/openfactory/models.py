@@ -116,6 +116,13 @@ class CheckSpec(BaseModel):
     stage: Literal["precommit", "prepush"] = "precommit"
 
 
+class AgentPublic(BaseModel):
+    """One agent the factory runs, with its resolved skill (read-only)."""
+
+    name: str
+    skill: str
+
+
 class HealthResponse(BaseModel):
     status: str = "ok"
     version: str
@@ -138,3 +145,4 @@ class PublicConfig(BaseModel):
     static_check_command: str = ""
     checks_auto: bool = False
     checks_attempts: int = 3
+    agents: list[AgentPublic] = Field(default_factory=list)

@@ -13,6 +13,68 @@ from ..config import Settings
 SENTINEL = "OPENFACTORY_RESULT:"
 _FENCED_JSON = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
+DEFAULT_BUILDER_SKILL = """\
+---
+name: openfactory
+description: OpenFactory agent conventions — sandbox rules, the checks policy, and the result protocol.
+---
+
+# OpenFactory conventions
+
+You are an agent operating inside **OpenFactory**, a software factory: it turns
+tasks into reviewed, merged pull requests. The factory's automation drives the
+workflow around you — it prepares the workspace, commits, pushes, opens and
+reviews pull requests, and runs the static checks. You never do any of that
+yourself.
+
+- You run in an isolated sandbox with only the workspace mounted; network
+  access is limited to the model gateway.
+- The sandbox may not contain this project's toolchain. That is normal, not an
+  error.
+- Stay inside the workspace. Prefer small, focused changes with tests.
+- Never modify factory-managed files: `opencode.json`, `.opencode/**`,
+  `AGENTS.md`. Do not create or touch `.git`.
+- Do not commit or push; the factory owns those steps.
+
+## Checks are run for you — never by you
+
+Do **not** run static checks, linters, formatters, type checkers, or test
+suites yourself (no `pytest`, `ruff`, `npm test`, `make test`, and the like).
+Verification is the automation's responsibility, not yours: the factory runs
+the checks in a separate gate after you finish and hands the results back to
+you as a `<check_report>`. When you receive one, fix the reported findings and
+nothing else.
+
+## Result protocol
+
+End your final answer with an `OPENFACTORY_RESULT:` JSON line (see the
+builder agent definition for the exact shapes).
+"""
+
+
+def agent_skill(settings: Settings, agent: str, default: str) -> str:
+    """Resolve one agent's skill: the operator's file, or the factory default.
+
+    `openfactory init`/`up` render `agents.<name>.skill` from the manifest to
+    `<skills_dir>/<name>/SKILL.md`; editing that file applies immediately.
+    """
+    path = settings.skills_dir / agent / "SKILL.md"
+    try:
+        if path.is_file():
+            content = path.read_text(encoding="utf-8")
+            if content.strip():
+                return content
+    except OSError:
+        pass
+    return default
+
+
+def resolved_agent_skills(settings: Settings) -> dict[str, str]:
+    """Every agent the factory runs today, with its resolved skill content."""
+    return {
+        "builder": agent_skill(settings, "builder", DEFAULT_BUILDER_SKILL),
+    }
+
 
 def _agent_files(settings: Settings) -> dict[str, str]:
     return {
@@ -29,10 +91,15 @@ def _agent_files(settings: Settings) -> dict[str, str]:
             change factory-managed files (opencode.json, .opencode/**), and do not access
             anything outside the workspace.
 
+            You are an agent inside a factory: the automation around you commits, pushes,
+            opens pull requests, and runs the static checks after you finish. Never run
+            checks or test suites yourself — the results are delivered back to you as a
+            check report; fix what it reports and nothing else.
+
             If — and only if — a single clarification is genuinely required before you can
             implement, ask exactly one question and stop.
 
-            Keep the change focused. Run the relevant tests if they exist.
+            Keep the change focused.
 
             Your final line MUST be one of:
 
@@ -40,29 +107,21 @@ def _agent_files(settings: Settings) -> dict[str, str]:
             OPENFACTORY_RESULT: {{"status":"question","question":"<one question>"}}
             """
         ),
-        ".opencode/skills/openfactory/SKILL.md": textwrap.dedent(
-            """\
-            ---
-            name: openfactory
-            description: OpenFactory repository conventions and the headless result protocol.
-            ---
-
-            # OpenFactory conventions
-
-            - Stay inside the workspace.
-            - Prefer small, focused changes with tests.
-            - Commit is handled by OpenFactory; do not commit or push yourself.
-            - Never modify `opencode.json` or `.opencode/**`; they are factory-managed.
-            - End your final answer with an `OPENFACTORY_RESULT:` JSON line.
-            """
+        ".opencode/skills/openfactory/SKILL.md": agent_skill(
+            settings, "builder", DEFAULT_BUILDER_SKILL
         ),
         "AGENTS.md": textwrap.dedent(
             """\
             # OpenFactory workspace
 
-            This checkout is managed by OpenFactory. The agent runs in a sandbox with no
-            network access except the model gateway. Finish by emitting the
-            `OPENFACTORY_RESULT:` sentinel documented in `.opencode/skills/openfactory/SKILL.md`.
+            This checkout is managed by OpenFactory. You are the factory's coding agent:
+            the automation around you commits, pushes, opens pull requests, and runs the
+            static checks — never do those yourself. The sandbox has no network access
+            except the model gateway, and may lack the project's toolchain; checks run in
+            a separate gate and their results come back to you as a check report.
+
+            Finish by emitting the `OPENFACTORY_RESULT:` sentinel documented in
+            `.opencode/skills/openfactory/SKILL.md`.
             """
         ),
     }

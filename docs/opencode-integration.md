@@ -37,6 +37,28 @@ AGENTS.md
 .opencode/skills/openfactory/SKILL.md
 ```
 
+The skill is **operator-editable**: the manifest's per-agent subsettings
+(`agents.builder.skill` in `openfactory.yaml`) hold the source of truth;
+`openfactory init`/`up` render it to `.openfactory/skills/builder/SKILL.md`,
+and the backend injects that file — falling back to the built-in default when
+it is absent. Editing the rendered file applies on the next run; editing the
+manifest applies on the next `openfactory up`. `/api/config` exposes each
+agent's resolved skill so the cockpit settings page can show it.
+
+The default skill tells the agent what it is and what it must not do:
+
+- It is an agent inside **OpenFactory** — the automation around it commits,
+  pushes, opens PRs, and runs the static checks.
+- It must **not** run checks, linters, or test suites itself: verification is
+  the automation's responsibility, results arrive as a `<check_report>`, and
+  a missing toolchain in the sandbox is expected, not an error.
+- The sandbox rules (stay inside the workspace, never touch factory-managed
+  files) and the `OPENFACTORY_RESULT:` protocol.
+
+The `agents:` mapping is the per-agent root in settings — one entry per agent
+(the builder today), ready for the reviewer/planner agents of later
+workflows.
+
 ### `opencode.json` (shape)
 
 ```jsonc
@@ -96,13 +118,19 @@ model: factory/coder
 
 You are the OpenFactory builder. Understand the task and the repository, then implement it.
 If a single clarification is genuinely required, ask exactly one question and stop.
+You are an agent inside a factory: the automation commits, pushes, opens pull requests,
+and runs the static checks after you finish — never do those yourself.
 ...
 ```
 
 ### Skills
 
-`.opencode/skills/openfactory/SKILL.md` is discovered automatically. It documents repository
-conventions and the result protocol.
+`.opencode/skills/openfactory/SKILL.md` is discovered automatically. It gives the agent its
+factory context — including the rule that **checks are run by the automation, never by the
+agent** — plus the sandbox rules and the result protocol. Operators can see and edit it:
+`agents.builder.skill` in `openfactory.yaml` is the source (rendered to
+`.openfactory/skills/builder/SKILL.md` by `init`/`up`, injected from there by the backend;
+see above).
 
 ## Result protocol
 

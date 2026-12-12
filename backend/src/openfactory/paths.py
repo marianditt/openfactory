@@ -18,4 +18,7 @@ COMPOSE_NAME = "compose.yaml"
 COMPOSE_PATH = STATE_DIR / COMPOSE_NAME
 GATEWAY_PATH = STATE_DIR / "docker" / "litellm" / "config.yaml"
 PLUGINS_PATH = STATE_DIR / "openfactory_plugins"
+# Per-agent rendered skills. `openfactory init`/`up` write each agent's skill
+# here from the manifest; the backend injects it into every run workspace.
+SKILLS_PATH = STATE_DIR / "skills"
 DATA_PATH = STATE_DIR / "data"

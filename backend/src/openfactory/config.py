@@ -13,7 +13,7 @@ from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .models import CheckSpec
-from .paths import DATA_PATH, ENV_PATH, PLUGINS_PATH
+from .paths import DATA_PATH, ENV_PATH, PLUGINS_PATH, SKILLS_PATH
 
 
 class Settings(BaseSettings):
@@ -116,6 +116,16 @@ class Settings(BaseSettings):
 
     # Local connector plugins (scaffolded by `openfactory add connector`).
     plugin_path: Path = PLUGINS_PATH
+    # Per-agent skills rendered from the manifest by `openfactory init`/`up`.
+    # `<skills_dir>/<agent>/SKILL.md` overrides the built-in default the
+    # bundle writer injects into every run workspace. Compose mounts this at
+    # /skills for the backend container.
+    skills_dir: Path = Field(
+        default=SKILLS_PATH,
+        validation_alias=AliasChoices(
+            "OPENFACTORY_SKILLS_DIR", "OPENFACTORY_AGENT_SKILLS_DIR", "skills_dir"
+        ),
+    )
 
     @field_validator("repo_connector")
     @classmethod

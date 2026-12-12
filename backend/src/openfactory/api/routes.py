@@ -14,6 +14,7 @@ from ..automation.graph import PR_REVIEW_REJECT
 from ..connectors.models import connector_requires_key
 from ..connectors.repos import GitError, get_repo_provider
 from ..models import (
+    AgentPublic,
     DiffResponse,
     Event,
     HealthResponse,
@@ -26,6 +27,7 @@ from ..models import (
     RunCreate,
     RunStatus,
 )
+from ..opencode.bundle import resolved_agent_skills
 
 router = APIRouter(prefix="/api")
 
@@ -49,6 +51,7 @@ async def health(request: Request) -> HealthResponse:
 @router.get("/config", response_model=PublicConfig)
 async def config(request: Request) -> PublicConfig:
     settings = _state(request).settings
+    skills = resolved_agent_skills(settings)
     return PublicConfig(
         agent="test" if settings.testing else "opencode",
         model=settings.coder_model_id,
@@ -63,6 +66,9 @@ async def config(request: Request) -> PublicConfig:
         static_check_command=settings.static_check_command,
         checks_auto=settings.checks_auto,
         checks_attempts=settings.checks_attempts,
+        agents=[
+            AgentPublic(name=name, skill=skill) for name, skill in skills.items()
+        ],
     )
 
 

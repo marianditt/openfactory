@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from .config import Settings
 from .models import CheckSpec
+from .opencode.bundle import DEFAULT_BUILDER_SKILL
 from .paths import (  # noqa: F401 - re-exported for callers of this module
     COMPOSE_NAME,
     COMPOSE_PATH,
@@ -26,6 +27,7 @@ from .paths import (  # noqa: F401 - re-exported for callers of this module
     MANIFEST_NAME,
     MANIFEST_PATH,
     PLUGINS_PATH,
+    SKILLS_PATH,
     STATE_DIR,
     STATE_DIR_NAME,
 )
@@ -87,6 +89,19 @@ class ChecksConfig(BaseModel):
     checks: list[CheckSpec] = Field(default_factory=list)
 
 
+class AgentConfig(BaseModel):
+    """Subsettings for one agent the factory runs.
+
+    The skill is the markdown injected into every workspace for this agent
+    (`.opencode/skills/openfactory/SKILL.md` for the builder). `openfactory
+    init`/`up` render it to `.openfactory/skills/<name>/SKILL.md`, which the
+    backend reads at bundle-writing time. More per-agent knobs (model alias,
+    prompts) will grow here as agents are added.
+    """
+
+    skill: str = DEFAULT_BUILDER_SKILL
+
+
 class PluginsConfig(BaseModel):
     path: str = str(PLUGINS_PATH)
 
@@ -99,6 +114,12 @@ class Manifest(BaseModel):
     repository: RepositoryConfig = Field(default_factory=RepositoryConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     checks: ChecksConfig = Field(default_factory=ChecksConfig)
+    # One subsetting per agent. Today: the builder, in the one workflow.
+    # Later: reviewer/planner/… agents across many workflows — each entry
+    # keeps its own skill and knobs.
+    agents: dict[str, AgentConfig] = Field(
+        default_factory=lambda: {"builder": AgentConfig()}
+    )
     plugins: PluginsConfig = Field(default_factory=PluginsConfig)
 
     def settings(self) -> Settings:
@@ -215,11 +236,28 @@ def load_manifest(path: Path | str = str(MANIFEST_PATH)) -> Manifest:
     return Manifest.model_validate(raw)
 
 
+class _ManifestDumper(yaml.SafeDumper):
+    """Safe dumper that keeps multiline strings (agent skills) readable."""
+
+
+def _represent_str(dumper: yaml.Dumper, data: str):
+    style = "|" if "\n" in data else None
+    return dumper.represent_scalar("tag:yaml.org,2002:str", data, style=style)
+
+
+_ManifestDumper.add_representer(str, _represent_str)
+
+
 def save_manifest(manifest: Manifest, path: Path | str = str(MANIFEST_PATH)) -> Path:
     file = Path(path)
     file.parent.mkdir(parents=True, exist_ok=True)
     file.write_text(
-        yaml.safe_dump(manifest.model_dump(mode="json"), sort_keys=False),
+        yaml.dump(
+            manifest.model_dump(mode="json"),
+            sort_keys=False,
+            Dumper=_ManifestDumper,
+            allow_unicode=True,
+        ),
         encoding="utf-8",
     )
     return file
