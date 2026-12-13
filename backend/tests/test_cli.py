@@ -417,10 +417,16 @@ class _FakeClient:
         return None
 
     def get(self, url: str, **kwargs: object) -> httpx.Response:
-        return self.responses[url]
+        response = self.responses[url]
+        # httpx >= 0.28 requires a request on the response for raise_for_status;
+        # canned responses do not get one otherwise.
+        response.request = httpx.Request("GET", url)
+        return response
 
     def post(self, url: str, **kwargs: object) -> httpx.Response:
-        return self.responses[url]
+        response = self.responses[url]
+        response.request = httpx.Request("POST", url)
+        return response
 
 
 def test_verify_model_reports_free_quota_as_a_warning(
