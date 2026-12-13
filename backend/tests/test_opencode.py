@@ -4,8 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from openfactory.agents.base import AgentHandle
-from openfactory.agents.opencode import OpenCodeAgent, fix_prompt, implement_prompt
+from openfactory.agents.base import AgentHandle, ConflictReport
+from openfactory.agents.opencode import (
+    OpenCodeAgent,
+    conflict_prompt,
+    fix_prompt,
+    implement_prompt,
+)
 from openfactory.agents.runtime import (
     SESSION_MOUNT,
     AgentRuntime,
@@ -22,6 +27,7 @@ from openfactory.opencode.bundle import (
 )
 from openfactory.opencode.gateway import GatewayKey
 from openfactory.sandbox.docker import SandboxResult
+from openfactory.testing import FakeAgent, FakePlannerAgent
 
 
 def test_extracts_ndjson_error_message() -> None:
@@ -128,6 +134,47 @@ def test_plan_prompt_carries_the_interview_contract() -> None:
     assert "continues an interview" in second
 
 
+def test_conflict_prompt_carries_the_resolution_contract() -> None:
+    report = ConflictReport(
+        base_branch="main",
+        base_sha="abc123def456",
+        head_sha="fed654",
+        conflicts=["app.py", "lib/util.py"],
+        output="the rebase onto origin/main stopped with conflicts",
+    )
+    prompt = " ".join(conflict_prompt(report).split())
+    # The base/ref diagnostics and every conflicted path are in the prompt.
+    assert "<rebase_conflict>" in prompt
+    assert "Base branch: main" in prompt
+    assert "abc123def456" in prompt
+    assert "fed654" in prompt
+    assert "app.py" in prompt
+    assert "lib/util.py" in prompt
+    assert "the rebase onto origin/main stopped with conflicts" in prompt
+    # The contract: resolve everything, preserving both intents.
+    assert "Resolve every reported conflict" in prompt
+    assert "the original task's intent and the upstream base's intent" in prompt
+    assert "Edit workspace files only" in prompt
+    # Explicitly forbidden: Git, checks, and human questions.
+    assert "Do not run Git" in prompt
+    assert "git rebase" in prompt
+    assert "git commit" in prompt
+    assert "git push" in prompt
+    assert "Do not run static checks" in prompt
+    assert "Do not ask the human any question" in prompt
+    # And the round finishes with the normal done sentinel.
+    assert "OPENFACTORY_RESULT" in prompt
+    assert '"done"' in prompt
+
+
+def test_conflict_prompt_falls_back_gracefully_on_missing_fields() -> None:
+    prompt = " ".join(conflict_prompt(ConflictReport()).split())
+    assert "Base branch: the configured base branch" in prompt
+    assert "unknown" in prompt
+    assert "- (none reported)" in prompt
+    assert "The rebase reported no further diagnostics." in prompt
+
+
 def test_default_skill_sets_the_factory_policy() -> None:
     assert "OpenFactory" in DEFAULT_IMPLEMENTER_SKILL
     assert "You are an agent operating inside **OpenFactory**" in DEFAULT_IMPLEMENTER_SKILL
@@ -135,6 +182,20 @@ def test_default_skill_sets_the_factory_policy() -> None:
     assert "Do **not** run static checks" in DEFAULT_IMPLEMENTER_SKILL
     assert "<check_report>" in DEFAULT_IMPLEMENTER_SKILL
     assert "pytest" in DEFAULT_IMPLEMENTER_SKILL
+
+
+def test_default_skill_sets_the_conflict_resolution_policy() -> None:
+    skill = " ".join(DEFAULT_IMPLEMENTER_SKILL.split())
+    # The rebase-conflict round is a first-class input with its own rules:
+    # resolve everything, preserve both intents, never touch Git or the human.
+    assert "<rebase_conflict>" in skill
+    assert "Resolve every reported conflict" in skill
+    assert "preserving the original task's intent and the upstream intent" in skill
+    assert "never run Git in any form" in skill
+    assert "git rebase --continue" in skill
+    assert "never run checks" in skill
+    assert "never ask the human a question" in skill
+    assert "normal done sentinel" in skill
 
 
 def test_planner_skill_sets_the_planning_policy() -> None:
@@ -184,6 +245,32 @@ def test_write_bundle_injects_the_resolved_skill(tmp_path: Path) -> None:
         encoding="utf-8"
     )
     assert "Never run" in implementer_md
+
+
+def test_agent_definition_scopes_the_conflict_round(tmp_path: Path) -> None:
+    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    write_bundle(workspace, settings)
+
+    definition = " ".join(
+        (workspace / ".opencode" / "agents" / "factory-implementer.md")
+        .read_text(encoding="utf-8")
+        .split()
+    )
+    # The conflict round is a distinct, autonomous input in the definition.
+    assert "rebase-conflict report" in definition
+    assert "resolve every reported conflict" in definition
+    assert "preserving the original task's intent and the upstream intent" in definition
+    assert "Never run Git in any form" in definition
+    # The one-question allowance is scoped out of that round.
+    assert "Do not ask a question in it" in definition
+    assert "done sentinel" in definition
+
+    # The workspace-level instructions say the same thing.
+    agents_md = " ".join((workspace / "AGENTS.md").read_text(encoding="utf-8").split())
+    assert "resolve them in the workspace files alone" in agents_md
+    assert "that round asks the human nothing" in agents_md
 
 
 def test_write_bundle_binds_the_switched_model(tmp_path: Path) -> None:
@@ -722,6 +809,251 @@ async def test_agent_send_continues_the_session_and_parses_the_result(
         emit=_quiet,
     )
     assert limited.status == "rate_limited"
+
+
+async def test_agent_send_conflict_report_selects_the_conflict_prompt(
+    tmp_path: Path,
+) -> None:
+    keys = _StubKeys()
+    done_stream = (
+        '{"type":"text","part":{"type":"text","text":"Resolved."}}\n'
+        'OPENFACTORY_RESULT: {"status":"done","summary":"resolved",'
+        '"changed_files":["app.py"]}'
+    )
+    sandbox = _StubSandbox(
+        _settings(tmp_path),
+        [SandboxResult(0, done_stream + "\n", "", [])],
+    )
+    settings = _settings(tmp_path)
+    agent = OpenCodeAgent(settings)
+    agent.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    handle = await agent.open("run_1", emit=_quiet)
+    report = ConflictReport(
+        base_branch="main",
+        base_sha="abc123def456",
+        head_sha="fed654",
+        conflicts=["app.py", "lib/util.py"],
+        output="the rebase onto origin/main stopped with conflicts",
+    )
+    # A check report and a task are present too; the conflict input is the
+    # more specific one, so the conflict round — not a fix, not a first
+    # implementation — is what continues the session.
+    result = await agent.send(
+        handle,
+        task="Add a report",
+        answer="Yes please",
+        check_report='Check "lint" failed:\nE501',
+        conflict_report=report,
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+    )
+
+    assert result.status == "done"
+    assert result.summary == "resolved"
+    assert result.changed_files == ["app.py"]
+    command = sandbox.calls[0]["command"]
+    prompt = command[-1]
+    assert "<rebase_conflict>" in prompt
+    assert "app.py" in prompt
+    assert "lib/util.py" in prompt
+    assert "abc123def456" in prompt
+    assert "static checks below failed" not in prompt
+    assert "Implement the following engineering task" not in prompt
+
+
+async def test_agent_send_conflict_round_reuses_the_session_handle(
+    tmp_path: Path,
+) -> None:
+    keys = _StubKeys()
+    implemented = 'OPENFACTORY_RESULT: {"status":"done","summary":"implemented"}'
+    resolved = (
+        'OPENFACTORY_RESULT: {"status":"done","summary":"resolved",'
+        '"changed_files":["app.py"]}'
+    )
+    sandbox = _StubSandbox(
+        _settings(tmp_path),
+        [
+            SandboxResult(0, implemented + "\n", "", []),
+            SandboxResult(0, resolved + "\n", "", []),
+        ],
+    )
+    settings = _settings(tmp_path)
+    agent = OpenCodeAgent(settings)
+    agent.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    first = await agent.open("run_1", emit=_quiet)
+    await agent.send(
+        first,
+        task="Add a report",
+        answer=None,
+        check_report=None,
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+    )
+
+    # The graph reattaches per code entry; the conflict round lands in the
+    # same session, never a fresh one.
+    second = await agent.open("run_1", emit=_quiet)
+    assert second.session_id == first.session_id
+    assert len(keys.issued) == 1  # reattaching never mints a second key
+    await agent.send(
+        second,
+        task="Add a report",
+        answer=None,
+        check_report=None,
+        conflict_report=ConflictReport(base_branch="main", conflicts=["app.py"]),
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+    )
+
+    assert len(sandbox.calls) == 2
+    sessions = [
+        call["command"][call["command"].index("--session") + 1]
+        for call in sandbox.calls
+    ]
+    assert sessions == [first.session_id, first.session_id]
+    # Both sends mount the same session directory.
+    assert sandbox.calls[0]["volumes"] == sandbox.calls[1]["volumes"]
+    assert sandbox.calls[0]["volumes"] == [
+        (str(agent.runtime.session_dir("run_1").resolve()), SESSION_MOUNT)
+    ]
+    # The initial round was the implement prompt; the conflict round the new one.
+    assert "Implement the following engineering task" in sandbox.calls[0]["command"][-1]
+    assert "<rebase_conflict>" in sandbox.calls[1]["command"][-1]
+
+
+# ── deterministic conflict paths through the fake agents ─────────────────────
+
+
+async def test_fake_agent_drives_a_deterministic_conflict_round(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(_env_file=None, testing=True)
+    # ask=True on purpose: a conflict round is autonomous, so even the
+    # question-asking fake must not ask one here.
+    agent = FakeAgent(settings, ask=True)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    conflicted = workspace / "app.py"
+    conflicted.write_text(
+        "VALUE = 1\n"
+        "<<<<<<< HEAD\n"
+        "VALUE = 99\n"
+        "=======\n"
+        "VALUE = 2\n"
+        ">>>>>>> origin/main\n"
+        "DONE = True\n",
+        encoding="utf-8",
+    )
+    report = ConflictReport(
+        base_branch="main",
+        base_sha="abc123def456",
+        head_sha="fed654",
+        conflicts=["app.py", "gone.py"],
+        output="the rebase onto origin/main stopped with conflicts",
+    )
+    handle = await agent.open("run_conflict", emit=_quiet)
+    result = await agent.send(
+        handle,
+        task="Add a report",
+        answer=None,
+        check_report=None,
+        conflict_report=report,
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+    )
+
+    # The round is autonomous: done, never a question.
+    assert result.status == "done"
+    assert result.question is None
+    assert result.changed_files == ["app.py"]
+    assert agent.sent_conflicts == [report]
+    assert agent.opened == ["run_conflict"]
+    # The conflicted file is resolved in place: markers gone, both sides kept.
+    resolved_text = conflicted.read_text(encoding="utf-8")
+    assert "<<<<<<<" not in resolved_text
+    assert "=======" not in resolved_text
+    assert ">>>>>>>" not in resolved_text
+    assert "VALUE = 99" in resolved_text
+    assert "VALUE = 2" in resolved_text
+    assert "VALUE = 1" in resolved_text
+    assert "DONE = True" in resolved_text
+
+
+async def test_fake_agent_conflict_round_reuses_the_same_handle(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(_env_file=None, testing=True)
+    agent = FakeAgent(settings, ask=False)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "app.py").write_text(
+        "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> origin/main\n",
+        encoding="utf-8",
+    )
+    handle = await agent.open("run_conflict", emit=_quiet)
+    first = await agent.send(
+        handle,
+        task="Add a report",
+        answer=None,
+        check_report=None,
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+    )
+    second = await agent.send(
+        handle,
+        task="Add a report",
+        answer=None,
+        check_report=None,
+        conflict_report=ConflictReport(base_branch="main", conflicts=["app.py"]),
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+    )
+
+    assert first.status == "done"
+    assert second.status == "done"
+    # Both rounds went through the one session this run owns.
+    assert agent.opened == ["run_conflict"]
+    assert agent.sent_conflicts == [None, ConflictReport(base_branch="main", conflicts=["app.py"])]
+    # The conflict round did not disturb the implemented work.
+    assert (workspace / "src" / "demo" / "factory_report.py").is_file()
+    assert "<<<<<<<" not in (workspace / "app.py").read_text(encoding="utf-8")
+
+
+async def test_fake_planner_accepts_the_conflict_contract_argument(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(_env_file=None, testing=True)
+    planner = FakePlannerAgent(settings, ask=True)
+    handle = await planner.open("run_plan", emit=_quiet)
+    result = await planner.send(
+        handle,
+        task="A reporting feature",
+        answer=None,
+        check_report=None,
+        conflict_report=ConflictReport(base_branch="main", conflicts=["app.py"]),
+        workspace=tmp_path,
+        repo_context="",
+        emit=_quiet,
+    )
+
+    # Rebase conflicts are an implementer input; the planner accepts the
+    # contract argument and its interview continues as ever.
+    assert result.status == "question"
+    assert result.question
 
 
 async def _quiet(*args, **kwargs) -> None:

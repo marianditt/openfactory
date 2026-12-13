@@ -2,8 +2,9 @@
 
 One persistent session per run. The runner protocol (``open`` / ``send`` /
 ``close``) maps onto the ``AgentRuntime``: each send starts a fresh container
-that continues the same OpenCode session, so a clarification answer or a
-failing check report arrives with the full conversation still in context.
+that continues the same OpenCode session, so a clarification answer, a
+failing check report, or a rebase-conflict report arrives with the full
+conversation still in context.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from ..config import Settings
 from ..connectors.models import switch_model_id
 from ..opencode.bundle import OPENCODE_AGENTS, parse_result, write_bundle
 from ..sandbox import SandboxError
-from .base import AgentHandle, AgentResult, EmitFn
+from .base import AgentHandle, AgentResult, ConflictReport, EmitFn
 from .runtime import AgentRuntime, AgentRuntimeError, SendOutcome
 
 
@@ -113,6 +114,56 @@ def fix_prompt(report: str) -> str:
     )
 
 
+def conflict_prompt(report: ConflictReport) -> str:
+    """The autonomous rebase-conflict resolution prompt.
+
+    A distinct input with distinct rules: the session receives the base/ref
+    diagnostics and the conflicted paths, resolves every reported conflict by
+    editing workspace files alone, never touches Git, and never asks the
+    human anything. The automation owns staging and continuing the rebase
+    once the session replies with the done sentinel.
+    """
+    base = report.base_branch or "the configured base branch"
+    base_sha = report.base_sha or "unknown"
+    head = report.head_sha or "unknown"
+    paths = "\n".join(f"- {path}" for path in report.conflicts) or "- (none reported)"
+    output = report.output.strip() or "The rebase reported no further diagnostics."
+    return (
+        f"""\
+The rebase of this workspace onto the latest base stopped with conflicts,
+and this round is yours: resolve them autonomously.
+
+<rebase_conflict>
+Base branch: {base}
+Base sha: {base_sha}
+Workspace head: {head}
+Conflicted paths:
+{paths}
+
+{output}
+</rebase_conflict>
+
+The conflicted files in this workspace carry both sides of every conflict,
+marked with <<<<<<< / ======= / >>>>>>>. Resolve every reported conflict by
+editing those files directly. Preserve the original task's intent and the
+upstream base's intent in each merged result — neither side may silently
+discard the other.
+
+This round is autonomous and file-editing only:
+- Edit workspace files only. Do not run Git in any form — no git add, no git
+status, no git rebase, no git commit, no git push, no other git command. The
+factory's automation owns staging and continuing the rebase; it runs them
+after you finish.
+- Do not run static checks or test suites yourself — the factory runs them
+after you finish and delivers the results back to you.
+- Do not ask the human any question. Make the resolution yourself.
+
+Finish with the normal done sentinel, an OPENFACTORY_RESULT line whose
+status is "done".
+"""
+    )
+
+
 class OpenCodeAgent:
     def __init__(self, settings: Settings, *, store=None, agent: str = "implementer") -> None:
         if agent not in OPENCODE_AGENTS:
@@ -167,6 +218,7 @@ class OpenCodeAgent:
         task: str,
         answer: str | None,
         check_report: str | None,
+        conflict_report: ConflictReport | None = None,
         workspace: Path,
         repo_context: str,
         emit: EmitFn,
@@ -181,7 +233,11 @@ class OpenCodeAgent:
             )
         else:
             write_bundle(workspace, self.settings, model_id=model_id)
-        if check_report:
+        # The most specific input selects the prompt: a rebase conflict is
+        # its own autonomous round, never a fix or a first implementation.
+        if conflict_report:
+            prompt = conflict_prompt(conflict_report)
+        elif check_report:
             prompt = fix_prompt(check_report)
         elif planner:
             prompt = plan_prompt(task, answer, repo_context)
@@ -200,6 +256,7 @@ class OpenCodeAgent:
                 "stream": "system",
                 "command": " ".join(command[:-1]) + " <prompt>",
                 "fix_round": bool(check_report),
+                "conflict_round": bool(conflict_report),
                 "model": model_id or ("planner" if planner else "coder"),
             },
         )

@@ -1,9 +1,10 @@
 """Deterministic in-process agent for the test factory.
 
 It needs no model, no network, and no Docker, but exercises the same graph,
-interrupt, commit, and diff paths as the real OpenCode agent — including the
-persistent-session protocol (``open`` / ``send`` / ``close``). Production
-code never imports it; constructing it requires ``Settings.testing``.
+interrupt, commit, diff, and rebase-conflict paths as the real OpenCode agent
+— including the persistent-session protocol (``open`` / ``send`` /
+``close``). Production code never imports it; constructing it requires
+``Settings.testing``.
 """
 
 from __future__ import annotations
@@ -12,8 +13,33 @@ import asyncio
 import textwrap
 from pathlib import Path
 
-from ..agents.base import AgentHandle, AgentResult, EmitFn
+from ..agents.base import AgentHandle, AgentResult, ConflictReport, EmitFn
 from ..config import Settings
+
+
+def _resolve_conflict_markers(text: str) -> str:
+    """Collapse git conflict markers, keeping both sides' content lines.
+
+    A deliberately crude but deterministic merge: the marker lines disappear
+    while every content line from both sides survives, so the resolved file
+    honors the original task's intent and the upstream intent at once — the
+    same contract the real agent is prompted with.
+    """
+    resolved: list[str] = []
+    in_conflict = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("<<<<<<<"):
+            in_conflict = True
+            continue
+        if in_conflict and stripped.startswith("======="):
+            continue
+        if in_conflict and stripped.startswith(">>>>>>>"):
+            in_conflict = False
+            continue
+        resolved.append(line)
+    merged = "\n".join(resolved)
+    return merged + "\n" if text.endswith("\n") else merged
 
 
 class FakeAgent:
@@ -30,6 +56,7 @@ class FakeAgent:
         self.closed: list[str] = []
         self.sent_reports: list[str | None] = []
         self.sent_answers: list[str | None] = []
+        self.sent_conflicts: list[ConflictReport | None] = []
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
         await emit("log", message, {"stream": "agent", **data})
@@ -46,6 +73,39 @@ class FakeAgent:
         if emit is not None:
             await self._log(emit, f"Fake session closed: {handle.session_id}")
 
+    async def _resolve_conflicts(
+        self, report: ConflictReport, workspace: Path, emit: EmitFn
+    ) -> AgentResult:
+        """The deterministic conflict round: resolve the marked files in place.
+
+        Every reported path that exists in the workspace is rewritten without
+        its conflict markers, keeping both sides' content. The round is
+        autonomous by contract: no question is asked, nothing but workspace
+        files is touched, and the automation owns staging plus continuing the
+        rebase afterwards.
+        """
+        base = report.base_branch or "the configured base branch"
+        await self._log(emit, f"A rebase onto {base} stopped with conflicts.")
+        resolved: list[str] = []
+        for path in report.conflicts:
+            target = workspace / path
+            if not target.is_file():
+                await self._log(emit, f"No workspace file for the reported conflict {path}")
+                continue
+            text = target.read_text(encoding="utf-8", errors="replace")
+            merged = _resolve_conflict_markers(text)
+            if merged != text:
+                target.write_text(merged, encoding="utf-8")
+                resolved.append(path)
+                await self._log(emit, f"Resolved the conflict in {path}")
+        await self._log(emit, "Conflicts resolved; the rebase can continue.")
+        return AgentResult(
+            status="done",
+            text="Resolved the rebase conflicts.",
+            summary=f"Resolved the rebase conflicts onto {base}",
+            changed_files=resolved,
+        )
+
     async def send(
         self,
         handle: AgentHandle,
@@ -53,6 +113,7 @@ class FakeAgent:
         task: str,
         answer: str | None,
         check_report: str | None,
+        conflict_report: ConflictReport | None = None,
         workspace: Path,
         repo_context: str,
         emit: EmitFn,
@@ -60,8 +121,14 @@ class FakeAgent:
     ) -> AgentResult:
         self.sent_reports.append(check_report)
         self.sent_answers.append(answer)
+        self.sent_conflicts.append(conflict_report)
         await self._log(emit, "Reading the repository and the task…")
         await self._log(emit, f"Repository context: {repo_context or 'empty'}")
+
+        if conflict_report:
+            # A conflict-resolution round: autonomous, through the same
+            # session, and file edits only — like the real agent's prompt.
+            return await self._resolve_conflicts(conflict_report, workspace, emit)
 
         if check_report:
             # A fix round: the report came back through the same session.
@@ -189,11 +256,14 @@ class FakePlannerAgent:
         task: str,
         answer: str | None,
         check_report: str | None,
+        conflict_report: ConflictReport | None = None,
         workspace: Path,
         repo_context: str,
         emit: EmitFn,
         run_id: str = "",
     ) -> AgentResult:
+        # Rebase conflicts are an implementer input; the planner accepts the
+        # contract argument but the plan workflow never sends one.
         self.sent_answers.append(answer)
         await self._log(emit, "Reading the repository and the idea…")
         await self._log(emit, f"Repository context: {repo_context or 'empty'}")

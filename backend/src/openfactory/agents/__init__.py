@@ -8,7 +8,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .base import AgentHandle, AgentResult, AgentRunner, EmitFn, get_agent_runner
+from .base import (
+    AgentHandle,
+    AgentResult,
+    AgentRunner,
+    ConflictReport,
+    EmitFn,
+    get_agent_runner,
+)
 
 if TYPE_CHECKING:
     from .opencode import OpenCodeAgent
@@ -17,6 +24,7 @@ __all__ = [
     "AgentHandle",
     "AgentResult",
     "AgentRunner",
+    "ConflictReport",
     "EmitFn",
     "OpenCodeAgent",
     "get_agent_runner",

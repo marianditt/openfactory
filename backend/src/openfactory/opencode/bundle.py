@@ -16,7 +16,7 @@ _FENCED_JSON = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 DEFAULT_IMPLEMENTER_SKILL = """\
 ---
 name: openfactory
-description: OpenFactory agent conventions — sandbox rules, the checks policy, and the result protocol.
+description: OpenFactory agent conventions — sandbox rules, the checks and conflict-resolution policy, and the result protocol.
 ---
 
 # OpenFactory conventions
@@ -44,6 +44,21 @@ Verification is the automation's responsibility, not yours: the factory runs
 the checks in a separate gate after you finish and hands the results back to
 you as a `<check_report>`. When you receive one, fix the reported findings and
 nothing else.
+
+## Rebase conflicts are yours to resolve
+
+When a rebase onto the latest base stops with conflicts, the factory sends you
+a `<rebase_conflict>` report instead of a check report: the base branch and its
+sha, where the workspace still sits, the conflicted paths, and the mover's own
+message. The conflicted files already carry both sides of every conflict.
+Resolve every reported conflict by editing those files directly, preserving
+the original task's intent and the upstream intent — neither side may
+silently win.
+
+That round is autonomous and file-editing only: never run Git in any form (no
+staging, no commit, no push, no `git rebase --continue` — the automation owns
+staging and continuing the rebase for you), never run checks, and never ask
+the human a question. Finish with the normal done sentinel.
 
 ## Result protocol
 
@@ -158,7 +173,10 @@ def _agents_md(agent: str) -> str:
         the automation around you commits, pushes, opens pull requests, and runs the
         static checks — never do those yourself. The sandbox has no network access
         except the model gateway, and may lack the project's toolchain; checks run in
-        a separate gate and their results come back to you as a check report.
+        a separate gate and their results come back to you as a check report. When a
+        rebase stops on conflicts, resolve them in the workspace files alone — the
+        automation owns staging and continuing the rebase, and that round asks the
+        human nothing.
 
         Finish by emitting the `OPENFACTORY_RESULT:` sentinel documented in
         `.opencode/skills/openfactory/SKILL.md`.
@@ -188,6 +206,13 @@ def _agent_files(settings: Settings, agent: str = "implementer") -> dict[str, st
             opens pull requests, and runs the static checks after you finish. Never run
             checks or test suites yourself — the results are delivered back to you as a
             check report; fix what it reports and nothing else.
+
+            A rebase-conflict report is a different, autonomous round: the workspace's
+            rebase onto the latest base stopped, the conflicted files carry both sides, and
+            you resolve every reported conflict by editing them — preserving the original
+            task's intent and the upstream intent. Never run Git in any form in that
+            round: the automation owns staging and continuing the rebase. Do not ask a
+            question in it; finish with the done sentinel.
 
             If — and only if — a single clarification is genuinely required before you can
             implement, ask exactly one question and stop.

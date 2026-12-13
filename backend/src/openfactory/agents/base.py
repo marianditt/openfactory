@@ -5,8 +5,9 @@ An agent runner owns one persistent OpenCode session per run:
 - ``open`` creates (or reattaches to) the on-disk session and returns a small
   handle that is safe to keep in LangGraph state.
 - ``send`` continues that session with a message — the initial task, a
-  clarification answer, or a failing check report — each time in a fresh
-  sandbox container that mounts the same session directory.
+  clarification answer, a failing check report, or a rebase-conflict report —
+  each time in a fresh sandbox container that mounts the same session
+  directory.
 - ``close`` revokes the session's gateway key and deletes the session state.
 
 The deterministic test agent lives in ``openfactory.testing`` and implements
@@ -62,6 +63,26 @@ class AgentHandle:
 
 
 @dataclass
+class ConflictReport:
+    """A rebase onto the latest base that stopped with conflicts.
+
+    The stopped rebase is left in place, so the workspace files already carry
+    both sides of every conflict; this report is everything the agent needs
+    to resolve them: the base the run was moving onto (``base_branch`` /
+    ``base_sha``), where the run branch still sits (``head_sha``), the
+    conflicted paths, and the mover's own message. The agent resolves by
+    editing files alone — the automation owns staging and continuing the
+    rebase once the session replies.
+    """
+
+    base_branch: str | None = None
+    base_sha: str | None = None
+    head_sha: str | None = None
+    conflicts: list[str] = field(default_factory=list)
+    output: str = ""
+
+
+@dataclass
 class AgentResult:
     status: str = "done"  # question | done | error | rate_limited
     text: str = ""
@@ -85,6 +106,7 @@ class AgentRunner(Protocol):
         task: str,
         answer: str | None,
         check_report: str | None,
+        conflict_report: ConflictReport | None = None,
         workspace: Path,
         repo_context: str,
         emit: EmitFn,
