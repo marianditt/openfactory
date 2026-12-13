@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +35,49 @@ MANAGED_LABEL = "openfactory.managed"
 # Every sandbox container also carries its run id, so a cancelled run can be
 # swept clean even if its container escaped the in-flight cancellation.
 RUN_LABEL = "openfactory.run"
+
+# How much the output pump reads per syscall. Small enough to stream as data
+# arrives; the pump splits lines itself, so a line may be any length.
+_READ_CHUNK = 64 * 1024
+
+
+async def _pump_stream(
+    stream: asyncio.StreamReader | None,
+    sink: list[str],
+    on_line: Callable[[str], Awaitable[None]] | None,
+) -> None:
+    """Sink a subprocess stream line by line without a line-length limit.
+
+    ``StreamReader.readline`` raises once a single line crosses the stream
+    limit (64 KiB by default) — and a sandboxed agent emits NDJSON events
+    where one line can carry a whole file. Reading fixed chunks and splitting
+    on our own buffer keeps arbitrarily long lines flowing; each forwarded
+    line keeps its trailing newline in ``sink`` and arrives without it via
+    ``on_line``.
+    """
+    assert stream is not None
+    pending = b""
+    while True:
+        chunk = await stream.read(_READ_CHUNK)
+        if not chunk:
+            break
+        pending += chunk
+        while True:
+            raw, separator, rest = pending.partition(b"\n")
+            if not separator:
+                # `partition` tails are empty without a separator; keep
+                # `pending` intact until a line is actually complete.
+                break
+            pending = rest
+            line = raw.decode(errors="replace") + "\n"
+            sink.append(line)
+            if on_line is not None:
+                await on_line(line.rstrip("\n"))
+    if pending:
+        line = pending.decode(errors="replace") + "\n"
+        sink.append(line)
+        if on_line is not None:
+            await on_line(line.rstrip("\n"))
 
 
 def _safe_name(value: str) -> str:
@@ -223,22 +267,11 @@ class DockerSandbox:
         stdout_parts: list[str] = []
         stderr_parts: list[str] = []
 
-        async def pump(stream, sink: list[str], forward: bool) -> None:
-            assert stream is not None
-            while True:
-                raw = await stream.readline()
-                if not raw:
-                    break
-                line = raw.decode(errors="replace")
-                sink.append(line)
-                if forward and on_line is not None:
-                    await on_line(line.rstrip("\n"))
-
         try:
             await asyncio.wait_for(
                 asyncio.gather(
-                    pump(process.stdout, stdout_parts, True),
-                    pump(process.stderr, stderr_parts, False),
+                    _pump_stream(process.stdout, stdout_parts, on_line),
+                    _pump_stream(process.stderr, stderr_parts, None),
                     process.wait(),
                 ),
                 timeout=self.settings.sandbox_timeout,

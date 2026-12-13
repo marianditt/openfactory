@@ -18,7 +18,7 @@ from openfactory.events import EventBus, EventRecorder
 from openfactory.manifest import AgentConfig, Manifest, load_manifest, save_manifest, write_env
 from openfactory.models import InterruptStatus, RunCreate, RunStatus
 from openfactory.opencode.gateway import GatewayKeyManager
-from openfactory.sandbox.docker import DockerSandbox
+from openfactory.sandbox.docker import DockerSandbox, _pump_stream
 from openfactory.store import Store
 from openfactory.testing import FakeAgent, FixtureRepoProvider
 
@@ -51,6 +51,53 @@ def test_sandbox_command_hardening_and_secret_handling(
     assert "1234:2345" in argv
 
 
+async def test_pump_stream_splits_lines_without_a_length_limit() -> None:
+    """A single output line may exceed the StreamReader limit (64 KiB).
+
+    The sandboxed agent emits NDJSON where one event can carry a whole file;
+    the pump must keep streaming instead of raising like `readline` did.
+    """
+
+    class _Chunked:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = list(chunks)
+
+        async def read(self, n: int = -1) -> bytes:
+            return self._chunks.pop(0) if self._chunks else b""
+
+    long_line = b"x" * (64 * 1024 + 4096)
+    payload = long_line + b"\n" + b"second\n" + b"no trailing newline"
+    # The pump reads fixed-size chunks, so lines arrive torn apart.
+    chunks = [payload[i : i + 1024] for i in range(0, len(payload), 1024)]
+    forwarded: list[str] = []
+    sink: list[str] = []
+
+    async def forward(line: str) -> None:
+        forwarded.append(line)
+
+    await _pump_stream(_Chunked(chunks), sink, forward)
+
+    assert forwarded == [long_line.decode(), "second", "no trailing newline"]
+    assert "".join(sink) == payload.decode() + "\n"
+
+
+async def test_pump_stream_sinks_without_forwarding() -> None:
+    class _Chunked:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = list(chunks)
+
+        async def read(self, n: int = -1) -> bytes:
+            return self._chunks.pop(0) if self._chunks else b""
+
+    forwarded: list[str] = []
+    sink: list[str] = []
+
+    await _pump_stream(_Chunked([b"stderr noise\n", b"more\n"]), sink, None)
+
+    assert forwarded == []
+    assert sink == ["stderr noise\n", "more\n"]
+
+
 async def test_sandbox_cancellation_stops_the_container(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -63,7 +110,7 @@ async def test_sandbox_cancellation_stops_the_container(
     removed: list[str] = []
 
     class _FakeStream:
-        async def readline(self) -> bytes:
+        async def read(self, n: int = -1) -> bytes:
             return b""
 
     class _FakeProcess:
