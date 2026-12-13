@@ -446,6 +446,126 @@ def test_fetch_model_ids_is_silent_on_failure(
     assert cli._fetch_model_ids("https://opencode.test", "sk-x") == []
 
 
+def _cancel_responses(
+    monkeypatch: pytest.MonkeyPatch, responses: dict[str, httpx.Response]
+) -> io.StringIO:
+    """Point the CLI's HTTP client at canned responses and capture its output."""
+    buffer = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=buffer, width=100))
+    monkeypatch.setattr(cli.httpx, "Client", lambda **kwargs: _FakeClient(responses))
+    return buffer
+
+
+def test_cancel_command_targets_every_active_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    base = "http://127.0.0.1:8000"
+    responses = {
+        f"{base}/api/runs": httpx.Response(
+            200,
+            json=[
+                {"id": "run_a", "status": "running"},
+                {"id": "run_b", "status": "needs_input"},
+                {"id": "run_c", "status": "succeeded"},
+            ],
+        ),
+        f"{base}/api/runs/run_a/cancel": httpx.Response(
+            202, json={"id": "run_a", "status": "running", "cancel_requested": True}
+        ),
+        f"{base}/api/runs/run_b/cancel": httpx.Response(
+            202, json={"id": "run_b", "status": "cancelled", "cancel_requested": False}
+        ),
+    }
+    buffer = _cancel_responses(monkeypatch, responses)
+
+    result = CliRunner().invoke(cli.app, ["cancel"])
+
+    assert result.exit_code == 0
+    output = buffer.getvalue()
+    assert "stopping" in output
+    assert "run_a" in output
+    assert "run_b — cancelled" in output
+    # The finished run is never asked to stop: the fake client raises on any
+    # URL it was not given, and a run_c cancellation was not.
+    assert "run_c" not in output
+
+
+def test_cancel_command_with_no_active_runs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    base = "http://127.0.0.1:8000"
+    responses = {f"{base}/api/runs": httpx.Response(200, json=[])}
+    buffer = _cancel_responses(monkeypatch, responses)
+
+    result = CliRunner().invoke(cli.app, ["cancel"])
+
+    assert result.exit_code == 0
+    assert "No active runs" in buffer.getvalue()
+
+
+def test_cancel_command_reports_an_immediate_cancel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    base = "http://127.0.0.1:8000"
+    responses = {
+        f"{base}/api/runs/run_a/cancel": httpx.Response(
+            202, json={"id": "run_a", "status": "cancelled", "cancel_requested": False}
+        )
+    }
+    buffer = _cancel_responses(monkeypatch, responses)
+
+    result = CliRunner().invoke(cli.app, ["cancel", "run_a"])
+
+    assert result.exit_code == 0
+    assert "run_a — cancelled" in buffer.getvalue()
+
+
+def test_cancel_command_fails_on_an_unknown_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    base = "http://127.0.0.1:8000"
+    responses = {
+        f"{base}/api/runs/run_missing/cancel": httpx.Response(
+            404, json={"detail": "run not found"}
+        )
+    }
+    buffer = _cancel_responses(monkeypatch, responses)
+
+    result = CliRunner().invoke(cli.app, ["cancel", "run_missing"])
+
+    assert result.exit_code == 1
+    assert "was not found" in buffer.getvalue()
+
+
+def test_cancel_command_requires_the_backend(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    buffer = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=buffer, width=100))
+
+    class _UnreachableClient:
+        def __enter__(self) -> _UnreachableClient:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def get(self, url: str, **kwargs: object) -> httpx.Response:
+            raise httpx.ConnectError("backend down", request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(cli.httpx, "Client", lambda **kwargs: _UnreachableClient())
+
+    result = CliRunner().invoke(cli.app, ["cancel"])
+
+    assert result.exit_code == 1
+    assert "could not reach the backend" in buffer.getvalue()
+
+
 def test_init_non_interactive_requires_both_keys(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

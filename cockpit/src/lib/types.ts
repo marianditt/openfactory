@@ -26,6 +26,7 @@ export interface Run {
   pr_state: string | null;
   merged_sha: string | null;
   awaiting_interrupt_id: string | null;
+  cancel_requested: boolean;
   created_at: string;
   updated_at: string;
   started_at: string | null;

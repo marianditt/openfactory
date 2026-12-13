@@ -24,6 +24,7 @@ Base URL: `/api`. JSON in/out unless noted. The cockpit is the only client.
   "pr_state": "open|merged|closed|null",
   "merged_sha": "string|null",
   "awaiting_interrupt_id": "string|null",
+  "cancel_requested": false,
   "created_at": "ISO-8601",
   "updated_at": "ISO-8601",
   "started_at": "ISO-8601|null",
@@ -198,7 +199,18 @@ closed directly (e.g. a run that ended with the PR left open). Response: `200` +
 rejects the call.
 
 ### `POST /api/runs/{run_id}/cancel`
-Request cancellation. `202` + `Run`.
+Stop a run. `202` + `Run`.
+
+- A `queued` or `needs_input` run is cancelled immediately (pending interrupts are
+  cancelled too), and the response already shows `status: "cancelled"`.
+- A `running` run is *interrupted where it stands*: the worker's cancellation watcher
+  stops the graph — even in the middle of a long phase, e.g. an agent stuck in a loop —
+  stops the run's sandbox containers, closes the agent session, and marks the run
+  `cancelled` within a few seconds. Until then the response reports
+  `"status": "running", "cancel_requested": true`.
+- A run that already finished is returned unchanged.
+
+`404` unknown run.
 
 ### `GET /api/interrupts?status=pending`
 Global interrupt inbox (across runs), for the cockpit inbox.

@@ -70,6 +70,7 @@ openfactory up
 | `openfactory status` | Show services, health, the active model, and pending decisions. |
 | `openfactory doctor` | Check the system, configuration, credentials, model/GitHub connections, and running services. |
 | `openfactory logs` | Follow service logs. |
+| `openfactory cancel [RUN_ID]` | Cancel a run — even one stuck in a loop; without an id, every active run. |
 | `openfactory down` | Stop OpenFactory. |
 | `openfactory reset` | Delete generated `.openfactory/` configuration and data. |
 
@@ -78,7 +79,8 @@ openfactory up
 The cockpit is the single place to work with OpenFactory:
 
 - **Runs** — submit a task and follow its progress.
-- **Run detail** — see live activity, changes, and the resulting pull request.
+- **Run detail** — see live activity, changes, and the resulting pull request; cancel
+  the run from here if it goes off the rails, even mid-phase.
 - **Inbox** — answer questions and review decisions that are waiting on you.
 - **Settings** — see the active runtime and connector configuration.
 

@@ -43,6 +43,7 @@ function RunView({ runId }: { runId: string }) {
   const run = runQuery.data;
   const plan = run?.plan;
   const active = run ? ["queued", "running", "needs_input"].includes(run.status) : false;
+  const cancelling = cancel.isPending || Boolean(run?.cancel_requested);
   const pending = (interrupts.data ?? []).filter((item) => item.status === "pending");
   const changedFiles = diff.data?.files.length ?? 0;
 
@@ -97,15 +98,20 @@ function RunView({ runId }: { runId: string }) {
               <Button
                 variant="danger"
                 size="sm"
-                disabled={cancel.isPending}
+                disabled={cancelling}
                 onClick={() => cancel.mutate()}
+                title={
+                  run?.cancel_requested
+                    ? "The worker is stopping this run; it will be cancelled shortly."
+                    : "Stop this run, even mid-phase"
+                }
               >
-                {cancel.isPending ? (
+                {cancelling ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <Square className="h-3 w-3" />
                 )}
-                Cancel
+                {cancelling ? "Cancelling…" : "Cancel"}
               </Button>
             )}
           </div>

@@ -98,7 +98,10 @@ export function useCancel(runId: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: () => api.cancel(runId!),
-    onSuccess: () => {
+    onSuccess: (run) => {
+      // The response carries `cancel_requested` while the worker is still
+      // stopping the run; seeding the cache shows "Cancelling…" immediately.
+      queryClient.setQueryData(["run", run.id], run);
       queryClient.invalidateQueries({ queryKey: ["run", runId] });
       queryClient.invalidateQueries({ queryKey: ["runs"] });
     },

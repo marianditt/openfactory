@@ -184,6 +184,11 @@ class Settings(BaseSettings):
     agent_key_ttl: str = "24h"
     agent_rate_limit_retries: int = 2
     agent_rate_limit_backoff: int = 60
+    # How often a run being executed checks for a cancellation request while it
+    # is inside a node. The guard nodes only run between phases; without this
+    # poll a run stuck in one long node (an agent in an endless loop, a hung
+    # gate) could never be stopped.
+    cancel_poll_seconds: float = 2.0
 
     @property
     def checkpoints_db(self) -> Path:
