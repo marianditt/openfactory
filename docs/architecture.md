@@ -69,6 +69,9 @@ time, this is simple and adequate.
 - `paths` / `manifest` / `cli` / `scaffold` — canonical `.openfactory/` layout, manifest schema,
   lifecycle commands, and connector scaffolding.
 - `gateway` — applies runtime credential changes by recreating only the LiteLLM service.
+- `setup` / `runtimes` — cockpit-driven activation: readiness, runtime and repository
+  connections, and the model connector preset (persisted in the database, `.env`, and the
+  manifest so `up` re-renders the same gateway).
 - `api` — FastAPI routes + SSE.
 
 ### Packaging

@@ -12,6 +12,7 @@ from fastapi.responses import StreamingResponse
 from .. import __version__
 from ..automation.graph import PR_REVIEW_REJECT
 from ..connectors.models import (
+    available_model_connectors,
     connector_models,
     connector_requires_key,
     preflight_model,
@@ -22,6 +23,7 @@ from ..models import (
     AgentModelInfo,
     AgentModelUpdate,
     AgentPublic,
+    ConnectorOption,
     DiffResponse,
     Event,
     FactoryReadiness,
@@ -35,6 +37,7 @@ from ..models import (
     RunCreate,
     RunStatus,
     RuntimeOption,
+    SetupConnectorUpdate,
     SetupRepositoryUpdate,
     SetupRuntimeUpdate,
 )
@@ -47,6 +50,7 @@ from ..setup import (
     disconnect_repository,
     disconnect_runtime,
     factory_readiness,
+    switch_model_connector,
 )
 
 router = APIRouter(prefix="/api")
@@ -152,6 +156,13 @@ def _runtime_options(settings) -> list[RuntimeOption]:
     ]
 
 
+def _connector_options() -> list[ConnectorOption]:
+    return [
+        ConnectorOption(name=connector.name, description=connector.description)
+        for connector in available_model_connectors().values()
+    ]
+
+
 @router.get("/config", response_model=PublicConfig)
 async def config(request: Request) -> PublicConfig:
     settings = _state(request).settings
@@ -176,6 +187,7 @@ async def config(request: Request) -> PublicConfig:
         runtime_connected=readiness.runtime_connected,
         repo_connected=readiness.repo_connected,
         runtimes=_runtime_options(settings),
+        model_connectors=_connector_options(),
     )
 
 
@@ -199,6 +211,21 @@ async def remove_runtime(request: Request) -> FactoryReadiness:
     if store is None:
         raise HTTPException(status_code=503, detail="the store is not available")
     return await disconnect_runtime(state.settings, store)
+
+
+@router.put("/setup/connector", response_model=FactoryReadiness)
+async def setup_connector(
+    payload: SetupConnectorUpdate, request: Request
+) -> FactoryReadiness:
+    """Switch the model connector preset (recreates only the gateway)."""
+    state = _state(request)
+    store = getattr(state, "store", None)
+    if store is None:
+        raise HTTPException(status_code=503, detail="the store is not available")
+    try:
+        return await switch_model_connector(state.settings, store, payload)
+    except SetupError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
 @router.put("/setup/repository", response_model=FactoryReadiness)

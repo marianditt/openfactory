@@ -47,6 +47,17 @@ them.
   gateway service (through Compose, staying up to date with the `.env`), so the rest of the
   stack and any run state keep running. Repository changes update the cached settings the
   request handlers read.
+- **Runtime connection validates the credential, not a model.** Connecting lists the
+  connector's models — a no-cost auth check — instead of completing a chat against the preset
+  model. A Go-subscription key with an empty balance therefore connects on the Console preset
+  too; billability of a concrete model is the picker's per-model preflight, which relays the
+  provider's own message. Without this the factory deadlocks: a non-billable preset model
+  blocks the runtime connection, and model changes stay gated until the factory is ready.
+- **The model connector is a cockpit preset.** Switching it (Console ↔ Go ↔ custom endpoint)
+  applies the preset's endpoint and default coder model, persists the choice in the database,
+  `.env`, *and* the manifest (so the next `openfactory up` renders the same gateway), then
+  recreates only the gateway service. The single implementer follows the preset; the picker
+  can change it afterwards.
 
 ## Consequences
 

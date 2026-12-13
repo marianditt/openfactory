@@ -90,6 +90,11 @@ export interface FactoryReadiness {
   repo_connected: boolean;
 }
 
+export interface ConnectorOption {
+  name: string;
+  description: string;
+}
+
 export interface PublicConfig {
   agent: string;
   agent_runtime: string;
@@ -110,6 +115,7 @@ export interface PublicConfig {
   runtime_connected: boolean;
   repo_connected: boolean;
   runtimes: RuntimeOption[];
+  model_connectors: ConnectorOption[];
 }
 
 export const PHASES = [

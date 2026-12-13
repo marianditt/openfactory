@@ -57,6 +57,11 @@ export const api = {
     }),
   disconnectRepository: () =>
     request<FactoryReadiness>("/setup/repository", { method: "DELETE" }),
+  updateModelConnector: (connector: string) =>
+    request<FactoryReadiness>("/setup/connector", {
+      method: "PUT",
+      body: JSON.stringify({ connector }),
+    }),
   agents: () => request<AgentInfo[]>("/agents"),
   setAgentModel: (name: string, model: string) =>
     request<AgentInfo>(`/agents/${name}/model`, {

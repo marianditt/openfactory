@@ -12,6 +12,7 @@ import {
   ServerCog,
   ShieldCheck,
   Unplug,
+  Waypoints,
 } from "lucide-react";
 import {
   useConfig,
@@ -19,6 +20,7 @@ import {
   useConnectRuntime,
   useDisconnectRepository,
   useDisconnectRuntime,
+  useSwitchModelConnector,
 } from "../hooks/useRuns";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -222,8 +224,9 @@ function RuntimeCard({ config }: { config: PublicConfig }) {
               </Button>
             </div>
             <p className="text-[10px] text-ink-faint/70">
-              The key is validated live against the provider, stored only in{" "}
-              <span className="font-mono">.openfactory/.env</span>, and never returned by the API.
+              The key is checked live with a no-cost auth request, stored only in{" "}
+              <span className="font-mono">.openfactory/.env</span>, and never returned by the
+              API.
             </p>
           </div>
         )}
@@ -233,6 +236,72 @@ function RuntimeCard({ config }: { config: PublicConfig }) {
         )}
         {disconnect.error && (
           <p className="text-[11px] text-rose-300">{(disconnect.error as Error).message}</p>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function ModelConnectorCard({ config }: { config: PublicConfig }) {
+  const switchConnector = useSwitchModelConnector();
+
+  return (
+    <section className="surface overflow-hidden">
+      <div className="flex items-center gap-2 border-b border-midnight-700/50 px-4 py-2.5">
+        <Waypoints className="h-3.5 w-3.5 text-glow-soft/80" />
+        <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
+          Model connector
+        </span>
+        <Badge tone="neutral" className="ml-auto font-mono lowercase">
+          {config.model_connector}
+        </Badge>
+      </div>
+
+      <div className="space-y-2 p-3">
+        <p className="text-[11px] leading-relaxed text-ink-faint">
+          The preset the model gateway routes through — pick the one your OpenCode plan pays
+          for. Switching applies the preset's endpoint and default model, then recreates only
+          the gateway; the rest of the factory keeps running.
+        </p>
+        {config.model_connectors.map((connector) => {
+          const active = connector.name === config.model_connector;
+          const pending =
+            switchConnector.isPending &&
+            switchConnector.variables?.connector === connector.name;
+          return (
+            <div
+              key={connector.name}
+              className={cn(
+                "flex items-center gap-3 rounded-lg border px-3 py-2.5",
+                active
+                  ? "border-emerald-400/25 bg-midnight-950/40"
+                  : "border-midnight-700/50",
+              )}
+            >
+              <div className="min-w-0 flex-1 leading-tight">
+                <p className="font-mono text-[12px] text-ink">{connector.name}</p>
+                <p className="mt-0.5 text-[10.5px] text-ink-faint">{connector.description}</p>
+              </div>
+              {active ? (
+                <Badge tone="success">active</Badge>
+              ) : (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={switchConnector.isPending}
+                  onClick={() => switchConnector.mutate({ connector: connector.name })}
+                >
+                  {pending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                  Use preset
+                </Button>
+              )}
+            </div>
+          );
+        })}
+        {switchConnector.error && (
+          <p className="text-[11px] text-rose-300">
+            {(switchConnector.error as Error).message}
+          </p>
         )}
       </div>
     </section>
@@ -423,6 +492,7 @@ export default function SetupPage() {
         <>
           <ActivationStatus config={data} />
           <RuntimeCard config={data} />
+          <ModelConnectorCard config={data} />
           <RepositoryCard config={data} />
           {data.ready && (
             <Link

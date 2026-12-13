@@ -10,20 +10,28 @@ returned by the API.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import httpx
 
 from .config import Settings
 from .connectors.github import GitHubError, parse_repo_ref
-from .connectors.models import preflight_model
+from .connectors.models import (
+    get_model_connector,
+    render_litellm_config,
+    validate_model_key,
+)
 from .gateway import apply_runtime_credentials
+from .manifest import load_manifest, save_manifest
 from .models import (
     FactoryReadiness,
     ModelPreflight,
+    SetupConnectorUpdate,
     SetupRepositoryUpdate,
     SetupRuntimeUpdate,
 )
+from .paths import MANIFEST_NAME
 from .runtimes import (
     get_runtime,
     runtime_connected,
@@ -31,12 +39,25 @@ from .runtimes import (
 )
 from .store import Store
 
+logger = logging.getLogger(__name__)
+
 # Stable database keys. The cockpit and the startup hydrator share them.
 KEY_AGENT_RUNTIME = "agent_runtime"
 KEY_REPO_CONNECTOR = "repo_connector"
 KEY_REPO_DEFAULT = "repo_default"
 KEY_REPO_BRANCH = "repo_default_branch"
 KEY_PR_REVIEW = "pr_review"
+KEY_MODEL_CONNECTOR = "model_connector"
+KEY_MODEL_BASE_URL = "zen_base_url"
+KEY_MODEL_CODER = "zen_coder_model"
+
+# The generated `.env` variable names the cockpit writes for the model preset.
+ENV_MODEL_CONNECTOR = "OPENFACTORY_MODEL_CONNECTOR"
+ENV_ZEN_BASE_URL = "OPENFACTORY_ZEN_BASE_URL"
+ENV_ZEN_CODER_MODEL = "OPENFACTORY_ZEN_CODER_MODEL"
+
+# The gateway config the LiteLLM container mounts, relative to the state dir.
+_GATEWAY_CONFIG = Path("docker") / "litellm" / "config.yaml"
 
 
 class SetupError(ValueError):
@@ -77,6 +98,9 @@ def _seed(settings: Settings) -> dict[str, str]:
         KEY_REPO_DEFAULT: settings.repo_default or "",
         KEY_REPO_BRANCH: settings.repo_default_branch or "",
         KEY_PR_REVIEW: "1" if settings.pr_review else "0",
+        KEY_MODEL_CONNECTOR: settings.model_connector,
+        KEY_MODEL_BASE_URL: settings.zen_base_url,
+        KEY_MODEL_CODER: settings.zen_coder_model,
     }
 
 
@@ -96,6 +120,13 @@ async def hydrate_factory_settings(settings: Settings, store: Store) -> None:
     settings.repo_default = stored.get(KEY_REPO_DEFAULT) or None
     settings.repo_default_branch = stored.get(KEY_REPO_BRANCH) or None
     settings.pr_review = stored.get(KEY_PR_REVIEW, "1" if settings.pr_review else "0") == "1"
+    # Databases created before cockpit-switchable presets carry no model rows;
+    # the manifest/env values stay in force for those.
+    settings.model_connector = stored.get(KEY_MODEL_CONNECTOR, settings.model_connector)
+    if stored.get(KEY_MODEL_BASE_URL):
+        settings.zen_base_url = stored[KEY_MODEL_BASE_URL]
+    if stored.get(KEY_MODEL_CODER):
+        settings.zen_coder_model = stored[KEY_MODEL_CODER]
 
 
 def _update_env(path: Path, values: dict[str, str]) -> None:
@@ -125,11 +156,19 @@ def _update_env(path: Path, values: dict[str, str]) -> None:
 
 
 async def _validate_runtime(settings: Settings, key: str) -> ModelPreflight:
-    """Prove the runtime credential can serve the connector's preset model."""
+    """Prove the runtime credential is accepted by the connector's endpoint.
+
+    Listing models authenticates the key without spending balance or
+    subscription usage, so connecting never depends on the preset model being
+    billable — an OpenCode Go key connects fine even while the factory still
+    points at the balance-billed Console preset. Whether a concrete model can
+    serve a run is the model picker's per-model preflight, which reports the
+    provider's own billing message.
+    """
     secret = runtime_secret_name(settings)
     field = "openai_api_key" if secret == "OPENFACTORY_OPENAI_API_KEY" else "opencode_api_key"
     probe = settings.model_copy(update={field: key})
-    return await preflight_model(probe, probe.coder_model_id)
+    return await validate_model_key(probe)
 
 
 async def connect_runtime(
@@ -170,6 +209,77 @@ async def disconnect_runtime(settings: Settings, store: Store) -> FactoryReadine
     else:
         settings.openai_api_key = None
     await store.set_factory_settings({KEY_AGENT_RUNTIME: settings.agent_runtime})
+    await apply_runtime_credentials(settings)
+    return factory_readiness(settings)
+
+
+def _update_manifest(settings: Settings) -> None:
+    """Keep the manifest in sync so ``openfactory up`` re-renders the same preset.
+
+    ``up`` renders the gateway from the manifest, so a cockpit switch that
+    only touched the database and ``.env`` would be reverted by the next
+    ``up``. A missing or unparsable manifest is skipped with a warning: the
+    database and ``.env`` still authoritatively configure the running stack.
+    """
+    path = settings.state_dir / MANIFEST_NAME
+    if not path.is_file():
+        logger.warning("model preset switch: %s not found; up re-renders the old preset", path)
+        return
+    try:
+        manifest = load_manifest(path)
+    except ValueError as exc:
+        logger.warning("model preset switch: could not update %s: %s", path, exc)
+        return
+    manifest.models.connector = settings.model_connector
+    manifest.models.zen_base_url = settings.zen_base_url
+    manifest.models.zen_coder_model = settings.zen_coder_model
+    save_manifest(manifest, path)
+
+
+def _render_gateway_config(settings: Settings) -> Path:
+    """Re-render the LiteLLM config the gateway container mounts read-only."""
+    output = settings.state_dir / _GATEWAY_CONFIG
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(render_litellm_config(settings), encoding="utf-8")
+    return output
+
+
+async def switch_model_connector(
+    settings: Settings, store: Store, payload: SetupConnectorUpdate
+) -> FactoryReadiness:
+    """Switch the model connector preset and apply it to the running gateway.
+
+    The preset is how, for example, an OpenCode Go subscriber points the
+    factory away from the balance-billed Console default: selecting
+    ``opencode-go`` applies the Go endpoint and the Go default coder model.
+    The choice is persisted in the database, the generated ``.env``, and the
+    manifest, then only the LiteLLM service is recreated — the backend,
+    cockpit, and run state keep running. Custom endpoints
+    (``openai-compatible``) keep the base URL and model the operator set.
+    """
+    try:
+        connector = get_model_connector(payload.connector)
+    except ValueError as exc:
+        raise SetupError(str(exc)) from exc
+
+    settings.model_connector = connector.name
+    env_values = {ENV_MODEL_CONNECTOR: connector.name}
+    db_values = {KEY_MODEL_CONNECTOR: connector.name}
+    if connector.default_base_url:
+        settings.zen_base_url = connector.default_base_url
+        env_values[ENV_ZEN_BASE_URL] = connector.default_base_url
+        db_values[KEY_MODEL_BASE_URL] = connector.default_base_url
+    if connector.default_coder_model:
+        settings.zen_coder_model = connector.default_coder_model
+        env_values[ENV_ZEN_CODER_MODEL] = connector.default_coder_model
+        db_values[KEY_MODEL_CODER] = connector.default_coder_model
+        # The opinionated factory has one agent; it follows the new preset.
+        # The model picker can change it (and preflights the choice live).
+        await store.set_agent_model("implementer", connector.default_coder_model)
+    await store.set_factory_settings(db_values)
+    _update_env(settings.env_file_path, env_values)
+    _update_manifest(settings)
+    _render_gateway_config(settings)
     await apply_runtime_credentials(settings)
     return factory_readiness(settings)
 

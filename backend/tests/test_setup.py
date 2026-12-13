@@ -6,8 +6,10 @@ import pytest
 
 from openfactory import setup
 from openfactory.config import Settings
+from openfactory.manifest import Manifest, ProjectConfig, load_manifest, save_manifest
 from openfactory.models import (
     ModelPreflight,
+    SetupConnectorUpdate,
     SetupRepositoryUpdate,
     SetupRuntimeUpdate,
 )
@@ -35,6 +37,13 @@ async def _store(settings: Settings) -> Store:
     return store
 
 
+def _noop_apply():
+    async def apply(settings_: Settings) -> bool:
+        return False
+
+    return apply
+
+
 async def test_factory_boots_disconnected(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     readiness = setup.factory_readiness(settings)
@@ -50,11 +59,12 @@ async def test_connect_runtime_persists_secret_and_readiness(
     settings = _settings(tmp_path)
     store = await _store(settings)
 
-    async def ok(settings_: Settings, model: str, **kwargs: object) -> ModelPreflight:
-        assert model == settings_.coder_model_id
-        return ModelPreflight(model=model, ok=True, reason="ok", message="ok")
+    async def ok(settings_: Settings, **kwargs: object) -> ModelPreflight:
+        return ModelPreflight(
+            model=settings_.model_connector, ok=True, reason="ok", message="ok"
+        )
 
-    monkeypatch.setattr(setup, "preflight_model", ok)
+    monkeypatch.setattr(setup, "validate_model_key", ok)
     applied: list[bool] = []
 
     async def record_apply(settings_: Settings) -> bool:
@@ -82,26 +92,57 @@ async def test_connect_runtime_persists_secret_and_readiness(
     assert all("sk-live" not in value for value in stored.values())
 
 
-async def test_connect_runtime_rejects_a_failing_preflight(
+async def test_connect_runtime_rejects_an_invalid_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings = _settings(tmp_path)
     store = await _store(settings)
 
-    async def reject(settings_: Settings, model: str, **kwargs: object) -> ModelPreflight:
+    async def reject(settings_: Settings, **kwargs: object) -> ModelPreflight:
         return ModelPreflight(
-            model=model, ok=False, reason="unauthorized", message="invalid key"
+            model=settings_.model_connector,
+            ok=False,
+            reason="unauthorized",
+            message="OpenCode rejected the key",
         )
 
-    monkeypatch.setattr(setup, "preflight_model", reject)
+    monkeypatch.setattr(setup, "validate_model_key", reject)
 
-    with pytest.raises(setup.SetupError, match="invalid key"):
+    with pytest.raises(setup.SetupError, match="rejected the key"):
         await setup.connect_runtime(
             settings, store, SetupRuntimeUpdate(provider="opencode", api_key="bad")
         )
 
     assert settings.opencode_api_key is None
     assert not (tmp_path / "state" / ".env").exists()
+
+
+async def test_connect_runtime_never_depends_on_model_billability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Go key connects even while the preset model is not billable.
+
+    The credential check lists models instead of completing a chat, so an
+    entitlement failure on the preset model cannot block activation.
+    """
+    settings = _settings(tmp_path)
+    store = await _store(settings)
+
+    async def valid_key_but_empty_balance(
+        settings_: Settings, **kwargs: object
+    ) -> ModelPreflight:
+        return ModelPreflight(
+            model=settings_.model_connector, ok=True, reason="ok", message="ok"
+        )
+
+    monkeypatch.setattr(setup, "validate_model_key", valid_key_but_empty_balance)
+    monkeypatch.setattr(setup, "apply_runtime_credentials", _noop_apply())
+
+    readiness = await setup.connect_runtime(
+        settings, store, SetupRuntimeUpdate(provider="opencode", api_key="oc_sk-go")
+    )
+
+    assert readiness.runtime_connected is True
 
 
 async def test_connect_runtime_rejects_an_unavailable_provider(tmp_path: Path) -> None:
@@ -113,6 +154,93 @@ async def test_connect_runtime_rejects_an_unavailable_provider(tmp_path: Path) -
             settings,
             store,
             SetupRuntimeUpdate(provider="claude-code", api_key="sk-live"),
+        )
+
+
+async def test_switch_model_connector_applies_the_go_preset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(tmp_path)
+    store = await _store(settings)
+    manifest_path = tmp_path / "state" / "openfactory.yaml"
+    save_manifest(Manifest(project=ProjectConfig(name="test")), manifest_path)
+    applied: list[bool] = []
+
+    async def record_apply(settings_: Settings) -> bool:
+        applied.append(True)
+        return True
+
+    monkeypatch.setattr(setup, "apply_runtime_credentials", record_apply)
+
+    readiness = await setup.switch_model_connector(
+        settings, store, SetupConnectorUpdate(connector="opencode-go")
+    )
+
+    assert settings.model_connector == "opencode-go"
+    assert settings.zen_base_url == "https://opencode.ai/inference/go/openai/v1"
+    assert settings.zen_coder_model == "glm-5.3"
+    # Only the gateway service is recreated; the rest of the stack stays up.
+    assert applied == [True]
+    env = (tmp_path / "state" / ".env").read_text(encoding="utf-8")
+    assert "OPENFACTORY_MODEL_CONNECTOR=opencode-go" in env
+    assert "OPENFACTORY_ZEN_BASE_URL=https://opencode.ai/inference/go/openai/v1" in env
+    assert "OPENFACTORY_ZEN_CODER_MODEL=glm-5.3" in env
+    # The manifest follows, so the next `openfactory up` renders the same
+    # gateway instead of reverting the cockpit choice.
+    manifest = load_manifest(manifest_path)
+    assert manifest.models.connector == "opencode-go"
+    assert manifest.models.zen_base_url == settings.zen_base_url
+    assert manifest.models.zen_coder_model == "glm-5.3"
+    gateway = (tmp_path / "state" / "docker" / "litellm" / "config.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "go/openai/v1" in gateway
+    assert "glm-5.3" in gateway
+    stored = await store.get_factory_settings()
+    assert stored[setup.KEY_MODEL_CONNECTOR] == "opencode-go"
+    assert stored[setup.KEY_MODEL_BASE_URL] == settings.zen_base_url
+    assert stored[setup.KEY_MODEL_CODER] == "glm-5.3"
+    # The opinionated single agent follows the new preset.
+    assert await store.get_agent_model("implementer") == "glm-5.3"
+    assert readiness.ready is False  # the runtime credential is still missing
+
+
+async def test_switch_model_connector_keeps_custom_endpoint_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(tmp_path)
+    settings.openai_base_url = "https://llm.internal:8000/v1"
+    settings.openai_coder_model = "custom-coder"
+    store = await _store(settings)
+    monkeypatch.setattr(setup, "apply_runtime_credentials", _noop_apply())
+
+    await setup.switch_model_connector(
+        settings, store, SetupConnectorUpdate(connector="openai-compatible")
+    )
+
+    assert settings.model_connector == "openai-compatible"
+    assert settings.openai_base_url == "https://llm.internal:8000/v1"
+    assert settings.openai_coder_model == "custom-coder"
+    env = (tmp_path / "state" / ".env").read_text(encoding="utf-8")
+    assert "OPENFACTORY_MODEL_CONNECTOR=openai-compatible" in env
+    assert "OPENFACTORY_ZEN_CODER_MODEL=" not in env
+    gateway = (tmp_path / "state" / "docker" / "litellm" / "config.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "llm.internal:8000" in gateway
+    # No preset model means the implementer keeps its current model.
+    assert await store.get_agent_model("implementer") is None
+
+
+async def test_switch_model_connector_rejects_an_unknown_connector(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    store = await _store(settings)
+
+    with pytest.raises(setup.SetupError, match="unknown model connector"):
+        await setup.switch_model_connector(
+            settings, store, SetupConnectorUpdate(connector="nope")
         )
 
 
@@ -195,3 +323,25 @@ async def test_hydrate_restores_a_previous_disconnect(tmp_path: Path) -> None:
     await setup.hydrate_factory_settings(settings, store)
 
     assert settings.repo_default is None
+
+
+async def test_hydrate_restores_a_switched_model_preset(tmp_path: Path) -> None:
+    """A cockpit connector switch survives a restart of the backend."""
+    settings = _settings(tmp_path)
+    store = await _store(settings)
+    await store.set_factory_settings(
+        {
+            setup.KEY_MODEL_CONNECTOR: "opencode-go",
+            setup.KEY_MODEL_BASE_URL: "https://opencode.ai/inference/go/openai/v1",
+            setup.KEY_MODEL_CODER: "glm-5.3",
+        }
+    )
+
+    settings.model_connector = "opencode-zen"
+    settings.zen_base_url = "https://opencode.ai/inference/openai/v1"
+    settings.zen_coder_model = "claude-opus-5"
+    await setup.hydrate_factory_settings(settings, store)
+
+    assert settings.model_connector == "opencode-go"
+    assert settings.zen_base_url == "https://opencode.ai/inference/go/openai/v1"
+    assert settings.zen_coder_model == "glm-5.3"

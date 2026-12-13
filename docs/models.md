@@ -44,7 +44,13 @@ key (`OPENFACTORY_LLM_KEY`) scoped to `coder`, issued and revoked per agent invo
 | `opencode-go` | OpenCode Go, `https://opencode.ai/inference/go/openai/v1` (adds `x-opencode-session`) | required | `coder` |
 | `openai-compatible` | any OpenAI-compatible endpoint (vLLM, OpenRouter, Ollama, internal gateway) | optional | `coder` |
 
-Configure with:
+The cockpit's setup page is the primary way to choose: switching a connector applies that
+preset's endpoint and default coder model (`opencode-go` → the Go endpoint with `glm-5.3`),
+persists the choice in the database, `.openfactory/.env`, and the manifest, then recreates
+only the gateway service. Each preset's per-model billability is checked by the picker's
+live preflight — the provider's own message names the model and what it is billed from.
+
+For a manual or scripted install, the same preset is configured with:
 
 ```dotenv
 OPENFACTORY_MODEL_CONNECTOR=opencode-zen

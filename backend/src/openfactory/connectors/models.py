@@ -79,7 +79,13 @@ class OpenCodeZenConnector:
     """
 
     name: str = "opencode-zen"
-    description: str = "OpenCode Console pay-as-you-go (https://opencode.ai/inference) via LiteLLM"
+    description: str = (
+        "OpenCode Console pay-as-you-go (https://opencode.ai/inference) via LiteLLM"
+    )
+    # The preset the cockpit applies when this connector is selected: its
+    # endpoint and default coder model. `None` keeps the current values.
+    default_base_url: str | None = "https://opencode.ai/inference/openai/v1"
+    default_coder_model: str | None = "claude-opus-5"
 
     def litellm_config(self, settings: Settings) -> dict[str, Any]:
         return _opencode_litellm_config(settings)
@@ -92,11 +98,13 @@ class OpenCodeGoConnector:
     Go uses a different base URL and model IDs from Console, but the same
     personal API key. Go also requires a stable `x-opencode-session` header on
     every chat request, which this connector adds. Selecting this connector
-    sets the Go base URL and model defaults.
+    applies the Go base URL and the Go default coder model.
     """
 
     name: str = "opencode-go"
     description: str = "OpenCode Go (https://opencode.ai/inference/go) via LiteLLM"
+    default_base_url: str | None = "https://opencode.ai/inference/go/openai/v1"
+    default_coder_model: str | None = "glm-5.3"
 
     def litellm_config(self, settings: Settings) -> dict[str, Any]:
         return _opencode_litellm_config(settings, session=True)
@@ -153,6 +161,9 @@ class OpenAICompatibleConnector:
 
     name: str = "openai-compatible"
     description: str = "Any OpenAI-compatible chat-completions endpoint"
+    # Custom endpoints keep whatever base URL and model the operator set.
+    default_base_url: str | None = None
+    default_coder_model: str | None = None
 
     def litellm_config(self, settings: Settings) -> dict[str, Any]:
         return {
@@ -281,6 +292,62 @@ def _response_detail(response: httpx.Response) -> str:
             return error[:300]
         return str(payload.get("message") or text)[:300]
     return text[:300]
+
+
+async def validate_model_key(
+    settings: Settings,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    timeout: float = 15.0,
+) -> ModelPreflight:
+    """Prove a runtime credential is accepted by the connector's endpoint.
+
+    Listing models authenticates the key without spending balance or
+    subscription usage, so connecting a runtime never depends on one preset
+    model being billable: an OpenCode Go key connects fine even while the
+    factory still points at the balance-billed Console preset. Whether a
+    concrete model can serve a run stays the model picker's preflight
+    (`preflight_model`), which reports the provider's own billing message.
+    """
+    base, key, session_header = _upstream(settings)
+    headers: dict[str, str] = {}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    if session_header:
+        headers[_SESSION_HEADER] = _SESSION_ID
+    try:
+        async with httpx.AsyncClient(
+            base_url=base.rstrip("/"),
+            headers=headers,
+            timeout=timeout,
+            transport=transport,
+        ) as client:
+            response = await client.get("/models")
+    except httpx.HTTPError as exc:
+        return ModelPreflight(
+            model=settings.model_connector,
+            ok=False,
+            reason="unreachable",
+            message=f"could not reach {base}: {exc}",
+        )
+    if response.status_code in {401, 403}:
+        return ModelPreflight(
+            model=settings.model_connector,
+            ok=False,
+            reason="unauthorized",
+            message=_response_detail(response) or "the provider rejected the key",
+        )
+    if response.status_code != 200:
+        return ModelPreflight(
+            model=settings.model_connector,
+            ok=False,
+            reason="error",
+            message=_response_detail(response)
+            or f"the provider returned {response.status_code}",
+        )
+    return ModelPreflight(
+        model=settings.model_connector, ok=True, reason="ok", message="ok"
+    )
 
 
 async def preflight_model(

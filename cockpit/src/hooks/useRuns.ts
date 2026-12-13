@@ -44,6 +44,12 @@ export function useDisconnectRepository() {
   return useSetupMutation(() => api.disconnectRepository());
 }
 
+export function useSwitchModelConnector() {
+  return useSetupMutation((input: { connector: string }) =>
+    api.updateModelConnector(input.connector),
+  );
+}
+
 export function useRuns() {
   return useQuery({
     queryKey: ["runs"],

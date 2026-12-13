@@ -34,10 +34,19 @@ operator can switch the runtime or repository at any time without restarting the
   connected/not-connected state. The factory is ready only when both are connected.
 - **Agent runtime** — pick a coding-agent runtime (OpenCode today; unavailable runtimes are
   marked *coming soon*), paste its API key, and the key is validated live before it is saved.
+  Validation is a no-cost auth check (listing the connector's models), so connecting never
+  depends on the preset model being billable — an OpenCode Go key connects fine even while
+  the preset still points at the balance-billed Console endpoint.
   The key is write-only: it goes to `.openfactory/.env` and is never returned by the API.
   Saving or clearing it recreates only the model gateway so LiteLLM reads the new credential;
   the backend, cockpit, and run state keep running. *Replace key* and *Disconnect* are available
   once connected.
+- **Model connector** — the preset the model gateway routes through; pick the one your OpenCode
+  plan pays for (Console pay-as-you-go, Go subscription, or a custom OpenAI-compatible endpoint).
+  Switching applies the preset's endpoint and default coder model, persists the choice in the
+  database, `.env`, and the manifest (so `openfactory up` re-renders the same gateway), and
+  recreates only the gateway service. The implementer follows the new preset; the model picker
+  can change it afterwards and preflights each candidate model.
 - **Repository** — enter `owner/name`, an optional default branch, and a repository token.
   The token is validated for read and push access before it is saved. *Switch repository* and
   *Disconnect* are available once connected.

@@ -196,6 +196,21 @@ class SetupRuntimeUpdate(BaseModel):
     api_key: str = Field(min_length=1, max_length=4096)
 
 
+class ConnectorOption(BaseModel):
+    """One model connector preset the cockpit can switch to.
+
+    Selecting a connector applies its preset (endpoint and default coder
+    model); the active one is named by ``PublicConfig.model_connector``.
+    """
+
+    name: str
+    description: str
+
+
+class SetupConnectorUpdate(BaseModel):
+    connector: str = Field(min_length=1, max_length=64)
+
+
 class SetupRepositoryUpdate(BaseModel):
     connector: str = "github"
     repo: str = Field(min_length=1, max_length=200)
@@ -232,3 +247,4 @@ class PublicConfig(BaseModel):
     runtime_connected: bool = False
     repo_connected: bool = False
     runtimes: list[RuntimeOption] = Field(default_factory=list)
+    model_connectors: list[ConnectorOption] = Field(default_factory=list)
