@@ -18,13 +18,10 @@ import { KindBadge } from "./StatusBadge";
 import { Button } from "./ui/button";
 import { Textarea } from "./ui/input";
 
-function choicesOf(interrupt: Interrupt): string[] {
-  const raw = interrupt.payload.choices;
+function stringsOf(interrupt: Interrupt, key: string): string[] {
+  const raw = interrupt.payload[key];
   return Array.isArray(raw) ? raw.map(String) : [];
 }
-
-/** Choice labels that reject/close/fail something render as destructive buttons. */
-const REJECT_CHOICE = /^(reject|decline|deny|discard|dismiss|close|fail|abort|stop)\b/i;
 
 function InterruptCard({
   interrupt,
@@ -40,7 +37,16 @@ function InterruptCard({
   const prUrl = typeof interrupt.payload.pr_url === "string" ? interrupt.payload.pr_url : null;
   const prNumber =
     typeof interrupt.payload.pr_number === "number" ? interrupt.payload.pr_number : null;
-  const choices = choicesOf(interrupt);
+  // Deterministic decisions (`pr_review`, `graph_decision`) are answered with
+  // one of their defined choices, rendered as buttons below — never free text,
+  // which the backend refuses and could otherwise be read into an action.
+  // Free text is reserved for `agent_question`, where the answer is consumed
+  // by the agent rather than matched into an action.
+  const isAgentQuestion = interrupt.kind === "agent_question";
+  const choices = isAgentQuestion ? [] : stringsOf(interrupt, "choices");
+  // The backend marks which choices are destructive; the styling is defined,
+  // not guessed from the label text.
+  const destructive = new Set(stringsOf(interrupt, "destructive"));
 
   const submit = (value?: string) => {
     const response = (value ?? answer).trim();
@@ -117,7 +123,7 @@ function InterruptCard({
           {choices.map((choice) => (
             <Button
               key={choice}
-              variant={REJECT_CHOICE.test(choice) ? "danger" : "outline"}
+              variant={destructive.has(choice) ? "danger" : "outline"}
               size="sm"
               disabled={respond.isPending}
               onClick={() => submit(choice)}
@@ -128,41 +134,44 @@ function InterruptCard({
         </div>
       )}
 
-      <div className="mt-2.5">
-        <Textarea
-          value={answer}
-          onChange={(event) => setAnswer(event.target.value)}
-          onKeyDown={(event) => {
-            if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-              event.preventDefault();
-              submit();
-            }
-          }}
-          rows={2}
-          placeholder="Answer the agent…"
-          className="border-midnight-600/60 bg-midnight-950/70 text-[12px]"
-        />
-        {respond.error && (
-          <p className="mt-1.5 text-[11px] text-rose-300">{(respond.error as Error).message}</p>
-        )}
-        <div className="mt-2 flex items-center justify-between gap-2">
-          <span className="hidden text-[10px] text-ink-faint sm:inline">⌘↵ to send</span>
-          <Button
-            size="sm"
-            variant="primary"
-            className="ml-auto"
-            disabled={!answer.trim() || respond.isPending}
-            onClick={() => submit()}
-          >
-            {respond.isPending ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Send className="h-3.5 w-3.5" />
-            )}
-            Send answer
-          </Button>
+      {isAgentQuestion && (
+        <div className="mt-2.5">
+          <Textarea
+            value={answer}
+            onChange={(event) => setAnswer(event.target.value)}
+            onKeyDown={(event) => {
+              if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                event.preventDefault();
+                submit();
+              }
+            }}
+            rows={2}
+            placeholder="Answer the agent…"
+            className="border-midnight-600/60 bg-midnight-950/70 text-[12px]"
+          />
+          <div className="mt-2 flex items-center justify-between gap-2">
+            <span className="hidden text-[10px] text-ink-faint sm:inline">⌘↵ to send</span>
+            <Button
+              size="sm"
+              variant="primary"
+              className="ml-auto"
+              disabled={!answer.trim() || respond.isPending}
+              onClick={() => submit()}
+            >
+              {respond.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              Send answer
+            </Button>
+          </div>
         </div>
-      </div>
+      )}
+
+      {respond.error && (
+        <p className="mt-1.5 text-[11px] text-rose-300">{(respond.error as Error).message}</p>
+      )}
     </article>
   );
 }

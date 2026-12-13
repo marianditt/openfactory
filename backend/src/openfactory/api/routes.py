@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 
 from .. import __version__
-from ..automation.graph import PR_REVIEW_REJECT
+from ..automation.graph import GATE_CHOICES, PR_REVIEW_CHOICES, PR_REVIEW_REJECT
 from ..connectors.models import (
     available_model_connectors,
     connector_models,
@@ -369,6 +369,23 @@ async def list_interrupts(
     return await _state(request).store.list_interrupts(status=status_filter)
 
 
+# Interrupt kinds answered with a defined choice instead of free text. The
+# cockpit renders their `choices` as buttons; the API refuses any other answer
+# so prose can never be matched into a merge, close, or fail action. Free
+# text is reserved for `agent_question`, where the answer is consumed by the
+# agent rather than interpreted as an action.
+_DECISION_KINDS = (InterruptKind.PR_REVIEW, InterruptKind.GRAPH_DECISION)
+
+
+def _allowed_choices(interrupt: Interrupt) -> list[str]:
+    """The exact answers a decision interrupt accepts, for error messages."""
+    raw = interrupt.payload.get("choices")
+    if isinstance(raw, list) and raw:
+        return [str(item) for item in raw]
+    # Legacy or tampered rows: fall back to the choices the graph defines.
+    return PR_REVIEW_CHOICES if interrupt.kind is InterruptKind.PR_REVIEW else GATE_CHOICES
+
+
 @router.post(
     "/runs/{run_id}/interrupts/{interrupt_id}/respond", response_model=Interrupt
 )
@@ -376,11 +393,27 @@ async def respond(
     run_id: str, interrupt_id: str, payload: InterruptResponse, request: Request
 ) -> Interrupt:
     state = _state(request)
+    interrupt = await state.store.get_interrupt(interrupt_id)
+    if interrupt is None or interrupt.run_id != run_id:
+        raise HTTPException(status_code=404, detail="interrupt not found")
+    if (
+        interrupt.status is InterruptStatus.PENDING
+        and interrupt.kind in _DECISION_KINDS
+        and payload.response not in _allowed_choices(interrupt)
+    ):
+        choices = ", ".join(f"'{choice}'" for choice in _allowed_choices(interrupt))
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "This decision accepts only its defined choices "
+                f"({choices}). Free text answers are only for agent questions."
+            ),
+        )
     try:
-        interrupt = await state.store.answer_interrupt(run_id, interrupt_id, payload.response)
+        answered = await state.store.answer_interrupt(run_id, interrupt_id, payload.response)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if interrupt is None:
+    if answered is None:
         raise HTTPException(status_code=404, detail="interrupt not found")
     await state.recorder.emit(
         run_id,
@@ -389,7 +422,7 @@ async def respond(
         data={"interrupt_id": interrupt_id, "response": payload.response},
     )
     state.worker.wake()
-    return interrupt
+    return answered
 
 
 @router.get("/runs/{run_id}/diff", response_model=DiffResponse)
