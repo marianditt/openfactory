@@ -6,15 +6,27 @@ export type RunStatus =
   | "failed"
   | "cancelled";
 
+export type RunWorkflow = "implement" | "plan";
+
 export type InterruptKind = "agent_question" | "graph_decision" | "pr_review";
 export type InterruptStatus = "pending" | "answered" | "cancelled";
+
+export interface IssueLink {
+  title: string;
+  url: string;
+  number: number | null;
+  cluster: string | null;
+}
 
 export interface Run {
   id: string;
   status: RunStatus;
   task: string;
+  workflow: RunWorkflow;
   repo: string | null;
   issue: string | null;
+  // Issues the plan workflow filed on the work tracker, in filing order.
+  issue_links: IssueLink[];
   branch: string | null;
   commit_sha: string | null;
   base_sha: string | null;
@@ -118,6 +130,7 @@ export interface PublicConfig {
   model_connectors: ConnectorOption[];
 }
 
+// The coding pipeline (the `implement` workflow).
 export const PHASES = [
   { id: "intake", label: "Intake" },
   { id: "plan", label: "Plan" },
@@ -132,6 +145,25 @@ export const PHASES = [
   { id: "done", label: "Done" },
 ] as const;
 
+// The interview-and-file-issues pipeline (the `plan` workflow).
+export const PLAN_PHASES = [
+  { id: "intake", label: "Intake" },
+  { id: "interview", label: "Interview" },
+  { id: "clarify", label: "Clarify" },
+  { id: "confirm", label: "Confirm" },
+  { id: "file", label: "File" },
+  { id: "done", label: "Done" },
+] as const;
+
+export interface PhaseSpec {
+  id: string;
+  label: string;
+}
+
+export function phasesFor(workflow: RunWorkflow | undefined): readonly PhaseSpec[] {
+  return workflow === "plan" ? PLAN_PHASES : PHASES;
+}
+
 export const EVENT_TYPES = [
   "run.created",
   "run.status",
@@ -142,5 +174,7 @@ export const EVENT_TYPES = [
   "interrupt.answered",
   "artifact.updated",
   "run.pr",
+  "run.issues",
+  "issue.created",
   "error",
 ] as const;

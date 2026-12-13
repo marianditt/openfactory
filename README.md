@@ -2,26 +2,31 @@
 
 **A cockpit-driven factory for agentic software development.**
 
-OpenFactory turns a task or issue into reviewed code. You describe the work in the
-**cockpit**; a pipeline runs a coding agent in an isolated workspace, and
-brings the result back as a diff and a pull request for you to review.
+OpenFactory turns a task or issue into reviewed code — or a feature idea into a plan of
+small, well-clustered issues. You describe the work in the **cockpit**; a pipeline runs
+an agent in an isolated workspace, and brings the result back as a diff and a pull
+request for you to review — or as a set of issues filed on your tracker.
 
 Every question the agent has, and every decision that needs approval, comes back to the cockpit —
 so you stay in control without babysitting a terminal.
 
-> **Status:** Milestone 1 — GitHub pull requests, review/merge, and cockpit-driven setup. See the
+> **Status:** Milestone 3 — GitHub pull requests, review/merge, cockpit-driven setup, and the
+> plan workflow (idea in, clustered issues out). See the
 > [roadmap](docs/roadmap.md).
 
 ## How it works
 
-1. **You submit a task** in the cockpit (optionally linked to an issue).
+1. **You submit work** in the cockpit: a task to implement (optionally linked to an issue)
+   or a feature idea to plan.
 2. **OpenFactory runs it** — planning, coding, and checks happen in an isolated workspace.
-3. **You review the result** — inspect the diff, answer questions, and approve, reject, or leave
-   the pull request open.
+   A plan run interviews you first: the planner asks about anything unclear, proposes a
+   breakdown, and files the issues only after you confirm it.
+3. **You review the result** — inspect the diff, answer questions, and approve, reject, or
+   leave the pull request open; or read the issues the planner filed and follow their links.
 
 Under the hood OpenFactory executes the work in an isolated workspace and uses pluggable
-connectors for repositories and models. See [architecture](docs/architecture.md) for the full
-design.
+connectors for repositories, issue trackers, and models. See
+[architecture](docs/architecture.md) for the full design.
 
 ## Get started
 
@@ -76,8 +81,11 @@ When you want to start over, `openfactory reset` removes the `.openfactory/` dir
 The cockpit is the single place to set up and work with OpenFactory:
 
 - **Setup** — activate the factory: connect or switch the repository and the agent runtime.
-- **Runs** — submit a task and follow its progress.
-- **Run detail** — see live activity, changes, and the resulting pull request; cancel
+- **Runs** — submit work and follow its progress. The composer picks the workflow:
+  **Implement** (code the change, checks-gated, merged by review) or **Plan** (interview
+  the idea, file small clustered issues).
+- **Run detail** — see live activity, changes, and the resulting pull request; for a plan
+  run, the issues the planner filed with links back to your tracker; cancel
   the run from here if it goes off the rails, even mid-phase.
 - **Inbox** — answer questions and review decisions that are waiting on you.
 - **Settings** — see the active runtime and connector configuration, and choose the model a
@@ -90,13 +98,15 @@ Inbox until you respond.
 ## Connect a repository
 
 Use **Setup** in the cockpit to connect a repository; for GitHub, provide the token there. You can
-switch the repository at any time. The factory owns one predefined agent (the implementer of the
-single workflow); you cannot add agents, but you can pick the model it uses in Settings.
+switch the repository at any time. The factory owns two predefined agents (the implementer of the
+coding workflow, the planner of the plan workflow); you cannot add agents, but you can pick each
+one's model in Settings.
 
 For a GitHub repository, submit a task with an optional issue reference (`#123` or an issue URL).
 OpenFactory prepares an isolated workspace, opens a pull request with the result, and asks for your
-review in the cockpit before merging. Repository credentials stay with OpenFactory — the coding
-agent never sees them.
+review in the cockpit before merging. A plan run files its confirmed issues in the repository
+instead — through the pluggable issue tracker (`OPENFACTORY_ISSUE_TRACKER`; GitHub built in).
+Repository credentials stay with OpenFactory — the agents never see them.
 
 ## Documentation
 

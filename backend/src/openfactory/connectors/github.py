@@ -158,6 +158,23 @@ class GitHubClient:
     async def get_issue(self, ref: RepoRef, number: int) -> dict[str, Any]:
         return await self._request("GET", ref.api_path(f"/issues/{number}"))
 
+    async def create_issue(
+        self,
+        ref: RepoRef,
+        *,
+        title: str,
+        body: str,
+    ) -> dict[str, Any]:
+        payload = await self._request(
+            "POST",
+            ref.api_path("/issues"),
+            json={"title": title, "body": body},
+        )
+        number = payload.get("number")
+        if not number:
+            raise GitHubError("GitHub created the issue but returned no number")
+        return payload
+
     async def create_pull_request(
         self,
         ref: RepoRef,

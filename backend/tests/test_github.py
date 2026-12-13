@@ -101,6 +101,8 @@ class FakeGitHub:
         self.merged = False
         self.closed = False
         self.last_pull: dict = {}
+        self.last_issue: dict = {}
+        self.next_issue_number = 41
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         assert request.headers.get("authorization") == "Bearer test-token"
@@ -114,6 +116,19 @@ class FakeGitHub:
                     "title": "Add pagination",
                     "body": "Page the report API.",
                     "labels": [{"name": "feature"}],
+                },
+            )
+        if request.method == "POST" and path == "/repos/owner/name/issues":
+            payload = json.loads(request.content)
+            self.last_issue = payload
+            number = self.next_issue_number
+            self.next_issue_number += 1
+            return httpx.Response(
+                201,
+                json={
+                    "number": number,
+                    "title": payload["title"],
+                    "html_url": f"https://github.test/owner/name/issues/{number}",
                 },
             )
         if request.method == "POST" and path == "/repos/owner/name/pulls":
@@ -246,3 +261,42 @@ async def test_github_provider_reject_closes_pull_request(
     state = await provider.sync_pull_request("owner/name", 7)
     assert state.state == "closed"
     assert state.merged is False
+
+
+async def test_github_issue_tracker_files_issues(settings: Settings) -> None:
+    """The plan workflow's tracker: POST /issues through the GitHub client."""
+    from openfactory.connectors.issues import (
+        GitHubIssueTracker,
+        IssueTrackerError,
+        get_issue_tracker,
+        register_issue_tracker,
+    )
+
+    fake = FakeGitHub()
+    client = GitHubClient(settings, transport=httpx.MockTransport(fake.handler))
+    tracker = GitHubIssueTracker(settings, client=client)
+
+    created = await tracker.create_issue(
+        "owner/name",
+        title="Add a report",
+        body="**Cluster: reporting**\n\nGoal: a report",
+        cluster="reporting",
+    )
+    assert created.number == 41
+    assert created.url == "https://github.test/owner/name/issues/41"
+    assert created.title == "Add a report"
+    assert created.cluster == "reporting"
+    assert fake.last_issue == {
+        "title": "Add a report",
+        "body": "**Cluster: reporting**\n\nGoal: a report",
+    }
+
+    # The registry resolves the configured tracker name.
+    register_issue_tracker("github", lambda s: GitHubIssueTracker(s, client=client))
+    assert get_issue_tracker(settings).name == "github"
+
+    # Without a repository there is nowhere to file.
+    with pytest.raises(IssueTrackerError):
+        await tracker.create_issue(None, title="Add a report", body="Goal")
+    with pytest.raises(IssueTrackerError):
+        await tracker.create_issue("not-a-repo", title="Add a report", body="Goal")

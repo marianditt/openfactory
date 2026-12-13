@@ -68,6 +68,9 @@ class AgentResult:
     question: str | None = None
     summary: str | None = None
     changed_files: list[str] = field(default_factory=list)
+    # Planner sends only: the drafted issues, one dict per issue
+    # (title, body, cluster) as emitted in the result protocol.
+    issues: list[dict] = field(default_factory=list)
     error: str | None = None
 
 
@@ -92,16 +95,25 @@ class AgentRunner(Protocol):
         """Revoke the session key and delete the session state. Idempotent."""
 
 
-def get_agent_runner(settings: Settings, store=None) -> AgentRunner:
+# The agents the factory runs, one per workflow role. The name is the key for
+# the per-agent model override (`agent_settings` in the database) and for the
+# operator-editable skill (`<skills_dir>/<name>/SKILL.md`).
+IMPLEMENTER = "implementer"
+PLANNER = "planner"
+
+
+def get_agent_runner(settings: Settings, store=None, *, agent: str = IMPLEMENTER) -> AgentRunner:
     # Production always runs the sandboxed OpenCode agent. The deterministic
-    # test agent lives in ``openfactory.testing`` and is only reachable when a
+    # test agents live in ``openfactory.testing`` and are only reachable when a
     # test explicitly enables the test factory. The store (optional) carries
     # runtime-editable per-agent settings such as the model override.
     if settings.testing:
-        from ..testing import FakeAgent
+        from ..testing import FakeAgent, FakePlannerAgent
 
+        if agent == PLANNER:
+            return FakePlannerAgent(settings)
         return FakeAgent(settings)
 
     from .opencode import OpenCodeAgent
 
-    return OpenCodeAgent(settings, store=store)
+    return OpenCodeAgent(settings, store=store, agent=agent)

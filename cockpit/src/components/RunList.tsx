@@ -118,6 +118,11 @@ export function RunList({
                         cancelling
                       </span>
                     )}
+                    {run.workflow === "plan" && (
+                      <span className="rounded-full border border-violet-400/40 bg-violet-400/15 px-1.5 py-px text-[9px] font-semibold uppercase tracking-wider text-violet-300">
+                        plan
+                      </span>
+                    )}
                     {run.pr_number && (
                       <span
                         className={cn(

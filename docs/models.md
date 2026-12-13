@@ -1,8 +1,9 @@
 # Models and connectors
 
-OpenFactory does not hardcode a model provider. The agent asks for a stable alias
-(`factory/coder`); a **model connector** decides what that alias
-points at. This mirrors repository connectors: the connector is the
+OpenFactory does not hardcode a model provider. Each agent asks for a stable alias
+(`factory/coder` for the implementer, `factory/planner` for the planner); a
+**model connector** decides what those aliases
+point at. This mirrors repository connectors: the connector is the
 source, the alias is the stable handle.
 
 ## Upstream vs downstream
@@ -27,25 +28,30 @@ always refers to the provider side unless stated otherwise.
 ## Request path
 
 ```
-agent (factory/coder)
+agent (factory/coder | factory/planner)
   → OpenCode custom provider "factory" (OpenAI-compatible, baseURL = LiteLLM)
-  → LiteLLM alias "coder"
-  → upstream model (e.g. OpenCode Console "claude-opus-5")
+  → LiteLLM alias ("coder" | "planner")
+  → upstream model (e.g. OpenCode Console "claude-opus-5"; the planner rides a
+    cheap-but-effective haiku/mini-class model such as "claude-haiku-5-5")
 ```
 
 Only LiteLLM holds the upstream API key. The sandbox sees a LiteLLM URL and a short-lived virtual
-key (`OPENFACTORY_LLM_KEY`) scoped to `coder`, issued and revoked per agent invocation.
+key (`OPENFACTORY_LLM_KEY`) scoped to both agents' aliases plus the runtime-switching
+`switch/*` namespace, issued and revoked per agent invocation. The planner's interviews and
+issue drafting do not need the implementer's model — a cheaper one keeps plan runs frugal
+without touching prompts.
 
 ## Connectors
 
-| Connector | Upstream | Key | Alias |
+| Connector | Upstream | Key | Aliases |
 | --- | --- | --- | --- |
-| `opencode-zen` (default) | OpenCode Console pay-as-you-go, `https://opencode.ai/inference/openai/v1` | required | `coder` |
-| `opencode-go` | OpenCode Go, `https://opencode.ai/inference/go/openai/v1` (adds `x-opencode-session`) | required | `coder` |
-| `openai-compatible` | any OpenAI-compatible endpoint (vLLM, OpenRouter, Ollama, internal gateway) | optional | `coder` |
+| `opencode-zen` (default) | OpenCode Console pay-as-you-go, `https://opencode.ai/inference/openai/v1` | required | `coder`, `planner` |
+| `opencode-go` | OpenCode Go, `https://opencode.ai/inference/go/openai/v1` (adds `x-opencode-session`) | required | `coder`, `planner` |
+| `openai-compatible` | any OpenAI-compatible endpoint (vLLM, OpenRouter, Ollama, internal gateway) | optional | `coder`, `planner` |
 
 The cockpit's setup page is the primary way to choose: switching a connector applies that
-preset's endpoint and default coder model (`opencode-go` → the Go endpoint with `glm-5.3`),
+preset's endpoint and default models (`opencode-go` → the Go endpoint with `glm-5.3`; its
+planner preset stays on a Go-side model, since Go does not serve the Claude family),
 persists the choice in the database, `.openfactory/.env`, and the manifest, then recreates
 only the gateway service. Each preset's per-model billability is checked by the picker's
 live preflight — the provider's own message names the model and what it is billed from.
@@ -56,6 +62,7 @@ For a manual or scripted install, the same preset is configured with:
 OPENFACTORY_MODEL_CONNECTOR=opencode-zen
 OPENFACTORY_ZEN_BASE_URL=https://opencode.ai/inference/openai/v1
 OPENFACTORY_ZEN_CODER_MODEL=claude-opus-5
+OPENFACTORY_ZEN_PLANNER_MODEL=claude-haiku-5-5
 OPENCODE_API_KEY=...
 ```
 
@@ -74,6 +81,7 @@ or:
 OPENFACTORY_MODEL_CONNECTOR=openai-compatible
 OPENFACTORY_OPENAI_BASE_URL=http://my-gateway/v1
 OPENFACTORY_OPENAI_CODER_MODEL=my-coder
+OPENFACTORY_OPENAI_PLANNER_MODEL=my-cheap-planner
 OPENFACTORY_OPENAI_API_KEY=...
 ```
 
@@ -137,7 +145,8 @@ when you connect a runtime or repository:
   OpenCode connectors always require one; setup refuses to connect without it.
 
 `openfactory status` and `openfactory doctor` always print the concrete model behind the stable
-`factory/coder` alias, plus the connector that supplies it. The cockpit shows the same model in the
+`factory/coder` alias (and verify the planner's alias binding with the same one-token gateway
+check), plus the connector that supplies it. The cockpit shows the same models in the
 top bar and Settings page.
 
 ## Adding a connector

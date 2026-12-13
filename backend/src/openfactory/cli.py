@@ -951,6 +951,15 @@ def doctor() -> None:
         )
         add(gateway_level, "gateway connection", gateway_detail)
 
+        # The plan workflow's agent rides its own alias; a broken planner
+        # binding would otherwise surface only on the first plan run.
+        planner_level, planner_detail = _verify_gateway(
+            settings.litellm_base_url,
+            settings.litellm_master_key,
+            from_manifest.planner_model.split("/")[-1],
+        )
+        add(planner_level, "planner connection", planner_detail)
+
         if manifest.repository.default:
             token = settings.github_token
             add(

@@ -144,3 +144,94 @@ class FakeAgent:
             summary=f"Added a generated report module for: {task.strip()}",
             changed_files=changed,
         )
+
+
+class FakePlannerAgent:
+    """Deterministic planner for the test factory.
+
+    Follows the planner's result protocol: one interview question while no
+    answer has arrived, then a clustered issue breakdown. It never touches
+    files — the plan workflow's job is to file the drafts, not to code.
+    """
+
+    def __init__(self, settings: Settings, *, ask: bool = True) -> None:
+        if not settings.testing:
+            raise RuntimeError(
+                "FakePlannerAgent belongs to the test factory; set "
+                "Settings(testing=True) in tests instead of production configuration."
+            )
+        self.settings = settings
+        self.ask = ask
+        # Observability for tests: what the graph actually sent.
+        self.opened: list[str] = []
+        self.closed: list[str] = []
+        self.sent_answers: list[str | None] = []
+
+    async def _log(self, emit: EmitFn, message: str, **data) -> None:
+        await emit("log", message, {"stream": "agent", **data})
+        await asyncio.sleep(0.12)
+
+    async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
+        self.opened.append(run_id)
+        handle = AgentHandle(instance_id=run_id, session_id=f"ses_fakeplanner_{run_id}")
+        await self._log(emit, f"Fake planner session opened: {handle.session_id}")
+        return handle
+
+    async def close(self, handle: AgentHandle, *, emit: EmitFn | None = None) -> None:
+        self.closed.append(handle.instance_id)
+        if emit is not None:
+            await self._log(emit, f"Fake planner session closed: {handle.session_id}")
+
+    async def send(
+        self,
+        handle: AgentHandle,
+        *,
+        task: str,
+        answer: str | None,
+        check_report: str | None,
+        workspace: Path,
+        repo_context: str,
+        emit: EmitFn,
+        run_id: str = "",
+    ) -> AgentResult:
+        self.sent_answers.append(answer)
+        await self._log(emit, "Reading the repository and the idea…")
+        await self._log(emit, f"Repository context: {repo_context or 'empty'}")
+
+        if self.ask and not answer:
+            await self._log(emit, "One thing is unclear before I can plan this.")
+            return AgentResult(
+                status="question",
+                text="Question: Which repository area should the issues target first?",
+                question="Which repository area should the issues target first?",
+            )
+
+        if answer:
+            await self._log(emit, f"Using your answer: {answer}")
+
+        await self._log(emit, "Drafting the issue breakdown…")
+        return AgentResult(
+            status="done",
+            text=f"Planned the idea: {task.strip()}",
+            summary=f"Broke the idea into small clustered issues for: {task.strip()}",
+            issues=[
+                {
+                    "title": "Add the report module",
+                    "cluster": "reporting",
+                    "body": (
+                        "## Goal\nAdd `src/demo/factory_report.py` with a "
+                        "`describe()` function.\n\n## Acceptance\n"
+                        "- `describe()` returns a short human-readable summary."
+                    ),
+                },
+                {
+                    "title": "Cover the report module with a test",
+                    "cluster": "reporting",
+                    "body": (
+                        "## Goal\nAdd `tests/test_factory_report.py`.\n\n"
+                        "## Acceptance\n- The test asserts `describe()` mentions "
+                        "OpenFactory."
+                    ),
+                },
+            ],
+        )

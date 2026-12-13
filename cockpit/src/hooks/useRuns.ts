@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
-import type { Run } from "../lib/types";
+import type { Run, RunWorkflow } from "../lib/types";
 
 const ACTIVE = new Set<Run["status"]>(["queued", "running", "needs_input"]);
 
@@ -98,8 +98,12 @@ export function useDiff(runId: string | null) {
 export function useCreateRun() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: { task: string; repo: string | null; issue: string | null }) =>
-      api.createRun(input.task, input.repo, input.issue),
+    mutationFn: (input: {
+      task: string;
+      repo: string | null;
+      issue: string | null;
+      workflow?: RunWorkflow;
+    }) => api.createRun(input.task, input.repo, input.issue, input.workflow),
     onSuccess: (run) => {
       queryClient.invalidateQueries({ queryKey: ["runs"] });
       queryClient.setQueryData(["run", run.id], run);

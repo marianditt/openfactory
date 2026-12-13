@@ -2,14 +2,15 @@
 
 OpenFactory keeps a sharp line between the **production factory** and the **test factory**.
 
-- Production code always uses the sandboxed OpenCode agent and the configured repository
-  connector (GitHub by default). It never constructs a fake agent, a demo repository, or a
-  simulated run.
-- The test factory lives in `openfactory.testing`: a deterministic `FakeAgent`, a `FakeGate`
-  for the checks stages, a `FixtureRepoProvider`, and an explicit installer. These refuse to
+- Production code always uses the sandboxed OpenCode agent and the configured repository and
+  issue-tracker connectors (GitHub by default). It never constructs a fake agent, a demo
+  repository, or a simulated run.
+- The test factory lives in `openfactory.testing`: a deterministic `FakeAgent` and
+  `FakePlannerAgent`, a `FakeGate` for the checks stages, a `FixtureRepoProvider`, a
+  `FakeIssueTracker`, and an explicit installer. These refuse to
   construct unless `Settings(testing=True)` is set.
 - `OPENFACTORY_TESTING=1` is the only switch that enables the test factory. Production startup
-  never registers the fixture provider or imports the fake agent.
+  never registers the fixture provider or the fake tracker, and never imports the fake agents.
 
 This separation keeps tests fast and deterministic without leaking demo behavior into the user
 experience.
@@ -22,7 +23,7 @@ The suite is organized by what a test proves, even when a few tests live in the 
 | --- | --- | --- |
 | **Unit** | Pure helpers and parsers: setup/readiness, connection checks, OpenCode event parsing, manifest/env rendering, connector config, checks discovery/resolution. | `backend/tests/test_cli.py`, `test_setup.py`, `test_opencode.py`, `test_checks.py`, `test_m1.py` |
 | **Component** | One collaborator in isolation: SQLite store/queue, virtual-key gateway, Docker sandbox command construction, the persistent-session runtime (`open`/`send`/`close`), the containerized gate, GitHub client auth/ref parsing. | `backend/tests/test_store.py`, `test_github.py`, `test_opencode.py`, `test_checks.py`, `test_m1.py` |
-| **Integration** | Collaborators wired together: GitHub provider against a local bare remote + mocked API, plugin registry loading, the full LangGraph with the test agent, test gate, and fixture repository — including the check-fix loop, the human escalation interrupt, and cancellation (at the guard, mid-node, and over a pending question). | `backend/tests/test_github.py`, `test_graph.py`, `test_m1.py` |
+| **Integration** | Collaborators wired together: GitHub provider against a local bare remote + mocked API, plugin registry loading, the full LangGraph with the test agent, test gate, and fixture repository — including the check-fix loop, the human escalation interrupt, and cancellation (at the guard, mid-node, and over a pending question); the plan graph with the fake planner and fake issue tracker — the interview, the confirm decision, the revise loop, and filing. | `backend/tests/test_github.py`, `test_graph.py`, `test_plan.py`, `test_m1.py` |
 | **Acceptance** | User-visible flows: `openfactory up` writes a valid `.openfactory/` manifest, `.env`, and gateway config; the cockpit connects a repository and runtime to activate the factory; `reset` removes generated state; a run reaches PR review and merge. | `backend/tests/test_cli.py`, `test_setup.py`, `test_m1.py` |
 | **End-to-end** | A real process boundary: smoke run against a running backend, sandbox egress check, and live `doctor` connectivity checks. | `scripts/smoke_backend.py`, `scripts/verify_sandbox.sh`, `openfactory doctor` |
 
@@ -38,7 +39,7 @@ The default suite needs no model key, no GitHub token, and no Docker. Tests that
 factory opt in explicitly:
 
 ```python
-Settings(_env_file=None, testing=True, repo_connector="fixture")
+Settings(_env_file=None, testing=True, repo_connector="fixture", issue_tracker="fake")
 ```
 
 Network-facing checks accept injected HTTP clients or are mocked, so the default run stays

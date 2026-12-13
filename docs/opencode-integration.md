@@ -34,29 +34,38 @@ Per job, written into the cloned workspace before the container starts:
 opencode.json
 AGENTS.md
 .opencode/agents/factory-implementer.md
+.opencode/agents/factory-planner.md
 .opencode/skills/openfactory/SKILL.md
 ```
 
+One workspace serves one run of one workflow, so the bundle's `default_agent`, skill, and
+`AGENTS.md` are tailored to the role that is about to run (the send command also passes
+`--agent` explicitly).
+
 The skill is **operator-editable**: the manifest's per-agent subsettings
-(`agents.implementer.skill` in `openfactory.yaml`) hold the source of truth;
-`openfactory up` renders it to `.openfactory/skills/implementer/SKILL.md`,
+(`agents.implementer.skill`, `agents.planner.skill` in `openfactory.yaml`) hold the source of
+truth; `openfactory up` renders them to `.openfactory/skills/<name>/SKILL.md`,
 and the backend injects that file — falling back to the built-in default when
 it is absent. Editing the rendered file applies on the next run; editing the
 manifest applies on the next `openfactory up`. `/api/config` exposes each
 agent's resolved skill so the cockpit settings page can show it.
 
-The default skill tells the agent what it is and what it must not do:
+The default skills tell each agent what it is and what it must not do:
 
 - It is an agent inside **OpenFactory** — the automation around it commits,
-  pushes, opens PRs, and runs the static checks.
-- It must **not** run checks, linters, or test suites itself: verification is
+  pushes, opens PRs, and runs the static checks (implementer), or relays its
+  questions to the human and files its drafted issues (planner).
+- The implementer must **not** run checks, linters, or test suites itself: verification is
   the automation's responsibility, results arrive as a `<check_report>`, and
   a missing toolchain in the sandbox is expected, not an error.
+- The planner must never modify, commit, or push anything — it reads the
+  repository for context and drafts issues; the interview asks **one question
+  at a time** and stops when nothing material is missing.
 - The sandbox rules (stay inside the workspace, never touch factory-managed
   files) and the `OPENFACTORY_RESULT:` protocol.
 
 The `agents:` mapping is the per-agent root in settings — one entry per agent
-(the implementer today), ready for the reviewer/planner agents of later
+(the implementer and the planner today), ready for the reviewer agent of later
 workflows.
 
 ### `opencode.json` (shape)
@@ -65,7 +74,7 @@ workflows.
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "factory/coder",
-  "default_agent": "factory-implementer",
+  "default_agent": "factory-implementer",   // or "factory-planner" for plan runs
   "update": "disable",
   "permissions": [
     { "action": "*", "resource": "*", "effect": "allow" },
@@ -90,7 +99,8 @@ workflows.
         "apiKey": "{env:OPENFACTORY_LLM_KEY}"
       },
       "models": {
-        "coder":   { "modelID": "coder",   "name": "Factory Coder" }
+        "coder":   { "modelID": "coder",   "name": "Factory Coder" },
+        "planner": { "modelID": "planner", "name": "Factory Planner" }
       }
     }
   }
@@ -123,6 +133,24 @@ and runs the static checks after you finish — never do those yourself.
 ...
 ```
 
+`.opencode/agents/factory-planner.md` is the plan workflow's role — same front-matter
+shape with `model: factory/planner` — but a different contract:
+
+```markdown
+---
+description: Refines a feature idea into small, well-clustered issues.
+mode: primary
+model: factory/planner
+---
+
+You are the OpenFactory planner. You do not write code: you take a feature idea,
+interview the human until nothing material is unclear, and break the result into
+small, well-clustered issues. Read the repository for context; never modify
+files, never commit or push. The automation relays your questions to the human
+and files the issues you draft on the work tracker — never contact it yourself.
+...
+```
+
 ### Skills
 
 `.opencode/skills/openfactory/SKILL.md` is discovered automatically. It gives the agent its
@@ -140,13 +168,18 @@ sentinel the agent must emit as its **final line**:
 ```text
 OPENFACTORY_RESULT: {"status":"question","question":"…"}
 OPENFACTORY_RESULT: {"status":"done","summary":"…","changed_files":["…"]}
+OPENFACTORY_RESULT: {"status":"done","summary":"…","issues":[{"title":"…","cluster":"…","body":"…"}]}
 ```
+
+The first two shapes are the implementer's; the third is the planner's — its `issues` array is
+the drafted breakdown, one draft per issue (`title`, `cluster`, `body`). Only shaped drafts
+survive parsing; the plan workflow validates the rest before anything reaches the tracker.
 
 The driver parses the **last** occurrence of `OPENFACTORY_RESULT:` (falling back to the last fenced
 JSON block). Malformed output degrades gracefully: the implementer treats the whole reply as a summary.
 
-The graph maps `status=question` from the implementer into a LangGraph `interrupt()`. On resume the
-answer is passed back into the implementer prompt. This keeps OpenCode one-shot per send while still
+The graph maps `status=question` from either agent into a LangGraph `interrupt()`. On resume the
+answer is passed back into the same session. This keeps OpenCode one-shot per send while still
 supporting human-in-the-loop through the cockpit.
 
 ## Persistent sessions
@@ -246,7 +279,8 @@ docker run --rm --init \
 Gate containers use the same shape with `--label openfactory.role=gate`, no key, and
 `bash -lc <check-command>` instead of OpenCode.
 
-The backend issues a per-instance LiteLLM virtual key scoped to `coder` when the session opens
+The backend issues a per-instance LiteLLM virtual key scoped to `coder`, `planner`, and
+`switch/*` when the session opens
 and revokes it on close. The sandbox never sees the LiteLLM master key (unless virtual keys are
 explicitly disabled for local development).
 

@@ -50,9 +50,12 @@ async def lifespan(app: FastAPI):
     bus = EventBus()
     recorder = EventRecorder(store, bus)
     agent = get_agent_runner(settings, store=store)
+    planner = get_agent_runner(settings, store=store, agent="planner")
 
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(settings, store, recorder, agent, checkpointer)
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, planner=planner
+        )
         worker = Worker(store, recorder, runner)
 
         app.state.settings = settings

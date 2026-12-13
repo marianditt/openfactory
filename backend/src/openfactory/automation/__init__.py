@@ -1,7 +1,22 @@
-"""LangGraph automation: state, graph, and runner."""
+"""LangGraph automation: state, graphs, and the runner.
+
+One graph per workflow. `build_graph` compiles the coding pipeline
+(`implement` runs); `build_plan_graph` compiles the interview-and-file-
+issues workflow (`plan` runs). The runner dispatches on `run.workflow`.
+"""
 
 from .graph import GraphDeps, RunCancelled, build_graph
+from .plan import PLAN_CHOICES, PlanGraphDeps, build_plan_graph
 from .runner import GraphRunner
 from .state import RunState
 
-__all__ = ["GraphDeps", "GraphRunner", "RunCancelled", "RunState", "build_graph"]
+__all__ = [
+    "GraphDeps",
+    "GraphRunner",
+    "PLAN_CHOICES",
+    "PlanGraphDeps",
+    "RunCancelled",
+    "RunState",
+    "build_graph",
+    "build_plan_graph",
+]

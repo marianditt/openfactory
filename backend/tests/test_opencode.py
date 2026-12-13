@@ -15,6 +15,7 @@ from openfactory.agents.runtime import (
 from openfactory.config import Settings
 from openfactory.opencode.bundle import (
     DEFAULT_IMPLEMENTER_SKILL,
+    DEFAULT_PLANNER_SKILL,
     agent_skill,
     parse_result,
     write_bundle,
@@ -76,6 +77,21 @@ def test_parses_fenced_json_fallback() -> None:
     assert result.changed_files == ["a.py"]
 
 
+def test_parses_planner_issue_drafts() -> None:
+    # The planner's result carries the drafted issues; only shaped drafts
+    # survive, and the plan graph validates the rest.
+    text = (
+        'Plan ready.\nOPENFACTORY_RESULT: {"status":"done","summary":"planned",'
+        '"issues":[{"title":"Add a report","cluster":"reporting","body":"Goal: a report"},'
+        '"junk","not-a-dict"]}'
+    )
+    result = parse_result(text)
+    assert result.status == "done"
+    assert result.issues == [
+        {"title": "Add a report", "cluster": "reporting", "body": "Goal: a report"}
+    ]
+
+
 def test_degrades_to_prose() -> None:
     done = parse_result("Implemented it.")
     assert done.status == "done"
@@ -97,6 +113,21 @@ def test_prompts_carry_the_result_protocol() -> None:
     assert "OPENFACTORY_RESULT" in fix
 
 
+def test_plan_prompt_carries_the_interview_contract() -> None:
+    from openfactory.agents.opencode import plan_prompt
+
+    first = plan_prompt("A reporting feature", None, "Files:\n- a.py")
+    assert "A reporting feature" in first
+    assert "No answer yet" in first
+    assert "ask exactly one focused question" in first
+    assert "never modify anything" in first
+    assert "OPENFACTORY_RESULT" in first
+
+    second = plan_prompt("A reporting feature", "Target the demo area", "Files:\n- a.py")
+    assert "Target the demo area" in second
+    assert "continues an interview" in second
+
+
 def test_default_skill_sets_the_factory_policy() -> None:
     assert "OpenFactory" in DEFAULT_IMPLEMENTER_SKILL
     assert "You are an agent operating inside **OpenFactory**" in DEFAULT_IMPLEMENTER_SKILL
@@ -104,6 +135,16 @@ def test_default_skill_sets_the_factory_policy() -> None:
     assert "Do **not** run static checks" in DEFAULT_IMPLEMENTER_SKILL
     assert "<check_report>" in DEFAULT_IMPLEMENTER_SKILL
     assert "pytest" in DEFAULT_IMPLEMENTER_SKILL
+
+
+def test_planner_skill_sets_the_planning_policy() -> None:
+    assert "planner" in DEFAULT_PLANNER_SKILL.lower()
+    # The interview asks one question at a time and stops when nothing
+    # material is missing; issues are small, self-contained, brief, clustered.
+    assert "one question at a time" in DEFAULT_PLANNER_SKILL
+    assert "**Small**" in DEFAULT_PLANNER_SKILL
+    assert "**Clustered**" in DEFAULT_PLANNER_SKILL
+    assert "never modify, commit, or push" in DEFAULT_PLANNER_SKILL
 
 
 def test_agent_skill_prefers_the_operator_file(tmp_path: Path) -> None:
@@ -165,6 +206,46 @@ def test_write_bundle_binds_the_switched_model(tmp_path: Path) -> None:
     assert config["model"] == settings.coder_model
 
 
+def test_write_bundle_planner_agent(tmp_path: Path) -> None:
+    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
+    custom = tmp_path / "skills" / "planner" / "SKILL.md"
+    custom.parent.mkdir(parents=True)
+    custom.write_text("# Operator planner skill\n\nInterview well.\n", encoding="utf-8")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    write_bundle(workspace, settings, agent="planner")
+
+    injected = (workspace / ".opencode" / "skills" / "openfactory" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert injected == "# Operator planner skill\n\nInterview well.\n"
+    agents_md = (workspace / "AGENTS.md").read_text(encoding="utf-8")
+    assert "planning" in agents_md
+    planner_md = (workspace / ".opencode" / "agents" / "factory-planner.md").read_text(
+        encoding="utf-8"
+    )
+    # The planner rides its own alias and its result protocol carries issues.
+    assert f"model: {settings.planner_model}" in planner_md
+    assert '"issues"' in planner_md
+    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    assert config["default_agent"] == "factory-planner"
+    assert config["providers"]["factory"]["models"]["planner"]["modelID"] == "planner"
+
+
+def test_write_bundle_binds_the_planners_switched_model(tmp_path: Path) -> None:
+    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    write_bundle(workspace, settings, planner_model_id="switch/haiku-cheap", agent="planner")
+    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    models = config["providers"]["factory"]["models"]
+    # Only the planner's binding moves; the coder alias is untouched.
+    assert models["planner"]["modelID"] == "switch/haiku-cheap"
+    assert models["coder"]["modelID"] == "coder"
+
+
 async def test_agent_send_uses_the_operators_model_choice(tmp_path: Path) -> None:
     keys = _StubKeys()
     done_stream = (
@@ -198,8 +279,8 @@ async def test_agent_send_uses_the_operators_model_choice(tmp_path: Path) -> Non
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
     coder = config["providers"]["factory"]["models"]["coder"]
     assert coder["modelID"] == "switch/kimi-k3"
-    # And the session key covers the switched model.
-    assert keys.issued[0][3] == ["coder", "switch/*"]
+    # And the session key covers both agents' aliases plus the switched model.
+    assert keys.issued[0][3] == ["coder", "planner", "switch/*"]
 
 
 async def test_agent_send_without_an_override_keeps_the_default(tmp_path: Path) -> None:
@@ -229,10 +310,85 @@ async def test_agent_send_without_an_override_keeps_the_default(tmp_path: Path) 
         emit=_quiet,
     )
 
-
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
     coder = config["providers"]["factory"]["models"]["coder"]
     assert coder["modelID"] == "coder"
+
+
+async def test_agent_send_planner_uses_the_planner_role(tmp_path: Path) -> None:
+    keys = _StubKeys()
+    done_stream = (
+        '{"type":"text","part":{"type":"text","text":"Planned."}}\n'
+        'OPENFACTORY_RESULT: {"status":"question","question":"Which area first?"}'
+    )
+    sandbox = _StubSandbox(
+        _settings(tmp_path),
+        [SandboxResult(0, done_stream + "\n", "", [])],
+    )
+    settings = _settings(tmp_path)
+    agent = OpenCodeAgent(settings, store=_StubStore(model=None), agent="planner")
+    agent.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    handle = await agent.open("run_1", emit=_quiet)
+    result = await agent.send(
+        handle,
+        task="A reporting feature",
+        answer=None,
+        check_report=None,
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+    )
+    assert result.status == "question"
+    assert result.question == "Which area first?"
+
+    command = sandbox.calls[0]["command"]
+    assert "factory-planner" in command
+    assert settings.planner_model in command
+    prompt = command[-1]
+    assert "Refine the following feature idea" in prompt
+
+    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    assert config["default_agent"] == "factory-planner"
+
+
+async def test_agent_send_planner_binds_the_operators_choice(tmp_path: Path) -> None:
+    keys = _StubKeys()
+    done_stream = (
+        'OPENFACTORY_RESULT: {"status":"done","summary":"planned",'
+        '"issues":[{"title":"Add a report","cluster":"reporting","body":"Goal"}]}'
+    )
+    sandbox = _StubSandbox(
+        _settings(tmp_path),
+        [SandboxResult(0, done_stream + "\n", "", [])],
+    )
+    settings = _settings(tmp_path)
+    agent = OpenCodeAgent(settings, store=_StubStore(model="haiku-cheap"), agent="planner")
+    agent.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    handle = await agent.open("run_1", emit=_quiet)
+    result = await agent.send(
+        handle,
+        task="A reporting feature",
+        answer="Target the demo area",
+        check_report=None,
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+    )
+    assert result.status == "done"
+    assert result.issues == [
+        {"title": "Add a report", "cluster": "reporting", "body": "Goal"}
+    ]
+
+    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    models = config["providers"]["factory"]["models"]
+    assert models["planner"]["modelID"] == "switch/haiku-cheap"
+    assert models["coder"]["modelID"] == "coder"
 
 
 # ── persistent-session runtime ────────────────────────────────────────────────
@@ -340,8 +496,8 @@ async def test_open_creates_the_instance_and_reattaches(tmp_path: Path) -> None:
     # Reattaching must not mint a second key.
     assert len(keys.issued) == 1
     assert keys.issued[0][2] == "24h"  # the per-instance TTL
-    # Session keys cover the alias and the runtime-switch namespace.
-    assert keys.issued[0][3] == ["coder", "switch/*"]
+    # Session keys cover both agents' aliases and the runtime-switch namespace.
+    assert keys.issued[0][3] == ["coder", "planner", "switch/*"]
 
 
 async def test_send_mounts_the_session_and_labels_the_container(tmp_path: Path) -> None:

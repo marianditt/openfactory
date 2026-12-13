@@ -1,4 +1,11 @@
-"""Execute a claimed run through the LangGraph graph."""
+"""Execute a claimed run through its workflow's LangGraph graph.
+
+The worker claims runs FIFO regardless of workflow; dispatch happens here —
+`run.workflow` selects the graph (and with it the agent role, phases, and
+side effects) that executes the run. Both graphs share one state schema,
+one checkpointer, and one pause/resume contract, so everything below the
+dispatch is workflow-agnostic.
+"""
 
 from __future__ import annotations
 
@@ -7,14 +14,15 @@ import logging
 
 from langgraph.types import Command
 
-from ..agents.base import AgentHandle, AgentRunner
+from ..agents.base import AgentHandle, AgentRunner, get_agent_runner
 from ..checks import GateRunner, get_gate_runner
 from ..config import Settings
 from ..events import EventRecorder
-from ..models import InterruptKind, Run, RunStatus
+from ..models import InterruptKind, Run, RunStatus, RunWorkflow
 from ..sandbox import remove_run_containers
 from ..store import Store
 from .graph import GraphDeps, RunCancelled, build_graph
+from .plan import PlanGraphDeps, build_plan_graph
 
 logger = logging.getLogger(__name__)
 
@@ -28,12 +36,18 @@ class GraphRunner:
         agent: AgentRunner,
         checkpointer,
         gate: GateRunner | None = None,
+        planner: AgentRunner | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
         self.recorder = recorder
         self.agent = agent
+        # The planner runs the plan workflow; constructing it the same way as
+        # the implementer keeps both roles configurable (per-agent model
+        # override, test factory double) without a second wiring path.
+        self.planner = planner or get_agent_runner(settings, store=store, agent="planner")
         self.gate = gate or get_gate_runner(settings)
+        self.graphs: dict[RunWorkflow, object] = {}
         self.graph = build_graph(
             GraphDeps(
                 settings=settings,
@@ -44,6 +58,24 @@ class GraphRunner:
             ),
             checkpointer,
         )
+        self.graphs[RunWorkflow.IMPLEMENT] = self.graph
+        self.plan_graph = build_plan_graph(
+            PlanGraphDeps(
+                settings=settings,
+                store=store,
+                recorder=recorder,
+                planner=self.planner,
+            ),
+            checkpointer,
+        )
+        self.graphs[RunWorkflow.PLAN] = self.plan_graph
+
+    def _graph_for(self, run: Run):
+        try:
+            workflow = RunWorkflow(run.workflow)
+        except ValueError:
+            workflow = RunWorkflow.IMPLEMENT
+        return self.graphs.get(workflow, self.graph)
 
     async def _emit_status(self, run_id: str, run: Run) -> None:
         await self.recorder.emit(
@@ -84,7 +116,7 @@ class GraphRunner:
                 logger.debug("could not log the cancellation of run %s", run_id)
             return True
 
-    async def _invoke(self, run: Run, graph_input) -> dict | None:
+    async def _invoke(self, run: Run, graph_input, graph) -> dict | None:
         """Run the graph to completion, interrupting it on a cancel request.
 
         Returns the graph result, or `None` when the run was cancelled while
@@ -92,7 +124,7 @@ class GraphRunner:
         """
         config = {"configurable": {"thread_id": run.id}}
         graph_task: asyncio.Task = asyncio.create_task(
-            self.graph.ainvoke(graph_input, config), name=f"graph-{run.id}"
+            graph.ainvoke(graph_input, config), name=f"graph-{run.id}"
         )
         watcher: asyncio.Task = asyncio.create_task(
             self._watch_cancel(run.id), name=f"cancel-watch-{run.id}"
@@ -152,7 +184,7 @@ class GraphRunner:
             }
 
         try:
-            result = await self._invoke(run, graph_input)
+            result = await self._invoke(run, graph_input, self._graph_for(run))
         except RunCancelled:
             await self._cancelled(run)
             return
@@ -187,22 +219,36 @@ class GraphRunner:
             pr_number=result.get("pr_number"),
             pr_state=result.get("pr_state"),
             merged_sha=result.get("merged_sha"),
+            issue_links=result.get("issue_links"),
         )
         if updated:
-            await self.recorder.emit(
-                run.id,
-                "artifact.updated",
-                message="Diff ready",
-                data={
-                    "files": result.get("changed_files") or [],
-                    "branch": result.get("branch"),
-                    "commit_sha": result.get("commit_sha"),
-                    "pr_url": result.get("pr_url"),
-                    "pr_number": result.get("pr_number"),
-                    "pr_state": result.get("pr_state"),
-                    "merged_sha": result.get("merged_sha"),
-                },
-            )
+            if run.workflow == RunWorkflow.PLAN:
+                # The plan workflow's artifact is the filed issues, not a diff.
+                await self.recorder.emit(
+                    run.id,
+                    "run.issues",
+                    message=f"{len(updated.issue_links)} issue(s) filed",
+                    data={
+                        "issues": [
+                            link.model_dump(mode="json") for link in updated.issue_links
+                        ]
+                    },
+                )
+            else:
+                await self.recorder.emit(
+                    run.id,
+                    "artifact.updated",
+                    message="Diff ready",
+                    data={
+                        "files": result.get("changed_files") or [],
+                        "branch": result.get("branch"),
+                        "commit_sha": result.get("commit_sha"),
+                        "pr_url": result.get("pr_url"),
+                        "pr_number": result.get("pr_number"),
+                        "pr_state": result.get("pr_state"),
+                        "merged_sha": result.get("merged_sha"),
+                    },
+                )
             await self._emit_status(run.id, updated)
 
     async def _close_session(self, run: Run) -> None:
@@ -217,7 +263,7 @@ class GraphRunner:
         """
         handle: AgentHandle | None = None
         try:
-            snapshot = await self.graph.aget_state(
+            snapshot = await self._graph_for(run).aget_state(
                 {"configurable": {"thread_id": run.id}}
             )
             handle = AgentHandle.from_dict(
@@ -228,7 +274,10 @@ class GraphRunner:
         if handle is None or handle.instance_id != run.id:
             handle = AgentHandle(instance_id=run.id, session_id="")
         try:
-            await self.agent.close(handle)
+            # The session owner follows the workflow: the planner's session
+            # for plan runs, the implementer's otherwise. Close is idempotent.
+            owner = self.planner if run.workflow == RunWorkflow.PLAN else self.agent
+            await owner.close(handle)
         except Exception:  # noqa: BLE001 - cleanup must not mask the failure
             logger.warning(
                 "could not close the agent session for run %s", run.id, exc_info=True

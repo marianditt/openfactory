@@ -239,6 +239,9 @@ def test_render_agent_skills_writes_custom_skills(tmp_path: Path) -> None:
     assert [path.relative_to(tmp_path).as_posix() for path in written] == [
         ".openfactory/skills/implementer/SKILL.md",
         ".openfactory/skills/reviewer/SKILL.md",
+        # The manifest validator adds the planner's default entry, so its
+        # skill renders too — `up` must not need operator action for it.
+        ".openfactory/skills/planner/SKILL.md",
     ]
     implementer = (tmp_path / ".openfactory" / "skills" / "implementer" / "SKILL.md").read_text(
         encoding="utf-8"

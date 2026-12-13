@@ -11,8 +11,12 @@ Base URL: `/api`. JSON in/out unless noted. The cockpit is the only client.
   "id": "run_...",
   "status": "queued|running|needs_input|succeeded|failed|cancelled",
   "task": "string",
+  "workflow": "implement|plan",
   "repo": "string|null",
   "issue": "string|null",
+  "issue_links": [
+    { "title": "Add the report module", "url": "https://github.com/…", "number": 41, "cluster": "reporting" }
+  ],
   "branch": "string|null",
   "commit_sha": "string|null",
   "base_sha": "string|null",
@@ -32,6 +36,10 @@ Base URL: `/api`. JSON in/out unless noted. The cockpit is the only client.
 }
 ```
 
+`workflow` selects the graph a run executes: `implement` (default) is the coding pipeline;
+`plan` is the interview-and-file-issues workflow. `issue_links` is the issues a plan run filed
+on the work tracker, in filing order — empty for implement runs.
+
 ### Event
 
 ```jsonc
@@ -39,7 +47,7 @@ Base URL: `/api`. JSON in/out unless noted. The cockpit is the only client.
   "id": 42,
   "run_id": "run_...",
   "seq": 7,
-  "type": "run.created|run.status|phase.started|phase.finished|log|interrupt.created|interrupt.answered|artifact.updated|run.pr|error",
+  "type": "run.created|run.status|phase.started|phase.finished|log|interrupt.created|interrupt.answered|artifact.updated|run.pr|run.issues|issue.created|error",
   "level": "info|warn|error",
   "message": "string|null",
   "data": { },
@@ -155,9 +163,21 @@ default.
       "default": "claude-opus-5",
       "available": ["claude-opus-5", "glm-5.3", "kimi-k3"]
     }
+  },
+  {
+    "name": "planner",
+    "skill": "# OpenFactory planner\n\nYou are the planner inside OpenFactory…",
+    "model": {
+      "current": "claude-haiku-5-5",
+      "default": "claude-haiku-5-5",
+      "available": ["claude-opus-5", "glm-5.3", "kimi-k3"]
+    }
   }
 ]
 ```
+The implementer runs the `implement` workflow; the planner runs the `plan` workflow. Each
+rides its own gateway alias (`factory/coder`, `factory/planner`) and its own cheap-but-
+effective default model.
 
 ### `PUT /api/agents/{name}/model`
 Switch one agent's model. The choice is persisted in the database and used from the next run
@@ -172,8 +192,22 @@ Create and enqueue a run.
 
 Request:
 ```jsonc
-{ "task": "Add a health check endpoint", "repo": "acme/widgets", "issue": null }
+{
+  "task": "Add a health check endpoint",
+  "repo": "acme/widgets",
+  "issue": null,
+  "workflow": "implement"
+}
 ```
+`workflow` is optional and defaults to `implement`. With `"workflow": "plan"`, the task is a
+feature idea, not a coding assignment: the planner agent interviews the human (one question
+per round, through `agent_question` interrupts), proposes a breakdown into small,
+well-clustered issues, and — after the human confirms through the `graph_decision` interrupt
+(`File the issues` / `Keep refining`) — files them on the configured issue tracker
+(`OPENFACTORY_ISSUE_TRACKER`, GitHub today). The finished run carries them in `issue_links`.
+Refusing to file asks for revision feedback (free text) and re-enters the interview, so the
+loop closes only when the agent is satisfied *and* the human confirms.
+
 `repo` may be omitted when a default repository is configured. Production runs require an
 activated factory: if no repository or agent runtime is connected, the API returns `409` with
 guidance back to cockpit setup. A missing `repo` with a connected default returns `400` instead
@@ -219,9 +253,9 @@ Response: `200` + updated `Interrupt`. `409` if not pending.
 
 `agent_question` interrupts take any free-text answer — it is consumed by the agent.
 Decision interrupts (`pr_review`, `graph_decision`) take **only one of their listed
-`choices`** (exactly, e.g. `"Reject and close"`); anything else is refused with `409`
-and the interrupt stays pending. Free text is never parsed into a merge, close, or
-fail action.
+`choices`** (exactly, e.g. `"Reject and close"`, or the plan confirm's `"File the issues"` /
+`"Keep refining"`); anything else is refused with `409` and the interrupt stays pending.
+Free text is never parsed into a merge, close, fail, or file action.
 
 ### `GET /api/runs/{run_id}/diff`
 Unified diff + changed file list for the run's workspace, computed from `base_sha` to the run's
@@ -277,4 +311,13 @@ Standard FastAPI status codes (400/404/409/503).
   can never merge or close a PR. Decision interrupts render as buttons only in the
   cockpit — free text is reserved for `agent_question`, where the answer goes to the
   agent.
+- Plan runs pause on the same two shapes: `agent_question` for interview questions and
+  revision feedback, and a `graph_decision` whose `choices` are `File the issues` /
+  `Keep refining` (nothing destructive). The `file` phase emits one `issue.created` per
+  issue and the success path emits a final `run.issues` summary — the plan workflow's
+  counterpart of the implementer's `artifact.updated`.
+- Issues are filed through the pluggable issue-tracker connector (`OPENFACTORY_ISSUE_TRACKER`).
+  `github` is built in; plugin connectors can register more (Jira, Azure-style, …) without
+  touching the graph. Partial filing failures persist the links that did land and fail the
+  run with a per-issue report.
 - The backend enforces one running job; extra runs stay `queued`.

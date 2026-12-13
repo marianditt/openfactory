@@ -4,31 +4,60 @@ import {
   CornerDownLeft,
   GitBranch,
   Hash,
+  ListChecks,
   Loader2,
   Sparkles,
+  Wrench,
 } from "lucide-react";
 import { useConfig, useCreateRun } from "../hooks/useRuns";
-import type { Run } from "../lib/types";
+import type { Run, RunWorkflow } from "../lib/types";
 import { Button } from "./ui/button";
 import { Input, Textarea } from "./ui/input";
 import { cn } from "../lib/cn";
+
+const WORKFLOWS: {
+  id: RunWorkflow;
+  label: string;
+  hint: string;
+  Icon: typeof Wrench;
+}[] = [
+  {
+    id: "implement",
+    label: "Implement",
+    hint: "Code the change, checks-gated, merged by review.",
+    Icon: Wrench,
+  },
+  {
+    id: "plan",
+    label: "Plan",
+    hint: "Interview the idea, file small clustered issues.",
+    Icon: ListChecks,
+  },
+];
 
 export function Composer({ onCreated }: { onCreated: (run: Run) => void }) {
   const [task, setTask] = useState("");
   const [repo, setRepo] = useState("");
   const [issue, setIssue] = useState("");
+  const [workflow, setWorkflow] = useState<RunWorkflow>("implement");
   const [advanced, setAdvanced] = useState(false);
   const create = useCreateRun();
   const config = useConfig();
   const repoHint = config.data?.repo_default
     ? `${config.data.repo_default} (default)`
     : "owner/name (required)";
+  const active = WORKFLOWS.find((item) => item.id === workflow) ?? WORKFLOWS[0];
 
   const submit = () => {
     const value = task.trim();
     if (!value || create.isPending) return;
     create.mutate(
-      { task: value, repo: repo.trim() || null, issue: issue.trim() || null },
+      {
+        task: value,
+        repo: repo.trim() || null,
+        issue: issue.trim() || null,
+        workflow,
+      },
       {
         onSuccess: (run) => {
           setTask("");
@@ -57,6 +86,26 @@ export function Composer({ onCreated }: { onCreated: (run: Run) => void }) {
       </div>
 
       <div className="px-4 pt-3">
+        <div className="mb-2 flex gap-1 rounded-lg border border-midnight-700/60 bg-midnight-950/60 p-1">
+          {WORKFLOWS.map(({ id, label, hint, Icon }) => (
+            <button
+              key={id}
+              type="button"
+              title={hint}
+              onClick={() => setWorkflow(id)}
+              className={cn(
+                "flex flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs transition",
+                workflow === id
+                  ? "bg-glow/15 text-ink shadow-[0_0_16px_-6px_rgba(111,140,255,0.6)]"
+                  : "text-ink-faint hover:text-ink-muted",
+              )}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              {label}
+            </button>
+          ))}
+        </div>
+        <p className="mb-2 text-[11px] text-ink-faint">{active.hint}</p>
         <Textarea
           value={task}
           onChange={(event) => setTask(event.target.value)}
@@ -66,7 +115,11 @@ export function Composer({ onCreated }: { onCreated: (run: Run) => void }) {
               submit();
             }
           }}
-          placeholder="Describe the change you want. e.g. Add a health-check endpoint with a test."
+          placeholder={
+            workflow === "plan"
+              ? "Describe the feature idea. e.g. A reporting dashboard for run history."
+              : "Describe the change you want. e.g. Add a health-check endpoint with a test."
+          }
           rows={4}
           className="border-midnight-600/60 bg-midnight-950/70"
         />

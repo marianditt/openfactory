@@ -33,3 +33,9 @@ class RunState(TypedDict, total=False):
     # which stage ("checks" | "verify") produced it.
     check_report: str | None
     check_stage: str | None
+    # Plan workflow: the drafts the planner proposed (title, body, cluster)
+    # and the links the issue tracker returned after filing them.
+    issue_drafts: list[dict] | None
+    issue_links: list[dict] | None
+    # The human's confirmation of the proposed breakdown (a PLAN choice).
+    plan_decision: str | None

@@ -3,7 +3,14 @@ from pathlib import Path
 import pytest
 
 from openfactory.db import connect, init_db
-from openfactory.models import InterruptKind, InterruptStatus, RunCreate, RunStatus
+from openfactory.models import (
+    InterruptKind,
+    InterruptStatus,
+    IssueLink,
+    RunCreate,
+    RunStatus,
+    RunWorkflow,
+)
 from openfactory.store import Store
 
 
@@ -124,6 +131,59 @@ async def test_finishing_a_run_clears_a_stale_cancel_request(store: Store) -> No
     assert finished.cancel_requested is False
 
 
+async def test_plan_workflow_and_issue_links_roundtrip(store: Store) -> None:
+    """The plan run's workflow discriminator and filed-issue links persist."""
+    run = await store.create_run(
+        RunCreate(task="A reporting feature", workflow=RunWorkflow.PLAN)
+    )
+    assert run.workflow is RunWorkflow.PLAN
+
+    # An omitted workflow is the coding pipeline, never guessed.
+    plain = await store.create_run(RunCreate(task="Add a health check"))
+    assert plain.workflow is RunWorkflow.IMPLEMENT
+
+    links = [
+        IssueLink(title="Add the report module", url="https://x.test/1", number=1,
+                  cluster="reporting"),
+        IssueLink(title="Cover it with a test", url="https://x.test/2", number=2,
+                  cluster="reporting"),
+    ]
+    finished = await store.finish_run(
+        run.id, RunStatus.SUCCEEDED, summary="2 issue(s) filed", issue_links=links
+    )
+    assert finished is not None
+    assert finished.issue_links == links
+
+    # A later update without links preserves the filed ones: the issues exist
+    # on the tracker whether or not the run's row is touched again.
+    await store.update_run(run.id, summary="refreshed")
+    again = await store.get_run(run.id)
+    assert again is not None
+    assert again.issue_links == links
+
+
+async def test_garbage_rows_decode_to_defaults(tmp_path: Path) -> None:
+    """Legacy or tampered rows never crash a read; they degrade safely."""
+    db_path = tmp_path / "garbage.db"
+    await init_db(db_path)
+    async with connect(db_path) as conn:
+        await conn.execute(
+            "INSERT INTO runs (id, status, task, workflow, issue_links, created_at, "
+            "updated_at) VALUES ('run_bad', 'queued', 'task', 'weird', 'not json', "
+            "'2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z')"
+        )
+        await conn.commit()
+
+    store = Store(db_path)
+    await store.init()
+    run = await store.get_run("run_bad")
+    assert run is not None
+    # An unknown workflow executes the coding pipeline; unusable links read
+    # as "nothing was filed yet".
+    assert run.workflow is RunWorkflow.IMPLEMENT
+    assert run.issue_links == []
+
+
 async def test_migration_adds_cancel_requested(tmp_path: Path) -> None:
     """Databases created before the flag existed gain the column."""
     db_path = tmp_path / "legacy.db"
@@ -145,6 +205,9 @@ async def test_migration_adds_cancel_requested(tmp_path: Path) -> None:
         cursor = await conn.execute("PRAGMA table_info(runs)")
         names = {row["name"] for row in await cursor.fetchall()}
     assert "cancel_requested" in names
+    # The plan workflow's columns arrive the same way.
+    assert "workflow" in names
+    assert "issue_links" in names
 
     # The migrated column behaves: a run row can carry and drop the flag.
     store = Store(db_path)

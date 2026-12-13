@@ -10,7 +10,9 @@ from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 
 from .. import __version__
+from ..agents.base import PLANNER
 from ..automation.graph import GATE_CHOICES, PR_REVIEW_CHOICES, PR_REVIEW_REJECT
+from ..automation.plan import PLAN_CHOICES
 from ..connectors.models import (
     available_model_connectors,
     connector_models,
@@ -80,7 +82,9 @@ async def health(request: Request) -> HealthResponse:
 
 
 async def _agent_public(name: str, skill: str, settings, store) -> AgentPublic:
-    default = settings.coder_model_id
+    # Each agent rides its own gateway alias and default model; the operator's
+    # database choice (if any) wins over the connector default.
+    default = settings.planner_model_id if name == PLANNER else settings.coder_model_id
     chosen = await store.get_agent_model(name) if store is not None else None
     return AgentPublic(
         name=name,
@@ -382,8 +386,13 @@ def _allowed_choices(interrupt: Interrupt) -> list[str]:
     raw = interrupt.payload.get("choices")
     if isinstance(raw, list) and raw:
         return [str(item) for item in raw]
-    # Legacy or tampered rows: fall back to the choices the graph defines.
-    return PR_REVIEW_CHOICES if interrupt.kind is InterruptKind.PR_REVIEW else GATE_CHOICES
+    # Legacy or tampered rows: fall back to the choices the graphs define.
+    if interrupt.kind is InterruptKind.PR_REVIEW:
+        return PR_REVIEW_CHOICES
+    if interrupt.kind is InterruptKind.GRAPH_DECISION:
+        # Both the checks gate and the plan confirm ride this kind.
+        return GATE_CHOICES + PLAN_CHOICES
+    return []
 
 
 @router.post(

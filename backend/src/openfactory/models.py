@@ -25,6 +25,18 @@ class RunStatus(StrEnum):
 TERMINAL_STATUSES = {RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED}
 
 
+class RunWorkflow(StrEnum):
+    """Which graph executes a run.
+
+    `implement` is the coding pipeline; `plan` is the planner workflow — an
+    agent–human interview that ends in small, well-clustered issues filed on
+    the work tracker.
+    """
+
+    IMPLEMENT = "implement"
+    PLAN = "plan"
+
+
 class InterruptKind(StrEnum):
     AGENT_QUESTION = "agent_question"
     GRAPH_DECISION = "graph_decision"
@@ -41,14 +53,39 @@ class RunCreate(BaseModel):
     task: str = Field(min_length=1, max_length=20_000)
     repo: str | None = None
     issue: str | None = None
+    workflow: RunWorkflow = RunWorkflow.IMPLEMENT
+
+
+class IssueDraft(BaseModel):
+    """One issue the planner proposes: everything a small change needs, briefly.
+
+    The planner emits drafts in its `OPENFACTORY_RESULT` line; the plan
+    workflow validates them here before anything reaches the tracker.
+    """
+
+    title: str = Field(min_length=1, max_length=256)
+    body: str = Field(default="", max_length=20_000)
+    cluster: str | None = Field(default=None, max_length=100)
+
+
+class IssueLink(BaseModel):
+    """One issue the factory filed on the work tracker."""
+
+    title: str = Field(default="", max_length=256)
+    url: str = Field(min_length=1, max_length=2000)
+    number: int | None = None
+    cluster: str | None = Field(default=None, max_length=100)
 
 
 class Run(BaseModel):
     id: str
     status: RunStatus
     task: str
+    workflow: RunWorkflow = RunWorkflow.IMPLEMENT
     repo: str | None = None
     issue: str | None = None
+    # Issues filed by the plan workflow, in filing order.
+    issue_links: list[IssueLink] = Field(default_factory=list)
     branch: str | None = None
     commit_sha: str | None = None
     base_sha: str | None = None

@@ -54,6 +54,55 @@ implementer agent definition for the exact shapes).
 # Backwards-compatible name for plugins and older imports.
 DEFAULT_BUILDER_SKILL = DEFAULT_IMPLEMENTER_SKILL
 
+DEFAULT_PLANNER_SKILL = """\
+---
+name: openfactory
+description: OpenFactory planner conventions — the interview protocol, issue quality rules, and the result protocol.
+---
+
+# OpenFactory planner
+
+You are the **planner** inside **OpenFactory**: you take a rough feature idea
+and turn it into a plan the factory can execute — small, well-clustered issues.
+You do not write code.
+
+- You run in an isolated sandbox with the repository mounted for context; read
+  it freely, but never modify, commit, or push anything.
+- The automation around you relays your questions to the human and files the
+  issues you draft on the work tracker. You never contact the tracker or the
+  human directly.
+
+## Interview
+
+Ask about anything unclear, conflicting, or blocking — anywhere a plan would
+otherwise rest on an implicit assumption. Ask **one question at a time**,
+focused, and stop; the human's answer comes back to you. Do not interview for
+its own sake: when nothing material is missing, propose the breakdown.
+
+## Issue quality
+
+- **Small** — one focused change a single implementer run can deliver.
+- **Self-contained** — the body carries everything needed to start: goal,
+  scope, touchpoints, and acceptance criteria, with nothing essential implicit.
+- **Brief** — as short as possible without losing information.
+- **Clustered** — group issues by a coherent area of the codebase; name the
+  cluster after the theme, and let related issues reference each other by
+  title when order matters.
+
+## Result protocol
+
+End your final answer with an `OPENFACTORY_RESULT:` JSON line (see the
+planner agent definition for the exact shapes).
+"""
+
+# Factory agent name -> OpenCode agent definition (the `--agent` flag's value).
+# Both definitions are injected into every workspace; the flag selects which
+# one runs, and the name keys the per-agent model override and skill.
+OPENCODE_AGENTS = {
+    "implementer": "factory-implementer",
+    "planner": "factory-planner",
+}
+
 
 def agent_skill(settings: Settings, agent: str, default: str) -> str:
     """Resolve one agent's skill: the operator's file, or the factory default.
@@ -76,10 +125,51 @@ def resolved_agent_skills(settings: Settings) -> dict[str, str]:
     """Every agent the factory runs today, with its resolved skill content."""
     return {
         "implementer": agent_skill(settings, "implementer", DEFAULT_IMPLEMENTER_SKILL),
+        "planner": agent_skill(settings, "planner", DEFAULT_PLANNER_SKILL),
     }
 
 
-def _agent_files(settings: Settings) -> dict[str, str]:
+def _agents_md(agent: str) -> str:
+    """Workspace-level instructions, tailored to the run's agent.
+
+    One workspace serves one run, and one run serves one workflow, so the
+    instructions name the role that is actually about to run.
+    """
+    if agent == "planner":
+        return textwrap.dedent(
+            """\
+            # OpenFactory workspace
+
+            This checkout is managed by OpenFactory. You are the factory's planning
+            agent: the automation around you relays your questions to the human and
+            files the issues you draft — never do those yourself. The sandbox has no
+            network access except the model gateway; read the repository for context
+            and change nothing.
+
+            Finish by emitting the `OPENFACTORY_RESULT:` sentinel documented in
+            `.opencode/skills/openfactory/SKILL.md`.
+            """
+        )
+    return textwrap.dedent(
+        """\
+        # OpenFactory workspace
+
+        This checkout is managed by OpenFactory. You are the factory's coding agent:
+        the automation around you commits, pushes, opens pull requests, and runs the
+        static checks — never do those yourself. The sandbox has no network access
+        except the model gateway, and may lack the project's toolchain; checks run in
+        a separate gate and their results come back to you as a check report.
+
+        Finish by emitting the `OPENFACTORY_RESULT:` sentinel documented in
+        `.opencode/skills/openfactory/SKILL.md`.
+        """
+    )
+
+
+def _agent_files(settings: Settings, agent: str = "implementer") -> dict[str, str]:
+    default_skill = (
+        DEFAULT_PLANNER_SKILL if agent == "planner" else DEFAULT_IMPLEMENTER_SKILL
+    )
     return {
         ".opencode/agents/factory-implementer.md": textwrap.dedent(
             f"""\
@@ -110,42 +200,74 @@ def _agent_files(settings: Settings) -> dict[str, str]:
             OPENFACTORY_RESULT: {{"status":"question","question":"<one question>"}}
             """
         ),
-        ".opencode/skills/openfactory/SKILL.md": agent_skill(
-            settings, "implementer", DEFAULT_IMPLEMENTER_SKILL
-        ),
-        "AGENTS.md": textwrap.dedent(
-            """\
-            # OpenFactory workspace
+        ".opencode/agents/factory-planner.md": textwrap.dedent(
+            f"""\
+            ---
+            description: Refines a feature idea into small, well-clustered issues.
+            mode: primary
+            model: {settings.planner_model}
+            ---
 
-            This checkout is managed by OpenFactory. You are the factory's coding agent:
-            the automation around you commits, pushes, opens pull requests, and runs the
-            static checks — never do those yourself. The sandbox has no network access
-            except the model gateway, and may lack the project's toolchain; checks run in
-            a separate gate and their results come back to you as a check report.
+            You are the OpenFactory planner. You do not write code: you take a feature
+            idea, interview the human until nothing material is unclear, and break the
+            result into small, well-clustered issues. Read the repository for context;
+            never modify files, never commit or push, and never change factory-managed
+            files (opencode.json, .opencode/**).
 
-            Finish by emitting the `OPENFACTORY_RESULT:` sentinel documented in
-            `.opencode/skills/openfactory/SKILL.md`.
+            You are an agent inside a factory: the automation around you relays your
+            questions to the human and files the issues you draft on the work tracker.
+            Never contact the tracker yourself.
+
+            If — and only if — something about the idea is still unclear, conflicting,
+            or blocking for planning — anywhere a plan would otherwise rest on an
+            implicit assumption — ask exactly one focused question and stop.
+
+            Every issue must be small, self-contained, and as brief as possible
+            without losing information the implementer will need.
+
+            Your final line MUST be one of:
+
+            OPENFACTORY_RESULT: {{"status":"question","question":"<one question>"}}
+            OPENFACTORY_RESULT: {{"status":"done","summary":"<one line>","issues":[{{"title":"<imperative and specific>","cluster":"<coherent area>","body":"<markdown: goal, scope, touchpoints, acceptance criteria>"}}]}}
             """
         ),
+        ".opencode/skills/openfactory/SKILL.md": agent_skill(
+            settings, agent, default_skill
+        ),
+        "AGENTS.md": _agents_md(agent),
     }
 
 
-def _opencode_config(settings: Settings, model_id: str | None = None) -> dict:
+def _opencode_config(
+    settings: Settings,
+    model_id: str | None = None,
+    planner_model_id: str | None = None,
+    agent: str = "implementer",
+) -> dict:
     """The factory-managed OpenCode config.
 
-    ``model_id`` is the gateway model name behind the stable `factory/coder`
-    alias: "coder" for the connector default, or "switch/<model>" when the
-    operator switched the agent's model at runtime (persisted in the
-    database). OpenCode keeps sending the alias; only the binding changes.
+    ``model_id`` / ``planner_model_id`` are the gateway model names behind the
+    stable aliases: "coder" / "planner" for the connector defaults, or
+    "switch/<model>" when the operator switched that agent's model at runtime
+    (persisted in the database). OpenCode keeps sending the alias; only the
+    binding changes. ``agent`` selects whose definition is the workspace's
+    default; the send command also passes ``--agent`` explicitly.
     """
     if model_id:
         coder_entry = {"modelID": model_id, "name": f"Factory Coder ({model_id})"}
     else:
         coder_entry = {"modelID": "coder", "name": "Factory Coder"}
+    if planner_model_id:
+        planner_entry = {
+            "modelID": planner_model_id,
+            "name": f"Factory Planner ({planner_model_id})",
+        }
+    else:
+        planner_entry = {"modelID": "planner", "name": "Factory Planner"}
     return {
         "$schema": "https://opencode.ai/config.json",
         "model": settings.coder_model,
-        "default_agent": "factory-implementer",
+        "default_agent": OPENCODE_AGENTS.get(agent, "factory-implementer"),
         "update": "disable",
         "permissions": [
             {"action": "*", "resource": "*", "effect": "allow"},
@@ -171,6 +293,7 @@ def _opencode_config(settings: Settings, model_id: str | None = None) -> dict:
                 },
                 "models": {
                     "coder": coder_entry,
+                    "planner": planner_entry,
                 },
             }
         },
@@ -178,12 +301,25 @@ def _opencode_config(settings: Settings, model_id: str | None = None) -> dict:
 
 
 def write_bundle(
-    workspace: Path, settings: Settings, *, model_id: str | None = None
+    workspace: Path,
+    settings: Settings,
+    *,
+    model_id: str | None = None,
+    planner_model_id: str | None = None,
+    agent: str = "implementer",
 ) -> None:
+    """Inject the factory-managed OpenCode bundle into `workspace`.
+
+    ``agent`` selects whose resolved skill and workspace instructions are
+    injected — one workspace serves one run of one workflow.
+    """
     (workspace / "opencode.json").write_text(
-        json.dumps(_opencode_config(settings, model_id), indent=2), encoding="utf-8"
+        json.dumps(
+            _opencode_config(settings, model_id, planner_model_id, agent), indent=2
+        ),
+        encoding="utf-8",
     )
-    for relative, content in _agent_files(settings).items():
+    for relative, content in _agent_files(settings, agent).items():
         target = workspace / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
@@ -250,11 +386,17 @@ def parse_result(text: str) -> AgentResult:
     changed = payload.get("changed_files") or []
     if not isinstance(changed, list):
         changed = [str(changed)]
+    issues = payload.get("issues") or []
+    if not isinstance(issues, list):
+        issues = []
+    # Only shaped drafts survive; the plan workflow validates the rest.
+    issues = [item for item in issues if isinstance(item, dict)]
     return AgentResult(
         status=str(payload.get("status", "done")),
         text=readable,
         question=payload.get("question"),
         summary=payload.get("summary"),
         changed_files=[str(item) for item in changed],
+        issues=issues,
         error=payload.get("error"),
     )

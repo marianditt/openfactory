@@ -2,15 +2,18 @@
 
 A connector is the "source of models" — exactly like a repo connector is the
 source of code. Swapping the connector changes where LiteLLM forwards requests,
-while the alias OpenCode sees (`factory/coder`) stays stable.
+while the aliases OpenCode sees (`factory/coder`, `factory/planner`) stay
+stable. Each agent rides its own alias, so the implementer and the planner can
+sit on different upstream models.
 
-Besides the stable `coder` alias, every connector renders a `switch/*`
-wildcard entry that passes any concrete model id from the connector's catalog
+Besides the stable aliases, every connector renders a `switch/*` wildcard
+entry that passes any concrete model id from the connector's catalog
 straight through. The backend can then switch an agent's model at runtime
 (persisted in the database, see `store.set_agent_model`): the chosen id rides
 as `switch/<model>` in the OpenCode provider's `modelID`, and LiteLLM routes it
 to the same upstream with the raw model name. Wildcard routing and
-`["coder", "switch/*"]` key restrictions are verified LiteLLM behavior.
+`["coder", "planner", "switch/*"]` key restrictions are verified LiteLLM
+behavior.
 """
 
 from __future__ import annotations
@@ -57,9 +60,9 @@ def switch_model_id(model: str) -> str:
     return f"switch/{model}"
 
 
-# Virtual keys for agent sessions carry both the stable alias and the switch
-# namespace, so any model the operator picks stays reachable.
-KEY_MODELS = ["coder", SWITCH_MODEL]
+# Virtual keys for agent sessions carry both stable aliases and the switch
+# namespace, so any model the operator picks for either agent stays reachable.
+KEY_MODELS = ["coder", "planner", SWITCH_MODEL]
 
 
 class ModelConnector(Protocol):
@@ -83,9 +86,10 @@ class OpenCodeZenConnector:
         "OpenCode Console pay-as-you-go (https://opencode.ai/inference) via LiteLLM"
     )
     # The preset the cockpit applies when this connector is selected: its
-    # endpoint and default coder model. `None` keeps the current values.
+    # endpoint and default models per agent. `None` keeps the current values.
     default_base_url: str | None = "https://opencode.ai/inference/openai/v1"
     default_coder_model: str | None = "claude-opus-5"
+    default_planner_model: str | None = "claude-haiku-5-5"
 
     def litellm_config(self, settings: Settings) -> dict[str, Any]:
         return _opencode_litellm_config(settings)
@@ -105,6 +109,9 @@ class OpenCodeGoConnector:
     description: str = "OpenCode Go (https://opencode.ai/inference/go) via LiteLLM"
     default_base_url: str | None = "https://opencode.ai/inference/go/openai/v1"
     default_coder_model: str | None = "glm-5.3"
+    # Go serves its own catalog, so the planner follows the verified Go model
+    # rather than the Console haiku default; the picker can switch it per agent.
+    default_planner_model: str | None = "glm-5.3"
 
     def litellm_config(self, settings: Settings) -> dict[str, Any]:
         return _opencode_litellm_config(settings, session=True)
@@ -129,6 +136,16 @@ def _opencode_litellm_config(
                 "model_name": "coder",
                 "litellm_params": {
                     "model": _qualify(settings.zen_coder_model),
+                    "api_base": settings.zen_base_url,
+                    **params,
+                },
+            },
+            {
+                # The planner's alias: a cheap-but-effective default, since
+                # interviewing and drafting issues needs no flagship model.
+                "model_name": "planner",
+                "litellm_params": {
+                    "model": _qualify(settings.zen_planner_model),
                     "api_base": settings.zen_base_url,
                     **params,
                 },
@@ -161,9 +178,10 @@ class OpenAICompatibleConnector:
 
     name: str = "openai-compatible"
     description: str = "Any OpenAI-compatible chat-completions endpoint"
-    # Custom endpoints keep whatever base URL and model the operator set.
+    # Custom endpoints keep whatever base URL and models the operator set.
     default_base_url: str | None = None
     default_coder_model: str | None = None
+    default_planner_model: str | None = None
 
     def litellm_config(self, settings: Settings) -> dict[str, Any]:
         return {
@@ -172,6 +190,14 @@ class OpenAICompatibleConnector:
                     "model_name": "coder",
                     "litellm_params": {
                         "model": _qualify(settings.openai_coder_model),
+                        "api_base": settings.openai_base_url,
+                        "api_key": _env_or_placeholder("OPENFACTORY_OPENAI_API_KEY"),
+                    },
+                },
+                {
+                    "model_name": "planner",
+                    "litellm_params": {
+                        "model": _qualify(settings.openai_planner_model),
                         "api_base": settings.openai_base_url,
                         "api_key": _env_or_placeholder("OPENFACTORY_OPENAI_API_KEY"),
                     },

@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Circle,
   GitCommitHorizontal,
+  ListChecks,
   MessageSquareDot,
   Radio,
   Terminal,
@@ -28,6 +29,8 @@ function iconFor(event: RunEvent) {
     return { Icon: MessageSquareDot, tone: "text-amber-300" };
   if (event.type === "artifact.updated")
     return { Icon: GitCommitHorizontal, tone: "text-emerald-300" };
+  if (event.type === "issue.created" || event.type === "run.issues")
+    return { Icon: ListChecks, tone: "text-emerald-300" };
   if (event.type === "phase.finished")
     return { Icon: CheckCircle2, tone: "text-emerald-400/80" };
   if (event.type === "phase.started")

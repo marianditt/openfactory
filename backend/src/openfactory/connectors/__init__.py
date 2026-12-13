@@ -1,5 +1,14 @@
-"""Connector implementations: repository providers and model sources."""
+"""Connector implementations: repository providers, model sources, and issue trackers."""
 
+from .issues import (
+    CreatedIssue,
+    GitHubIssueTracker,
+    IssueTracker,
+    IssueTrackerError,
+    available_issue_trackers,
+    get_issue_tracker,
+    register_issue_tracker,
+)
 from .models import (
     ModelConnector,
     OpenAICompatibleConnector,
@@ -18,16 +27,23 @@ from .repos import (
 )
 
 __all__ = [
+    "CreatedIssue",
     "DirectoryRepoProvider",
+    "GitHubIssueTracker",
     "GitHubRepoProvider",
+    "IssueTracker",
+    "IssueTrackerError",
     "ModelConnector",
     "OpenCodeZenConnector",
     "OpenCodeGoConnector",
     "OpenAICompatibleConnector",
     "RepoProvider",
+    "available_issue_trackers",
     "available_model_connectors",
     "connector_requires_key",
+    "get_issue_tracker",
     "get_model_connector",
     "get_repo_provider",
+    "register_issue_tracker",
     "render_litellm_config",
 ]

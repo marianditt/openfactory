@@ -23,6 +23,7 @@ import { PhaseGraph } from "../components/PhaseGraph";
 import { LogStream } from "../components/LogStream";
 import { DiffPanel } from "../components/DiffPanel";
 import { InterruptPanel } from "../components/InterruptPanel";
+import { IssuesCard } from "../components/IssuesCard";
 import { PullRequestCard } from "../components/PullRequestCard";
 import { StatusBadge } from "../components/StatusBadge";
 import { Badge } from "../components/ui/badge";
@@ -75,6 +76,11 @@ function RunView({ runId }: { runId: string }) {
         <div className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-glow/50 to-transparent" />
         <div className="flex flex-wrap items-center gap-2">
           <StatusBadge status={run?.status ?? "queued"} />
+          {run?.workflow === "plan" && (
+            <Badge tone="info" className="uppercase">
+              Plan workflow
+            </Badge>
+          )}
           <button
             type="button"
             onClick={copyId}
@@ -165,6 +171,7 @@ function RunView({ runId }: { runId: string }) {
       </div>
 
       {run && (run.pr_number || run.pr_url) && <PullRequestCard run={run} />}
+      {run?.workflow === "plan" && <IssuesCard run={run} />}
 
       {pending.length > 0 && (
         <div id="attention" className="scroll-mt-20">

@@ -24,9 +24,11 @@ from .models import (
     Interrupt,
     InterruptKind,
     InterruptStatus,
+    IssueLink,
     Run,
     RunCreate,
     RunStatus,
+    RunWorkflow,
     utcnow,
 )
 
@@ -43,13 +45,51 @@ def _dt(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value) if value else None
 
 
+def _issue_links_from_db(value: str | None) -> list[IssueLink]:
+    """Decode the JSON `issue_links` column; tolerate garbage rows."""
+    if not value:
+        return []
+    try:
+        items = json.loads(value)
+    except ValueError:
+        return []
+    if not isinstance(items, list):
+        return []
+    links: list[IssueLink] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            links.append(IssueLink.model_validate(item))
+        except ValueError:
+            continue
+    return links
+
+
+def _issue_links_to_db(value) -> str:
+    """Encode issue links (models or plain dicts) for the JSON column."""
+    items: list[dict] = []
+    for item in value or []:
+        if isinstance(item, IssueLink):
+            items.append(item.model_dump(mode="json"))
+        elif isinstance(item, dict):
+            items.append(item)
+    return json.dumps(items)
+
+
 def _run_from_row(row: aiosqlite.Row) -> Run:
+    try:
+        workflow = RunWorkflow(row["workflow"])
+    except ValueError:
+        workflow = RunWorkflow.IMPLEMENT
     return Run(
         id=row["id"],
         status=RunStatus(row["status"]),
         task=row["task"],
+        workflow=workflow,
         repo=row["repo"],
         issue=row["issue"],
+        issue_links=_issue_links_from_db(row["issue_links"]),
         branch=row["branch"],
         commit_sha=row["commit_sha"],
         base_sha=row["base_sha"],
@@ -125,6 +165,7 @@ class Store:
             id=_new_id("run"),
             status=RunStatus.QUEUED,
             task=payload.task,
+            workflow=payload.workflow,
             repo=payload.repo,
             issue=payload.issue,
             created_at=now,
@@ -133,13 +174,14 @@ class Store:
         async with self._write_lock, connect(self.db_path) as conn:
             await conn.execute(
                 """
-                INSERT INTO runs (id, status, task, repo, issue, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO runs (id, status, task, workflow, repo, issue, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run.id,
                     run.status.value,
                     run.task,
+                    run.workflow.value,
                     run.repo,
                     run.issue,
                     _iso(run.created_at),
@@ -196,6 +238,7 @@ class Store:
             "base_sha",
             "summary",
             "error",
+            "issue_links",
             "pr_url",
             "pr_number",
             "pr_state",
@@ -219,6 +262,8 @@ class Store:
                 value = _iso(value)
             if isinstance(value, bool):
                 value = int(value)
+            if key == "issue_links":
+                value = _issue_links_to_db(value)
             values[key] = value
 
         assignments = ", ".join(f"{key} = ?" for key in values)
@@ -251,6 +296,7 @@ class Store:
         pr_number: int | None = None,
         pr_state: str | None = None,
         merged_sha: str | None = None,
+        issue_links: list | None = None,
     ) -> Run | None:
         fields: dict[str, Any] = {
             "status": status,
@@ -277,6 +323,10 @@ class Store:
         ):
             if value is not None:
                 fields[key] = value
+        # Issues the plan workflow filed: persisted when the caller reports
+        # them, preserved otherwise (a failure after filing keeps its links).
+        if issue_links is not None:
+            fields["issue_links"] = issue_links
         return await self.update_run(run_id, **fields)
 
     async def request_cancel(self, run_id: str) -> Run | None:

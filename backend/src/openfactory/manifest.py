@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .config import Settings
 from .models import CheckSpec
-from .opencode.bundle import DEFAULT_IMPLEMENTER_SKILL
+from .opencode.bundle import DEFAULT_IMPLEMENTER_SKILL, DEFAULT_PLANNER_SKILL
 from .paths import (  # noqa: F401 - re-exported for callers of this module
     COMPOSE_NAME,
     COMPOSE_PATH,
@@ -51,10 +51,15 @@ class RuntimeConfig(BaseModel):
 class ModelsConfig(BaseModel):
     connector: str = "opencode-zen"
     coder_alias: str = "factory/coder"
+    planner_alias: str = "factory/planner"
     zen_base_url: str = "https://opencode.ai/inference/openai/v1"
     zen_coder_model: str = "claude-opus-5"
+    # The planner interviews and drafts issues: a haiku/mini-class default is
+    # effective there and keeps the plan workflow cheap.
+    zen_planner_model: str = "claude-haiku-5-5"
     openai_base_url: str = "https://api.openai.com/v1"
     openai_coder_model: str = "gpt-4.1"
+    openai_planner_model: str = "gpt-4.1-mini"
 
     @field_validator("connector")
     @classmethod
@@ -96,10 +101,10 @@ class AgentConfig(BaseModel):
     """Subsettings for one agent the factory runs.
 
     The skill is the markdown injected into every workspace for this agent
-    (`.opencode/skills/openfactory/SKILL.md` for the implementer). `openfactory
-    up` renders it to `.openfactory/skills/<name>/SKILL.md`, which the backend
-    reads at bundle-writing time. More per-agent knobs (model alias, prompts)
-    will grow here as agents are added.
+    (`.opencode/skills/openfactory/SKILL.md`, one directory per agent name).
+    `openfactory up` renders it to `.openfactory/skills/<name>/SKILL.md`,
+    which the backend reads at bundle-writing time. More per-agent knobs
+    (model alias, prompts) will grow here as agents are added.
     """
 
     skill: str = DEFAULT_IMPLEMENTER_SKILL
@@ -117,25 +122,34 @@ class Manifest(BaseModel):
     repository: RepositoryConfig = Field(default_factory=RepositoryConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     checks: ChecksConfig = Field(default_factory=ChecksConfig)
-    # One subsetting per agent. Today: the implementer, in the one workflow.
-    # Later: reviewer/planner/… agents across many workflows — each entry
-    # keeps its own skill and knobs.
+    # One subsetting per agent. Today: the implementer of the coding workflow
+    # and the planner of the plan workflow — each entry keeps its own skill
+    # and knobs.
     agents: dict[str, AgentConfig] = Field(
-        default_factory=lambda: {"implementer": AgentConfig()}
+        default_factory=lambda: {
+            "implementer": AgentConfig(),
+            "planner": AgentConfig(skill=DEFAULT_PLANNER_SKILL),
+        }
     )
     plugins: PluginsConfig = Field(default_factory=PluginsConfig)
 
     @model_validator(mode="before")
     @classmethod
     def _upgrade_agent_names(cls, data: object) -> object:
-        """Adopt manifests written before the builder→implementer rename."""
+        """Adopt manifests written before the builder→implementer rename, and
+        add the planner to manifests written before the plan workflow."""
         if not isinstance(data, dict):
             return data
         agents = data.get("agents")
-        if not isinstance(agents, dict) or "builder" not in agents:
+        if not isinstance(agents, dict):
             return data
         upgraded = dict(agents)
-        upgraded.setdefault("implementer", upgraded.pop("builder"))
+        if "builder" in upgraded:
+            upgraded.setdefault("implementer", upgraded.pop("builder"))
+        # A planner-less manifest still gets the planner's default entry so
+        # `up` renders its skill and the cockpit lists it.
+        if "planner" not in upgraded:
+            upgraded["planner"] = {"skill": DEFAULT_PLANNER_SKILL}
         return {**data, "agents": upgraded}
 
     def settings(self) -> Settings:
@@ -147,11 +161,14 @@ class Manifest(BaseModel):
             env=self.runtime.env,
             agent_runtime=self.runtime.agent_runtime,
             coder_model=models.coder_alias,
+            planner_model=models.planner_alias,
             model_connector=models.connector,
             zen_base_url=models.zen_base_url,
             zen_coder_model=models.zen_coder_model,
+            zen_planner_model=models.zen_planner_model,
             openai_base_url=models.openai_base_url,
             openai_coder_model=models.openai_coder_model,
+            openai_planner_model=models.openai_planner_model,
             repo_connector=self.repository.connector,
             repo_default=self.repository.default,
             repo_default_branch=self.repository.default_branch,
@@ -194,10 +211,13 @@ class Manifest(BaseModel):
             "# Models",
             f"OPENFACTORY_MODEL_CONNECTOR={models.connector}",
             f"OPENFACTORY_CODER_MODEL={models.coder_alias}",
+            f"OPENFACTORY_PLANNER_MODEL={models.planner_alias}",
             f"OPENFACTORY_ZEN_BASE_URL={models.zen_base_url}",
             f"OPENFACTORY_ZEN_CODER_MODEL={models.zen_coder_model}",
+            f"OPENFACTORY_ZEN_PLANNER_MODEL={models.zen_planner_model}",
             f"OPENFACTORY_OPENAI_BASE_URL={models.openai_base_url}",
             f"OPENFACTORY_OPENAI_CODER_MODEL={models.openai_coder_model}",
+            f"OPENFACTORY_OPENAI_PLANNER_MODEL={models.openai_planner_model}",
             "",
             "# Static checks (gate container before commit and push)",
             f"OPENFACTORY_CHECKS_AUTO={1 if self.checks.auto else 0}",

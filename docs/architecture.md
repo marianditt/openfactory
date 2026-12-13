@@ -9,15 +9,23 @@ Milestone 1. It is the source of truth for how the pieces fit together.
   progress, answering interrupts, and reviewing diffs/PRs. Agents never talk to the user directly.
 - **Control plane / backend** — Python FastAPI service. Owns state, the job queue, the LangGraph
   worker, connectors, and the sandbox driver.
-- **Run** — one unit of work: a task/issue against one repo. A run moves through a state machine
+- **Run** — one unit of work: a task/issue against one repo. A run declares its **workflow** —
+  `implement` (the coding pipeline) or `plan` (the interview-and-file-issues pipeline) — which
+  selects the graph that executes it. A run moves through a state machine
   and may pause on an **interrupt**.
 - **Interrupt** — a typed request for human input (`agent_question`, `graph_decision`,
   `pr_review`). Answering it resumes the run. All interrupts surface in the cockpit.
 - **Connector** — an adapter to an external system (GitHub, Jira, AWS, Grafana…). Production ships
-  the GitHub provider; plugins can register more. The test factory adds a fixture provider, which
+  the GitHub repo provider and the GitHub issue tracker; plugins can register more. The test
+  factory adds a fixture provider and a fake tracker, which
   production never registers. Connectors are selected by configuration, not hardcoded, and the repo
   under work is a per-run parameter.
-- **Model connector** — the source of models behind the stable alias (`factory/coder`). Exactly
+- **Issue tracker** — the connector work is *filed* on. Exactly like a repo connector is the source
+  of code, an issue tracker is the destination of planned work: the plan workflow depends on the
+  `IssueTracker` protocol, never on GitHub, so Jira/Azure-style trackers can register later without
+  touching the graph.
+- **Model connector** — the source of models behind the stable aliases (`factory/coder`,
+  `factory/planner`). Exactly
   like a repo connector is the source of code, a model connector decides
   what the alias resolves to (OpenCode Console/Go, an OpenAI-compatible gateway, later
   Anthropic/AWS…). See [`models.md`](models.md).
@@ -30,11 +38,13 @@ Milestone 1. It is the source of truth for how the pieces fit together.
 ```
 Cockpit ──REST + SSE──▶ Backend ──SQLite──▶ runs / events / interrupts / LangGraph checkpoints
                           │
-                          ├─ Worker (1 job at a time) ──▶ LangGraph graph
+                          ├─ Worker (1 job at a time) ──▶ LangGraph graph (per workflow)
                           │                                  │
-                          │                                  ├─ AgentRunner (OpenCode; test: FakeAgent)
+                          │                                  ├─ AgentRunner (implementer | planner;
+                          │                                  │   OpenCode; test: FakeAgent / FakePlannerAgent)
                           │                                  ├─ GateRunner (checks container; test: FakeGate)
-                          │                                  └─ RepoProvider (GitHub; test: fixture)
+                          │                                  ├─ RepoProvider (GitHub; test: fixture)
+                          │                                  └─ IssueTracker (plan runs; GitHub; test: fake)
                           │
                           ├─ SandboxDriver ──docker run──▶ sandbox container (OpenCode, persistent session)
                           │                          └──▶ gate container (static checks)
@@ -52,18 +62,22 @@ time, this is simple and adequate.
 - `db` / `store` — SQLite schema and repositories (runs, events, interrupts).
 - `events` — append-only event log + in-process pub/sub for SSE.
 - `worker` — claims queued runs, executes/resumes the graph, marks results.
-- `automation` — LangGraph state, graph, nodes, runner.
-- `agents` — the production OpenCode AgentRunner plus the persistent-session
+- `automation` — LangGraph state, one graph per workflow (`build_graph` for `implement`,
+  `build_plan_graph` for `plan`), and the runner, which dispatches on `run.workflow`.
+- `agents` — the production OpenCode AgentRunner (one per role: implementer and
+  planner) plus the persistent-session
   runtime (`open` / `send` / `close`, per-instance directories and gateway
   keys, startup reconciliation).
 - `checks` — the static-checks gate: spec resolution, per-repo discovery, and
-  the containerized gate runner.
-- `testing` — test-only FakeAgent, FakeGate, fixture provider, and explicit test-mode installer.
-  Produced code never imports it unless `Settings.testing` is on.
+  the containerized gate runner. Plan runs skip it entirely.
+- `testing` — test-only FakeAgent, FakePlannerAgent, FakeGate, fixture repo
+  provider, fake issue tracker, and the explicit test-mode installer.
+  Production code never imports it unless `Settings.testing` is on.
 - `sandbox` — Docker invocation with security flags; labels every container it
   manages for the startup reconciler.
 - `opencode` — config injection, command building, result-protocol parsing.
-- `connectors` — repo providers (GitHub plus the shared local-directory base) and model connectors
+- `connectors` — repo providers (GitHub plus the shared local-directory base), issue trackers
+  (`IssueTracker` protocol + registry, GitHub built in), and model connectors
   (LiteLLM config), plus the local plugin registry.
 - `opencode` — bundle injection and per-invocation LiteLLM key management.
 - `paths` / `manifest` / `cli` / `scaffold` — canonical `.openfactory/` layout, manifest schema,
@@ -130,6 +144,32 @@ session is closed, and the run lands in `cancelled`. The guard nodes also honor
 the request between phases; if the graph reaches a pause instead, the run is
 cancelled rather than parked in `needs_input`.
 
+### The plan workflow (`workflow: "plan"`)
+
+The same queue, state machine, interrupt machinery, and cancellation semantics — a different
+graph and a different agent. The task is a feature idea, not a coding assignment:
+
+1. The planner agent (its own skill, its own `factory/planner` alias behind a
+   cheap-but-effective model) interviews the human through the same `agent_question`
+   interrupts: **one focused question per round**, about anything unclear, conflicting, or
+   blocking — anywhere a plan would otherwise rest on an implicit assumption. Answers return
+   into the same planner session, so the interview accumulates context.
+2. When the planner has nothing material left to ask, it proposes a breakdown into
+   **small, self-contained, briefly-worded, well-clustered issues** (validated before use:
+   only shaped drafts survive).
+3. A button-only `graph_decision` interrupt shows the proposed breakdown:
+   `File the issues` / `Keep refining` (per ADR 0019, nothing destructive; prose is refused
+   by the respond API). Refusing asks for revision feedback (free text) and re-enters the
+   interview, so the loop closes only when the agent is satisfied *and* the human confirms.
+4. On confirmation, the `file` node files each draft through the configured **issue
+   tracker** (`OPENFACTORY_ISSUE_TRACKER`; GitHub is built in). Filing runs strictly after
+   the interrupt, so a resume can never file twice. Each issue emits an `issue.created`
+   event; the run's `issue_links` carries the links in filing order; the success path emits
+   a `run.issues` summary — the plan counterpart of the implementer's `artifact.updated`.
+   A partial tracker failure persists the links that did land before failing the run.
+
+The planner never writes code: it reads the repository for context and changes nothing.
+
 Providers without pull requests (a custom directory provider, or the test fixture) stop after
 `verify`.
 
@@ -159,13 +199,16 @@ and the terminal `cancelled` status.
 ## 5. Data model (SQLite)
 
 ```
-runs(id, status, task, repo, issue, branch, commit_sha, base_sha, plan, summary, question,
-     error, pr_url, pr_number, pr_state, merged_sha, resume, awaiting_interrupt_id,
+runs(id, status, task, workflow, repo, issue, issue_links, branch, commit_sha, base_sha, plan,
+     summary, error, pr_url, pr_number, pr_state, merged_sha, resume, awaiting_interrupt_id,
      cancel_requested, created_at, updated_at, started_at, finished_at)
 events(id, run_id, seq, type, level, message, data, created_at)
 interrupts(id, run_id, kind, title, body, payload, status, response, created_at, answered_at)
 ```
 
+- `workflow` selects the graph (`implement` default, `plan`); `issue_links` is the JSON array
+  of issues a plan run filed, in order. Both decode tolerantly: a garbage or legacy value
+  degrades to the coding pipeline / "nothing filed yet", never a crash.
 - `events` is append-only and drives SSE replay (`Last-Event-ID`).
 - LangGraph checkpoints live in a separate SQLite database managed by the checkpointer.
 - Persistent agent sessions live on disk under `.openfactory/data/agents/<run>/`:
@@ -180,8 +223,8 @@ All human input is an interrupt with a `kind`:
 
 | kind | Raised by | Payload | Cockpit affordance |
 | --- | --- | --- | --- |
-| `agent_question` | build agent | question text | free-text answer (consumed by the agent) |
-| `graph_decision` | LangGraph node | prompt + choices (e.g. retry/abort) | choice buttons only |
+| `agent_question` | the run's agent (implementer or planner) | question text | free-text answer (consumed by the agent) |
+| `graph_decision` | LangGraph node | prompt + choices (checks gate, plan confirm) | choice buttons only |
 | `pr_review` | review step | PR link/number, summary, branch + choices | approve+merge / reject+close / leave open buttons |
 
 Deterministic actions are answered **only** with the interrupt's defined `choices` — rendered as
@@ -253,25 +296,29 @@ Per job the backend writes a factory-managed bundle into the workspace:
 
 ```
 opencode.json                 providers → LiteLLM, permissions, model/agent defaults
-.opencode/agents/*.md         implementer agent definition
-.opencode/skills/*/SKILL.md   injected skills (factory context, checks policy)
-AGENTS.md                     repository instructions
+.opencode/agents/*.md         implementer and planner agent definitions
+.opencode/skills/*/SKILL.md   injected skills (factory context, checks/interview policy)
+AGENTS.md                     repository instructions, tailored to the run's agent
 ```
 
 The skill is operator-editable: the manifest's per-agent subsettings
 (`agents.<name>.skill`) are the source of truth; `up` renders them to
 `.openfactory/skills/<name>/SKILL.md` (mounted read-only into the backend),
 and the bundle writer injects that file — or the built-in default when absent.
-The default skill tells the agent it operates inside a factory, that the
-factory runs the static checks for it (results arrive as a check report), and
-never to run them itself. `/api/config` exposes each agent's resolved skill so
+The default skills tell each agent it operates inside a factory: the
+implementer learns the factory runs the static checks for it (results arrive
+as a check report) and never to run them itself; the planner learns the
+interview protocol and the issue-quality rules, and never to modify, commit,
+or push. `/api/config` exposes each agent's resolved skill so
 the cockpit settings page can display it.
 
-Then runs:
+Then runs (one workspace serves one run of one workflow, so the flag selects
+the role):
 
 ```bash
 opencode run --standalone --archived --auto --format json \
   --agent factory-implementer --model factory/coder "<prompt>"
+opencode run … --agent factory-planner --model factory/planner "<interview prompt>"
 ```
 
 The run keeps **one persistent OpenCode session** on disk (see
@@ -302,11 +349,13 @@ toolchain.
   offers can ride `switch/<model>` to the same upstream. This powers **runtime model
   switching** — the operator picks an agent's model in the cockpit, the choice is persisted in
   the database (`agent_settings` table), and from the next run the OpenCode alias `factory/coder`
-  binds to `switch/<model>`. No gateway restart is needed (wildcard routing and
-  `["coder", "switch/*"]` key scopes are verified LiteLLM behavior).
-- Agents and OpenCode reference the stable alias (`factory/coder`); swapping the
-  connector or upstream model does not touch prompts or agent config.
-- Per-session virtual keys scope the sandbox to the `coder` alias **and** the `switch/*`
+  (or `factory/planner`) binds to `switch/<model>`. No gateway restart is needed (wildcard routing
+  and `["coder", "planner", "switch/*"]` key scopes are verified LiteLLM behavior).
+- Agents and OpenCode reference the stable aliases (`factory/coder`, `factory/planner`);
+  swapping the connector or upstream model does not touch prompts or agent config. The
+  planner rides a cheap-but-effective default (haiku/mini class) — interviews and issue
+  drafting do not need the implementer's model.
+- Per-session virtual keys scope the sandbox to both agents' aliases **and** the `switch/*`
   namespace (so the operator's choice stays reachable); the backend issues and revokes them.
   If virtual keys are disabled, the master key is the local
   development fallback and `/api/config` reports it.
@@ -321,8 +370,10 @@ toolchain.
 
 ## 11. Extension points
 
-- **Connectors** — implement `RepoProvider` or `ModelConnector` and register through a local
-  plugin (`openfactory add connector repo|model <name>`). See ADR 0010.
+- **Connectors** — implement `RepoProvider`, `IssueTracker`, or `ModelConnector` and register
+  through a local plugin (`openfactory add connector repo|model <name>`; issue trackers
+  register through the same plugin mechanism and `OPENFACTORY_ISSUE_TRACKER`). See ADR 0010
+  and ADR 0020.
 - **Agents** — add Markdown agent definitions under `.opencode/agents/` (bundled per run).
 - **Skills** — add `SKILL.md` folders under `.opencode/skills/`.
 - **Tools** — OpenCode built-ins, MCP servers, or plugins (`mcp` / `plugins` config).
@@ -342,9 +393,11 @@ toolchain.
   example after running Compose by hand first), `doctor` reports it and the fix is
   `sudo chown -R $(id -u):$(id -g) .openfactory` or `sudo rm -rf .openfactory`.
 
-## 12. Explicit non-goals through Milestone 1
+## 12. Explicit non-goals
 
-- Jira, AWS, and Grafana connectors (the interfaces and plugin registry exist).
+- Jira, AWS, and Grafana repo/model connectors (the interfaces and plugin registry exist —
+  and the issue-tracker seam is deliberately protocol-shaped for Jira/Azure-style trackers;
+  see ADR 0020).
 - Multi-repo runs, parallel jobs, multi-user/auth.
 - A hosted installer; the CLI wraps Docker Compose and currently builds from the checkout.
 - Hosted/versioned image distribution (up works from a checkout; publishing images is next).

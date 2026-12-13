@@ -13,17 +13,19 @@ import {
   ClipboardList,
   Code2,
   Eye,
+  FilePlus2,
   Flag,
   FlaskConical,
   GitCommitHorizontal,
   GitMerge,
   GitPullRequestArrow,
+  ListTodo,
   Map,
   MessageSquareDot,
   ShieldCheck,
   type LucideIcon,
 } from "lucide-react";
-import { PHASES, type Run, type RunEvent } from "../lib/types";
+import { phasesFor, type Run, type RunEvent } from "../lib/types";
 import { cn } from "../lib/cn";
 
 export type PhaseState = "pending" | "active" | "done" | "error";
@@ -32,8 +34,9 @@ export function derivePhases(
   events: RunEvent[],
   run: Run | undefined,
 ): Record<string, PhaseState> {
+  const phases = phasesFor(run?.workflow);
   const states: Record<string, PhaseState> = {};
-  for (const phase of PHASES) states[phase.id] = "pending";
+  for (const phase of phases) states[phase.id] = "pending";
 
   for (const event of events) {
     const phase = event.data.phase;
@@ -45,18 +48,24 @@ export function derivePhases(
   if (!run) return states;
 
   if (run.status === "succeeded") {
-    for (const phase of PHASES) states[phase.id] = "done";
+    for (const phase of phases) states[phase.id] = "done";
   } else if (run.status === "queued") {
-    for (const phase of PHASES) states[phase.id] = "pending";
+    for (const phase of phases) states[phase.id] = "pending";
   } else if (run.status === "failed") {
-    const active = PHASES.find((phase) => states[phase.id] === "active");
+    const active = phases.find((phase) => states[phase.id] === "active");
     if (active) states[active.id] = "error";
     else {
-      const pending = PHASES.find((phase) => states[phase.id] === "pending");
+      const pending = phases.find((phase) => states[phase.id] === "pending");
       if (pending) states[pending.id] = "error";
     }
   } else if (run.status === "needs_input") {
-    if (run.pr_number && states.review !== "done") states.review = "active";
+    if (run.workflow === "plan") {
+      // Paused on the confirm decision, an interview question, or feedback.
+      if (states.confirm !== "done" && states.file !== "done") {
+        const waiting = states.confirm === "active" ? "confirm" : "clarify";
+        states[waiting] = "active";
+      }
+    } else if (run.pr_number && states.review !== "done") states.review = "active";
     else if (states.clarify !== "done") states.clarify = "active";
   }
 
@@ -74,6 +83,9 @@ const ICONS: Record<string, LucideIcon> = {
   publish: GitPullRequestArrow,
   review: Eye,
   merge: GitMerge,
+  interview: ListTodo,
+  confirm: MessageSquareDot,
+  file: FilePlus2,
   done: Flag,
 };
 
@@ -139,10 +151,11 @@ export function PhaseGraph({
   compact?: boolean;
 }) {
   const phases = derivePhases(events, run);
+  const layout = phasesFor(run?.workflow);
 
   const nodes = useMemo<Node<PhaseNodeData>[]>(
     () =>
-      PHASES.map((phase, index) => ({
+      layout.map((phase, index) => ({
         id: phase.id,
         type: "phase",
         position: { x: index * 158, y: 0 },
@@ -150,13 +163,13 @@ export function PhaseGraph({
         draggable: false,
         selectable: false,
       })),
-    [phases],
+    [phases, layout],
   );
 
   const edges = useMemo<Edge[]>(
     () =>
-      PHASES.slice(0, -1).map((phase, index) => {
-        const next = PHASES[index + 1];
+      layout.slice(0, -1).map((phase, index) => {
+        const next = layout[index + 1];
         const state = phases[phase.id];
         const color =
           state === "done"
@@ -174,7 +187,7 @@ export function PhaseGraph({
           style: { stroke: color, strokeWidth: state === "active" ? 2 : 1.5 },
         };
       }),
-    [phases],
+    [phases, layout],
   );
 
   return (

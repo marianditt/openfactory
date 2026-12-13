@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ..config import Settings
 from ..connectors.models import switch_model_id
-from ..opencode.bundle import parse_result, write_bundle
+from ..opencode.bundle import OPENCODE_AGENTS, parse_result, write_bundle
 from ..sandbox import SandboxError
 from .base import AgentHandle, AgentResult, EmitFn
 from .runtime import AgentRuntime, AgentRuntimeError, SendOutcome
@@ -57,6 +57,44 @@ def implement_prompt(task: str, answer: str | None, repo_context: str) -> str:
     )
 
 
+def plan_prompt(task: str, answer: str | None, repo_context: str) -> str:
+    return textwrap.dedent(
+        f"""\
+        Refine the following feature idea into a plan of small,
+        well-clustered issues.
+
+        <idea>
+        {task.strip()}
+        </idea>
+
+        <repository_context>
+        {repo_context or "No additional context."}
+        </repository_context>
+
+        <latest_answer>
+        {answer or "No answer yet — this is the first round."}
+        </latest_answer>
+
+        This continues an interview: earlier questions and answers are already
+        in the session. Consider everything said so far.
+
+        If — and only if — something about the idea is still unclear,
+        conflicting, or blocking for planning — anywhere the plan would
+        otherwise rest on an implicit assumption —
+        ask exactly one focused question and stop.
+
+        Otherwise, break the refined idea into issues. Every issue must be
+        small (one focused change), self-contained (the body alone is enough
+        to start work), and as brief as possible without losing information.
+        Cluster issues by coherent areas of the codebase, and keep each
+        cluster's issues in a sensible order.
+
+        Read files for context as needed, but never modify anything. End
+        with the OPENFACTORY_RESULT line.
+        """
+    )
+
+
 def fix_prompt(report: str) -> str:
     return textwrap.dedent(
         f"""\
@@ -76,9 +114,14 @@ def fix_prompt(report: str) -> str:
 
 
 class OpenCodeAgent:
-    def __init__(self, settings: Settings, *, store=None) -> None:
+    def __init__(self, settings: Settings, *, store=None, agent: str = "implementer") -> None:
+        if agent not in OPENCODE_AGENTS:
+            raise ValueError(
+                f"unknown factory agent {agent!r} (choose from {sorted(OPENCODE_AGENTS)})"
+            )
         self.settings = settings
         self.store = store
+        self.agent = agent
         self.runtime = AgentRuntime(settings)
 
     async def _model_id(self) -> str | None:
@@ -86,11 +129,12 @@ class OpenCodeAgent:
 
         The operator's per-agent choice (database) wins over the connector
         default; it rides the gateway's `switch/` namespace so no gateway
-        restart is needed. The OpenCode alias stays `factory/coder`.
+        restart is needed. The OpenCode alias stays stable per agent
+        (`factory/coder`, `factory/planner`).
         """
         if self.store is None:
             return None
-        chosen = await self.store.get_agent_model("implementer")
+        chosen = await self.store.get_agent_model(self.agent)
         if not chosen:
             return None
         return switch_model_id(chosen)
@@ -129,13 +173,25 @@ class OpenCodeAgent:
         run_id: str = "",
     ) -> AgentResult:
         model_id = await self._model_id()
-        write_bundle(workspace, self.settings, model_id=model_id)
+        planner = self.agent == "planner"
+        if planner:
+            # The planner's alias binding; the coder entry keeps its default.
+            write_bundle(
+                workspace, self.settings, planner_model_id=model_id, agent="planner"
+            )
+        else:
+            write_bundle(workspace, self.settings, model_id=model_id)
         if check_report:
             prompt = fix_prompt(check_report)
+        elif planner:
+            prompt = plan_prompt(task, answer, repo_context)
         else:
             prompt = implement_prompt(task, answer, repo_context)
         command = self._command(
-            "factory-implementer", self.settings.coder_model, handle.session_id, prompt
+            OPENCODE_AGENTS[self.agent],
+            self.settings.planner_model if planner else self.settings.coder_model,
+            handle.session_id,
+            prompt,
         )
         await emit(
             "log",
@@ -144,7 +200,7 @@ class OpenCodeAgent:
                 "stream": "system",
                 "command": " ".join(command[:-1]) + " <prompt>",
                 "fix_round": bool(check_report),
-                "model": model_id or "coder",
+                "model": model_id or ("planner" if planner else "coder"),
             },
         )
 

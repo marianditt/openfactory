@@ -108,6 +108,10 @@ class Settings(BaseSettings):
     repo_connector: str = "github"
     repo_default: str | None = None
     repo_default_branch: str | None = None
+    # Issue tracker connectors: where the plan workflow files its issues.
+    # GitHub is the only built-in tracker; plugins can register Jira/Azure
+    # style connectors under their own name and select them here.
+    issue_tracker: str = "github"
     # Static checks run in a gate container before committing and pushing.
     # The simple single-command input; empty means "not set". When neither
     # this nor `checks` nor discovery yields anything, no checks are executed.
@@ -164,9 +168,11 @@ class Settings(BaseSettings):
         # which requires an API key.
         return "opencode-zen" if value == "opencode-free" else value
 
-    # Agent and model aliases. The factory currently drives OpenCode's default
-    # agent; agent orchestration is a later milestone.
+    # Agent and model aliases. The implementer rides `factory/coder`; the
+    # planner — the interview-and-file-issues agent of the plan workflow —
+    # rides `factory/planner` behind a cheap-but-effective default model.
     coder_model: str = "factory/coder"
+    planner_model: str = "factory/planner"
 
     # Models / connectors
     model_connector: str = "opencode-zen"
@@ -174,8 +180,13 @@ class Settings(BaseSettings):
     # LiteLLM appends /chat/completions to this base.
     zen_base_url: str = "https://opencode.ai/inference/openai/v1"
     zen_coder_model: str = "claude-opus-5"
+    # The planner interviews and drafts issues: a haiku/mini-class model is
+    # effective there and keeps the workflow cheap. The operator can switch
+    # it per agent (see `store.set_agent_model`) like the implementer's.
+    zen_planner_model: str = "claude-haiku-5-5"
     openai_base_url: str = "https://api.openai.com/v1"
     openai_coder_model: str = "gpt-4.1"
+    openai_planner_model: str = "gpt-4.1-mini"
 
     # Sandbox
     sandbox_image: str = "openfactory-sandbox:dev"
@@ -242,6 +253,13 @@ class Settings(BaseSettings):
         if self.uses_opencode_connector:
             return self.zen_coder_model
         return self.openai_coder_model
+
+    @property
+    def planner_model_id(self) -> str:
+        """The concrete model id behind the planner's `factory/planner` alias."""
+        if self.uses_opencode_connector:
+            return self.zen_planner_model
+        return self.openai_planner_model
 
     def host_workspace_for(self, local_workspace: Path) -> Path:
         """Map a container-side workspace path to the host path Docker must mount."""

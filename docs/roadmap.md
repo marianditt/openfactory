@@ -69,6 +69,35 @@ ADRs 0009–0013.
 Delivered early (see ADR 0014): persistent agent sessions per run and the static-checks gate
 with a fix loop and human escalation (`checks`/`verify` phases).
 
+## Milestone 3 — Planning as a first-class workflow *(implemented; release verification pending)*
+
+**Goal:** an idea goes in, small well-clustered issues come out — drafted by an agent,
+confirmed by a human, filed on the work tracker.
+
+- A second workflow on the same runner: `RunCreate(workflow="plan")` executes the plan
+  graph (`intake → interview → clarify → confirm → file → done`) while `implement` runs
+  the coding pipeline unchanged.
+- The planner agent: its own skill, its own `factory/planner` alias behind a
+  cheap-but-effective default model, the same per-agent model override, interview prompts,
+  and a result protocol that carries drafted issues.
+- The interview loop closes only from both sides: agent questions one at a time until
+  nothing material is missing; the human confirms the breakdown button-only or sends it
+  back with revision feedback (ADR 0019 rules apply — nothing destructive).
+- The issue-tracker connector: `IssueTracker` protocol + registry,
+  `OPENFACTORY_ISSUE_TRACKER` config, GitHub built in, Jira/Azure-style connectors
+  addable without graph changes (ADR 0020).
+- The cockpit: a workflow picker, workflow-specific phase graphs, filed-issue cards grouped
+  by cluster, `run.issues`/`issue.created` events.
+
+Acceptance criteria:
+- [x] A plan run interviews (question interrupt), proposes, and files exactly after
+  confirmation; refusing re-enters the interview with the human's feedback (graph tests
+  against the fake tracker).
+- [x] The run's `issue_links` are persisted (and survive partial tracker failures),
+  surfaced in the cockpit with links back to the tracker.
+- [x] The implement workflow is unchanged by the second graph (regression test).
+- [ ] A real GitHub repository filing round-trip, verified from a clean machine.
+
 ## Non-goals (for now)
 
 - A hosted multi-tenant SaaS.

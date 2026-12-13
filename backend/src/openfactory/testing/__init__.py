@@ -10,11 +10,19 @@ network, or real credentials.
 from __future__ import annotations
 
 from ..config import Settings
-from .agents import FakeAgent
+from .agents import FakeAgent, FakePlannerAgent
 from .gate import FakeGate
 from .repos import FixtureRepoProvider
+from .trackers import FakeIssueTracker
 
-__all__ = ["FakeAgent", "FakeGate", "FixtureRepoProvider", "install_test_factory"]
+__all__ = [
+    "FakeAgent",
+    "FakeGate",
+    "FakeIssueTracker",
+    "FakePlannerAgent",
+    "FixtureRepoProvider",
+    "install_test_factory",
+]
 
 
 def install_test_factory(settings: Settings) -> None:
@@ -26,6 +34,8 @@ def install_test_factory(settings: Settings) -> None:
     if not settings.testing:
         raise RuntimeError("the test factory requires Settings(testing=True)")
 
+    from ..connectors.issues import register_issue_tracker
     from ..connectors.repos import register_repo_provider
 
     register_repo_provider("fixture", FixtureRepoProvider)
+    register_issue_tracker("fake", FakeIssueTracker)

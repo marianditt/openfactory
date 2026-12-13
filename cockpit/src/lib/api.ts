@@ -6,6 +6,7 @@ import type {
   PublicConfig,
   Run,
   RunEvent,
+  RunWorkflow,
 } from "./types";
 
 const BASE = "/api";
@@ -70,10 +71,20 @@ export const api = {
     }),
   runs: () => request<Run[]>("/runs"),
   run: (id: string) => request<Run>(`/runs/${id}`),
-  createRun: (task: string, repo: string | null, issue: string | null) =>
+  createRun: (
+    task: string,
+    repo: string | null,
+    issue: string | null,
+    workflow: RunWorkflow = "implement",
+  ) =>
     request<Run>("/runs", {
       method: "POST",
-      body: JSON.stringify({ task, repo: repo || null, issue: issue || null }),
+      body: JSON.stringify({
+        task,
+        repo: repo || null,
+        issue: issue || null,
+        workflow,
+      }),
     }),
   events: (id: string) => request<RunEvent[]>(`/runs/${id}/events.json`),
   interrupts: (id: string) => request<Interrupt[]>(`/runs/${id}/interrupts`),

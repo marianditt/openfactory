@@ -50,11 +50,13 @@ KEY_PR_REVIEW = "pr_review"
 KEY_MODEL_CONNECTOR = "model_connector"
 KEY_MODEL_BASE_URL = "zen_base_url"
 KEY_MODEL_CODER = "zen_coder_model"
+KEY_MODEL_PLANNER = "zen_planner_model"
 
 # The generated `.env` variable names the cockpit writes for the model preset.
 ENV_MODEL_CONNECTOR = "OPENFACTORY_MODEL_CONNECTOR"
 ENV_ZEN_BASE_URL = "OPENFACTORY_ZEN_BASE_URL"
 ENV_ZEN_CODER_MODEL = "OPENFACTORY_ZEN_CODER_MODEL"
+ENV_ZEN_PLANNER_MODEL = "OPENFACTORY_ZEN_PLANNER_MODEL"
 
 # The gateway config the LiteLLM container mounts, relative to the state dir.
 _GATEWAY_CONFIG = Path("docker") / "litellm" / "config.yaml"
@@ -101,6 +103,7 @@ def _seed(settings: Settings) -> dict[str, str]:
         KEY_MODEL_CONNECTOR: settings.model_connector,
         KEY_MODEL_BASE_URL: settings.zen_base_url,
         KEY_MODEL_CODER: settings.zen_coder_model,
+        KEY_MODEL_PLANNER: settings.zen_planner_model,
     }
 
 
@@ -127,6 +130,8 @@ async def hydrate_factory_settings(settings: Settings, store: Store) -> None:
         settings.zen_base_url = stored[KEY_MODEL_BASE_URL]
     if stored.get(KEY_MODEL_CODER):
         settings.zen_coder_model = stored[KEY_MODEL_CODER]
+    if stored.get(KEY_MODEL_PLANNER):
+        settings.zen_planner_model = stored[KEY_MODEL_PLANNER]
 
 
 def _update_env(path: Path, values: dict[str, str]) -> None:
@@ -233,6 +238,7 @@ def _update_manifest(settings: Settings) -> None:
     manifest.models.connector = settings.model_connector
     manifest.models.zen_base_url = settings.zen_base_url
     manifest.models.zen_coder_model = settings.zen_coder_model
+    manifest.models.zen_planner_model = settings.zen_planner_model
     save_manifest(manifest, path)
 
 
@@ -273,9 +279,16 @@ async def switch_model_connector(
         settings.zen_coder_model = connector.default_coder_model
         env_values[ENV_ZEN_CODER_MODEL] = connector.default_coder_model
         db_values[KEY_MODEL_CODER] = connector.default_coder_model
-        # The opinionated factory has one agent; it follows the new preset.
-        # The model picker can change it (and preflights the choice live).
+        # The implementer follows the new preset's default model. The model
+        # picker can change it (and preflights the choice live).
         await store.set_agent_model("implementer", connector.default_coder_model)
+    if connector.default_planner_model:
+        settings.zen_planner_model = connector.default_planner_model
+        env_values[ENV_ZEN_PLANNER_MODEL] = connector.default_planner_model
+        db_values[KEY_MODEL_PLANNER] = connector.default_planner_model
+        # The planner follows the preset too: its alias must resolve on the
+        # new upstream, or every plan run would fail on the first send.
+        await store.set_agent_model("planner", connector.default_planner_model)
     await store.set_factory_settings(db_values)
     _update_env(settings.env_file_path, env_values)
     _update_manifest(settings)

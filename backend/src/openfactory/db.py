@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS runs (
     id                    TEXT PRIMARY KEY,
     status                TEXT NOT NULL,
     task                  TEXT NOT NULL,
+    workflow              TEXT NOT NULL DEFAULT 'implement',
     repo                  TEXT,
     issue                 TEXT,
     branch                TEXT,
@@ -25,6 +26,7 @@ CREATE TABLE IF NOT EXISTS runs (
     pr_number             INTEGER,
     pr_state              TEXT,
     merged_sha            TEXT,
+    issue_links           TEXT,
     awaiting_interrupt_id TEXT,
     resume                INTEGER NOT NULL DEFAULT 0,
     resume_interrupt_id   TEXT,
@@ -119,6 +121,10 @@ async def _migrate(conn: aiosqlite.Connection) -> None:
         "pr_state": "TEXT",
         "merged_sha": "TEXT",
         "cancel_requested": "INTEGER NOT NULL DEFAULT 0",
+        # The second workflow (the planner): which graph executes the run.
+        "workflow": "TEXT NOT NULL DEFAULT 'implement'",
+        # JSON array of issues the plan workflow filed on the work tracker.
+        "issue_links": "TEXT",
     }
     for column, sql_type in additions.items():
         if column not in existing:

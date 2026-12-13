@@ -250,12 +250,13 @@ def test_manifest_roundtrip_and_env(tmp_path: Path) -> None:
 
 
 def test_manifest_agents_skill_roundtrip(tmp_path: Path) -> None:
-    from openfactory.opencode.bundle import DEFAULT_IMPLEMENTER_SKILL
+    from openfactory.opencode.bundle import DEFAULT_IMPLEMENTER_SKILL, DEFAULT_PLANNER_SKILL
 
-    # Defaults: one agent (the implementer) with the factory skill.
+    # Defaults: the implementer and the planner, each with its factory skill.
     manifest = Manifest()
-    assert set(manifest.agents) == {"implementer"}
+    assert set(manifest.agents) == {"implementer", "planner"}
     assert manifest.agents["implementer"].skill == DEFAULT_IMPLEMENTER_SKILL
+    assert manifest.agents["planner"].skill == DEFAULT_PLANNER_SKILL
 
     # A save/load roundtrip preserves the skill exactly, default or custom,
     # and the YAML keeps it as a readable literal block.
@@ -263,14 +264,24 @@ def test_manifest_agents_skill_roundtrip(tmp_path: Path) -> None:
     raw = file.read_text(encoding="utf-8")
     assert "agents:" in raw
     assert "implementer:" in raw
+    assert "planner:" in raw
     assert "skill: |" in raw
     assert load_manifest(file).agents["implementer"].skill == DEFAULT_IMPLEMENTER_SKILL
+    assert load_manifest(file).agents["planner"].skill == DEFAULT_PLANNER_SKILL
+
+    # A manifest written before the plan workflow loads with the planner's
+    # default entry, so `up` renders its skill and the cockpit lists it.
+    legacy = save_manifest(
+        Manifest(agents={"implementer": AgentConfig()}), tmp_path / "legacy.yaml"
+    )
+    assert load_manifest(legacy).agents["planner"].skill == DEFAULT_PLANNER_SKILL
 
     custom = Manifest(
         agents={"implementer": AgentConfig(skill="# Custom skill\n\nStay terse.\n")}
     )
     file = save_manifest(custom, tmp_path / "custom.yaml")
     assert load_manifest(file).agents["implementer"].skill == "# Custom skill\n\nStay terse.\n"
+    assert load_manifest(file).agents["planner"].skill == DEFAULT_PLANNER_SKILL
 
 
 def test_compose_gives_litellm_a_key_database() -> None:
@@ -660,10 +671,17 @@ def test_litellm_config_offers_runtime_model_switching() -> None:
     config = get_model_connector("opencode-go").litellm_config(settings)
 
     entries = {entry["model_name"]: entry for entry in config["model_list"]}
-    assert set(entries) == {"coder", "switch/*"}
+    assert set(entries) == {"coder", "planner", "switch/*"}
 
     coder = entries["coder"]["litellm_params"]
+    planner = entries["planner"]["litellm_params"]
     switch = entries["switch/*"]["litellm_params"]
+    # The planner rides its own alias on the same upstream, behind its
+    # cheap-but-effective default model.
+    assert planner["model"] == "openai/claude-haiku-5-5"
+    assert planner["api_base"] == coder["api_base"]
+    assert planner["api_key"] == coder["api_key"]
+    assert planner["extra_headers"] == coder["extra_headers"]
     # The wildcard passes any concrete id to the same upstream and key.
     assert switch["model"] == "openai/*"
     assert switch["api_base"] == coder["api_base"]
@@ -907,7 +925,8 @@ def test_gateway_issues_switch_scoped_keys() -> None:
     from openfactory.connectors.models import KEY_MODELS, switch_model_id
 
     assert switch_model_id("kimi-k3") == "switch/kimi-k3"
-    assert KEY_MODELS == ["coder", "switch/*"]
+    # Session keys cover both agents' aliases plus the switch namespace.
+    assert KEY_MODELS == ["coder", "planner", "switch/*"]
 
 
 def test_test_factory_requires_explicit_testing() -> None:

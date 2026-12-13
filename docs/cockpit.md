@@ -43,10 +43,11 @@ operator can switch the runtime or repository at any time without restarting the
   once connected.
 - **Model connector** — the preset the model gateway routes through; pick the one your OpenCode
   plan pays for (Console pay-as-you-go, Go subscription, or a custom OpenAI-compatible endpoint).
-  Switching applies the preset's endpoint and default coder model, persists the choice in the
+  Switching applies the preset's endpoint and default models (the implementer and the planner
+  each follow their preset), persists the choice in the
   database, `.env`, and the manifest (so `openfactory up` re-renders the same gateway), and
-  recreates only the gateway service. The implementer follows the new preset; the model picker
-  can change it afterwards and preflights each candidate model.
+  recreates only the gateway service. The model picker
+  can change either agent's model afterwards and preflights each candidate model.
 - **Repository** — enter `owner/name`, an optional default branch, and a repository token.
   The token is validated for read and push access before it is saved. *Switch repository* and
   *Disconnect* are available once connected.
@@ -77,13 +78,19 @@ together.
 ```
 back · status · id · repo · cancel
 task · issue · branch · sha
-[ pull request card ]                   ← number, state, branch, merged sha, Open, Reject, Sync
+[ pull request card ]                   ← implement runs: number, state, branch, merged sha, Open, Reject, Sync
+[ filed issues card ]                   ← plan runs: #number, title, cluster chip, Open link
 [ attention card + answer form ]        ← only while pending, else omitted
-pipeline (intake → clarify → code → commit → publish → review → merge → done)
+pipeline (implement: intake → … → merge → done; plan: intake → interview → clarify → confirm → file → done)
 [ Stream | Changes ]                    ← segmented tabs
   stream: live SSE event log (filterable)
   changes: unified diff with per-file stats
 ```
+
+The run page derives the pipeline, the cards, and the affordances from `run.workflow`.
+A plan run ends with its **filed issues** instead of a pull request: one row per issue
+with its tracker number, title, and cluster chip, each linking out to the tracker. The
+run list marks plan runs with a violet `plan` chip.
 
 The **Cancel** button is shown while a run is queued, running, or waiting on input.
 A queued or paused run stops the moment it is clicked; a running one turns into a
@@ -134,16 +141,22 @@ Rules:
 - `ui/button`, `ui/input`, `ui/badge`, `ui/card` — shadcn-style copied primitives (cva + cn).
 - `TopBar` — brand and the persistent "needs you / all clear" pill.
 - `AppNav` (`SideNav`, `MobileNav`) — routed navigation with the pending badge.
-- `Composer` — task, optional repo/issue, ⌘↵ dispatch.
-- `RunList` — status dots, filters, a `needs you` chip, relative timestamps.
-- `PhaseGraph` — React Flow pipeline: intake → clarify → code → commit → publish → review →
-  merge → done. Providers without pull requests stop at commit.
+- `Composer` — workflow picker (Implement / Plan), task, optional repo/issue, ⌘↵ dispatch.
+- `RunList` — status dots, filters, a `needs you` chip, a `plan` chip for plan runs,
+  relative timestamps.
+- `PhaseGraph` — React Flow pipeline per workflow: implement runs walk
+  intake → clarify → code → commit → publish → review → merge → done (providers without
+  pull requests stop at commit); plan runs walk
+  intake → interview → clarify → confirm → file → done.
 - `PullRequestCard` — PR number/state/branch/merged sha, an external link, a destructive
-  reject action (close without merging), and a state sync action.
+  reject action (close without merging), and a state sync action. Implement runs only.
+- `IssuesCard` — the issues a plan run filed: tracker number, title, cluster chip, and an
+  external link per issue. Plan runs only.
 - `LogStream` — SSE-backed, filterable, auto-scrolls only when pinned to the bottom.
 - `InterruptPanel` — typed interrupt cards: choice buttons for decisions (styled from the
   payload's `destructive` list), a free-text answer for agent questions, and a PR link for
-  review; inbox cards link back to their run.
+  review; inbox cards link back to their run. The plan workflow's confirm decision rides
+  the same choice-buttons card (`File the issues` / `Keep refining`).
 - `DiffPanel` — custom unified-diff viewer with per-file stats and line numbers.
 
 ## Realtime
