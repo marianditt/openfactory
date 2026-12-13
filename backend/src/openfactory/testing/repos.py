@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ..config import Settings
 from ..connectors.github import PullRequest
-from ..connectors.repos import DirectoryRepoProvider, GitError
+from ..connectors.repos import DirectoryRepoProvider, GitError, RebaseResult
 
 
 class FixtureRepoProvider(DirectoryRepoProvider):
@@ -26,6 +26,19 @@ class FixtureRepoProvider(DirectoryRepoProvider):
                 "Settings(testing=True) in tests instead of production configuration."
             )
         super().__init__(settings, source or settings.fixture_repo)
+
+    async def rebase(self, workspace: Path, repo_ref: str | None) -> RebaseResult:
+        """The local template is the whole upstream: rebasing is a no-op.
+
+        Graph-level tests can therefore call `rebase` on fixture workspaces and
+        get the same explicit ``noop`` answer any provider without an upstream
+        reports, instead of an error or a silent skip.
+        """
+        return await self._rebase_noop(
+            workspace,
+            "the fixture provider copies a local template repository; "
+            "there is no upstream to rebase onto",
+        )
 
     async def merge_pull_request(
         self, repo_ref: str | None, number: int, *, title: str

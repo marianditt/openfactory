@@ -13,8 +13,9 @@ import asyncio
 import re
 import shutil
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from ..config import Settings
 from .github import GitHubClient, GitHubError, PullRequest, RepoRef, git_auth_args, parse_repo_ref
@@ -97,12 +98,50 @@ def _slug(value: str, limit: int = 48) -> str:
     return (cleaned or "task")[:limit]
 
 
+@dataclass
+class RebaseResult:
+    """What happened when a rebase onto the latest selected base was started.
+
+    ``status`` is one of:
+
+    - ``complete`` — the branch now sits on the latest base. Committed work
+      was replayed onto it and the workspace kept its exact committed-versus-
+      dirty shape; no temporary commit was left behind.
+    - ``conflict`` — the move stopped. The workspace files carry both sides
+      of every conflict (so they can be resolved there) and ``conflicts`` /
+      ``output`` report the paths and git's own message.
+    - ``noop`` — the provider has no upstream, so there is nothing to rebase
+      onto.
+
+    ``base_branch`` and ``base_sha`` name the base that was rebased onto and
+    its refreshed tip. ``head_sha`` is the run branch's head: where it moved
+    to when the rebase completed, or where it still sits when a conflict
+    stopped the move. ``conflicts``/``output`` carry the conflicted paths and
+    git's own report.
+    """
+
+    status: Literal["complete", "conflict", "noop"]
+    base_branch: str | None = None
+    base_sha: str | None = None
+    head_sha: str | None = None
+    conflicts: list[str] = field(default_factory=list)
+    output: str = ""
+
+
 class RepoProvider(Protocol):
     name: str
     supports_pull_requests: bool
 
     async def prepare(self, workspace: Path, repo_ref: str | None) -> str:
         """Create a clean checkout in `workspace`; return the base commit sha."""
+
+    async def rebase(self, workspace: Path, repo_ref: str | None) -> RebaseResult:
+        """Start a rebase onto the latest selected base, keeping all work.
+
+        Committed work is replayed; staged, unstaged, and untracked work is
+        preserved exactly. A conflict is reported in the result — never raised
+        and never discarded — with the workspace left resolvable.
+        """
 
     async def commit(self, workspace: Path, message: str) -> tuple[str, str]:
         """Stage and commit everything; return `(branch, sha)`."""
@@ -203,6 +242,26 @@ class DirectoryRepoProvider:
             home=home,
         )
         return await _git(workspace, "rev-parse", "HEAD", home=home)
+
+    async def _rebase_noop(self, workspace: Path, reason: str) -> RebaseResult:
+        """The explicit no-op answer of a provider without an upstream.
+
+        The head is reported best effort so callers can record it, but a
+        no-op never fails: there is nothing to move and nothing to lose.
+        """
+        home = self.settings.workspaces_dir / ".git-home"
+        try:
+            head = await _git(workspace, "rev-parse", "HEAD", home=home)
+        except GitError:
+            head = None
+        return RebaseResult(status="noop", head_sha=head, output=reason)
+
+    async def rebase(self, workspace: Path, repo_ref: str | None) -> RebaseResult:
+        """No upstream to rebase onto: the copied tree is already the base."""
+        return await self._rebase_noop(
+            workspace,
+            "the directory provider has no upstream; the workspace is already current",
+        )
 
     async def commit(self, workspace: Path, message: str) -> tuple[str, str]:
         home = self.settings.workspaces_dir / ".git-home"
@@ -339,6 +398,48 @@ class GitHubRepoProvider:
     async def _branch(self, workspace: Path) -> str:
         return await self._wgit(workspace, "rev-parse", "--abbrev-ref", "HEAD")
 
+    def _rebase_in_progress(self, workspace: Path) -> bool:
+        """Whether a stopped rebase currently owns this run's git dir."""
+        git_dir = self._git_dir(workspace)
+        return (git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists()
+
+    async def _unmerged_paths(self, workspace: Path) -> list[str]:
+        """The paths a stopped replay (or a failed restore) left unmerged."""
+        try:
+            names = await self._wgit(workspace, "diff", "--name-only", "--diff-filter=U")
+        except GitError:
+            return []
+        return [line for line in names.splitlines() if line.strip()]
+
+    async def _configured_base_branch(self, workspace: Path) -> str | None:
+        """The per-run base branch `prepare` recorded, if the run has one."""
+        try:
+            value = await self._wgit(workspace, "config", "openfactory.baseBranch")
+        except GitError:
+            return None
+        return value.strip() or None
+
+    async def _base_branch(self, workspace: Path, mirror: Path) -> str:
+        """The branch this run is based on: the per-run record, else the default."""
+        return (
+            await self._configured_base_branch(workspace)
+            or self.settings.repo_default_branch
+            or await self._default_branch(mirror)
+        )
+
+    async def _remote_tip(self, workspace: Path, base: str) -> str | None:
+        """The fetched tip of `origin/<base>`, or None when it is unknown."""
+        try:
+            return await self._wgit(
+                workspace,
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                f"refs/remotes/origin/{base}",
+            ) or None
+        except GitError:
+            return None
+
     # ── RepoProvider ────────────────────────────────────────────────────────
 
     async def prepare(self, workspace: Path, repo_ref: str | None) -> str:
@@ -377,6 +478,132 @@ class GitHubRepoProvider:
         await self._wgit(workspace, "config", "openfactory.baseBranch", default_branch)
         _write_exclude(workspace, git_dir)
         return await self._wgit(workspace, "rev-parse", "HEAD")
+
+    async def rebase(self, workspace: Path, repo_ref: str | None) -> RebaseResult:
+        """Start a rebase onto the latest selected base, keeping all work.
+
+        The mirror is refreshed with the backend token and the run's git dir
+        fetches from it, so the workspace still never sees a credential. The
+        branch is then rebased onto `origin/<openfactory.baseBranch>`.
+
+        Committed work is replayed. Staged, unstaged, and untracked work is
+        snapshotted aside — a ref in the backend-owned git dir, not a commit
+        on the branch — and restored exactly once the rebase lands, so no
+        temporary WIP commit is ever left behind. A conflict is returned, not
+        raised: the stopped rebase keeps both sides of every conflict in the
+        workspace files, where they can be resolved, and the snapshot is kept
+        aside to be restored when the rebase continues.
+        """
+        # A rebase stopped by an earlier attempt already is the resolvable
+        # state this method produces: report it, never restart over it.
+        if self._rebase_in_progress(workspace):
+            base = await self._configured_base_branch(workspace)
+            return RebaseResult(
+                status="conflict",
+                base_branch=base,
+                base_sha=await self._remote_tip(workspace, base) if base else None,
+                conflicts=await self._unmerged_paths(workspace),
+                output=(
+                    "a rebase is already in progress in this workspace; resolve "
+                    "the marked files and continue it instead of starting another"
+                ),
+            )
+
+        ref = self._ref(repo_ref)
+        mirror = await self._ensure_mirror(ref)
+        await self._wgit(workspace, "fetch", "--quiet", "--prune", "origin")
+        base = await self._base_branch(workspace, mirror)
+        base_sha = await self._remote_tip(workspace, base)
+        if not base_sha:
+            raise GitError(f"the base branch {base!r} does not exist on the upstream mirror")
+        head_before = await self._wgit(workspace, "rev-parse", "HEAD")
+
+        # The replay needs a clean tree. Snapshot everything dirty aside —
+        # untracked files included — so the rebase cannot clobber it.
+        stashed = bool(await self._wgit(workspace, "status", "--porcelain"))
+        if stashed:
+            await self._wgit(
+                workspace,
+                "stash",
+                "push",
+                "--quiet",
+                "--include-untracked",
+                "-m",
+                "openfactory: snapshot before rebase",
+            )
+
+        try:
+            output = await self._wgit(workspace, "rebase", f"origin/{base}")
+        except GitError as exc:
+            conflicts = await self._unmerged_paths(workspace)
+            if conflicts or self._rebase_in_progress(workspace):
+                # Leave the stopped rebase in place — the workspace carries
+                # both sides of every conflict, so it stays resolvable there.
+                # The snapshot stays aside for the same reason: it is restored
+                # when the rebase continues, never discarded.
+                report = (
+                    f"the rebase onto origin/{base} stopped with conflicts; resolve "
+                    f"the marked files in the workspace to continue it:\n{exc}"
+                )
+                if stashed:
+                    report += (
+                        "\nthe uncommitted work snapshot taken before the rebase is "
+                        "kept aside and is restored once the rebase continues"
+                    )
+                return RebaseResult(
+                    status="conflict",
+                    base_branch=base,
+                    base_sha=base_sha,
+                    head_sha=head_before,
+                    conflicts=conflicts,
+                    output=report,
+                )
+            # A failure nothing can resolve must not strand the workspace:
+            # put the snapshot back and surface the error.
+            if stashed:
+                try:
+                    await self._wgit(workspace, "stash", "apply", "--quiet", "--index")
+                except GitError as restore_error:
+                    raise GitError(
+                        f"{exc}\nrestoring the workspace snapshot also failed "
+                        f"({restore_error}); the snapshot is kept in the run's "
+                        "git metadata, so no work is lost"
+                    ) from exc
+            raise
+
+        # The rebase landed: the branch (and so its head) has already moved.
+        head_after = await self._wgit(workspace, "rev-parse", "HEAD")
+
+        if stashed:
+            # Restore the exact committed-versus-dirty shape — staged files
+            # stay staged, unstaged ones unstaged, untracked ones untracked —
+            # then drop the snapshot: nothing temporary is left behind.
+            try:
+                await self._wgit(workspace, "stash", "apply", "--quiet", "--index")
+            except GitError as exc:
+                # The branch moved but the implementer's dirty work collides
+                # with it: git has merged both sides into the workspace files,
+                # so this too is resolvable there, with the snapshot kept.
+                return RebaseResult(
+                    status="conflict",
+                    base_branch=base,
+                    base_sha=base_sha,
+                    head_sha=head_after,
+                    conflicts=await self._unmerged_paths(workspace),
+                    output=(
+                        f"the rebase onto origin/{base} landed, but restoring the "
+                        f"workspace conflicted; resolve the marked files:\n{exc}"
+                    ),
+                )
+            await self._wgit(workspace, "stash", "drop", "--quiet")
+
+        return RebaseResult(
+            status="complete",
+            base_branch=base,
+            base_sha=base_sha,
+            head_sha=head_after,
+            output=output,
+        )
 
     async def commit(self, workspace: Path, message: str) -> tuple[str, str]:
         await self._wgit(workspace, "add", "-A")
