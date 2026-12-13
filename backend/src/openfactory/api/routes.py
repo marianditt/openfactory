@@ -28,6 +28,7 @@ from ..models import (
     Run,
     RunCreate,
     RunStatus,
+    TERMINAL_STATUSES,
 )
 from ..opencode.bundle import resolved_agent_skills
 
@@ -377,15 +378,27 @@ async def close_pull_request(run_id: str, request: Request) -> Run:
 
 @router.post("/runs/{run_id}/cancel", response_model=Run, status_code=status.HTTP_202_ACCEPTED)
 async def cancel(run_id: str, request: Request) -> Run:
+    """Stop a run.
+
+    Queued and paused runs are cancelled immediately. A running run is
+    interrupted where it stands — even in the middle of a long phase — and
+    its sandbox is stopped; `Run.cancel_requested` reports the in-between
+    state. A run that already finished is returned unchanged.
+    """
     state = _state(request)
-    run = await state.store.request_cancel(run_id)
+    run = await state.store.get_run(run_id)
     if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    if run.status in TERMINAL_STATUSES:
+        return run
+    updated = await state.store.request_cancel(run_id)
+    if updated is None:
         raise HTTPException(status_code=404, detail="run not found")
     await state.recorder.emit(
         run_id,
         "run.status",
-        message="cancellation requested",
-        data={"status": run.status.value, "cancel_requested": True},
+        message="cancelled" if updated.status is RunStatus.CANCELLED else "cancellation requested",
+        data={"status": updated.status.value, "cancel_requested": True},
     )
     state.worker.wake()
-    return run
+    return updated

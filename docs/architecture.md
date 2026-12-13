@@ -116,6 +116,16 @@ tokens, and component inventory: [`cockpit.md`](cockpit.md).
     Run becomes `succeeded` (or `failed` with an error event — the runner
     closes the session on that path too). Cockpit shows the diff and PR.
 
+A run can be stopped at any time: `POST /api/runs/{id}/cancel` (the cockpit's
+Cancel button, or `openfactory cancel`). A queued or paused run is cancelled
+immediately. A running run is *interrupted where it stands* — the runner races
+the graph against a cancellation watcher (`OPENFACTORY_CANCEL_POLL_SECONDS`,
+default 2s), so even a run stuck inside one long node (an agent in an endless
+loop, a hung gate) is stopped, its sandbox containers are force-removed, its
+session is closed, and the run lands in `cancelled`. The guard nodes also honor
+the request between phases; if the graph reaches a pause instead, the run is
+cancelled rather than parked in `needs_input`.
+
 Providers without pull requests (a custom directory provider, or the test fixture) stop after
 `verify`.
 
@@ -138,14 +148,16 @@ queued ──▶ running ──▶ succeeded
 - **needs_input** — paused on an interrupt.
 - **succeeded / failed / cancelled** — terminal.
 
-Only one run may be `running` at a time through Milestone 1.
+Only one run may be `running` at a time through Milestone 1. Any non-terminal run can be
+cancelled; a running one carries `cancel_requested` for the few seconds between the request
+and the terminal `cancelled` status.
 
 ## 5. Data model (SQLite)
 
 ```
 runs(id, status, task, repo, issue, branch, commit_sha, base_sha, plan, summary, question,
      error, pr_url, pr_number, pr_state, merged_sha, resume, awaiting_interrupt_id,
-     created_at, updated_at, started_at, finished_at)
+     cancel_requested, created_at, updated_at, started_at, finished_at)
 events(id, run_id, seq, type, level, message, data, created_at)
 interrupts(id, run_id, kind, title, body, payload, status, response, created_at, answered_at)
 ```

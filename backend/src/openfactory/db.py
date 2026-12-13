@@ -112,6 +112,7 @@ async def _migrate(conn: aiosqlite.Connection) -> None:
         "pr_number": "INTEGER",
         "pr_state": "TEXT",
         "merged_sha": "TEXT",
+        "cancel_requested": "INTEGER NOT NULL DEFAULT 0",
     }
     for column, sql_type in additions.items():
         if column not in existing:

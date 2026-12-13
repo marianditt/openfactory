@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import httpx
@@ -47,6 +48,61 @@ def test_sandbox_command_hardening_and_secret_handling(
     assert "OPENFACTORY_GITHUB_TOKEN" not in argv
     assert "GITHUB_TOKEN" not in argv
     assert "1234:2345" in argv
+
+
+async def test_sandbox_cancellation_stops_the_container(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A cancelled sandbox wait must not leave its container running."""
+    settings = Settings(
+        _env_file=None, host_workspaces_dir=tmp_path, sandbox_timeout=60
+    )
+    monkeypatch.setattr(DockerSandbox, "_binary", lambda self: "/usr/bin/docker")
+    launched: list[list[str]] = []
+    removed: list[str] = []
+
+    class _FakeStream:
+        async def readline(self) -> bytes:
+            return b""
+
+    class _FakeProcess:
+        def __init__(self, *, exits: bool = False) -> None:
+            # A container that never exits on its own; the `rm -f` helper does.
+            self.exits = exits
+            self.returncode: int | None = 0 if exits else None
+            self.stdout = _FakeStream()
+            self.stderr = _FakeStream()
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            if self.returncode is None:
+                await asyncio.sleep(3600)
+            return self.returncode or 0
+
+    async def fake_exec(*argv: str, **_kwargs: object) -> _FakeProcess:
+        launched.append(list(argv))
+        if len(argv) > 2 and argv[1] == "rm":
+            removed.append(argv[-1])
+            return _FakeProcess(exits=True)
+        return _FakeProcess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    sandbox = DockerSandbox(settings)
+
+    task = asyncio.create_task(
+        sandbox.run(tmp_path, ["opencode", "run"], run_id="run_stuck")
+    )
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Every container is attributable to its run, and the cancelled wait
+    # force-removed the one it started.
+    assert any("openfactory.run=run_stuck" in argv for argv in launched)
+    assert len(removed) == 1
 
 
 async def test_gateway_issues_and_revokes_virtual_key() -> None:

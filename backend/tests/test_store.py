@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from openfactory.db import connect, init_db
 from openfactory.models import InterruptKind, InterruptStatus, RunCreate, RunStatus
 from openfactory.store import Store
 
@@ -67,3 +68,90 @@ async def test_cancel_queued_run(store: Store) -> None:
     cancelled = await store.request_cancel(run.id)
     assert cancelled is not None
     assert cancelled.status is RunStatus.CANCELLED
+
+
+async def test_cancel_paused_run_closes_its_interrupt(store: Store) -> None:
+    run = await store.create_run(RunCreate(task="task"))
+    claimed = await store.claim_next()
+    assert claimed is not None
+    await store.update_run(run.id, status=RunStatus.NEEDS_INPUT)
+    interrupt = await store.create_interrupt(
+        run.id, InterruptKind.AGENT_QUESTION, "Question?", body="Keep going?"
+    )
+
+    cancelled = await store.request_cancel(run.id)
+
+    assert cancelled is not None
+    assert cancelled.status is RunStatus.CANCELLED
+    assert cancelled.awaiting_interrupt_id is None
+    refreshed = await store.get_interrupt(interrupt.id)
+    assert refreshed is not None
+    assert refreshed.status is InterruptStatus.CANCELLED
+
+
+async def test_cancel_of_a_running_run_only_flags_it(store: Store) -> None:
+    run = await store.create_run(RunCreate(task="task"))
+    claimed = await store.claim_next()
+    assert claimed is not None
+
+    requested = await store.request_cancel(run.id)
+
+    assert requested is not None
+    assert requested.status is RunStatus.RUNNING
+    assert requested.cancel_requested is True
+    assert await store.is_cancel_requested(run.id) is True
+
+
+async def test_cancel_of_a_terminal_run_is_a_noop(store: Store) -> None:
+    run = await store.create_run(RunCreate(task="task"))
+    await store.finish_run(run.id, RunStatus.SUCCEEDED)
+
+    after = await store.request_cancel(run.id)
+
+    assert after is not None
+    assert after.status is RunStatus.SUCCEEDED
+    assert after.cancel_requested is False
+
+
+async def test_finishing_a_run_clears_a_stale_cancel_request(store: Store) -> None:
+    run = await store.create_run(RunCreate(task="task"))
+    await store.claim_next()
+    await store.request_cancel(run.id)
+
+    finished = await store.finish_run(run.id, RunStatus.FAILED, error="boom")
+
+    assert finished is not None
+    assert finished.cancel_requested is False
+
+
+async def test_migration_adds_cancel_requested(tmp_path: Path) -> None:
+    """Databases created before the flag existed gain the column."""
+    db_path = tmp_path / "legacy.db"
+    legacy_columns = (
+        "id TEXT PRIMARY KEY, status TEXT NOT NULL, task TEXT NOT NULL, repo TEXT, "
+        "issue TEXT, branch TEXT, commit_sha TEXT, base_sha TEXT, plan TEXT, "
+        "summary TEXT, error TEXT, pr_url TEXT, pr_number INTEGER, pr_state TEXT, "
+        "merged_sha TEXT, awaiting_interrupt_id TEXT, resume INTEGER NOT NULL "
+        "DEFAULT 0, resume_interrupt_id TEXT, created_at TEXT NOT NULL, "
+        "updated_at TEXT NOT NULL, started_at TEXT, finished_at TEXT"
+    )
+    async with connect(db_path) as conn:
+        await conn.execute(f"CREATE TABLE runs ({legacy_columns})")
+        await conn.commit()
+
+    await init_db(db_path)
+
+    async with connect(db_path) as conn:
+        cursor = await conn.execute("PRAGMA table_info(runs)")
+        names = {row["name"] for row in await cursor.fetchall()}
+    assert "cancel_requested" in names
+
+    # The migrated column behaves: a run row can carry and drop the flag.
+    store = Store(db_path)
+    await store.init()
+    run = await store.create_run(RunCreate(task="task"))
+    await store.claim_next()
+    await store.request_cancel(run.id)
+    assert await store.is_cancel_requested(run.id) is True
+    await store.finish_run(run.id, RunStatus.CANCELLED, error="cancelled by user")
+    assert await store.is_cancel_requested(run.id) is False

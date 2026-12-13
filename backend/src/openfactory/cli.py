@@ -1864,6 +1864,74 @@ def status() -> None:
         )
 
 
+_ACTIVE_RUN_STATUSES = {"queued", "running", "needs_input"}
+
+
+@app.command()
+def cancel(
+    run_id: Annotated[
+        str | None,
+        typer.Argument(help="Run id; omit it to cancel every active run"),
+    ] = None,
+) -> None:
+    """Cancel a run — including one stuck in an endless loop.
+
+    A queued or paused run is cancelled immediately. A running run is
+    interrupted where it stands and its sandbox container is stopped. Without
+    a run id, every active run is cancelled. The backend must be up.
+    """
+    target = Path.cwd()
+    manifest = _try_manifest(target)
+    base = f"http://127.0.0.1:{manifest.runtime.api_port if manifest else 8000}"
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            targets: list[str]
+            if run_id is None:
+                listing = client.get(f"{base}/api/runs")
+                listing.raise_for_status()
+                targets = [
+                    str(item["id"])
+                    for item in listing.json()
+                    if item.get("status") in _ACTIVE_RUN_STATUSES
+                ]
+                if not targets:
+                    console.print("[green]No active runs to cancel.[/green]")
+                    return
+            else:
+                targets = [run_id]
+
+            failed = False
+            for identifier in targets:
+                response = client.post(f"{base}/api/runs/{identifier}/cancel")
+                if response.status_code == 404:
+                    console.print(f"[red]run {identifier} was not found[/red]")
+                    failed = True
+                    continue
+                if response.status_code >= 400:
+                    console.print(
+                        f"[red]could not cancel {identifier} "
+                        f"({response.status_code}: {_response_detail(response)})[/red]"
+                    )
+                    failed = True
+                    continue
+                cancelled: dict = response.json()
+                if cancelled.get("cancel_requested"):
+                    console.print(
+                        f"[yellow]{identifier}[/yellow] — stopping; it will be "
+                        "marked cancelled within a few seconds"
+                    )
+                else:
+                    console.print(f"[green]{identifier} — cancelled[/green]")
+            if failed:
+                raise typer.Exit(1)
+    except httpx.HTTPError as exc:
+        console.print(
+            f"[red]could not reach the backend at {base}[/red] "
+            f"[dim]({exc}; is the factory up? run `openfactory up`)[/dim]"
+        )
+        raise typer.Exit(1) from exc
+
+
 @app.command()
 def doctor() -> None:
     """Check Docker, git, configuration, credentials, and running services."""

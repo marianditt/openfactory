@@ -113,6 +113,11 @@ export function RunList({
                         needs you
                       </span>
                     )}
+                    {run.cancel_requested && (
+                      <span className="rounded-full border border-rose-400/40 bg-rose-400/15 px-1.5 py-px text-[9px] font-semibold uppercase tracking-wider text-rose-300">
+                        cancelling
+                      </span>
+                    )}
                     {run.pr_number && (
                       <span
                         className={cn(

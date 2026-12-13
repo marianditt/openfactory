@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import shutil
@@ -11,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..config import Settings
+
+logger = logging.getLogger(__name__)
 
 
 class SandboxError(RuntimeError):
@@ -28,6 +31,9 @@ class SandboxResult:
 # Every container the backend launches carries this label so a startup
 # reconciler can find and remove strays after a crash (`docker rm -f`).
 MANAGED_LABEL = "openfactory.managed"
+# Every sandbox container also carries its run id, so a cancelled run can be
+# swept clean even if its container escaped the in-flight cancellation.
+RUN_LABEL = "openfactory.run"
 
 
 def _safe_name(value: str) -> str:
@@ -141,6 +147,37 @@ class DockerSandbox:
             except OSError:
                 continue
 
+    async def _force_remove(self, name: str) -> None:
+        """Stop and remove a sandbox container. Best effort; never raises."""
+        try:
+            cleanup = await asyncio.create_subprocess_exec(
+                self._binary(),
+                "rm",
+                "-f",
+                name,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(cleanup.wait(), timeout=30)
+        except (OSError, TimeoutError, SandboxError):
+            # The startup reconciler sweeps anything left behind.
+            logger.warning("could not force-remove the sandbox container %s", name)
+
+    async def _terminate(self, process, name: str) -> None:
+        """Kill the docker client and force-remove the container it drove.
+
+        Killing the client does not stop the container, so the explicit
+        `docker rm -f` is what actually ends the job. The caller shields this
+        so a repeated cancellation cannot leave a sandbox running.
+        """
+        if process.returncode is None:
+            process.kill()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=10)
+            except TimeoutError:
+                pass
+        await self._force_remove(name)
+
     async def run(
         self,
         workspace: Path,
@@ -160,6 +197,9 @@ class DockerSandbox:
         # One run now performs several sends and gate rounds; a short unique
         # suffix keeps container names collision-free across them.
         name = name or _safe_name(f"openfactory-job-{run_id}-{uuid.uuid4().hex[:8]}")
+        # The run label is always the true run id, so every container stays
+        # attributable to its run for the cancel sweep; caller labels ride along.
+        labels = {**(labels or {}), RUN_LABEL: run_id}
         argv = self.build_command(
             host_workspace,
             command,
@@ -206,15 +246,16 @@ class DockerSandbox:
         except TimeoutError:
             process.kill()
             await process.wait()
-            cleanup = await asyncio.create_subprocess_exec(
-                self._binary(), "rm", "-f", name,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await cleanup.wait()
+            await self._force_remove(name)
             raise SandboxError(
                 f"job exceeded the {self.settings.sandbox_timeout}s sandbox timeout"
             ) from None
+        except asyncio.CancelledError:
+            # The caller stopped waiting — a user cancellation or a backend
+            # shutdown. No sandbox may outlive the run it belongs to, so stop
+            # the container too, then let the cancellation propagate.
+            await asyncio.shield(self._terminate(process, name))
+            raise
 
         return SandboxResult(
             returncode=process.returncode or 0,
@@ -222,3 +263,58 @@ class DockerSandbox:
             stderr="".join(stderr_parts),
             command=argv,
         )
+
+
+async def remove_run_containers(settings: Settings, run_id: str) -> int:
+    """Force-remove every sandbox container belonging to one run.
+
+    A backstop on the cancel path: cancelling the in-flight send normally
+    stops its own container, but if the cancellation raced the container's
+    start — or was absorbed somewhere along the way out of the graph — this
+    makes sure nothing keeps burning after the run is cancelled. Returns how
+    many containers were removed. Best effort; never raises.
+    """
+    docker = shutil.which("docker")
+    if docker is None:
+        return 0
+    try:
+        listing = await asyncio.create_subprocess_exec(
+            docker,
+            "ps",
+            "-aq",
+            "--filter",
+            f"label={RUN_LABEL}={run_id}",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await asyncio.wait_for(listing.communicate(), timeout=30)
+    except (OSError, TimeoutError):
+        logger.warning("could not list the sandbox containers for run %s", run_id)
+        return 0
+    ids = [
+        line.strip()
+        for line in stdout.decode(errors="replace").splitlines()
+        if line.strip()
+    ]
+    for container_id in ids:
+        try:
+            removal = await asyncio.create_subprocess_exec(
+                docker,
+                "rm",
+                "-f",
+                container_id,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(removal.wait(), timeout=30)
+        except (OSError, TimeoutError):
+            logger.warning(
+                "could not remove the sandbox container %s for run %s",
+                container_id,
+                run_id,
+            )
+    if ids:
+        logger.warning(
+            "removed %d leftover sandbox container(s) for run %s", len(ids), run_id
+        )
+    return len(ids)

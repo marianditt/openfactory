@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -245,4 +246,124 @@ async def test_failed_run_closes_the_session(settings: Settings) -> None:
         assert failed_run is not None
         assert failed_run.status is RunStatus.FAILED
         # The runner closes the session when the graph raises.
+        assert agent.closed == [run.id]
+
+
+async def test_cancel_requested_before_execution_stops_at_the_guard(
+    settings: Settings,
+) -> None:
+    """A run claimed with a pending cancel never reaches the agent."""
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    agent = FakeAgent(settings, ask=False)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(settings, store, recorder, agent, checkpointer)
+        run = await store.create_run(RunCreate(task="Never start coding"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+
+        requested = await store.request_cancel(run.id)
+        assert requested is not None
+        assert requested.cancel_requested is True
+
+        await runner.execute(claimed)
+
+        cancelled = await store.get_run(run.id)
+        assert cancelled is not None
+        assert cancelled.status is RunStatus.CANCELLED
+        assert cancelled.error == "cancelled by user"
+        assert cancelled.cancel_requested is False
+        # The guard stopped the run before any send, and the session was
+        # still closed on the cancel path.
+        assert agent.sent_reports == []
+        assert agent.closed == [run.id]
+
+
+async def test_cancel_interrupts_a_run_stuck_inside_a_node(settings: Settings) -> None:
+    """The endless-loop case: a node that never returns must still be stoppable.
+
+    The guard nodes only run between phases, so the runner races the graph
+    against a cancellation watcher and interrupts it mid-node.
+    """
+    settings.cancel_poll_seconds = 0.05
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+
+    class StuckAgent(FakeAgent):
+        def __init__(self, settings: Settings) -> None:
+            super().__init__(settings, ask=False)
+            self.in_send = asyncio.Event()
+
+        async def send(self, *args, **kwargs):
+            self.in_send.set()
+            await asyncio.sleep(3600)  # the endless loop
+
+    agent = StuckAgent(settings)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(settings, store, recorder, agent, checkpointer)
+        run = await store.create_run(RunCreate(task="Loop forever"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+
+        executing = asyncio.create_task(runner.execute(claimed))
+        await asyncio.wait_for(agent.in_send.wait(), timeout=15)
+        requested = await store.request_cancel(run.id)
+        assert requested is not None
+        assert requested.status is RunStatus.RUNNING
+
+        await asyncio.wait_for(executing, timeout=15)
+
+        cancelled = await store.get_run(run.id)
+        assert cancelled is not None
+        assert cancelled.status is RunStatus.CANCELLED
+        assert cancelled.error == "cancelled by user"
+        # The stuck send never finished, but the session was still closed.
+        assert agent.closed == [run.id]
+        messages = [event.message for event in await store.list_events(run.id)]
+        assert "Cancellation requested; stopping the run." in messages
+
+
+async def test_cancel_wins_over_a_pending_question(settings: Settings) -> None:
+    """A cancel asked while the agent was mid-node must not leave a question open."""
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+
+    class SlowQuestionAgent(FakeAgent):
+        def __init__(self, settings: Settings) -> None:
+            super().__init__(settings, ask=True)
+            self.in_send = asyncio.Event()
+
+        async def send(self, *args, **kwargs):
+            self.in_send.set()
+            await asyncio.sleep(0.2)
+            return await super().send(*args, **kwargs)
+
+    agent = SlowQuestionAgent(settings)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(settings, store, recorder, agent, checkpointer)
+        run = await store.create_run(RunCreate(task="Ask me something first"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+
+        executing = asyncio.create_task(runner.execute(claimed))
+        await asyncio.wait_for(agent.in_send.wait(), timeout=15)
+        await store.request_cancel(run.id)
+
+        await asyncio.wait_for(executing, timeout=15)
+
+        cancelled = await store.get_run(run.id)
+        assert cancelled is not None
+        assert cancelled.status is RunStatus.CANCELLED
+        # The graph reached its question, but the run is cancelled instead of
+        # parked in needs_input with a pending interrupt.
+        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
         assert agent.closed == [run.id]

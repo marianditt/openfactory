@@ -26,6 +26,7 @@ from .models import (
     Run,
     RunCreate,
     RunStatus,
+    TERMINAL_STATUSES,
     utcnow,
 )
 
@@ -60,6 +61,7 @@ def _run_from_row(row: aiosqlite.Row) -> Run:
         pr_state=row["pr_state"],
         merged_sha=row["merged_sha"],
         awaiting_interrupt_id=row["awaiting_interrupt_id"],
+        cancel_requested=bool(row["cancel_requested"]),
         created_at=_dt(row["created_at"]),
         updated_at=_dt(row["updated_at"]),
         started_at=_dt(row["started_at"]),
@@ -199,6 +201,7 @@ class Store:
             "pr_state",
             "merged_sha",
             "awaiting_interrupt_id",
+            "cancel_requested",
             "resume",
             "resume_interrupt_id",
             "started_at",
@@ -257,6 +260,9 @@ class Store:
             "commit_sha": commit_sha,
             "finished_at": utcnow(),
             "awaiting_interrupt_id": None,
+            # A terminal run has nothing left to stop; a pending request
+            # would otherwise read as "still cancelling".
+            "cancel_requested": False,
             "resume": False,
             "resume_interrupt_id": None,
         }
@@ -274,9 +280,18 @@ class Store:
         return await self.update_run(run_id, **fields)
 
     async def request_cancel(self, run_id: str) -> Run | None:
+        """Ask a run to stop. Queued and paused runs stop immediately.
+
+        A running run is only flagged: the guard nodes honor the flag between
+        phases and the runner's watcher interrupts the graph mid-node. A
+        terminal run is returned unchanged — there is nothing left to stop,
+        and setting the flag would make a finished run read as "cancelling".
+        """
         run = await self.get_run(run_id)
         if run is None:
             return None
+        if run.status in TERMINAL_STATUSES:
+            return run
         if run.status in {RunStatus.QUEUED, RunStatus.NEEDS_INPUT}:
             await self.cancel_pending_interrupts(run_id)
             return await self.finish_run(

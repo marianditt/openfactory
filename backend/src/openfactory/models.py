@@ -60,6 +60,9 @@ class Run(BaseModel):
     pr_state: str | None = None
     merged_sha: str | None = None
     awaiting_interrupt_id: str | None = None
+    # True while a running run has been asked to stop: the guard nodes honor
+    # it between phases and the runner's watcher interrupts mid-node.
+    cancel_requested: bool = False
     created_at: datetime
     updated_at: datetime
     started_at: datetime | None = None
