@@ -22,6 +22,7 @@ from .models import (
 from .repos import (
     DirectoryRepoProvider,
     GitHubRepoProvider,
+    RebaseResult,
     RepoProvider,
     get_repo_provider,
 )
@@ -37,6 +38,7 @@ __all__ = [
     "OpenCodeZenConnector",
     "OpenCodeGoConnector",
     "OpenAICompatibleConnector",
+    "RebaseResult",
     "RepoProvider",
     "available_issue_trackers",
     "available_model_connectors",
