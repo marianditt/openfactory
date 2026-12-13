@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import httpx
@@ -511,6 +512,199 @@ async def test_connector_models_fails_soft() -> None:
         zen_base_url="https://opencode.test/inference/openai/v1",
     )
     assert await connector_models(settings, transport=httpx.MockTransport(handler)) == []
+
+
+async def test_preflight_model_sends_one_tiny_completion() -> None:
+    from openfactory.connectors.models import preflight_model
+
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["headers"] = dict(request.headers)
+        seen["payload"] = json.loads(request.content)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+    settings = Settings(
+        _env_file=None,
+        model_connector="opencode-go",
+        zen_base_url="https://opencode.test/inference/go/openai/v1",
+        opencode_api_key="sk-test",
+    )
+    result = await preflight_model(
+        settings, "kimi-k3", transport=httpx.MockTransport(handler)
+    )
+
+    assert result.ok is True
+    assert result.reason == "ok"
+    assert seen["url"] == "https://opencode.test/inference/go/openai/v1/chat/completions"
+    headers = seen["headers"]
+    assert headers["authorization"] == "Bearer sk-test"
+    assert headers["x-opencode-session"] == "ses_openfactory"
+    payload = seen["payload"]
+    assert payload["model"] == "kimi-k3"
+    assert payload["max_tokens"] == 8
+
+
+@pytest.mark.parametrize(
+    ("status_code", "payload", "reason", "fragment"),
+    [
+        (
+            400,
+            {"error": {"message": "Model big-pickle isn't included in OpenCode Go."}},
+            "not_included",
+            "isn't included",
+        ),
+        (
+            429,
+            {
+                "error": {
+                    "type": "FreeUsageLimitError",
+                    "message": "Free usage limit reached.",
+                }
+            },
+            "rate_limited",
+            "Free usage limit",
+        ),
+        (401, {"error": {"message": "bad key"}}, "unauthorized", "bad key"),
+        (404, {"error": {"message": "no such model"}}, "not_found", "no such model"),
+        (500, {"error": {"message": "boom"}}, "error", "500: boom"),
+    ],
+)
+async def test_preflight_model_classifies_provider_failures(
+    status_code: int, payload: dict, reason: str, fragment: str
+) -> None:
+    from openfactory.connectors.models import preflight_model
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code, json=payload)
+
+    settings = Settings(
+        _env_file=None,
+        model_connector="opencode-go",
+        zen_base_url="https://opencode.test/inference/go/openai/v1",
+        opencode_api_key="sk-test",
+    )
+    result = await preflight_model(
+        settings, "big-pickle", transport=httpx.MockTransport(handler)
+    )
+
+    assert result.ok is False
+    assert result.reason == reason
+    assert fragment in result.message
+
+
+async def test_preflight_model_reports_unreachable_endpoint() -> None:
+    from openfactory.connectors.models import preflight_model
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    settings = Settings(
+        _env_file=None,
+        model_connector="opencode-zen",
+        zen_base_url="https://opencode.test/inference/openai/v1",
+        opencode_api_key="sk-test",
+    )
+    result = await preflight_model(
+        settings, "big-pickle", transport=httpx.MockTransport(handler)
+    )
+
+    assert result.ok is False
+    assert result.reason == "unreachable"
+    assert "could not reach" in result.message
+
+
+async def test_preflight_model_omits_auth_for_keyless_endpoints() -> None:
+    from openfactory.connectors.models import preflight_model
+
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(request.headers)
+        return httpx.Response(200, json={"choices": []})
+
+    settings = Settings(
+        _env_file=None,
+        model_connector="openai-compatible",
+        openai_base_url="http://localhost:11434/v1",
+        openai_api_key=None,
+    )
+    result = await preflight_model(
+        settings, "qwen2.5-coder:7b", transport=httpx.MockTransport(handler)
+    )
+
+    assert result.ok is True
+    assert "authorization" not in seen
+    assert "x-opencode-session" not in seen
+
+
+async def test_set_agent_model_preflights_before_saving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import FastAPI
+
+    from openfactory.api.routes import router
+    from openfactory.models import ModelPreflight
+
+    settings = Settings(
+        _env_file=None,
+        db_path=tmp_path / "openfactory.db",
+        workspaces_dir=tmp_path / "workspaces",
+        testing=True,
+    )
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+
+    app = FastAPI()
+    app.include_router(router)
+    app.state.settings = settings
+    app.state.store = store
+
+    async def catalog(*args: object, **kwargs: object) -> list[str]:
+        return ["glm-5.3", "kimi-k3"]
+
+    monkeypatch.setattr("openfactory.api.routes.connector_models", catalog)
+
+    checked: list[str] = []
+
+    async def reject(settings_: Settings, model: str, **kwargs: object) -> ModelPreflight:
+        checked.append(model)
+        return ModelPreflight(
+            model=model,
+            ok=False,
+            reason="not_included",
+            message="Model big-pickle isn't included in OpenCode Go.",
+        )
+
+    monkeypatch.setattr("openfactory.api.routes.preflight_model", reject)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        rejected = await client.put(
+            "/api/agents/builder/model", json={"model": "big-pickle"}
+        )
+
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"] == "Model big-pickle isn't included in OpenCode Go."
+    assert checked == ["big-pickle"]
+    assert await store.get_agent_model("builder") is None
+
+    async def accept(settings_: Settings, model: str, **kwargs: object) -> ModelPreflight:
+        checked.append(model)
+        return ModelPreflight(model=model, ok=True, reason="ok", message="ok")
+
+    monkeypatch.setattr("openfactory.api.routes.preflight_model", accept)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        accepted = await client.put(
+            "/api/agents/builder/model", json={"model": "glm-5.3"}
+        )
+
+    assert accepted.status_code == 200
+    assert checked == ["big-pickle", "glm-5.3"]
+    assert await store.get_agent_model("builder") == "glm-5.3"
 
 
 def test_gateway_issues_switch_scoped_keys() -> None:

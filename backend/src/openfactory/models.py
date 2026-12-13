@@ -127,6 +127,28 @@ class AgentModelInfo(BaseModel):
     available: list[str] = Field(default_factory=list)
 
 
+class ModelPreflight(BaseModel):
+    """One tiny completion that proves a model can actually serve a run.
+
+    The cockpit preflights before saving a model switch so entitlement and
+    quota failures (for example a Go-excluded model or an exhausted free
+    allowance) surface as a clear message instead of a failed run.
+    """
+
+    model: str
+    ok: bool
+    reason: Literal[
+        "ok",
+        "not_included",
+        "rate_limited",
+        "unauthorized",
+        "not_found",
+        "unreachable",
+        "error",
+    ]
+    message: str
+
+
 class AgentPublic(BaseModel):
     """One agent the factory runs, with its skill and model choice."""
 

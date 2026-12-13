@@ -990,8 +990,8 @@ def _configure_model(state: _SetupState, *, verify: bool = True) -> None:
         defaults = _MODEL_PRESETS[preset]
         state.zen_base_url = defaults["base"]
         # The key comes before the model choice: hosted endpoints answer the
-        # /models listing only for an authenticated request, so the full
-        # catalog — Big Pickle and every other free model included — can be
+        # /models listing only for an authenticated request, so the catalog —
+        # on Console that includes free models such as Big Pickle — can be
         # paged through only once the key is known. Asking for the model first
         # would hide most of what the endpoint offers behind the small preset
         # fallback on a first run.
@@ -999,8 +999,8 @@ def _configure_model(state: _SetupState, *, verify: bool = True) -> None:
             [
                 "OpenCode Go and Console are hosted OpenAI-compatible endpoints.",
                 "Go is included with a subscription; Console is pay-as-you-go.",
-                "Their model lists include free models such as Big Pickle; "
-                "the same key covers them.",
+                "Each serves its own model catalog: Go does not include every Console model.",
+                "Free Console models have a capped allowance; an exhausted quota returns 429.",
                 "Go requires a session header; OpenFactory sends it automatically.",
             ]
         )

@@ -19,6 +19,7 @@ import aiosqlite
 
 from .db import connect, init_db
 from .models import (
+    TERMINAL_STATUSES,
     Event,
     Interrupt,
     InterruptKind,
@@ -26,7 +27,6 @@ from .models import (
     Run,
     RunCreate,
     RunStatus,
-    TERMINAL_STATUSES,
     utcnow,
 )
 

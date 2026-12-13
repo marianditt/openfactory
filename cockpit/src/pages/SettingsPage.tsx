@@ -90,17 +90,19 @@ function AgentModelPicker({ agent }: { agent: AgentInfo }) {
           disabled={!dirty || setModel.isPending}
           onClick={() => setModel.mutate({ name: agent.name, model: selected })}
         >
-          {setModel.isPending ? "Saving…" : "Use for next run"}
+          {setModel.isPending ? "Checking…" : "Check & use"}
         </Button>
       </div>
       {setModel.error && (
-        <p className="w-full text-[11px] text-rose-300">{(setModel.error as Error).message}</p>
-      )}
-      {agent.model.available.length === 0 && (
-        <p className="w-full text-[10px] text-ink-faint/70">
-          The connector's model list is unavailable right now; the current model still applies.
+        <p className="w-full text-[11px] text-rose-300">
+          Not saved — {(setModel.error as Error).message}
         </p>
       )}
+      <p className="w-full text-[10px] text-ink-faint/70">
+        {agent.model.available.length === 0
+          ? "The connector's model list is unavailable right now; the current model still applies."
+          : "A one-token check against the provider runs before the switch is saved."}
+      </p>
     </div>
   );
 }
@@ -141,8 +143,8 @@ function AgentsSection() {
           </div>
         ))}
         <p className="px-1 text-[10px] leading-relaxed text-ink-faint/70">
-          A model switch is saved in the factory database and applies to the next run. Edit a
-          skill in <span className="font-mono">openfactory.yaml</span> (
+          A model switch is preflighted against the provider, then saved in the factory database and
+          applied to the next run. Edit a skill in <span className="font-mono">openfactory.yaml</span> (
           <span className="font-mono">{"agents.<name>.skill"}</span>) and re-run{" "}
           <span className="font-mono">openfactory up</span>, or edit the rendered file{" "}
           <span className="font-mono">{".openfactory/skills/<name>/SKILL.md"}</span> directly.

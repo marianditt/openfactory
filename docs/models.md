@@ -86,22 +86,24 @@ choice in `.openfactory/openfactory.yaml`, and `openfactory up` re-renders the g
 - OpenCode's OpenAI-compatible surfaces are sufficient for LiteLLM. Console serves chat
   completions under `/openai/v1`; LiteLLM appends `/chat/completions` to the configured base.
 - Model IDs evolve. Check `https://opencode.ai/inference/openai/v1/models` (Console) or
-  `https://opencode.ai/inference/go/v1/models` (Go), then update
+  `https://opencode.ai/inference/go/openai/v1/models` (Go), then update
   `OPENFACTORY_ZEN_CODER_MODEL` and re-render.
 - Keys are created in the [OpenCode Console](https://opencode.ai/console): sign in, add credits,
   then use the account menu (top right) → **Account → Personal API keys → Add API key**. Console
   personal keys look like `oc_sk_...`; older `sk-...` keys are not renewed by signing in again.
-- Free models such as **Big Pickle** are ordinary models on the Console/Go listings and work
-  through the gateway like any other model — **with an API key**. What does not exist is keyless
-  access: without a key, OpenCode refuses requests with the free-limit message, which is why the
-  keyless `opencode-free` connector was removed; legacy manifests are upgraded to `opencode-zen`.
+- Free models such as **Big Pickle** appear on the Console listing, not the Go listing. They work
+  through the gateway only while the Console free allowance is available; once it is exhausted the
+  endpoint returns `429 FreeUsageLimitError`, and a Go subscription does not add those models to the
+  Go API catalog. What does not exist is keyless access: without a key, OpenCode refuses requests,
+  which is why the keyless `opencode-free` connector was removed; legacy manifests are upgraded to
+  `opencode-zen`.
 - The only path without a model key is a local OpenAI-compatible endpoint (Ollama, vLLM) via the
   `openai-compatible` connector. The OpenCode API key and the GitHub token are mandatory
   everywhere else.
 - During setup, the OpenCode API key is asked for **before** the model choice: the hosted
   endpoints answer `/models` only for an authenticated request, so what the wizard pages
-  through on a first run is the endpoint's full catalog — free models such as Big Pickle
-  included. There is no free-typed model id; if listing fails, built-in presets are shown.
+  through on a first run is the endpoint's full catalog — on Console that includes free models
+  such as Big Pickle. There is no free-typed model id; if listing fails, built-in presets are shown.
 - Scripted setup pins the model directly: `openfactory init --yes --coder-model <id>` accepts
   any id the endpoint offers, paid or free (for example `big-pickle`).
 - OpenCode Go uses the same personal API key with the
@@ -117,6 +119,10 @@ configuration:
 - **Model** — list `/models`, confirm the selected id is offered, then send one tiny
   `/chat/completions` request. 401/403 is a failure; 429 (free quota/rate limit) is a warning that
   still proves reachability.
+- **Model switch** — the cockpit runs the same one-token request before saving a new agent model.
+  A model the endpoint rejects (400 for an excluded model, 401/403 for a rejected key, 429 for an
+  exhausted quota) or cannot reach is not saved; the provider's message is shown instead, so an
+  unusable choice cannot fail at run time.
 - **GitHub** — call `/user` when a token is present, read the repository, and check that the token
   can push. A token without push access cannot open or merge pull requests.
 - **No key** — local OpenAI-compatible endpoints are verified without an API key. Hosted

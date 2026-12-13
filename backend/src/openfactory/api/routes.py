@@ -11,9 +11,14 @@ from fastapi.responses import StreamingResponse
 
 from .. import __version__
 from ..automation.graph import PR_REVIEW_REJECT
-from ..connectors.models import connector_models, connector_requires_key
+from ..connectors.models import (
+    connector_models,
+    connector_requires_key,
+    preflight_model,
+)
 from ..connectors.repos import GitError, get_repo_provider
 from ..models import (
+    TERMINAL_STATUSES,
     AgentModelInfo,
     AgentModelUpdate,
     AgentPublic,
@@ -28,7 +33,6 @@ from ..models import (
     Run,
     RunCreate,
     RunStatus,
-    TERMINAL_STATUSES,
 )
 from ..opencode.bundle import resolved_agent_skills
 
@@ -92,7 +96,12 @@ async def list_agents(request: Request) -> list[AgentPublic]:
 async def set_agent_model(
     name: str, payload: AgentModelUpdate, request: Request
 ) -> AgentPublic:
-    """Switch one agent's model; persisted in the database for the next run."""
+    """Switch one agent's model after a one-token preflight.
+
+    The preflight runs against the provider before the choice is persisted, so
+    an excluded model, an exhausted free allowance, or a rejected key is
+    reported here instead of failing the next run.
+    """
     state = _state(request)
     settings = state.settings
     store = getattr(state, "store", None)
@@ -103,13 +112,9 @@ async def set_agent_model(
         raise HTTPException(status_code=404, detail=f"unknown agent {name!r}")
 
     model = payload.model.strip()
-    available = await connector_models(settings)
-    if available and model not in available:
-        raise HTTPException(
-            status_code=400,
-            detail=f"the {settings.model_connector} connector does not offer "
-            f"model {model!r}",
-        )
+    check = await preflight_model(settings, model)
+    if not check.ok:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=check.message)
     await store.set_agent_model(name, model)
     return await _agent_public(name, skills[name], settings, store)
 

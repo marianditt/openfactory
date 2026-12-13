@@ -47,12 +47,13 @@ and change any section. Existing keys are shown as `***` and can be kept or repl
 
 Setup asks for an OpenCode API key (create one in the Console: account menu → **Account →
 Personal API keys**) and a GitHub token with Contents and Pull requests read/write — both are
-required. Hosted OpenCode always needs the key, including for free models like Big Pickle; the
-one path without a model key is a local Ollama or vLLM endpoint. The key comes before the model
-choice, so on a first run the wizard already lists every model your endpoint offers — free ones
-included — paged with "show more...", and there is nothing to type. For scripted setup, `--yes`
-accepts `--coder-model` with any id the endpoint offers (paid or free, e.g. `big-pickle`);
-add `--help` for the other non-interactive options, or `--no-verify` for offline setup.
+required. Hosted OpenCode always needs the key; free Console models such as Big Pickle use a
+separate, capped allowance and are not part of the Go API catalog. The one path without a model
+key is a local Ollama or vLLM endpoint. The key comes before the model choice, so on a first run
+the wizard lists the endpoint's full catalog — on Console that includes free models such as Big
+Pickle — paged with "show more...", and there is nothing to type. For scripted setup, `--yes`
+accepts `--coder-model` with any id the endpoint offers (paid or free, e.g. `big-pickle` on
+Console); add `--help` for the other non-interactive options, or `--no-verify` for offline setup.
 
 ```bash
 openfactory init

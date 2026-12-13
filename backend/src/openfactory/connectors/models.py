@@ -22,6 +22,7 @@ import httpx
 import yaml
 
 from ..config import Settings
+from ..models import ModelPreflight
 
 
 def _env_or_placeholder(name: str) -> str:
@@ -35,6 +36,15 @@ def _qualify(model: str) -> str:
     if "/" in model:
         return model
     return f"openai/{model}"
+
+
+def _upstream(settings: Settings) -> tuple[str, str | None, bool]:
+    """The base URL, key, and session-header requirement of the active connector."""
+    if settings.uses_opencode_connector:
+        return settings.zen_base_url, settings.opencode_api_key, True
+    key = settings.openai_api_key
+    # Local and keyless endpoints store a sentinel instead of a real secret.
+    return settings.openai_base_url, None if key in {None, "", "not-needed"} else key, False
 
 
 # The runtime-switch namespace: model ids sent as `switch/<model>` route through
@@ -222,14 +232,7 @@ async def connector_models(
     picker. Any failure (missing key, unreachable endpoint) yields an empty
     list; callers fall back to the current model.
     """
-    if settings.uses_opencode_connector:
-        base = settings.zen_base_url
-        key = settings.opencode_api_key
-        session_header = True
-    else:
-        base = settings.openai_base_url
-        key = settings.openai_api_key
-        session_header = False
+    base, key, session_header = _upstream(settings)
     headers: dict[str, str] = {}
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -260,6 +263,118 @@ async def connector_models(
             for item in items
             if isinstance(item, dict) and item.get("id")
         }
+    )
+
+
+def _response_detail(response: httpx.Response) -> str:
+    """The provider's own error message, flattened to a short string."""
+    text = response.text.strip()
+    try:
+        payload = response.json()
+    except ValueError:
+        return text[:300] or response.reason_phrase
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict):
+            return str(error.get("message") or error.get("type") or text)[:300]
+        if isinstance(error, str):
+            return error[:300]
+        return str(payload.get("message") or text)[:300]
+    return text[:300]
+
+
+async def preflight_model(
+    settings: Settings,
+    model: str,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    timeout: float = 30.0,
+) -> ModelPreflight:
+    """Prove one model can serve a completion before an agent uses it.
+
+    This is the same one-token check `openfactory init`/`doctor` run, exposed to
+    the cockpit's model picker. It reports the provider's own message for
+    entitlement failures (a model not included in the plan) and quota failures
+    (an exhausted free allowance), so a switch cannot be saved when its first
+    run would fail.
+    """
+    base, key, session_header = _upstream(settings)
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    if session_header:
+        headers[_SESSION_HEADER] = _SESSION_ID
+
+    try:
+        async with httpx.AsyncClient(
+            base_url=base.rstrip("/"),
+            headers=headers,
+            timeout=timeout,
+            transport=transport,
+        ) as client:
+            response = await client.post(
+                "/chat/completions",
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": "Reply with OK"}],
+                    "max_tokens": 8,
+                },
+            )
+    except httpx.HTTPError as exc:
+        return ModelPreflight(
+            model=model,
+            ok=False,
+            reason="unreachable",
+            message=f"could not reach {base}: {exc}",
+        )
+
+    if response.status_code == 200:
+        return ModelPreflight(
+            model=model,
+            ok=True,
+            reason="ok",
+            message=f"{model} answered from {base}",
+        )
+
+    detail = _response_detail(response)
+    lowered = detail.lower()
+    if response.status_code == 429:
+        return ModelPreflight(
+            model=model,
+            ok=False,
+            reason="rate_limited",
+            message=f"the provider rate-limited the model: {detail}",
+        )
+    if response.status_code in {401, 403}:
+        return ModelPreflight(
+            model=model,
+            ok=False,
+            reason="unauthorized",
+            message=f"the endpoint rejected the API key: {detail}",
+        )
+    if response.status_code == 404:
+        return ModelPreflight(
+            model=model,
+            ok=False,
+            reason="not_found",
+            message=detail,
+        )
+    if response.status_code == 400 and (
+        "isn't included" in lowered
+        or "not included" in lowered
+        or "not available" in lowered
+    ):
+        return ModelPreflight(
+            model=model,
+            ok=False,
+            reason="not_included",
+            message=detail,
+        )
+    return ModelPreflight(
+        model=model,
+        ok=False,
+        reason="error",
+        message=f"{response.status_code}: {detail}",
     )
 
 
