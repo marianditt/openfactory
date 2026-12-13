@@ -989,21 +989,12 @@ def _configure_model(state: _SetupState, *, verify: bool = True) -> None:
 
         defaults = _MODEL_PRESETS[preset]
         state.zen_base_url = defaults["base"]
-        available = _fetch_model_ids(
-            state.zen_base_url,
-            state.secret("OPENCODE_API_KEY") or None,
-            session_id=_OPENCODE_SESSION_ID,
-        )
-        if not available:
-            available = _CODER_PRESETS[preset]
-            _note(
-                f"Could not list models from {state.zen_base_url}; "
-                "showing built-in presets."
-            )
-        state.zen_coder_model = _select_model(
-            "Coder model", available, defaults["coder"]
-        )
-
+        # The key comes before the model choice: hosted endpoints answer the
+        # /models listing only for an authenticated request, so the full
+        # catalog — Big Pickle and every other free model included — can be
+        # paged through only once the key is known. Asking for the model first
+        # would hide most of what the endpoint offers behind the small preset
+        # fallback on a first run.
         _note(
             [
                 "OpenCode Go and Console are hosted OpenAI-compatible endpoints.",
@@ -1022,6 +1013,23 @@ def _configure_model(state: _SetupState, *, verify: bool = True) -> None:
                 "The same key works for Go and Console. Stored as OPENCODE_API_KEY in .openfactory/.env.",
             ],
         )
+        available = _fetch_model_ids(
+            state.zen_base_url,
+            state.model_key or None,
+            session_id=_OPENCODE_SESSION_ID,
+        )
+        if not available:
+            available = _CODER_PRESETS[preset]
+            _note(
+                f"Could not list models from {state.zen_base_url}; "
+                "showing built-in presets."
+            )
+        # A model pinned with `--coder-model` stays the recommended choice
+        # when the catalog actually offers it.
+        default_model = defaults["coder"]
+        if state.zen_coder_model in available:
+            default_model = state.zen_coder_model
+        state.zen_coder_model = _select_model("Coder model", available, default_model)
 
         state.model_label = _model_label(state)
         console.print(f"[bold]Agent model:[/bold] {state.model_label}")
@@ -1402,6 +1410,15 @@ def init(
             "openai-compatible, or a plugin)"
         ),
     ] = "opencode-zen",
+    coder_model: Annotated[
+        str | None,
+        typer.Option(
+            "--coder-model",
+            help="Coder model id from the connector's endpoint — paid or free "
+            "(e.g. big-pickle). Pinned as the recommended choice in the "
+            "wizard; used directly with --yes.",
+        ),
+    ] = None,
     repo_connector: Annotated[
         str, typer.Option(help="Repository connector (github or a plugin)")
     ] = "github",
@@ -1503,6 +1520,13 @@ def init(
         state.model_key = os.getenv("OPENFACTORY_OPENAI_API_KEY") or existing.get(
             "OPENFACTORY_OPENAI_API_KEY", ""
         )
+    if coder_model and coder_model.strip():
+        # Any model the endpoint offers — free ones such as big-pickle
+        # included — can be selected without paging through the wizard.
+        if model_connector == "openai-compatible":
+            state.openai_coder_model = coder_model.strip()
+        else:
+            state.zen_coder_model = coder_model.strip()
 
     if not yes:
         _section("Project", f"Creating a factory in {target}. Enter accepts each default.")

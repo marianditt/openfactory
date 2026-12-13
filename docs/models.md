@@ -98,8 +98,12 @@ choice in `.openfactory/openfactory.yaml`, and `openfactory up` re-renders the g
 - The only path without a model key is a local OpenAI-compatible endpoint (Ollama, vLLM) via the
   `openai-compatible` connector. The OpenCode API key and the GitHub token are mandatory
   everywhere else.
-- During setup, model choices are listed from the endpoint's `/models` response (paged with
-  "show more..."); there is no free-typed model id. If listing fails, built-in presets are shown.
+- During setup, the OpenCode API key is asked for **before** the model choice: the hosted
+  endpoints answer `/models` only for an authenticated request, so what the wizard pages
+  through on a first run is the endpoint's full catalog — free models such as Big Pickle
+  included. There is no free-typed model id; if listing fails, built-in presets are shown.
+- Scripted setup pins the model directly: `openfactory init --yes --coder-model <id>` accepts
+  any id the endpoint offers, paid or free (for example `big-pickle`).
 - OpenCode Go uses the same personal API key with the
   `https://opencode.ai/inference/go/openai/v1` endpoint and **requires** an `x-opencode-session`
   header on every chat request. The `opencode-go` connector adds it automatically; the guided

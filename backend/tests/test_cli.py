@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -22,16 +23,17 @@ def _run_init(
     model_check: cli._Check | None = None,
     github_check: cli._Check | None = None,
     model_ids: list[str] | None = None,
+    fetch: Callable[..., list[str]] | None = None,
 ) -> str:
     """Run `openfactory init` and return everything printed to the CLI console."""
     buffer = io.StringIO()
     monkeypatch.setattr(cli, "console", Console(file=buffer, width=100))
     monkeypatch.setattr(cli, "_interactive", lambda: False)
-    monkeypatch.setattr(
-        cli,
-        "_fetch_model_ids",
-        lambda *a, **k: list(model_ids or ["claude-haiku-5-5", "glm-5.3-flash", "kimi-k3"]),
-    )
+
+    def default_fetch(*_args: object, **_kwargs: object) -> list[str]:
+        return list(model_ids or ["claude-haiku-5-5", "glm-5.3-flash", "kimi-k3"])
+
+    monkeypatch.setattr(cli, "_fetch_model_ids", fetch or default_fetch)
     if model_check is not None:
         monkeypatch.setattr(cli, "_verify_model", lambda *a, **k: model_check)
     else:
@@ -65,7 +67,7 @@ def test_init_requires_an_opencode_key(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "project"
-    output = _run_init(monkeypatch, target, [], "\n2\n1\n\nsk-test\n2\n\n\n1\n1\n")
+    output = _run_init(monkeypatch, target, [], "\n2\n\nsk-test\n1\n2\n\n\n1\n1\n")
 
     assert "OpenCode API key is required" in output
     assert "connector: opencode-zen" in (
@@ -79,7 +81,7 @@ def test_init_requires_a_github_token(
 ) -> None:
     monkeypatch.setattr(cli, "_github_repo_from_git", lambda cwd: "acme/widgets")
     target = tmp_path / "project"
-    output = _run_init(monkeypatch, target, [], "\n1\n1\nsk-test\n1\n1\n\n\nghp-x\n1\n\n\n1\n1\n")
+    output = _run_init(monkeypatch, target, [], "\n1\nsk-test\n1\n1\n1\n1\n\n\nghp-x\n1\n\n\n1\n1\n")
 
     assert "GitHub token (Contents + Pull requests) is required" in output
     assert "ghp-x" in (target / ".openfactory" / ".env").read_text(encoding="utf-8")
@@ -142,7 +144,7 @@ def test_init_explains_where_to_get_opencode_key(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "project"
-    output = _run_init(monkeypatch, target, [], "\n1\n1\nsk-test\n2\n\n\n1\n1\n")
+    output = _run_init(monkeypatch, target, [], "\n1\nsk-test\n1\n2\n\n\n1\n1\n")
 
     assert "https://opencode.ai/console" in output
     assert "Personal API keys" in output
@@ -151,6 +153,42 @@ def test_init_explains_where_to_get_opencode_key(
     manifest = (target / ".openfactory" / "openfactory.yaml").read_text(encoding="utf-8")
     assert "connector: opencode-go" in manifest
     assert "https://opencode.ai/inference/go/openai/v1" in manifest
+
+
+def test_init_lists_every_free_model_once_the_key_is_known(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A first run has no key yet, so the wizard must ask for the OpenCode key
+    # BEFORE listing models: only an authenticated /models call returns the
+    # full catalog, and the free models (Big Pickle, ...) live there — not in
+    # the small preset fallback.
+    seen: dict[str, object] = {}
+
+    def fake_fetch(
+        base_url: str, key: str | None = None, *, session_id: str | None = None
+    ) -> list[str]:
+        seen["base"] = base_url
+        seen["key"] = key
+        seen["session_id"] = session_id
+        return ["big-pickle", "claude-opus-5", "deepseek-v4.1-flash-free", "glm-5.3"]
+
+    target = tmp_path / "project"
+    output = _run_init(
+        monkeypatch,
+        target,
+        [],
+        "\n2\nsk-test\n2\n2\n\n\n1\n1\n",
+        fetch=fake_fetch,
+    )
+
+    # The listing ran with the just-entered key, so every offered model — free
+    # ones included — was selectable.
+    assert seen["key"] == "sk-test"
+    assert "big-pickle" in output
+    manifest = (target / ".openfactory" / "openfactory.yaml").read_text(encoding="utf-8")
+    assert "zen_coder_model: big-pickle" in manifest
+    env = (target / ".openfactory" / ".env").read_text(encoding="utf-8")
+    assert "OPENFACTORY_ZEN_CODER_MODEL=big-pickle" in env
 
 
 def test_init_explains_where_to_get_openai_key(
@@ -172,7 +210,7 @@ def test_init_records_entered_key_when_env_var_is_empty(
         monkeypatch,
         target,
         [],
-        "\n1\n1\nsk-entered\n2\n\n\n1\n1\n",
+        "\n1\nsk-entered\n1\n2\n\n\n1\n1\n",
         env={"OPENCODE_API_KEY": ""},
     )
 
@@ -202,7 +240,7 @@ def test_init_explains_where_to_get_github_token(
     monkeypatch.setattr(cli, "_current_branch", lambda cwd: "main")
     target = tmp_path / "project"
     output = _run_init(
-        monkeypatch, target, [], "\n1\n1\nsk-x\n1\n1\n1\nghp-test\n1\n\n\n1\n1\n"
+        monkeypatch, target, [], "\n1\nsk-x\n1\n1\n1\n1\nghp-test\n1\n\n\n1\n1\n"
     )
 
     assert "Fine-grained tokens" in output
@@ -218,7 +256,7 @@ def test_init_never_offers_demo_or_fixture(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "project"
-    output = _run_init(monkeypatch, target, [], "\n1\n1\nsk-x\n2\n\n\n1\n1\n")
+    output = _run_init(monkeypatch, target, [], "\n1\nsk-x\n1\n2\n\n\n1\n1\n")
 
     lowered = output.lower()
     assert "demo agent" not in lowered
@@ -234,7 +272,7 @@ def test_init_continues_when_a_check_fails(
         monkeypatch,
         target,
         [],
-        "\n1\n1\nsk-x\n2\n\n\n1\n1\n",
+        "\n1\nsk-x\n1\n2\n\n\n1\n1\n",
         model_check=cli._Check("fail", "unreachable"),
     )
 
@@ -247,7 +285,7 @@ def test_init_writes_stack_files_under_openfactory(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "project"
-    _run_init(monkeypatch, target, [], "\n1\n1\nsk-x\n2\n\n\n1\n1\n")
+    _run_init(monkeypatch, target, [], "\n1\nsk-x\n1\n2\n\n\n1\n1\n")
 
     state = target / ".openfactory"
     assert (state / "openfactory.yaml").is_file()
@@ -336,7 +374,7 @@ def test_reset_removes_generated_state(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "project"
-    _run_init(monkeypatch, target, [], "\n1\n1\nsk-x\n2\n\n\n1\n1\n")
+    _run_init(monkeypatch, target, [], "\n1\nsk-x\n1\n2\n\n\n1\n1\n")
     state = target / ".openfactory"
     (state / "data").mkdir(parents=True, exist_ok=True)
     (state / "data" / "run.db").write_text("data", encoding="utf-8")
@@ -353,7 +391,7 @@ def test_reset_can_keep_runtime_data(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "project"
-    _run_init(monkeypatch, target, [], "\n1\n1\nsk-x\n2\n\n\n1\n1\n")
+    _run_init(monkeypatch, target, [], "\n1\nsk-x\n1\n2\n\n\n1\n1\n")
     state = target / ".openfactory"
     (state / "data").mkdir(parents=True, exist_ok=True)
     (state / "data" / "run.db").write_text("data", encoding="utf-8")
@@ -595,6 +633,42 @@ def test_init_non_interactive_requires_both_keys(
     assert complete.exit_code == 0, complete.output
     manifest = (tmp_path / ".openfactory" / "openfactory.yaml").read_text(encoding="utf-8")
     assert "default: acme/widgets" in manifest
+
+
+def test_init_non_interactive_accepts_a_free_coder_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # `--yes` has no wizard to page through, so a model id — paid or free —
+    # must be passable directly.
+    for name in ("OPENCODE_API_KEY", "OPENFACTORY_GITHUB_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OPENCODE_API_KEY", "sk-x")
+    monkeypatch.setenv("OPENFACTORY_GITHUB_TOKEN", "ghp-x")
+
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "init",
+            "--directory",
+            str(tmp_path),
+            "--yes",
+            "--no-verify",
+            "--repo",
+            "acme/widgets",
+            "--coder-model",
+            "big-pickle",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    manifest = (tmp_path / ".openfactory" / "openfactory.yaml").read_text(encoding="utf-8")
+    assert "zen_coder_model: big-pickle" in manifest
+    env = (tmp_path / ".openfactory" / ".env").read_text(encoding="utf-8")
+    assert "OPENFACTORY_ZEN_CODER_MODEL=big-pickle" in env
+    gateway = (tmp_path / ".openfactory" / "docker" / "litellm" / "config.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "big-pickle" in gateway
 
 
 def test_init_configures_the_checks_gate(
