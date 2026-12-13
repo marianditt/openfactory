@@ -26,9 +26,9 @@ Acceptance criteria:
 - [x] Backend tests pass; cockpit typechecks/builds.
 - [x] Real OpenCode path is the production default and documented.
 
-Out of scope: GitHub, PRs, push, guided setup, multi-repo, auth, parallelism.
+Out of scope: GitHub, PRs, push, cockpit setup, multi-repo, auth, parallelism.
 
-## Milestone 1 — GitHub, review/merge, guided setup *(implemented; release verification pending)*
+## Milestone 1 — GitHub, review/merge, cockpit setup *(implemented; release verification pending)*
 
 **Goal:** real issue → PR → review/merge, plus the setup experience.
 
@@ -38,13 +38,14 @@ Out of scope: GitHub, PRs, push, guided setup, multi-repo, auth, parallelism.
 - Sandbox hardening pass: internal network verified, egress allowlist tested, resource limits,
   permission regression tests.
 - LiteLLM per-job virtual keys + retry/fallback policy + error surfacing.
-- `openfactory` CLI (Typer + Rich): `init` (guided setup, keys, connectors, endpoints),
-  `up/down/status/doctor/reset`, `add connector` (scaffolds boilerplate + extension point),
-  `migrate`. Wraps Docker Compose.
+- `openfactory` CLI (Typer + Rich): `up/down/status/doctor/reset`,
+  `add connector` (scaffolds boilerplate + extension point), `migrate`. It only runs the stack;
+  activation and configuration happen in the cockpit. Wraps Docker Compose.
 - Generated `.openfactory/` state: manifest, `.env`, Compose stack, gateway config, plugins, data.
 
 Acceptance criteria:
-- [ ] From a clean machine, `openfactory init && openfactory up` yields a working stack.
+- [ ] From a clean machine, `openfactory up` yields a running stack that activates from the
+  cockpit (connect a repository and an agent runtime).
   *Verified from a checkout; publishing versioned images is the remaining distribution step.*
 - [x] A GitHub issue produces a PR; the sandbox never sees the PAT (mirror + credential-free clone;
   covered by provider/graph tests against a local remote and a mocked API).

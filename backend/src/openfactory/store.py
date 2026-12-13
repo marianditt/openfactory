@@ -503,3 +503,27 @@ class Store:
                 (agent, model, _iso(now)),
             )
             await conn.commit()
+
+    # ── factory setup ───────────────────────────────────────────────────────
+    #
+    # Operator choices made in the cockpit (active runtime, repository,
+    # default branch). Secrets are intentionally absent: they live only in the
+    # generated `.env` file. The database is authoritative for the non-secret
+    # choices so a factory restart cannot silently revert a cockpit change.
+
+    async def get_factory_settings(self) -> dict[str, str]:
+        rows = await self._read_all("SELECT key, value FROM factory_settings")
+        return {row["key"]: row["value"] for row in rows}
+
+    async def set_factory_settings(self, values: dict[str, str]) -> None:
+        if not values:
+            return
+        now = _iso(utcnow())
+        async with self._write_lock, connect(self.db_path) as conn:
+            await conn.executemany(
+                "INSERT INTO factory_settings (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET "
+                "value = excluded.value, updated_at = excluded.updated_at",
+                [(key, value, now) for key, value in values.items()],
+            )
+            await conn.commit()

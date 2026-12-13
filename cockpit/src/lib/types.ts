@@ -74,8 +74,25 @@ export interface AgentInfo {
   model: AgentModelInfo;
 }
 
+export interface RuntimeOption {
+  name: string;
+  label: string;
+  description: string;
+  available: boolean;
+  connected: boolean;
+}
+
+export interface FactoryReadiness {
+  ready: boolean;
+  missing: Array<"agent_runtime" | "repository" | string>;
+  agent_runtime: string;
+  runtime_connected: boolean;
+  repo_connected: boolean;
+}
+
 export interface PublicConfig {
   agent: string;
+  agent_runtime: string;
   model: string;
   sandbox_enabled: boolean;
   model_connector: string;
@@ -88,6 +105,11 @@ export interface PublicConfig {
   static_check_command: string;
   checks_auto: boolean;
   checks_attempts: number;
+  ready: boolean;
+  missing: string[];
+  runtime_connected: boolean;
+  repo_connected: boolean;
+  runtimes: RuntimeOption[];
 }
 
 export const PHASES = [

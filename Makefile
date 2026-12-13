@@ -5,7 +5,7 @@ STATE_DIR ?= .openfactory
 COMPOSE ?= docker compose -f $(if $(wildcard $(STATE_DIR)/compose.yaml),$(STATE_DIR)/compose.yaml,compose.yaml) --project-directory .
 LITELLM_CONFIG ?= $(STATE_DIR)/docker/litellm/config.yaml
 
-.PHONY: help install dev-backend dev-cockpit sandbox-image up down logs test lint models demo smoke sandbox-check init reset status doctor
+.PHONY: help install dev-backend dev-cockpit sandbox-image up down logs test lint models demo smoke sandbox-check reset status doctor
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -50,9 +50,6 @@ smoke: ## Run the end-to-end backend smoke test
 
 sandbox-check: ## Verify the sandbox network blocks public egress
 	./scripts/verify_sandbox.sh
-
-init: ## Guided setup: write .openfactory/ manifest, secrets, and gateway config
-	$(UV) run openfactory init
 
 reset: ## Delete generated .openfactory/ configuration and data
 	$(UV) run openfactory reset

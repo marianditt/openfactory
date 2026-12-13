@@ -8,7 +8,7 @@ ENV PYTHONUNBUFFERED=1 \
 # Debian trixie splits the client out of docker.io, so install docker-cli
 # explicitly; the daemon is the host's, reached through the mounted socket.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git docker-cli \
+    && apt-get install -y --no-install-recommends ca-certificates curl git docker-cli docker-compose \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

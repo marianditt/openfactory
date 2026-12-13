@@ -101,8 +101,8 @@ class GitHubClient:
         token = self.settings.github_token
         if not token:
             raise GitHubError(
-                "GitHub token is not configured. Set OPENFACTORY_GITHUB_TOKEN "
-                "(or run `openfactory init`)."
+                "GitHub token is not configured. Connect a repository in the "
+                "cockpit setup, or set OPENFACTORY_GITHUB_TOKEN."
             )
         return token
 

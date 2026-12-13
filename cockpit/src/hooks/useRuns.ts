@@ -8,6 +8,42 @@ export function useConfig() {
   return useQuery({ queryKey: ["config"], queryFn: api.config, staleTime: 60_000 });
 }
 
+function useSetupMutation<TInput>(
+  mutationFn: (input: TInput) => Promise<unknown>,
+) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn,
+    onSuccess: () => {
+      // Activation changes what every screen may do, so refresh the derived
+      // readiness and the agent/model catalog together.
+      queryClient.invalidateQueries({ queryKey: ["config"] });
+      queryClient.invalidateQueries({ queryKey: ["agents"] });
+    },
+  });
+}
+
+export function useConnectRuntime() {
+  return useSetupMutation((input: { provider: string; apiKey: string }) =>
+    api.connectRuntime(input.provider, input.apiKey),
+  );
+}
+
+export function useDisconnectRuntime() {
+  return useSetupMutation(() => api.disconnectRuntime());
+}
+
+export function useConnectRepository() {
+  return useSetupMutation(
+    (input: { connector: string; repo: string; branch: string | null; token: string | null }) =>
+      api.connectRepository(input),
+  );
+}
+
+export function useDisconnectRepository() {
+  return useSetupMutation(() => api.disconnectRepository());
+}
+
 export function useRuns() {
   return useQuery({
     queryKey: ["runs"],

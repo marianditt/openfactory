@@ -128,7 +128,7 @@ async def test_gateway_issues_and_revokes_virtual_key() -> None:
         litellm_base_url="https://litellm.test",
     )
     manager = GatewayKeyManager(settings, transport=httpx.MockTransport(handler))
-    key = await manager.issue("run_1", "factory-builder")
+    key = await manager.issue("run_1", "factory-implementer")
     assert key.key == "sk-virtual"
     assert key.virtual is True
     await manager.revoke(key)
@@ -203,27 +203,27 @@ def test_manifest_roundtrip_and_env(tmp_path: Path) -> None:
 
 
 def test_manifest_agents_skill_roundtrip(tmp_path: Path) -> None:
-    from openfactory.opencode.bundle import DEFAULT_BUILDER_SKILL
+    from openfactory.opencode.bundle import DEFAULT_IMPLEMENTER_SKILL
 
-    # Defaults: one agent (the builder) with the factory skill.
+    # Defaults: one agent (the implementer) with the factory skill.
     manifest = Manifest()
-    assert set(manifest.agents) == {"builder"}
-    assert manifest.agents["builder"].skill == DEFAULT_BUILDER_SKILL
+    assert set(manifest.agents) == {"implementer"}
+    assert manifest.agents["implementer"].skill == DEFAULT_IMPLEMENTER_SKILL
 
     # A save/load roundtrip preserves the skill exactly, default or custom,
     # and the YAML keeps it as a readable literal block.
     file = save_manifest(manifest, tmp_path / "openfactory.yaml")
     raw = file.read_text(encoding="utf-8")
     assert "agents:" in raw
-    assert "builder:" in raw
+    assert "implementer:" in raw
     assert "skill: |" in raw
-    assert load_manifest(file).agents["builder"].skill == DEFAULT_BUILDER_SKILL
+    assert load_manifest(file).agents["implementer"].skill == DEFAULT_IMPLEMENTER_SKILL
 
     custom = Manifest(
-        agents={"builder": AgentConfig(skill="# Custom skill\n\nStay terse.\n")}
+        agents={"implementer": AgentConfig(skill="# Custom skill\n\nStay terse.\n")}
     )
     file = save_manifest(custom, tmp_path / "custom.yaml")
-    assert load_manifest(file).agents["builder"].skill == "# Custom skill\n\nStay terse.\n"
+    assert load_manifest(file).agents["implementer"].skill == "# Custom skill\n\nStay terse.\n"
 
 
 def test_compose_gives_litellm_a_key_database() -> None:
@@ -432,12 +432,12 @@ async def test_agent_model_settings_roundtrip(tmp_path: Path) -> None:
     store = Store(settings.db_path)
     await store.init()
 
-    assert await store.get_agent_model("builder") is None
-    await store.set_agent_model("builder", "kimi-k3")
-    assert await store.get_agent_model("builder") == "kimi-k3"
+    assert await store.get_agent_model("implementer") is None
+    await store.set_agent_model("implementer", "kimi-k3")
+    assert await store.get_agent_model("implementer") == "kimi-k3"
     # Upsert, not duplicate.
-    await store.set_agent_model("builder", "glm-5.3")
-    assert await store.get_agent_model("builder") == "glm-5.3"
+    await store.set_agent_model("implementer", "glm-5.3")
+    assert await store.get_agent_model("implementer") == "glm-5.3"
     assert await store.get_agent_model("reviewer") is None
 
 
@@ -451,12 +451,12 @@ async def test_agent_model_settings_survive_reopen(tmp_path: Path) -> None:
     settings.ensure_dirs()
     store = Store(settings.db_path)
     await store.init()
-    await store.set_agent_model("builder", "kimi-k3")
+    await store.set_agent_model("implementer", "kimi-k3")
 
     # A "backend restart" reconnects to the same database file.
     reopened = Store(settings.db_path)
     await reopened.init()
-    assert await reopened.get_agent_model("builder") == "kimi-k3"
+    assert await reopened.get_agent_model("implementer") == "kimi-k3"
 
 
 def test_litellm_config_offers_runtime_model_switching() -> None:
@@ -683,13 +683,13 @@ async def test_set_agent_model_preflights_before_saving(
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         rejected = await client.put(
-            "/api/agents/builder/model", json={"model": "big-pickle"}
+            "/api/agents/implementer/model", json={"model": "big-pickle"}
         )
 
     assert rejected.status_code == 409
     assert rejected.json()["detail"] == "Model big-pickle isn't included in OpenCode Go."
     assert checked == ["big-pickle"]
-    assert await store.get_agent_model("builder") is None
+    assert await store.get_agent_model("implementer") is None
 
     async def accept(settings_: Settings, model: str, **kwargs: object) -> ModelPreflight:
         checked.append(model)
@@ -699,12 +699,12 @@ async def test_set_agent_model_preflights_before_saving(
 
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         accepted = await client.put(
-            "/api/agents/builder/model", json={"model": "glm-5.3"}
+            "/api/agents/implementer/model", json={"model": "glm-5.3"}
         )
 
     assert accepted.status_code == 200
     assert checked == ["big-pickle", "glm-5.3"]
-    assert await store.get_agent_model("builder") == "glm-5.3"
+    assert await store.get_agent_model("implementer") == "glm-5.3"
 
 
 def test_gateway_issues_switch_scoped_keys() -> None:

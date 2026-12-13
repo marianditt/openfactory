@@ -20,11 +20,11 @@ The suite is organized by what a test proves, even when a few tests live in the 
 
 | Tier | What it proves | Where |
 | --- | --- | --- |
-| **Unit** | Pure helpers and parsers: setup prompts, paged model selection, connection checks, OpenCode event parsing, manifest/env rendering, connector config, checks discovery/resolution. | `backend/tests/test_cli.py`, `test_opencode.py`, `test_checks.py`, `test_m1.py` |
+| **Unit** | Pure helpers and parsers: setup/readiness, connection checks, OpenCode event parsing, manifest/env rendering, connector config, checks discovery/resolution. | `backend/tests/test_cli.py`, `test_setup.py`, `test_opencode.py`, `test_checks.py`, `test_m1.py` |
 | **Component** | One collaborator in isolation: SQLite store/queue, virtual-key gateway, Docker sandbox command construction, the persistent-session runtime (`open`/`send`/`close`), the containerized gate, GitHub client auth/ref parsing. | `backend/tests/test_store.py`, `test_github.py`, `test_opencode.py`, `test_checks.py`, `test_m1.py` |
 | **Integration** | Collaborators wired together: GitHub provider against a local bare remote + mocked API, plugin registry loading, the full LangGraph with the test agent, test gate, and fixture repository — including the check-fix loop, the human escalation interrupt, and cancellation (at the guard, mid-node, and over a pending question). | `backend/tests/test_github.py`, `test_graph.py`, `test_m1.py` |
-| **Acceptance** | User-visible flows: `openfactory init` writes a valid `.openfactory/` manifest, `.env`, and gateway config; `reset` removes generated state; a run reaches PR review and merge. | `backend/tests/test_cli.py`, `test_m1.py` |
-| **End-to-end** | A real process boundary: smoke run against a running backend, sandbox egress check, and live `init`/`doctor` connectivity checks. | `scripts/smoke_backend.py`, `scripts/verify_sandbox.sh`, `openfactory doctor` |
+| **Acceptance** | User-visible flows: `openfactory up` writes a valid `.openfactory/` manifest, `.env`, and gateway config; the cockpit connects a repository and runtime to activate the factory; `reset` removes generated state; a run reaches PR review and merge. | `backend/tests/test_cli.py`, `test_setup.py`, `test_m1.py` |
+| **End-to-end** | A real process boundary: smoke run against a running backend, sandbox egress check, and live `doctor` connectivity checks. | `scripts/smoke_backend.py`, `scripts/verify_sandbox.sh`, `openfactory doctor` |
 
 ## Running the suite
 
@@ -56,6 +56,7 @@ make smoke
 make sandbox-check
 ```
 
-For a real connectivity check without starting the stack, run guided setup or `openfactory doctor`
-against your actual model and repository. Those check the live `/models` and `/chat/completions`
-endpoints and the GitHub repository permissions, and report the concrete model the agent uses.
+For a real connectivity check without starting the stack, connect the runtime or repository in the
+cockpit, or run `openfactory doctor` against your actual model and repository. Those check the live
+`/models` and `/chat/completions` endpoints and the GitHub repository permissions, and report the
+concrete model the agent uses.

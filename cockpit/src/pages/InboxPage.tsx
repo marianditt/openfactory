@@ -1,11 +1,14 @@
-import { CloudOff, Inbox as InboxIcon, ShieldCheck } from "lucide-react";
+import { Link } from "react-router-dom";
+import { CloudOff, Inbox as InboxIcon, PlugZap, ShieldCheck } from "lucide-react";
 import { InterruptPanel } from "../components/InterruptPanel";
-import { useInbox } from "../hooks/useRuns";
+import { useConfig, useInbox } from "../hooks/useRuns";
 import { Button } from "../components/ui/button";
 
 export default function InboxPage() {
   const inbox = useInbox();
+  const config = useConfig();
   const pending = inbox.data ?? [];
+  const ready = config.data?.ready ?? true;
 
   return (
     <div className="page-shell space-y-3">
@@ -29,6 +32,19 @@ export default function InboxPage() {
           {pending.length}
         </span>
       </div>
+
+      {!ready && (
+        <Link
+          to="/setup"
+          className="surface flex items-center gap-3 border border-amber-400/25 px-4 py-3 text-[11.5px] text-amber-100/90 transition hover:bg-amber-400/[0.05]"
+        >
+          <PlugZap className="h-4 w-4 shrink-0 text-amber-300" />
+          <span className="min-w-0 flex-1">
+            The factory is disconnected, so nothing can pause for you yet. Activate it in setup.
+          </span>
+          <span className="shrink-0 font-medium">Open setup</span>
+        </Link>
+      )}
 
       {inbox.isError ? (
         <div className="surface flex flex-col items-center gap-2 px-4 py-10 text-center">

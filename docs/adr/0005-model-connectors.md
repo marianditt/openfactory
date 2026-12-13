@@ -15,7 +15,7 @@ provider side) and "downstream" (the consumer side) must be unambiguous.
 - Introduce a **model connector**: the source of models, mirroring repo connectors. M0 ships
   `opencode-zen` (default) and `openai-compatible`.
 - Agents/OpenCode always request stable aliases `factory/coder` and `factory/planner`.
-  **Update (2026-12-12):** the planner agent was removed — one builder agent implements the task
+  **Update (2026-12-12):** the planner agent was removed — one implementer agent implements the task
   directly, so the single stable alias is `factory/coder`.
 - A connector renders a LiteLLM `model_list` (`openfactory models render`), mapping aliases
   (`coder`, `planner`) to upstream models. **Update (2026-12-12):** `model_list` maps only `coder`.

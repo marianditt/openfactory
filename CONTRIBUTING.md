@@ -40,14 +40,14 @@ backend/            Python control plane
     sandbox/        hardened Docker invocation
     manifest.py     manifest schema + generated .env rendering
     paths.py        canonical `.openfactory/` locations for generated files
-    cli.py          lifecycle, guided setup, diagnostics, scaffolds, reset
+    cli.py          lifecycle, diagnostics, connector scaffolds, reset
     scaffold.py     connector templates
     config.py       pydantic settings
     db.py/store.py  SQLite schema, migrations, persistence
     worker.py       in-process queue (one job at a time)
 cockpit/            React + TypeScript cockpit
   src/
-    pages/          Runs, Run detail, Inbox, Settings
+    pages/          Runs, Run detail, Inbox, Setup, Settings
     components/     nav, composer, phase graph, log stream, diff, interrupts, PR card
     hooks/          TanStack Query + SSE
     lib/            API client, types, formatting

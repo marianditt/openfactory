@@ -38,8 +38,9 @@ project's own `data/`, `.env`, or `compose.yaml`.
 - A full reset is one directory delete, and backups or inspection target one known directory.
 - Source projects can keep their own `compose.yaml`, `.env`, `data/`, and `docker/` without
   OpenFactory overwriting them.
-- Users upgrading from earlier builds must re-run `openfactory init` (or move their manifest and
-  secrets into `.openfactory/`) because lifecycle commands no longer read root-level generated
-  files.
-- `make` targets depend on an initialized project (`make init` first). The generated stack file is
+- Users upgrading from earlier builds can move their manifest and secrets into `.openfactory/` and
+  run `openfactory up`; the cockpit adopts an already-configured install as connected. (Earlier
+  builds asked them to re-run the removed `openfactory init`.) Lifecycle commands no longer read
+  root-level generated files.
+- `make` targets no longer require a separate init step; `openfactory up` initializes on first run. The generated stack file is
   the single entry point for Compose.

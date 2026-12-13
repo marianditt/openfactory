@@ -13,7 +13,7 @@ from ..config import Settings
 SENTINEL = "OPENFACTORY_RESULT:"
 _FENCED_JSON = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
-DEFAULT_BUILDER_SKILL = """\
+DEFAULT_IMPLEMENTER_SKILL = """\
 ---
 name: openfactory
 description: OpenFactory agent conventions — sandbox rules, the checks policy, and the result protocol.
@@ -48,14 +48,17 @@ nothing else.
 ## Result protocol
 
 End your final answer with an `OPENFACTORY_RESULT:` JSON line (see the
-builder agent definition for the exact shapes).
+implementer agent definition for the exact shapes).
 """
+
+# Backwards-compatible name for plugins and older imports.
+DEFAULT_BUILDER_SKILL = DEFAULT_IMPLEMENTER_SKILL
 
 
 def agent_skill(settings: Settings, agent: str, default: str) -> str:
     """Resolve one agent's skill: the operator's file, or the factory default.
 
-    `openfactory init`/`up` render `agents.<name>.skill` from the manifest to
+    `openfactory up` renders `agents.<name>.skill` from the manifest to
     `<skills_dir>/<name>/SKILL.md`; editing that file applies immediately.
     """
     path = settings.skills_dir / agent / "SKILL.md"
@@ -72,13 +75,13 @@ def agent_skill(settings: Settings, agent: str, default: str) -> str:
 def resolved_agent_skills(settings: Settings) -> dict[str, str]:
     """Every agent the factory runs today, with its resolved skill content."""
     return {
-        "builder": agent_skill(settings, "builder", DEFAULT_BUILDER_SKILL),
+        "implementer": agent_skill(settings, "implementer", DEFAULT_IMPLEMENTER_SKILL),
     }
 
 
 def _agent_files(settings: Settings) -> dict[str, str]:
     return {
-        ".opencode/agents/factory-builder.md": textwrap.dedent(
+        ".opencode/agents/factory-implementer.md": textwrap.dedent(
             f"""\
             ---
             description: Implements a coding task inside the workspace.
@@ -86,7 +89,7 @@ def _agent_files(settings: Settings) -> dict[str, str]:
             model: {settings.coder_model}
             ---
 
-            You are the OpenFactory builder. Understand the task and the repository, then
+            You are the OpenFactory implementer. Understand the task and the repository, then
             implement it. Work only inside the current workspace. Do not push, do not
             change factory-managed files (opencode.json, .opencode/**), and do not access
             anything outside the workspace.
@@ -108,7 +111,7 @@ def _agent_files(settings: Settings) -> dict[str, str]:
             """
         ),
         ".opencode/skills/openfactory/SKILL.md": agent_skill(
-            settings, "builder", DEFAULT_BUILDER_SKILL
+            settings, "implementer", DEFAULT_IMPLEMENTER_SKILL
         ),
         "AGENTS.md": textwrap.dedent(
             """\
@@ -142,7 +145,7 @@ def _opencode_config(settings: Settings, model_id: str | None = None) -> dict:
     return {
         "$schema": "https://opencode.ai/config.json",
         "model": settings.coder_model,
-        "default_agent": "factory-builder",
+        "default_agent": "factory-implementer",
         "update": "disable",
         "permissions": [
             {"action": "*", "resource": "*", "effect": "allow"},

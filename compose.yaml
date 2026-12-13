@@ -66,8 +66,19 @@ services:
       OPENFACTORY_PLUGIN_PATH: /plugins
       # Per-agent skills rendered from the manifest (read-only for the backend).
       OPENFACTORY_SKILLS_DIR: /skills
+      # The generated state dir, mounted read-write so cockpit setup can persist
+      # secrets back to the canonical .env file.
+      OPENFACTORY_STATE_DIR: /state
+      # Credential changes recreate only the gateway through Compose. The host
+      # project is mounted at its own path below so Compose can see the stack.
+      OPENFACTORY_PROJECT_NAME: ${OPENFACTORY_PROJECT_NAME:-openfactory}
+      OPENFACTORY_PROJECT_DIR: ${PWD}
+      OPENFACTORY_COMPOSE_FILE: ${PWD}/.openfactory/compose.yaml
+      OPENFACTORY_ENV_FILE: ${PWD}/.openfactory/.env
     volumes:
       - ./.openfactory/data:/data
+      - ./.openfactory:/state
+      - ${PWD}:${PWD}:ro
       - ./.openfactory/openfactory_plugins:/plugins:ro
       - ./.openfactory/skills:/skills:ro
       - /var/run/docker.sock:/var/run/docker.sock

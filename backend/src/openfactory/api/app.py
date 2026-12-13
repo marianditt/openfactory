@@ -14,6 +14,7 @@ from ..automation.runner import GraphRunner
 from ..config import get_settings
 from ..connectors.plugins import load_plugins
 from ..events import EventBus, EventRecorder
+from ..setup import hydrate_factory_settings
 from ..store import Store
 from ..worker import Worker
 from .routes import router
@@ -37,6 +38,9 @@ async def lifespan(app: FastAPI):
 
     store = Store(settings.db_path)
     await store.init()
+    # Cockpit setup choices are authoritative for non-secret configuration.
+    # Seeding from the manifest/env the first time auto-adopts existing installs.
+    await hydrate_factory_settings(settings, store)
     # Close orphaned agent sessions (crashed runs) and remove stray sandbox
     # containers before the worker claims anything; sessions of runs that can
     # still resume are kept on disk.
@@ -69,7 +73,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="OpenFactory",
         version="0.1.0",
-        description="An operating system for agentic software development.",
+        description="A cockpit-driven factory for agentic software development.",
         lifespan=lifespan,
     )
     app.add_middleware(

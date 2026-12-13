@@ -6,7 +6,7 @@
 ## Context
 
 An agent's model was fixed by the environment (`OPENFACTORY_ZEN_CODER_MODEL`, rendered into the
-static LiteLLM config at `init`/`up`). Switching meant editing configuration and restarting the
+static LiteLLM config at `up`). Switching meant editing configuration and restarting the
 gateway. The operator wanted the opposite: pick a model for an agent **in the settings, while
 the factory runs**, persisted so the next run uses it.
 
@@ -31,7 +31,7 @@ the backend only ever reads env + database (never the manifest) at runtime.
 - **Session keys are scoped to `["coder", "switch/*"]`**, so whatever the operator picks stays
   reachable under the per-instance key (ADR 0011's scoping principle is preserved).
 - **The catalog comes from the connector live**: `GET <base>/models` (the same listing the
-  setup wizard pages through), served best-effort at `GET /api/agents`. When it is
+  cockpit setup pages through), served best-effort at `GET /api/agents`. When it is
   unreachable, the picker falls back to the current model rather than blocking the operator.
 
 ## Consequences
@@ -40,6 +40,6 @@ the backend only ever reads env + database (never the manifest) at runtime.
   send — mid-run switches take effect for the next round).
 - The gateway config must be re-rendered once (`openfactory up`) to carry the `switch/*`
   entry; afterwards, switching never touches it again.
-- `GET /api/health` reports the builder's *effective* model (database choice or default).
+- `GET /api/health` reports the implementer's *effective* model (database choice or default).
 - Future agents (reviewer, planner) get the same mechanism for free: one `agent_settings`
   row and one provider alias each.

@@ -1,11 +1,14 @@
 import { useState } from "react";
+import { Link } from "react-router-dom";
 import {
+  ArrowRight,
   Bot,
   Cpu,
   GitBranch,
   GitPullRequest,
   KeyRound,
   Layers,
+  PlugZap,
   ServerCog,
   Settings2,
   ShieldCheck,
@@ -44,7 +47,7 @@ function Row({
   );
 }
 
-function AgentModelPicker({ agent }: { agent: AgentInfo }) {
+function AgentModelPicker({ agent, ready }: { agent: AgentInfo; ready: boolean }) {
   const setModel = useSetAgentModel();
   const options =
     agent.model.available.length > 0 ? agent.model.available : [agent.model.current];
@@ -75,8 +78,8 @@ function AgentModelPicker({ agent }: { agent: AgentInfo }) {
         <select
           value={selected}
           onChange={(event) => setSelected(event.target.value)}
-          disabled={setModel.isPending}
-          className="max-w-[220px] rounded-lg border border-midnight-600/60 bg-midnight-950 px-2 py-1 font-mono text-[11px] text-ink-muted outline-none transition focus:border-glow/60"
+          disabled={setModel.isPending || !ready}
+          className="max-w-[220px] rounded-lg border border-midnight-600/60 bg-midnight-950 px-2 py-1 font-mono text-[11px] text-ink-muted outline-none transition focus:border-glow/60 disabled:opacity-40"
         >
           {options.map((model) => (
             <option key={model} value={model}>
@@ -87,7 +90,7 @@ function AgentModelPicker({ agent }: { agent: AgentInfo }) {
         <Button
           size="sm"
           variant={dirty ? "primary" : "outline"}
-          disabled={!dirty || setModel.isPending}
+          disabled={!ready || !dirty || setModel.isPending}
           onClick={() => setModel.mutate({ name: agent.name, model: selected })}
         >
           {setModel.isPending ? "Checking…" : "Check & use"}
@@ -99,15 +102,17 @@ function AgentModelPicker({ agent }: { agent: AgentInfo }) {
         </p>
       )}
       <p className="w-full text-[10px] text-ink-faint/70">
-        {agent.model.available.length === 0
-          ? "The connector's model list is unavailable right now; the current model still applies."
-          : "A one-token check against the provider runs before the switch is saved."}
+        {!ready
+          ? "Activate the factory in setup before changing an agent model."
+          : agent.model.available.length === 0
+            ? "The connector's model list is unavailable right now; the current model still applies."
+            : "A one-token check against the provider runs before the switch is saved."}
       </p>
     </div>
   );
 }
 
-function AgentsSection() {
+function AgentsSection({ ready }: { ready: boolean }) {
   const agents = useAgents();
   const list = agents.data ?? [];
   if (list.length === 0) {
@@ -136,18 +141,17 @@ function AgentsSection() {
                 skill · injected into every workspace
               </span>
             </div>
-            <AgentModelPicker agent={agent} />
+            <AgentModelPicker agent={agent} ready={ready} />
             <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap border-t border-midnight-700/40 px-3 py-2.5 font-mono text-[10.5px] leading-relaxed text-ink-muted">
               {agent.skill}
             </pre>
           </div>
         ))}
         <p className="px-1 text-[10px] leading-relaxed text-ink-faint/70">
-          A model switch is preflighted against the provider, then saved in the factory database and
-          applied to the next run. Edit a skill in <span className="font-mono">openfactory.yaml</span> (
-          <span className="font-mono">{"agents.<name>.skill"}</span>) and re-run{" "}
-          <span className="font-mono">openfactory up</span>, or edit the rendered file{" "}
-          <span className="font-mono">{".openfactory/skills/<name>/SKILL.md"}</span> directly.
+          The factory is opinionated: it ships one predefined agent (the implementer of the
+          single workflow). You choose the model it runs on. A model switch is preflighted
+          against the provider, then saved in the factory database and applied to the next
+          run.
         </p>
       </div>
     </section>
@@ -166,9 +170,37 @@ export default function SettingsPage() {
         </div>
         <div>
           <h1 className="text-lg font-semibold tracking-tight text-ink">Settings</h1>
-          <p className="text-[11px] text-ink-faint">Runtime and connector status for this factory.</p>
+          <p className="text-[11px] text-ink-faint">
+            Runtime, model, and connector status for this factory.
+          </p>
         </div>
       </div>
+
+      <Link
+        to="/setup"
+        className={cn(
+          "surface flex items-center gap-3 border px-4 py-3 text-[11.5px] transition hover:text-ink",
+          data?.ready
+            ? "border-emerald-400/25 text-ink-muted"
+            : "border-amber-400/25 text-amber-100/90",
+        )}
+      >
+        <PlugZap
+          className={cn(
+            "h-4 w-4 shrink-0",
+            data?.ready ? "text-emerald-300" : "text-amber-300",
+          )}
+        />
+        <span className="min-w-0 flex-1">
+          {data?.ready
+            ? "The factory is activated. Switch the runtime or repository in setup."
+            : "The factory is not activated. Connect a repository and an agent runtime in setup."}
+        </span>
+        <span className="shrink-0 font-medium">
+          {data?.ready ? "Manage" : "Activate"}
+        </span>
+        <ArrowRight className="h-3.5 w-3.5 shrink-0" />
+      </Link>
 
       <section className="surface overflow-hidden">
         <div className="flex items-center gap-2 border-b border-midnight-700/50 px-4 py-2.5">
@@ -183,8 +215,15 @@ export default function SettingsPage() {
         <div className="space-y-1.5 p-3">
           <Row
             icon={ServerCog}
+            label="agent runtime"
+            value={data ? `${data.agent_runtime} (sandboxed)` : "…"}
+            tone={data?.runtime_connected ? "ok" : "default"}
+          />
+          <Row
+            icon={ServerCog}
             label="agent"
-            value={data ? `${data.agent} (sandboxed)` : "…"}
+            value="implementer"
+            tone={data?.ready ? "ok" : "default"}
           />
           <Row icon={Waypoints} label="gateway" value={data?.model_connector ?? "…"} />
           <Row icon={Layers} label="model" value={data?.model ?? "…"} tone="ok" />
@@ -233,7 +272,8 @@ export default function SettingsPage() {
           <Row
             icon={GitBranch}
             label="default repo"
-            value={data ? (data.repo_default ?? "per-run") : "…"}
+            value={data ? (data.repo_default ?? "not connected") : "…"}
+            tone={data?.repo_connected ? "ok" : "default"}
           />
           <Row
             icon={GitPullRequest}
@@ -268,7 +308,7 @@ export default function SettingsPage() {
         </div>
       </section>
 
-      <AgentsSection />
+      <AgentsSection ready={data?.ready ?? false} />
 
       <section className="surface p-4">
         <h2 className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
@@ -312,10 +352,9 @@ export default function SettingsPage() {
       </section>
 
       <p className="px-1 text-[10px] leading-relaxed text-ink-faint/70">
-        Configure the factory with <span className="font-mono">openfactory init</span> (or edit{" "}
-        <span className="font-mono">openfactory.yaml</span> and{" "}
-        <span className="font-mono">.env</span>) and re-render the gateway with{" "}
-        <span className="font-mono">openfactory up</span>. Runtime details live in{" "}
+        Setup lives in the cockpit. <span className="font-mono">openfactory up</span> only
+        initializes, starts, and updates the stack; runtime and repository changes apply
+        without a restart. Runtime details live in{" "}
         <span className="font-mono">docs/models.md</span>.
       </p>
     </div>

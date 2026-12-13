@@ -1,6 +1,7 @@
 import type {
   AgentInfo,
   DiffResponse,
+  FactoryReadiness,
   Interrupt,
   PublicConfig,
   Run,
@@ -37,6 +38,25 @@ export const api = {
       model_connector: string;
     }>("/health"),
   config: () => request<PublicConfig>("/config"),
+  connectRuntime: (provider: string, apiKey: string) =>
+    request<FactoryReadiness>("/setup/runtime", {
+      method: "PUT",
+      body: JSON.stringify({ provider, api_key: apiKey }),
+    }),
+  disconnectRuntime: () =>
+    request<FactoryReadiness>("/setup/runtime", { method: "DELETE" }),
+  connectRepository: (input: {
+    connector: string;
+    repo: string;
+    branch: string | null;
+    token: string | null;
+  }) =>
+    request<FactoryReadiness>("/setup/repository", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+  disconnectRepository: () =>
+    request<FactoryReadiness>("/setup/repository", { method: "DELETE" }),
   agents: () => request<AgentInfo[]>("/agents"),
   setAgentModel: (name: string, model: string) =>
     request<AgentInfo>(`/agents/${name}/model`, {

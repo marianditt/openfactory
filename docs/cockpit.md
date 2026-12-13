@@ -7,21 +7,45 @@ it obvious when a human decision is required.
 
 ## Navigation
 
-Three pages, reachable from a persistent navigation shell:
+Four pages, reachable from a persistent navigation shell:
 
 | Page | Route | Purpose |
 | --- | --- | --- |
 | Runs | `/` | Dispatch a task, browse runs, jump into one. |
 | Inbox | `/inbox` | Every pending interrupt across all runs. |
-| Settings | `/settings` | Runtime, model connector, repo default, sandbox, PR review, keys. |
+| Setup | `/setup` | Activate the factory: connect or switch the repository and agent runtime. |
+| Settings | `/settings` | Agent models, connector status, sandbox, PR review, keys. |
 | Run detail | `/runs/:id` | One run: status, phases, live stream, changes, attention. |
 
-- **Mobile (< lg)** — a fixed bottom tab bar with Runs / Inbox / Settings.
+- **Mobile (< lg)** — a fixed bottom tab bar with Runs / Inbox / Setup / Settings.
 - **Desktop (>= lg)** — a left rail with the same destinations; the page content
   sits in a centered column.
 - All pages scroll naturally. The shell keeps a sticky top bar.
 
 Deep links work: the dev server and nginx both fall back to `index.html`.
+
+## Activation and setup
+
+A fresh factory boots disconnected: no repository and no agent runtime, so it cannot
+run anything. Setup is the only place to change that, and it is repeatable — the
+operator can switch the runtime or repository at any time without restarting the stack.
+
+- **Factory status** shows two requirements: agent runtime and repository, each with a
+  connected/not-connected state. The factory is ready only when both are connected.
+- **Agent runtime** — pick a coding-agent runtime (OpenCode today; unavailable runtimes are
+  marked *coming soon*), paste its API key, and the key is validated live before it is saved.
+  The key is write-only: it goes to `.openfactory/.env` and is never returned by the API.
+  Saving or clearing it recreates only the model gateway so LiteLLM reads the new credential;
+  the backend, cockpit, and run state keep running. *Replace key* and *Disconnect* are available
+  once connected.
+- **Repository** — enter `owner/name`, an optional default branch, and a repository token.
+  The token is validated for read and push access before it is saved. *Switch repository* and
+  *Disconnect* are available once connected.
+- **Gating** — while either requirement is missing, an amber banner and a Runs-page prompt
+  replace the composer, Inbox explains that nothing can pause yet, agent model switches are
+  disabled, and `POST /api/runs` returns guidance instead of creating a run.
+- Setup never exposes secrets, and an install configured before cockpit activation is adopted
+  as connected on first boot.
 
 ## Always know when you're needed
 

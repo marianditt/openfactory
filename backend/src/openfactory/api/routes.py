@@ -24,6 +24,7 @@ from ..models import (
     AgentPublic,
     DiffResponse,
     Event,
+    FactoryReadiness,
     HealthResponse,
     Interrupt,
     InterruptKind,
@@ -33,8 +34,20 @@ from ..models import (
     Run,
     RunCreate,
     RunStatus,
+    RuntimeOption,
+    SetupRepositoryUpdate,
+    SetupRuntimeUpdate,
 )
 from ..opencode.bundle import resolved_agent_skills
+from ..runtimes import runtime_connected, runtime_options
+from ..setup import (
+    SetupError,
+    connect_repository,
+    connect_runtime,
+    disconnect_repository,
+    disconnect_runtime,
+    factory_readiness,
+)
 
 router = APIRouter(prefix="/api")
 
@@ -49,13 +62,14 @@ async def health(request: Request) -> HealthResponse:
     model = settings.coder_model_id
     store = getattr(_state(request), "store", None)
     if store is not None:
-        # The builder's effective model: the operator's database choice, if
-        # any, else the connector default.
-        model = await store.get_agent_model("builder") or model
+        # The implementer's effective model: the operator's database choice,
+        # if any, else the connector default.
+        model = await store.get_agent_model("implementer") or model
     return HealthResponse(
         status="ok",
         version=__version__,
-        agent="test" if settings.testing else "opencode",
+        agent="test" if settings.testing else settings.agent_runtime,
+        agent_runtime=settings.agent_runtime,
         model=model,
         model_connector=settings.model_connector,
     )
@@ -107,6 +121,12 @@ async def set_agent_model(
     store = getattr(state, "store", None)
     if store is None:
         raise HTTPException(status_code=503, detail="the store is not available")
+    readiness = factory_readiness(settings)
+    if not settings.testing and not readiness.ready:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Activate the factory in setup before changing agent models.",
+        )
     skills = resolved_agent_skills(settings)
     if name not in skills:
         raise HTTPException(status_code=404, detail=f"unknown agent {name!r}")
@@ -119,11 +139,26 @@ async def set_agent_model(
     return await _agent_public(name, skills[name], settings, store)
 
 
+def _runtime_options(settings) -> list[RuntimeOption]:
+    return [
+        RuntimeOption(
+            name=runtime.name,
+            label=runtime.label,
+            description=runtime.description,
+            available=runtime.available,
+            connected=runtime.available and runtime_connected(settings, runtime.name),
+        )
+        for runtime in runtime_options()
+    ]
+
+
 @router.get("/config", response_model=PublicConfig)
 async def config(request: Request) -> PublicConfig:
     settings = _state(request).settings
+    readiness = factory_readiness(settings)
     return PublicConfig(
-        agent="test" if settings.testing else "opencode",
+        agent="test" if settings.testing else settings.agent_runtime,
+        agent_runtime=settings.agent_runtime,
         model=settings.coder_model_id,
         sandbox_enabled=not settings.testing,
         model_connector=settings.model_connector,
@@ -136,22 +171,79 @@ async def config(request: Request) -> PublicConfig:
         static_check_command=settings.static_check_command,
         checks_auto=settings.checks_auto,
         checks_attempts=settings.checks_attempts,
+        ready=readiness.ready,
+        missing=readiness.missing,
+        runtime_connected=readiness.runtime_connected,
+        repo_connected=readiness.repo_connected,
+        runtimes=_runtime_options(settings),
     )
+
+
+@router.put("/setup/runtime", response_model=FactoryReadiness)
+async def setup_runtime(payload: SetupRuntimeUpdate, request: Request) -> FactoryReadiness:
+    """Connect or replace the agent runtime (write-only credential)."""
+    state = _state(request)
+    store = getattr(state, "store", None)
+    if store is None:
+        raise HTTPException(status_code=503, detail="the store is not available")
+    try:
+        return await connect_runtime(state.settings, store, payload)
+    except SetupError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.delete("/setup/runtime", response_model=FactoryReadiness)
+async def remove_runtime(request: Request) -> FactoryReadiness:
+    state = _state(request)
+    store = getattr(state, "store", None)
+    if store is None:
+        raise HTTPException(status_code=503, detail="the store is not available")
+    return await disconnect_runtime(state.settings, store)
+
+
+@router.put("/setup/repository", response_model=FactoryReadiness)
+async def setup_repository(
+    payload: SetupRepositoryUpdate, request: Request
+) -> FactoryReadiness:
+    """Connect or replace the default repository (write-only token)."""
+    state = _state(request)
+    store = getattr(state, "store", None)
+    if store is None:
+        raise HTTPException(status_code=503, detail="the store is not available")
+    try:
+        return await connect_repository(state.settings, store, payload)
+    except SetupError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.delete("/setup/repository", response_model=FactoryReadiness)
+async def remove_repository(request: Request) -> FactoryReadiness:
+    state = _state(request)
+    store = getattr(state, "store", None)
+    if store is None:
+        raise HTTPException(status_code=503, detail="the store is not available")
+    return await disconnect_repository(state.settings, store)
 
 
 @router.post("/runs", response_model=Run, status_code=status.HTTP_201_CREATED)
 async def create_run(payload: RunCreate, request: Request) -> Run:
     state = _state(request)
     settings = state.settings
-    if payload.repo is None:
-        if not settings.repo_default and not settings.testing:
-            raise HTTPException(
-                status_code=400,
-                detail="No repository configured. Set a default repository during "
-                "`openfactory init` or include `repo` in the request.",
-            )
-        if settings.repo_default:
-            payload = payload.model_copy(update={"repo": settings.repo_default})
+    readiness = factory_readiness(settings)
+    if not settings.testing and not readiness.ready:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "The factory is not activated yet. Connect "
+                + " and ".join(
+                    "an agent runtime" if item == "agent_runtime" else "a repository"
+                    for item in readiness.missing
+                )
+                + " in the cockpit setup."
+            ),
+        )
+    if payload.repo is None and settings.repo_default:
+        payload = payload.model_copy(update={"repo": settings.repo_default})
     run = await state.store.create_run(payload)
     await state.recorder.emit(
         run.id,

@@ -90,7 +90,7 @@ class OpenCodeAgent:
         """
         if self.store is None:
             return None
-        chosen = await self.store.get_agent_model("builder")
+        chosen = await self.store.get_agent_model("implementer")
         if not chosen:
             return None
         return switch_model_id(chosen)
@@ -135,7 +135,7 @@ class OpenCodeAgent:
         else:
             prompt = implement_prompt(task, answer, repo_context)
         command = self._command(
-            "factory-builder", self.settings.coder_model, handle.session_id, prompt
+            "factory-implementer", self.settings.coder_model, handle.session_id, prompt
         )
         await emit(
             "log",

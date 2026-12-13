@@ -72,18 +72,21 @@ Base URL: `/api`. JSON in/out unless noted. The cockpit is the only client.
   "status": "ok",
   "version": "0.1.0",
   "agent": "opencode",
+  "agent_runtime": "opencode",
   "model": "claude-opus-5",
   "model_connector": "opencode-zen"
 }
 ```
 
 ### `GET /api/config`
-Non-secret runtime info for the cockpit: the concrete agent model, active model
-connector, whether that connector needs a key, sandbox enabled, repo connector/default, PR review,
-virtual-key mode, and the static-checks configuration.
+Non-secret runtime info for the cockpit: the concrete agent model, the active agent
+runtime, active model connector, whether that connector needs a key, sandbox enabled, repo
+connector/default, PR review, virtual-key mode, the static-checks configuration, and derived
+factory readiness.
 ```json
 {
   "agent": "opencode",
+  "agent_runtime": "opencode",
   "model": "claude-opus-5",
   "sandbox_enabled": true,
   "model_connector": "opencode-zen",
@@ -95,13 +98,47 @@ virtual-key mode, and the static-checks configuration.
   "virtual_keys": true,
   "static_check_command": "ruff check .",
   "checks_auto": false,
-  "checks_attempts": 3
+  "checks_attempts": 3,
+  "ready": true,
+  "missing": [],
+  "runtime_connected": true,
+  "repo_connected": true,
+  "runtimes": [
+    {
+      "name": "opencode",
+      "label": "OpenCode",
+      "description": "Headless OpenCode driven through the sandbox.",
+      "available": true,
+      "connected": true
+    }
+  ]
 }
 ```
 
 `model` is the concrete upstream id the agent runs, not the stable `factory/coder` alias.
 `static_check_command` is empty and `checks_auto` false when no checks are configured — the
-gate is skipped entirely in that case.
+gate is skipped entirely in that case. `ready` is true only when a repository and an agent
+runtime are both connected; `missing` names the requirement ids (`agent_runtime`, `repository`)
+the cockpit turns into guidance.
+
+### `PUT /api/setup/runtime`
+Connect or replace the agent runtime. The credential is validated live against the provider,
+written to `.openfactory/.env`, and never returned. Request: `{"provider": "opencode", "api_key":
+"..."}`. Returns the updated readiness. A failed validation returns `409` with the provider's
+message and writes nothing.
+
+### `DELETE /api/setup/runtime`
+Disconnect the agent runtime and clear its credential. Returns the updated readiness.
+
+### `PUT /api/setup/repository`
+Connect or switch the default repository. Request:
+`{"connector": "github", "repo": "acme/widgets", "branch": "main", "token": "..."}`. The token
+is validated for read and push access, written to `.openfactory/.env`, and never returned.
+`branch` and `token` are optional; omitting `token` keeps the saved one when a repository is
+already connected. Returns the updated readiness; failures return `409`.
+
+### `DELETE /api/setup/repository`
+Disconnect the repository and clear its token and default. Returns the updated readiness.
 
 ### `GET /api/agents`
 Every agent the factory runs: its resolved skill and its model choice. `available` is the
@@ -111,7 +148,7 @@ default.
 ```json
 [
   {
-    "name": "builder",
+    "name": "implementer",
     "skill": "# OpenFactory conventions\n\nYou are an agent operating inside OpenFactory…",
     "model": {
       "current": "kimi-k3",
@@ -128,7 +165,7 @@ on — no restart, no gateway re-render. The model id is validated against the c
 catalog when the catalog is reachable. Request: `{"model": "kimi-k3"}`. Returns the updated
 agent entry.
 
-`GET /api/health` reports the builder's *effective* model (the database choice if any).
+`GET /api/health` reports the implementer's *effective* model (the database choice if any).
 
 ### `POST /api/runs`
 Create and enqueue a run.
@@ -137,9 +174,11 @@ Request:
 ```jsonc
 { "task": "Add a health check endpoint", "repo": "acme/widgets", "issue": null }
 ```
-`repo` may be omitted when a default repository is configured. Production runs require a real
-repository; the API returns `400` instead of inventing one. Test-mode processes
-(`OPENFACTORY_TESTING=1`) may omit it when using the fixture provider.
+`repo` may be omitted when a default repository is configured. Production runs require an
+activated factory: if no repository or agent runtime is connected, the API returns `409` with
+guidance back to cockpit setup. A missing `repo` with a connected default returns `400` instead
+of inventing one. Test-mode processes (`OPENFACTORY_TESTING=1`) may omit it when using the
+fixture provider.
 Response: `201` + `Run`.
 
 ### `GET /api/runs`

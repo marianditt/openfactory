@@ -8,7 +8,7 @@
 Milestone 0 shipped a deterministic fake agent and a fixture repository as convenient defaults.
 They made the first run work without a model key or Docker, but they also leaked into production
 paths: the API reported a fake-agent flag, the cockpit rendered "deterministic agent" labels, the
-database could contain demo runs, and guided setup could configure a project that never contacted a
+database could contain demo runs, and setup could configure a project that never contacted a
 real model or repository. A first-run experience that silently uses fakes is misleading.
 
 At the same time, local development and the test suite still need a fast, offline path through the

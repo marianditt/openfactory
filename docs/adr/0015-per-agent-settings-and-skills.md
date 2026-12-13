@@ -5,7 +5,7 @@
 
 ## Context
 
-The builder's instructions lived hardcoded in `opencode/bundle.py`. Two problems:
+The implementer's instructions lived hardcoded in `opencode/bundle.py`. Two problems:
 
 1. With the checks gate in place (ADR 0014), the agent's *policy* matters: it must know it
    runs inside a factory, that the automation runs static checks for it, and that it should
@@ -18,7 +18,7 @@ The builder's instructions lived hardcoded in `opencode/bundle.py`. Two problems
 
 - **The manifest gains a per-agent subsettings root**: `agents:` — a mapping of agent name
   to `AgentConfig`, extensible with more knobs (model alias, prompts) as agents are added.
-  Today it holds one entry, `builder`, whose `skill` is the markdown injected into every
+  Today it holds one entry, `implementer`, whose `skill` is the markdown injected into every
   workspace. The skill is rendered as a literal YAML block, so `openfactory.yaml` shows it
   in full and it is editable in place.
 - **The rendered-artifact pattern applies**, like the gateway config: `openfactory
@@ -29,7 +29,7 @@ The builder's instructions lived hardcoded in `opencode/bundle.py`. Two problems
   manifest applies on the next `up`.
 - **The default skill** tells the agent it operates inside OpenFactory; that committing,
   pushing, PRs, and static checks belong to the automation; and that it must never run
-  checks or test suites itself — results arrive as a `<check_report>` to fix. The builder
+  checks or test suites itself — results arrive as a `<check_report>` to fix. The implementer
   agent definition and the implementation prompt carry the same policy.
 - **`/api/config` exposes each agent's resolved skill** so the cockpit settings page can
   display it. Editing from the cockpit (a write endpoint) is a deliberate follow-up.

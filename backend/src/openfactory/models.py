@@ -161,16 +161,60 @@ class AgentModelUpdate(BaseModel):
     model: str = Field(min_length=1, max_length=200)
 
 
+class RuntimeOption(BaseModel):
+    """One agent runtime the cockpit can offer.
+
+    ``available`` is false for providers the factory models but cannot run
+    yet; ``connected`` reflects whether its credential is configured.
+    """
+
+    name: str
+    label: str
+    description: str
+    available: bool = True
+    connected: bool = False
+
+
+class FactoryReadiness(BaseModel):
+    """Whether the factory can accept work.
+
+    A factory boots disconnected: it has no repository and no agent runtime,
+    so every function that creates or advances work stays blocked until the
+    cockpit connects both. The missing entries are stable ids the cockpit turns
+    into guidance.
+    """
+
+    ready: bool
+    missing: list[str] = Field(default_factory=list)
+    agent_runtime: str = "opencode"
+    runtime_connected: bool = False
+    repo_connected: bool = False
+
+
+class SetupRuntimeUpdate(BaseModel):
+    provider: str = "opencode"
+    api_key: str = Field(min_length=1, max_length=4096)
+
+
+class SetupRepositoryUpdate(BaseModel):
+    connector: str = "github"
+    repo: str = Field(min_length=1, max_length=200)
+    branch: str | None = Field(default=None, max_length=200)
+    token: str | None = Field(default=None, max_length=4096)
+
+
 class HealthResponse(BaseModel):
     status: str = "ok"
     version: str
     agent: str = "opencode"
+    agent_runtime: str = "opencode"
     model: str
     model_connector: str
 
 
 class PublicConfig(BaseModel):
     agent: str = "opencode"
+    agent_runtime: str = "opencode"
     model: str
     sandbox_enabled: bool
     model_connector: str
@@ -183,3 +227,8 @@ class PublicConfig(BaseModel):
     static_check_command: str = ""
     checks_auto: bool = False
     checks_attempts: int = 3
+    ready: bool = False
+    missing: list[str] = Field(default_factory=list)
+    runtime_connected: bool = False
+    repo_connected: bool = False
+    runtimes: list[RuntimeOption] = Field(default_factory=list)

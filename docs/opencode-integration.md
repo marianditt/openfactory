@@ -18,7 +18,7 @@ opencode run \
   --auto \              # auto-approve remaining `ask` rules (denies still win)
   --format json \       # newline-delimited JSON events
   --session <id> \      # continue this session, or create it on first use
-  --agent factory-builder \
+  --agent factory-implementer \
   --model factory/coder \
   "<prompt>"
 ```
@@ -33,13 +33,13 @@ Per job, written into the cloned workspace before the container starts:
 ```
 opencode.json
 AGENTS.md
-.opencode/agents/factory-builder.md
+.opencode/agents/factory-implementer.md
 .opencode/skills/openfactory/SKILL.md
 ```
 
 The skill is **operator-editable**: the manifest's per-agent subsettings
-(`agents.builder.skill` in `openfactory.yaml`) hold the source of truth;
-`openfactory init`/`up` render it to `.openfactory/skills/builder/SKILL.md`,
+(`agents.implementer.skill` in `openfactory.yaml`) hold the source of truth;
+`openfactory up` renders it to `.openfactory/skills/implementer/SKILL.md`,
 and the backend injects that file — falling back to the built-in default when
 it is absent. Editing the rendered file applies on the next run; editing the
 manifest applies on the next `openfactory up`. `/api/config` exposes each
@@ -56,7 +56,7 @@ The default skill tells the agent what it is and what it must not do:
   files) and the `OPENFACTORY_RESULT:` protocol.
 
 The `agents:` mapping is the per-agent root in settings — one entry per agent
-(the builder today), ready for the reviewer/planner agents of later
+(the implementer today), ready for the reviewer/planner agents of later
 workflows.
 
 ### `opencode.json` (shape)
@@ -65,7 +65,7 @@ workflows.
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "factory/coder",
-  "default_agent": "factory-builder",
+  "default_agent": "factory-implementer",
   "update": "disable",
   "permissions": [
     { "action": "*", "resource": "*", "effect": "allow" },
@@ -107,7 +107,7 @@ Notes:
 
 ### Agent files
 
-`.opencode/agents/factory-builder.md`:
+`.opencode/agents/factory-implementer.md`:
 
 ```markdown
 ---
@@ -116,7 +116,7 @@ mode: primary
 model: factory/coder
 ---
 
-You are the OpenFactory builder. Understand the task and the repository, then implement it.
+You are the OpenFactory implementer. Understand the task and the repository, then implement it.
 If a single clarification is genuinely required, ask exactly one question and stop.
 You are an agent inside a factory: the automation commits, pushes, opens pull requests,
 and runs the static checks after you finish — never do those yourself.
@@ -128,9 +128,9 @@ and runs the static checks after you finish — never do those yourself.
 `.opencode/skills/openfactory/SKILL.md` is discovered automatically. It gives the agent its
 factory context — including the rule that **checks are run by the automation, never by the
 agent** — plus the sandbox rules and the result protocol. Operators can see and edit it:
-`agents.builder.skill` in `openfactory.yaml` is the source (rendered to
-`.openfactory/skills/builder/SKILL.md` by `init`/`up`, injected from there by the backend;
-see above).
+`agents.implementer.skill` in `openfactory.yaml` is the source (rendered to
+`.openfactory/skills/implementer/SKILL.md` by `up`, injected from there by the
+backend; see above).
 
 ## Result protocol
 
@@ -143,10 +143,10 @@ OPENFACTORY_RESULT: {"status":"done","summary":"…","changed_files":["…"]}
 ```
 
 The driver parses the **last** occurrence of `OPENFACTORY_RESULT:` (falling back to the last fenced
-JSON block). Malformed output degrades gracefully: the builder treats the whole reply as a summary.
+JSON block). Malformed output degrades gracefully: the implementer treats the whole reply as a summary.
 
-The graph maps `status=question` from the builder into a LangGraph `interrupt()`. On resume the
-answer is passed back into the builder prompt. This keeps OpenCode one-shot per send while still
+The graph maps `status=question` from the implementer into a LangGraph `interrupt()`. On resume the
+answer is passed back into the implementer prompt. This keeps OpenCode one-shot per send while still
 supporting human-in-the-loop through the cockpit.
 
 ## Persistent sessions
@@ -240,7 +240,7 @@ docker run --rm --init \
   openfactory-sandbox:dev \
   opencode run --standalone --archived --auto --format json \
     --session <session-id> \
-    --agent factory-builder --model factory/coder "<prompt>"
+    --agent factory-implementer --model factory/coder "<prompt>"
 ```
 
 Gate containers use the same shape with `--label openfactory.role=gate`, no key, and

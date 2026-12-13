@@ -67,7 +67,8 @@ time, this is simple and adequate.
   (LiteLLM config), plus the local plugin registry.
 - `opencode` — bundle injection and per-invocation LiteLLM key management.
 - `paths` / `manifest` / `cli` / `scaffold` — canonical `.openfactory/` layout, manifest schema,
-  guided setup, lifecycle commands, and connector scaffolding.
+  lifecycle commands, and connector scaffolding.
+- `gateway` — applies runtime credential changes by recreating only the LiteLLM service.
 - `api` — FastAPI routes + SSE.
 
 ### Packaging
@@ -92,7 +93,7 @@ tokens, and component inventory: [`cockpit.md`](cockpit.md).
 2. Backend inserts a `queued` run and emits `run.created`.
 3. Worker claims it (atomically `queued → running`) and emits `run.status` + `phase.started`.
 4. LangGraph runs `intake → code`. The `code` node opens the run's **persistent
-   agent session** on disk and sends the task; the builder may return a
+   agent session** on disk and sends the task; the implementer may return a
    clarifying question.
 5. If a question exists, the `clarify` node calls LangGraph `interrupt()`; the run becomes
    `needs_input` and an `agent_question` interrupt is stored/emitted. The worker stops.
@@ -242,13 +243,13 @@ Per job the backend writes a factory-managed bundle into the workspace:
 
 ```
 opencode.json                 providers → LiteLLM, permissions, model/agent defaults
-.opencode/agents/*.md         builder agent definition
+.opencode/agents/*.md         implementer agent definition
 .opencode/skills/*/SKILL.md   injected skills (factory context, checks policy)
 AGENTS.md                     repository instructions
 ```
 
 The skill is operator-editable: the manifest's per-agent subsettings
-(`agents.<name>.skill`) are the source of truth; `init`/`up` render them to
+(`agents.<name>.skill`) are the source of truth; `up` renders them to
 `.openfactory/skills/<name>/SKILL.md` (mounted read-only into the backend),
 and the bundle writer injects that file — or the built-in default when absent.
 The default skill tells the agent it operates inside a factory, that the
@@ -260,7 +261,7 @@ Then runs:
 
 ```bash
 opencode run --standalone --archived --auto --format json \
-  --agent factory-builder --model factory/coder "<prompt>"
+  --agent factory-implementer --model factory/coder "<prompt>"
 ```
 
 The run keeps **one persistent OpenCode session** on disk (see
@@ -317,14 +318,14 @@ toolchain.
 - **Tools** — OpenCode built-ins, MCP servers, or plugins (`mcp` / `plugins` config).
 - **Models** — add a model connector that renders LiteLLM `model_list` entries; agents keep the
   stable aliases.
-- **Generated project state** — `openfactory init` writes everything under `.openfactory/`:
-  `openfactory.yaml` (`apiVersion: openfactory/v1`, non-secret choices — including the
-  per-agent subsettings under `agents:`, each holding its skill), `.env` (secrets, mode
-  `0600`), the copied `compose.yaml`, `docker/litellm/config.yaml`,
+- **Generated project state** — `openfactory up` initializes and writes everything under
+  `.openfactory/`: `openfactory.yaml` (`apiVersion: openfactory/v1`, non-secret choices —
+  including the per-agent subsettings under `agents:`, each holding its skill), `.env`
+  (secrets, mode `0600`), the copied `compose.yaml`, `docker/litellm/config.yaml`,
   `openfactory_plugins/`, rendered `skills/`, and runtime `data/`. The directory is
   gitignored; `openfactory reset` deletes it (optionally keeping
   `data/`). Compose runs from the generated file with the project root as its working
-  directory, so all relative paths resolve inside `.openfactory/`. `init` and `up` create
+  directory, so all relative paths resolve inside `.openfactory/`. `up` creates
   the directory (and the bind-mounted `data/` and `skills/` paths) **as the invoking user
   before Docker sees them**: Docker auto-creates missing bind-mount hosts as root, and a
   root-owned `.openfactory/` would break every later write. If it still happens (for
@@ -336,4 +337,4 @@ toolchain.
 - Jira, AWS, and Grafana connectors (the interfaces and plugin registry exist).
 - Multi-repo runs, parallel jobs, multi-user/auth.
 - A hosted installer; the CLI wraps Docker Compose and currently builds from the checkout.
-- Hosted/versioned image distribution (init/up work from a checkout; publishing images is next).
+- Hosted/versioned image distribution (up works from a checkout; publishing images is next).

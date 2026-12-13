@@ -229,10 +229,10 @@ def build_graph(deps: GraphDeps, checkpointer):
                 await asyncio.sleep(wait)
         if result is not None and result.status == "rate_limited":
             raise RuntimeError(
-                result.error or "the builder stayed rate-limited; try again later"
+                result.error or "the implementer stayed rate-limited; try again later"
             )
         if result.status == "error":
-            raise RuntimeError(result.error or "the builder failed")
+            raise RuntimeError(result.error or "the implementer failed")
         if result.status == "question" and not result.question:
             result.question = "Could you clarify what you want?"
         await emit(

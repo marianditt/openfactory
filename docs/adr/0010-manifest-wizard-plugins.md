@@ -2,7 +2,8 @@
 
 - Status: Accepted; the agent-mode and demo-fixture parts are superseded by
   [ADR 0012](0012-test-factory-and-connectivity.md); generated-file locations are superseded by
-  [ADR 0013](0013-openfactory-state-directory.md)
+  [ADR 0013](0013-openfactory-state-directory.md); guided CLI setup is superseded by
+  [ADR 0018](0018-cockpit-driven-activation.md)
 - Date: 2026-12-10
 
 > Paths named below are historical. Everything generated now lives under `.openfactory/`, and the
@@ -19,10 +20,10 @@ extensible without patching the core. Secrets must not live in the committed man
 - **`openfactory.yaml` (`apiVersion: openfactory/v1`)** records non-secret project choices:
   runtime ports, model connector and aliases, repository connector/default branch, sandbox
   settings, and plugin path. Loading rejects an unknown `apiVersion`.
-- **`.env`** holds secrets only (`LITELLM_MASTER_KEY`, upstream model keys, GitHub token). The
-  guided setup writes it with `0600` permissions and preserves existing secret values when re-run with
-  `--force`.
-- **`openfactory init`** is a guided Typer/Rich setup command. Non-interactive flags make it scriptable.
+- **`.env`** holds secrets only (`LITELLM_MASTER_KEY`, upstream model keys, GitHub token). Setup
+  writes it with `0600` permissions and preserves existing secret values on repeated activation.
+- **Guided setup** was originally a Typer/Rich `openfactory init` command. It is now replaced by
+  cockpit-driven activation (ADR 0018); the CLI only initializes, starts, and stops the stack.
   It renders `docker/litellm/config.yaml` from the selected model connector, creates the plugin
   directory, copies the Compose stack into the project, and points the stack at the install's
   build contexts when it runs from a checkout.

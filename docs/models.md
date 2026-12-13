@@ -78,8 +78,10 @@ make models                       # writes .openfactory/docker/litellm/config.ya
 make up                           # renders, then starts the Compose stack
 ```
 
-`make models` is also a dependency of `make up`. With guided setup, `openfactory init` records the
-choice in `.openfactory/openfactory.yaml`, and `openfactory up` re-renders the gateway from it.
+`make models` is also a dependency of `make up`. The model connector preset is recorded in
+`.openfactory/openfactory.yaml` when the factory initializes, and `openfactory up` re-renders the
+gateway from it. Changing the agent runtime credential in the cockpit recreates only the gateway
+service so LiteLLM reads the new key; the rest of the stack stays up.
 
 ### OpenCode notes
 
@@ -100,21 +102,21 @@ choice in `.openfactory/openfactory.yaml`, and `openfactory up` re-renders the g
 - The only path without a model key is a local OpenAI-compatible endpoint (Ollama, vLLM) via the
   `openai-compatible` connector. The OpenCode API key and the GitHub token are mandatory
   everywhere else.
-- During setup, the OpenCode API key is asked for **before** the model choice: the hosted
-  endpoints answer `/models` only for an authenticated request, so what the wizard pages
-  through on a first run is the endpoint's full catalog — on Console that includes free models
-  such as Big Pickle. There is no free-typed model id; if listing fails, built-in presets are shown.
-- Scripted setup pins the model directly: `openfactory init --yes --coder-model <id>` accepts
-  any id the endpoint offers, paid or free (for example `big-pickle`).
+- In the cockpit, connecting the OpenCode agent runtime asks for the API key **before** the model
+  preset: the hosted endpoints answer `/models` only for an authenticated request, so what the
+  picker pages through on a first run is the endpoint's full catalog — on Console that includes
+  free models such as Big Pickle. Presets are shown when listings fail.
+- The model an agent runs on can be changed at any time in Settings; any id the endpoint offers,
+  paid or free (for example `big-pickle`), is accepted after the one-token check.
 - OpenCode Go uses the same personal API key with the
   `https://opencode.ai/inference/go/openai/v1` endpoint and **requires** an `x-opencode-session`
-  header on every chat request. The `opencode-go` connector adds it automatically; the guided
-  setup and `openfactory doctor` send it during verification as well.
+  header on every chat request. The `opencode-go` connector adds it automatically; runtime
+  connection and `openfactory doctor` send it during verification as well.
 
 ## Connection verification
 
-`openfactory init` and `openfactory doctor` check the real connection, not just the shape of the
-configuration:
+`openfactory doctor` checks the real connection, and the cockpit's setup runs the same checks
+when you connect a runtime or repository:
 
 - **Model** — list `/models`, confirm the selected id is offered, then send one tiny
   `/chat/completions` request. 401/403 is a failure; 429 (free quota/rate limit) is a warning that
@@ -126,7 +128,7 @@ configuration:
 - **GitHub** — call `/user` when a token is present, read the repository, and check that the token
   can push. A token without push access cannot open or merge pull requests.
 - **No key** — local OpenAI-compatible endpoints are verified without an API key. Hosted
-  OpenCode connectors always require one; setup refuses to continue without it.
+  OpenCode connectors always require one; setup refuses to connect without it.
 
 `openfactory status` and `openfactory doctor` always print the concrete model behind the stable
 `factory/coder` alias, plus the connector that supplies it. The cockpit shows the same model in the

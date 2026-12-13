@@ -91,8 +91,8 @@ class OpenCodeGoConnector:
 
     Go uses a different base URL and model IDs from Console, but the same
     personal API key. Go also requires a stable `x-opencode-session` header on
-    every chat request, which this connector adds. `openfactory init` sets the
-    Go base URL and model defaults when this connector is selected.
+    every chat request, which this connector adds. Selecting this connector
+    sets the Go base URL and model defaults.
     """
 
     name: str = "opencode-go"
@@ -228,7 +228,7 @@ async def connector_models(
 ) -> list[str]:
     """The concrete model ids the active connector offers, best effort.
 
-    The same listing the setup wizard shows, served to the cockpit's model
+    The same listing the cockpit setup pages through, served to the cockpit's model
     picker. Any failure (missing key, unreachable endpoint) yields an empty
     list; callers fall back to the current model.
     """
@@ -292,8 +292,8 @@ async def preflight_model(
 ) -> ModelPreflight:
     """Prove one model can serve a completion before an agent uses it.
 
-    This is the same one-token check `openfactory init`/`doctor` run, exposed to
-    the cockpit's model picker. It reports the provider's own message for
+    The same one-token check `openfactory doctor` runs, exposed to the
+    cockpit's setup and model picker. It reports the provider's own message for
     entitlement failures (a model not included in the plan) and quota failures
     (an exhausted free allowance), so a switch cannot be saved when its first
     run would fail.

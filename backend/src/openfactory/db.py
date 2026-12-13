@@ -75,6 +75,12 @@ CREATE TABLE IF NOT EXISTS agent_settings (
     model      TEXT,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS factory_settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -117,3 +123,10 @@ async def _migrate(conn: aiosqlite.Connection) -> None:
     for column, sql_type in additions.items():
         if column not in existing:
             await conn.execute(f"ALTER TABLE runs ADD COLUMN {column} {sql_type}")
+
+    # The single predefined agent was renamed from "builder" to "implementer".
+    # Prefer an existing implementer row if both are present.
+    await conn.execute(
+        "UPDATE OR IGNORE agent_settings SET agent = 'implementer' WHERE agent = 'builder'"
+    )
+    await conn.execute("DELETE FROM agent_settings WHERE agent = 'builder'")

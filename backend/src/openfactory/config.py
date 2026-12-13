@@ -13,7 +13,7 @@ from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .models import CheckSpec
-from .paths import DATA_PATH, ENV_PATH, PLUGINS_PATH, SKILLS_PATH
+from .paths import DATA_PATH, ENV_NAME, ENV_PATH, PLUGINS_PATH, SKILLS_PATH, STATE_DIR
 
 
 class Settings(BaseSettings):
@@ -22,12 +22,33 @@ class Settings(BaseSettings):
         # `.openfactory/.env` is the canonical generated config and wins over a
         # legacy root `.env`. Parent-directory entries support running from
         # backend/; loading them first keeps the nearest canonical file on top.
-        env_file=("../.env", f"../{ENV_PATH}", ".env", str(ENV_PATH)),
+        env_file=(
+            "../.env",
+            f"../{ENV_PATH}",
+            ".env",
+            str(ENV_PATH),
+            # The backend container mounts the generated state directory at
+            # /state so cockpit-driven setup can write secrets back to the
+            # canonical .env file. Missing files are ignored by pydantic.
+            "/state/.env",
+        ),
         env_file_encoding="utf-8",
         extra="ignore",
     )
 
     env: str = "dev"
+
+    # Agent runtime provider: the coding-agent platform the factory drives.
+    # OpenCode is the only available runtime today; the field exists so setup
+    # can model (and later switch to) another provider without a schema change.
+    agent_runtime: str = "opencode"
+
+    # Generated state root. Compose mounts `.openfactory/` at /state so the
+    # backend can persist cockpit-entered secrets into the canonical .env.
+    state_dir: Path = Field(
+        default=STATE_DIR,
+        validation_alias=AliasChoices("OPENFACTORY_STATE_DIR", "state_dir"),
+    )
 
     # Persistence
     db_path: Path = Field(
@@ -116,7 +137,7 @@ class Settings(BaseSettings):
 
     # Local connector plugins (scaffolded by `openfactory add connector`).
     plugin_path: Path = PLUGINS_PATH
-    # Per-agent skills rendered from the manifest by `openfactory init`/`up`.
+    # Per-agent skills rendered from the manifest by `openfactory up`.
     # `<skills_dir>/<agent>/SKILL.md` overrides the built-in default the
     # bundle writer injects into every run workspace. Compose mounts this at
     # /skills for the backend container.
@@ -194,8 +215,14 @@ class Settings(BaseSettings):
     def checkpoints_db(self) -> Path:
         return self.checkpoints_path or self.db_path.with_name("checkpoints.db")
 
+    @property
+    def env_file_path(self) -> Path:
+        """The canonical generated `.env` file for this factory."""
+        return self.state_dir / ENV_NAME
+
     def ensure_dirs(self) -> None:
         for path in (
+            self.state_dir,
             self.db_path.parent,
             self.workspaces_dir,
             self.git_dirs_dir,
