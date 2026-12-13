@@ -92,10 +92,11 @@ class AgentRunner(Protocol):
         """Revoke the session key and delete the session state. Idempotent."""
 
 
-def get_agent_runner(settings: Settings) -> AgentRunner:
+def get_agent_runner(settings: Settings, store=None) -> AgentRunner:
     # Production always runs the sandboxed OpenCode agent. The deterministic
     # test agent lives in ``openfactory.testing`` and is only reachable when a
-    # test explicitly enables the test factory.
+    # test explicitly enables the test factory. The store (optional) carries
+    # runtime-editable per-agent settings such as the model override.
     if settings.testing:
         from ..testing import FakeAgent
 
@@ -103,4 +104,4 @@ def get_agent_runner(settings: Settings) -> AgentRunner:
 
     from .opencode import OpenCodeAgent
 
-    return OpenCodeAgent(settings)
+    return OpenCodeAgent(settings, store=store)

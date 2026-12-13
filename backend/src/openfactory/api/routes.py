@@ -11,9 +11,11 @@ from fastapi.responses import StreamingResponse
 
 from .. import __version__
 from ..automation.graph import PR_REVIEW_REJECT
-from ..connectors.models import connector_requires_key
+from ..connectors.models import connector_models, connector_requires_key
 from ..connectors.repos import GitError, get_repo_provider
 from ..models import (
+    AgentModelInfo,
+    AgentModelUpdate,
     AgentPublic,
     DiffResponse,
     Event,
@@ -39,19 +41,81 @@ def _state(request: Request):
 @router.get("/health", response_model=HealthResponse)
 async def health(request: Request) -> HealthResponse:
     settings = _state(request).settings
+    model = settings.coder_model_id
+    store = getattr(_state(request), "store", None)
+    if store is not None:
+        # The builder's effective model: the operator's database choice, if
+        # any, else the connector default.
+        model = await store.get_agent_model("builder") or model
     return HealthResponse(
         status="ok",
         version=__version__,
         agent="test" if settings.testing else "opencode",
-        model=settings.coder_model_id,
+        model=model,
         model_connector=settings.model_connector,
     )
+
+
+async def _agent_public(name: str, skill: str, settings, store) -> AgentPublic:
+    default = settings.coder_model_id
+    chosen = await store.get_agent_model(name) if store is not None else None
+    return AgentPublic(
+        name=name,
+        skill=skill,
+        model=AgentModelInfo(
+            current=chosen or default,
+            default=default,
+            available=await connector_models(settings),
+        ),
+    )
+
+
+@router.get("/agents", response_model=list[AgentPublic])
+async def list_agents(request: Request) -> list[AgentPublic]:
+    """Every agent the factory runs: its skill and its model choice.
+
+    `available` is the connector's live catalog (best effort; empty when the
+    endpoint is unreachable). `model.current` reflects the database choice,
+    which the next run uses.
+    """
+    state = _state(request)
+    settings = state.settings
+    store = getattr(state, "store", None)
+    return [
+        await _agent_public(name, skill, settings, store)
+        for name, skill in resolved_agent_skills(settings).items()
+    ]
+
+
+@router.put("/agents/{name}/model", response_model=AgentPublic)
+async def set_agent_model(
+    name: str, payload: AgentModelUpdate, request: Request
+) -> AgentPublic:
+    """Switch one agent's model; persisted in the database for the next run."""
+    state = _state(request)
+    settings = state.settings
+    store = getattr(state, "store", None)
+    if store is None:
+        raise HTTPException(status_code=503, detail="the store is not available")
+    skills = resolved_agent_skills(settings)
+    if name not in skills:
+        raise HTTPException(status_code=404, detail=f"unknown agent {name!r}")
+
+    model = payload.model.strip()
+    available = await connector_models(settings)
+    if available and model not in available:
+        raise HTTPException(
+            status_code=400,
+            detail=f"the {settings.model_connector} connector does not offer "
+            f"model {model!r}",
+        )
+    await store.set_agent_model(name, model)
+    return await _agent_public(name, skills[name], settings, store)
 
 
 @router.get("/config", response_model=PublicConfig)
 async def config(request: Request) -> PublicConfig:
     settings = _state(request).settings
-    skills = resolved_agent_skills(settings)
     return PublicConfig(
         agent="test" if settings.testing else "opencode",
         model=settings.coder_model_id,
@@ -66,9 +130,6 @@ async def config(request: Request) -> PublicConfig:
         static_check_command=settings.static_check_command,
         checks_auto=settings.checks_auto,
         checks_attempts=settings.checks_attempts,
-        agents=[
-            AgentPublic(name=name, skill=skill) for name, skill in skills.items()
-        ],
     )
 
 

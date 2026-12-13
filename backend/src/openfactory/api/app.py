@@ -45,7 +45,7 @@ async def lifespan(app: FastAPI):
     await reconcile_instances(settings, store)
     bus = EventBus()
     recorder = EventRecorder(store, bus)
-    agent = get_agent_runner(settings)
+    agent = get_agent_runner(settings, store=store)
 
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
         runner = GraphRunner(settings, store, recorder, agent, checkpointer)

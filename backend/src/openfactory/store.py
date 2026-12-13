@@ -462,3 +462,29 @@ class Store:
                 ),
             )
             await conn.commit()
+
+    # ── agent settings ──────────────────────────────────────────────────
+    #
+    # Runtime-editable per-agent overrides (the cockpit's model picker). The
+    # database — not the manifest or env — is the source so a running factory
+    # can change them without a restart; the next run picks them up.
+
+    async def get_agent_model(self, agent: str) -> str | None:
+        """The operator's model override for one agent, if any."""
+        row = await self._read_one(
+            "SELECT model FROM agent_settings WHERE agent = ?", (agent,)
+        )
+        if row is None or not row["model"]:
+            return None
+        return str(row["model"])
+
+    async def set_agent_model(self, agent: str, model: str) -> None:
+        now = utcnow()
+        async with self._write_lock, connect(self.db_path) as conn:
+            await conn.execute(
+                "INSERT INTO agent_settings (agent, model, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(agent) DO UPDATE SET "
+                "model = excluded.model, updated_at = excluded.updated_at",
+                (agent, model, _iso(now)),
+            )
+            await conn.commit()

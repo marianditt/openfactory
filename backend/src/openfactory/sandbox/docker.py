@@ -57,12 +57,15 @@ class DockerSandbox:
         llm_key: str | None = None,
         labels: dict[str, str] | None = None,
         volumes: list[tuple[str, str]] = (),
+        extra_env: dict[str, str] | None = None,
     ) -> list[str]:
         """Assemble a hardened `docker run` invocation.
 
         `volumes` are extra `(host_path, container_path)` bind mounts such as
         the per-instance OpenCode session directory; `labels` mark the
-        container for the startup reconciler (`MANAGED_LABEL` is always set).
+        container for the startup reconciler (`MANAGED_LABEL` is always set);
+        `extra_env` sets plain environment variables (the LLM key keeps its
+        valueless `--env` forwarding so it never appears in argv).
         """
         uid = self.settings.sandbox_uid
         gid = self.settings.sandbox_gid
@@ -119,6 +122,8 @@ class DockerSandbox:
             # `-e NAME` (without a value) forwards the docker CLI's environment,
             # keeping the key out of the process argument list.
             argv.extend(["--env", "OPENFACTORY_LLM_KEY"])
+        for key, value in (extra_env or {}).items():
+            argv.extend(["--env", f"{key}={value}"])
         argv.extend([self.settings.sandbox_image, *command])
         return argv
 
@@ -147,6 +152,7 @@ class DockerSandbox:
         labels: dict[str, str] | None = None,
         volumes: list[tuple[str, str]] = (),
         name: str | None = None,
+        extra_env: dict[str, str] | None = None,
     ) -> SandboxResult:
         if os.geteuid() == 0:
             self._chown_tree(workspace)
@@ -161,6 +167,7 @@ class DockerSandbox:
             llm_key=llm_key,
             labels=labels,
             volumes=volumes,
+            extra_env=extra_env,
         )
         env = dict(os.environ)
         if llm_key:

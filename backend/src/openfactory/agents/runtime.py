@@ -42,6 +42,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from ..config import Settings
+from ..connectors.models import KEY_MODELS
 from ..models import RunStatus
 from ..opencode.gateway import GatewayKey, GatewayKeyError, GatewayKeyManager
 from ..sandbox.docker import (
@@ -54,8 +55,13 @@ from .base import AgentHandle, EmitFn
 
 logger = logging.getLogger(__name__)
 
-# Where the sandbox expects OpenCode's session store (XDG data home).
-SESSION_MOUNT = "/home/agent/.local/share/opencode"
+# Where the sandbox expects OpenCode's session store. Mounted at a top-level
+# container path (NOT under $HOME/.local/share/opencode): Docker pre-creates
+# bind-mount targets as root, which would leave ~/.local root-owned and break
+# OpenCode's own ~/.local/state writes inside the container. XDG_DATA_HOME
+# points OpenCode at the mount instead (verified against OpenCode v2.5.1).
+SESSION_MOUNT = "/opencode-session"
+SESSION_ENV = {"XDG_DATA_HOME": SESSION_MOUNT}
 
 _AUTH_MARKERS = (
     "401",
@@ -282,6 +288,7 @@ class AgentRuntime:
                 labels=labels,
                 volumes=[(str(host_session), SESSION_MOUNT)],
                 name=name,
+                extra_env=SESSION_ENV,
             )
 
         try:
@@ -349,11 +356,14 @@ class AgentRuntime:
     # ── keys ────────────────────────────────────────────────────────────────
 
     async def _mint_key(self, instance_id: str) -> GatewayKey:
+        # Session keys cover the stable `coder` alias and the switch namespace,
+        # so whatever model the operator picks for the agent stays reachable.
         try:
             return await self.keys.issue(
                 instance_id,
                 "session",
                 duration=self.settings.agent_key_ttl,
+                models=list(KEY_MODELS),
             )
         except GatewayKeyError as exc:
             raise AgentRuntimeError(str(exc)) from exc

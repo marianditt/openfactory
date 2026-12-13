@@ -364,6 +364,106 @@ async def test_graph_pr_review_reject_closes_pr(tmp_path: Path) -> None:
         assert merge_events[-1].data.get("merged") is False
 
 
+async def test_agent_model_settings_roundtrip(tmp_path: Path) -> None:
+    settings = Settings(
+        _env_file=None,
+        db_path=tmp_path / "openfactory.db",
+        workspaces_dir=tmp_path / "workspaces",
+        testing=True,
+    )
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+
+    assert await store.get_agent_model("builder") is None
+    await store.set_agent_model("builder", "kimi-k3")
+    assert await store.get_agent_model("builder") == "kimi-k3"
+    # Upsert, not duplicate.
+    await store.set_agent_model("builder", "glm-5.3")
+    assert await store.get_agent_model("builder") == "glm-5.3"
+    assert await store.get_agent_model("reviewer") is None
+
+
+async def test_agent_model_settings_survive_reopen(tmp_path: Path) -> None:
+    settings = Settings(
+        _env_file=None,
+        db_path=tmp_path / "openfactory.db",
+        workspaces_dir=tmp_path / "workspaces",
+        testing=True,
+    )
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    await store.set_agent_model("builder", "kimi-k3")
+
+    # A "backend restart" reconnects to the same database file.
+    reopened = Store(settings.db_path)
+    await reopened.init()
+    assert await reopened.get_agent_model("builder") == "kimi-k3"
+
+
+def test_litellm_config_offers_runtime_model_switching() -> None:
+    settings = Settings(_env_file=None, zen_coder_model="glm-5.3")
+    config = get_model_connector("opencode-go").litellm_config(settings)
+
+    entries = {entry["model_name"]: entry for entry in config["model_list"]}
+    assert set(entries) == {"coder", "switch/*"}
+
+    coder = entries["coder"]["litellm_params"]
+    switch = entries["switch/*"]["litellm_params"]
+    # The wildcard passes any concrete id to the same upstream and key.
+    assert switch["model"] == "openai/*"
+    assert switch["api_base"] == coder["api_base"]
+    assert switch["api_key"] == coder["api_key"]
+    assert switch["extra_headers"] == coder["extra_headers"]
+
+
+async def test_connector_models_fetches_the_catalog() -> None:
+    from openfactory.connectors.models import connector_models
+
+    seen_headers: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.update(request.headers)
+        return httpx.Response(
+            200,
+            json={"data": [{"id": "kimi-k3"}, {"id": "glm-5.3"}, {"id": "kimi-k3"}]},
+        )
+
+    settings = Settings(
+        _env_file=None,
+        model_connector="opencode-go",
+        zen_base_url="https://opencode.test/inference/go/openai/v1",
+        opencode_api_key="sk-test",
+    )
+    models = await connector_models(settings, transport=httpx.MockTransport(handler))
+
+    assert models == ["glm-5.3", "kimi-k3"]  # unique and sorted
+    assert seen_headers.get("authorization") == "Bearer sk-test"
+    assert seen_headers.get("x-opencode-session") == "ses_openfactory"
+
+
+async def test_connector_models_fails_soft() -> None:
+    from openfactory.connectors.models import connector_models
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500)
+
+    settings = Settings(
+        _env_file=None,
+        model_connector="opencode-zen",
+        zen_base_url="https://opencode.test/inference/openai/v1",
+    )
+    assert await connector_models(settings, transport=httpx.MockTransport(handler)) == []
+
+
+def test_gateway_issues_switch_scoped_keys() -> None:
+    from openfactory.connectors.models import KEY_MODELS, switch_model_id
+
+    assert switch_model_id("kimi-k3") == "switch/kimi-k3"
+    assert KEY_MODELS == ["coder", "switch/*"]
+
+
 def test_test_factory_requires_explicit_testing() -> None:
     from openfactory.testing import FakeAgent, FakeGate, FixtureRepoProvider
 

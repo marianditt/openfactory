@@ -72,12 +72,14 @@ class GatewayKeyManager:
         phase: str,
         *,
         duration: str | None = None,
+        models: list[str] | None = None,
     ) -> GatewayKey:
-        """Mint a virtual key scoped to the coder alias.
+        """Mint a virtual key scoped to the given model names.
 
         ``duration`` overrides the short per-invocation TTL, e.g. with
         ``settings.agent_key_ttl`` for keys that live as long as a persistent
-        agent session instead of a single send.
+        agent session. ``models`` widens the scope (the stable ``coder`` alias
+        plus the ``switch/*`` namespace for runtime model switching).
         """
         if not self.enabled:
             return GatewayKey(
@@ -87,7 +89,7 @@ class GatewayKeyManager:
             )
         alias = f"openfactory-{run_id}-{phase}"[:64]
         payload = {
-            "models": ["coder"],
+            "models": models or ["coder"],
             "duration": duration or self.settings.sandbox_virtual_key_ttl,
             "key_alias": alias,
             "metadata": {"run_id": run_id, "phase": phase},

@@ -127,7 +127,18 @@ def _agent_files(settings: Settings) -> dict[str, str]:
     }
 
 
-def _opencode_config(settings: Settings) -> dict:
+def _opencode_config(settings: Settings, model_id: str | None = None) -> dict:
+    """The factory-managed OpenCode config.
+
+    ``model_id`` is the gateway model name behind the stable `factory/coder`
+    alias: "coder" for the connector default, or "switch/<model>" when the
+    operator switched the agent's model at runtime (persisted in the
+    database). OpenCode keeps sending the alias; only the binding changes.
+    """
+    if model_id:
+        coder_entry = {"modelID": model_id, "name": f"Factory Coder ({model_id})"}
+    else:
+        coder_entry = {"modelID": "coder", "name": "Factory Coder"}
     return {
         "$schema": "https://opencode.ai/config.json",
         "model": settings.coder_model,
@@ -156,16 +167,18 @@ def _opencode_config(settings: Settings) -> dict:
                     "apiKey": "{env:OPENFACTORY_LLM_KEY}",
                 },
                 "models": {
-                    "coder": {"modelID": "coder", "name": "Factory Coder"},
+                    "coder": coder_entry,
                 },
             }
         },
     }
 
 
-def write_bundle(workspace: Path, settings: Settings) -> None:
+def write_bundle(
+    workspace: Path, settings: Settings, *, model_id: str | None = None
+) -> None:
     (workspace / "opencode.json").write_text(
-        json.dumps(_opencode_config(settings), indent=2), encoding="utf-8"
+        json.dumps(_opencode_config(settings, model_id), indent=2), encoding="utf-8"
     )
     for relative, content in _agent_files(settings).items():
         target = workspace / relative

@@ -23,6 +23,12 @@ the id upfront). `meta.json` beside it stays backend-private and carries the per
 LiteLLM key. The LangGraph state holds only a small handle
 (`{instance_id, session_id, attempts}`), so restarts, interrupts, and idle waits are harmless:
 
+> **Update (2026-12-13):** the session mount targets `/opencode-session` with
+> `XDG_DATA_HOME=/opencode-session`, not `~/.local/share/opencode`. Docker pre-creates
+> bind-mount parents as root, which left `~/.local` root-owned inside the container and broke
+> OpenCode's own `~/.local/state` writes (`EACCES`). The XDG indirection at a top-level path
+> keeps `$HOME` a plain tmpfs.
+
 - `open` creates the directory and mints the key, or reattaches when it already exists.
 - `send` classifies each outcome as done / question / failed / rate-limited; rate limits retry
   with backoff, and a rejected key is re-minted once.

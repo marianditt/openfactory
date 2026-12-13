@@ -116,11 +116,24 @@ class CheckSpec(BaseModel):
     stage: Literal["precommit", "prepush"] = "precommit"
 
 
+class AgentModelInfo(BaseModel):
+    """The model one agent runs: the effective choice and its source."""
+
+    current: str
+    default: str
+    available: list[str] = Field(default_factory=list)
+
+
 class AgentPublic(BaseModel):
-    """One agent the factory runs, with its resolved skill (read-only)."""
+    """One agent the factory runs, with its skill and model choice."""
 
     name: str
     skill: str
+    model: AgentModelInfo
+
+
+class AgentModelUpdate(BaseModel):
+    model: str = Field(min_length=1, max_length=200)
 
 
 class HealthResponse(BaseModel):
@@ -145,4 +158,3 @@ class PublicConfig(BaseModel):
     static_check_command: str = ""
     checks_auto: bool = False
     checks_attempts: int = 3
-    agents: list[AgentPublic] = Field(default_factory=list)

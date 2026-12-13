@@ -69,6 +69,12 @@ CREATE TABLE IF NOT EXISTS interrupts (
 
 CREATE INDEX IF NOT EXISTS idx_interrupts_run_status
     ON interrupts (run_id, status);
+
+CREATE TABLE IF NOT EXISTS agent_settings (
+    agent      TEXT PRIMARY KEY,
+    model      TEXT,
+    updated_at TEXT NOT NULL
+);
 """
 
 

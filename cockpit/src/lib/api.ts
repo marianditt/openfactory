@@ -1,4 +1,5 @@
 import type {
+  AgentInfo,
   DiffResponse,
   Interrupt,
   PublicConfig,
@@ -36,6 +37,12 @@ export const api = {
       model_connector: string;
     }>("/health"),
   config: () => request<PublicConfig>("/config"),
+  agents: () => request<AgentInfo[]>("/agents"),
+  setAgentModel: (name: string, model: string) =>
+    request<AgentInfo>(`/agents/${name}/model`, {
+      method: "PUT",
+      body: JSON.stringify({ model }),
+    }),
   runs: () => request<Run[]>("/runs"),
   run: (id: string) => request<Run>(`/runs/${id}`),
   createRun: (task: string, repo: string | null, issue: string | null) =>

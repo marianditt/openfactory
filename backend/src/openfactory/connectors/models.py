@@ -3,6 +3,14 @@
 A connector is the "source of models" — exactly like a repo connector is the
 source of code. Swapping the connector changes where LiteLLM forwards requests,
 while the alias OpenCode sees (`factory/coder`) stays stable.
+
+Besides the stable `coder` alias, every connector renders a `switch/*`
+wildcard entry that passes any concrete model id from the connector's catalog
+straight through. The backend can then switch an agent's model at runtime
+(persisted in the database, see `store.set_agent_model`): the chosen id rides
+as `switch/<model>` in the OpenCode provider's `modelID`, and LiteLLM routes it
+to the same upstream with the raw model name. Wildcard routing and
+`["coder", "switch/*"]` key restrictions are verified LiteLLM behavior.
 """
 
 from __future__ import annotations
@@ -10,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+import httpx
 import yaml
 
 from ..config import Settings
@@ -26,6 +35,21 @@ def _qualify(model: str) -> str:
     if "/" in model:
         return model
     return f"openai/{model}"
+
+
+# The runtime-switch namespace: model ids sent as `switch/<model>` route through
+# the wildcard entry to the connector's upstream with the raw `<model>` name.
+SWITCH_MODEL = "switch/*"
+
+
+def switch_model_id(model: str) -> str:
+    """The gateway model name for a concrete, switched model id."""
+    return f"switch/{model}"
+
+
+# Virtual keys for agent sessions carry both the stable alias and the switch
+# namespace, so any model the operator picks stays reachable.
+KEY_MODELS = ["coder", SWITCH_MODEL]
 
 
 class ModelConnector(Protocol):
@@ -91,6 +115,16 @@ def _opencode_litellm_config(
                     **params,
                 },
             },
+            {
+                # Runtime model switching: any concrete model id rides the
+                # `switch/` namespace to the same upstream.
+                "model_name": SWITCH_MODEL,
+                "litellm_params": {
+                    "model": "openai/*",
+                    "api_base": settings.zen_base_url,
+                    **params,
+                },
+            },
         ],
         "general_settings": {
             "master_key": _env_or_placeholder("LITELLM_MASTER_KEY"),
@@ -117,6 +151,14 @@ class OpenAICompatibleConnector:
                     "model_name": "coder",
                     "litellm_params": {
                         "model": _qualify(settings.openai_coder_model),
+                        "api_base": settings.openai_base_url,
+                        "api_key": _env_or_placeholder("OPENFACTORY_OPENAI_API_KEY"),
+                    },
+                },
+                {
+                    "model_name": SWITCH_MODEL,
+                    "litellm_params": {
+                        "model": "openai/*",
                         "api_base": settings.openai_base_url,
                         "api_key": _env_or_placeholder("OPENFACTORY_OPENAI_API_KEY"),
                     },
@@ -167,6 +209,58 @@ def get_model_connector(name: str) -> ModelConnector:
     except KeyError as exc:
         choices = ", ".join(sorted(_CONNECTORS))
         raise ValueError(f"unknown model connector {name!r} (choose from {choices})") from exc
+
+
+async def connector_models(
+    settings: Settings,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[str]:
+    """The concrete model ids the active connector offers, best effort.
+
+    The same listing the setup wizard shows, served to the cockpit's model
+    picker. Any failure (missing key, unreachable endpoint) yields an empty
+    list; callers fall back to the current model.
+    """
+    if settings.uses_opencode_connector:
+        base = settings.zen_base_url
+        key = settings.opencode_api_key
+        session_header = True
+    else:
+        base = settings.openai_base_url
+        key = settings.openai_api_key
+        session_header = False
+    headers: dict[str, str] = {}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    if session_header:
+        headers[_SESSION_HEADER] = _SESSION_ID
+    try:
+        async with httpx.AsyncClient(
+            base_url=base.rstrip("/"),
+            headers=headers,
+            timeout=20.0,
+            transport=transport,
+        ) as client:
+            response = await client.get("/models")
+    except httpx.HTTPError:
+        return []
+    if response.status_code != 200:
+        return []
+    try:
+        payload = response.json()
+    except ValueError:
+        return []
+    items = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return []
+    return sorted(
+        {
+            str(item["id"])
+            for item in items
+            if isinstance(item, dict) and item.get("id")
+        }
+    )
 
 
 def render_litellm_config(settings: Settings) -> str:

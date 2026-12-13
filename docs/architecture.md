@@ -275,10 +275,17 @@ toolchain.
 - Compose service exposing an OpenAI-compatible API.
 - `model_list` maps the friendly name (`coder`) to the upstream model. It is **rendered from the
   selected model connector** (`openfactory models render` / `make models`) instead of hand-edited.
+- Every connector also renders a `switch/*` wildcard entry: any concrete model id the connector
+  offers can ride `switch/<model>` to the same upstream. This powers **runtime model
+  switching** — the operator picks an agent's model in the cockpit, the choice is persisted in
+  the database (`agent_settings` table), and from the next run the OpenCode alias `factory/coder`
+  binds to `switch/<model>`. No gateway restart is needed (wildcard routing and
+  `["coder", "switch/*"]` key scopes are verified LiteLLM behavior).
 - Agents and OpenCode reference the stable alias (`factory/coder`); swapping the
   connector or upstream model does not touch prompts or agent config.
-- Per-invocation virtual keys scope the sandbox to the `coder` alias with a short TTL;
-  the backend issues and revokes them. If virtual keys are disabled, the master key is the local
+- Per-session virtual keys scope the sandbox to the `coder` alias **and** the `switch/*`
+  namespace (so the operator's choice stays reachable); the backend issues and revokes them.
+  If virtual keys are disabled, the master key is the local
   development fallback and `/api/config` reports it.
 - Virtual keys need LiteLLM's key database. Compose runs a private `postgres:16-alpine` sidecar
   (`litellm-db`) and sets `DATABASE_URL` on the gateway; its data lives under

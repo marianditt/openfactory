@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   Bot,
   Cpu,
@@ -10,8 +11,10 @@ import {
   ShieldCheck,
   Waypoints,
 } from "lucide-react";
-import { useConfig } from "../hooks/useRuns";
+import { useAgents, useConfig, useSetAgentModel } from "../hooks/useRuns";
 import { Badge } from "../components/ui/badge";
+import { Button } from "../components/ui/button";
+import type { AgentInfo } from "../lib/types";
 import { cn } from "../lib/cn";
 
 function Row({
@@ -38,6 +41,114 @@ function Row({
         {value}
       </span>
     </div>
+  );
+}
+
+function AgentModelPicker({ agent }: { agent: AgentInfo }) {
+  const setModel = useSetAgentModel();
+  const options =
+    agent.model.available.length > 0 ? agent.model.available : [agent.model.current];
+  const choice = options.includes(agent.model.current)
+    ? agent.model.current
+    : options[0];
+  const [selected, setSelected] = useState(choice);
+  const dirty = selected !== agent.model.current;
+
+  return (
+    <div className="flex flex-wrap items-center gap-2 px-3 py-2">
+      <Cpu className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+      <span className="text-[11px] text-ink-faint">model</span>
+      <span
+        className={cn(
+          "font-mono text-[11px]",
+          agent.model.current === agent.model.default
+            ? "text-ink-muted"
+            : "text-glow-soft",
+        )}
+      >
+        {agent.model.current}
+        {agent.model.current === agent.model.default ? (
+          <span className="text-ink-faint"> (default)</span>
+        ) : null}
+      </span>
+      <div className="ml-auto flex items-center gap-2">
+        <select
+          value={selected}
+          onChange={(event) => setSelected(event.target.value)}
+          disabled={setModel.isPending}
+          className="max-w-[220px] rounded-lg border border-midnight-600/60 bg-midnight-950 px-2 py-1 font-mono text-[11px] text-ink-muted outline-none transition focus:border-glow/60"
+        >
+          {options.map((model) => (
+            <option key={model} value={model}>
+              {model}
+            </option>
+          ))}
+        </select>
+        <Button
+          size="sm"
+          variant={dirty ? "primary" : "outline"}
+          disabled={!dirty || setModel.isPending}
+          onClick={() => setModel.mutate({ name: agent.name, model: selected })}
+        >
+          {setModel.isPending ? "Saving…" : "Use for next run"}
+        </Button>
+      </div>
+      {setModel.error && (
+        <p className="w-full text-[11px] text-rose-300">{(setModel.error as Error).message}</p>
+      )}
+      {agent.model.available.length === 0 && (
+        <p className="w-full text-[10px] text-ink-faint/70">
+          The connector's model list is unavailable right now; the current model still applies.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function AgentsSection() {
+  const agents = useAgents();
+  const list = agents.data ?? [];
+  if (list.length === 0) {
+    return null;
+  }
+  return (
+    <section className="surface overflow-hidden">
+      <div className="flex items-center gap-2 border-b border-midnight-700/50 px-4 py-2.5">
+        <Bot className="h-3.5 w-3.5 text-glow-soft/80" />
+        <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
+          Agents
+        </span>
+        <Badge tone="accent" className="ml-auto">
+          {list.length}
+        </Badge>
+      </div>
+      <div className="space-y-3 p-3">
+        {list.map((agent) => (
+          <div
+            key={agent.name}
+            className="rounded-xl border border-midnight-700/50 bg-midnight-950/40"
+          >
+            <div className="flex items-center gap-2 border-b border-midnight-700/40 px-3 py-2">
+              <span className="font-mono text-[11px] text-ink">{agent.name}</span>
+              <span className="text-[10px] text-ink-faint">
+                skill · injected into every workspace
+              </span>
+            </div>
+            <AgentModelPicker agent={agent} />
+            <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap border-t border-midnight-700/40 px-3 py-2.5 font-mono text-[10.5px] leading-relaxed text-ink-muted">
+              {agent.skill}
+            </pre>
+          </div>
+        ))}
+        <p className="px-1 text-[10px] leading-relaxed text-ink-faint/70">
+          A model switch is saved in the factory database and applies to the next run. Edit a
+          skill in <span className="font-mono">openfactory.yaml</span> (
+          <span className="font-mono">{"agents.<name>.skill"}</span>) and re-run{" "}
+          <span className="font-mono">openfactory up</span>, or edit the rendered file{" "}
+          <span className="font-mono">{".openfactory/skills/<name>/SKILL.md"}</span> directly.
+        </p>
+      </div>
+    </section>
   );
 }
 
@@ -155,47 +266,7 @@ export default function SettingsPage() {
         </div>
       </section>
 
-      {data && data.agents.length > 0 && (
-        <section className="surface overflow-hidden">
-          <div className="flex items-center gap-2 border-b border-midnight-700/50 px-4 py-2.5">
-            <Bot className="h-3.5 w-3.5 text-glow-soft/80" />
-            <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
-              Agents
-            </span>
-            <Badge tone="accent" className="ml-auto">
-              {data.agents.length}
-            </Badge>
-          </div>
-          <div className="space-y-3 p-3">
-            {data.agents.map((agent) => (
-              <div
-                key={agent.name}
-                className="rounded-xl border border-midnight-700/50 bg-midnight-950/40"
-              >
-                <div className="flex items-center gap-2 border-b border-midnight-700/40 px-3 py-2">
-                  <span className="font-mono text-[11px] text-ink">
-                    {agent.name}
-                  </span>
-                  <span className="text-[10px] text-ink-faint">
-                    skill · injected into every workspace
-                  </span>
-                </div>
-                <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap px-3 py-2.5 font-mono text-[10.5px] leading-relaxed text-ink-muted">
-                  {agent.skill}
-                </pre>
-              </div>
-            ))}
-            <p className="px-1 text-[10px] leading-relaxed text-ink-faint/70">
-              Edit a skill in{" "}
-              <span className="font-mono">openfactory.yaml</span> (
-              <span className="font-mono">{"agents.<name>.skill"}</span>) and re-run{" "}
-              <span className="font-mono">openfactory up</span>, or edit the rendered file{" "}
-              <span className="font-mono">{".openfactory/skills/<name>/SKILL.md"}</span>{" "}
-              directly.
-            </p>
-          </div>
-        </section>
-      )}
+      <AgentsSection />
 
       <section className="surface p-4">
         <h2 className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">

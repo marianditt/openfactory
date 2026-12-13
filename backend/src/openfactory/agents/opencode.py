@@ -13,6 +13,7 @@ import textwrap
 from pathlib import Path
 
 from ..config import Settings
+from ..connectors.models import switch_model_id
 from ..opencode.bundle import parse_result, write_bundle
 from ..sandbox import SandboxError
 from .base import AgentHandle, AgentResult, EmitFn
@@ -75,9 +76,24 @@ def fix_prompt(report: str) -> str:
 
 
 class OpenCodeAgent:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, store=None) -> None:
         self.settings = settings
+        self.store = store
         self.runtime = AgentRuntime(settings)
+
+    async def _model_id(self) -> str | None:
+        """The gateway model for this run's sends.
+
+        The operator's per-agent choice (database) wins over the connector
+        default; it rides the gateway's `switch/` namespace so no gateway
+        restart is needed. The OpenCode alias stays `factory/coder`.
+        """
+        if self.store is None:
+            return None
+        chosen = await self.store.get_agent_model("builder")
+        if not chosen:
+            return None
+        return switch_model_id(chosen)
 
     def _command(self, agent: str, model: str, session_id: str, prompt: str) -> list[str]:
         return [
@@ -112,7 +128,8 @@ class OpenCodeAgent:
         emit: EmitFn,
         run_id: str = "",
     ) -> AgentResult:
-        write_bundle(workspace, self.settings)
+        model_id = await self._model_id()
+        write_bundle(workspace, self.settings, model_id=model_id)
         if check_report:
             prompt = fix_prompt(check_report)
         else:
@@ -127,6 +144,7 @@ class OpenCodeAgent:
                 "stream": "system",
                 "command": " ".join(command[:-1]) + " <prompt>",
                 "fix_round": bool(check_report),
+                "model": model_id or "coder",
             },
         )
 

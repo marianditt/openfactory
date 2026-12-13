@@ -79,6 +79,21 @@ export function useRespond(runId: string | null) {
   });
 }
 
+export function useAgents() {
+  return useQuery({ queryKey: ["agents"], queryFn: api.agents, staleTime: 30_000 });
+}
+
+export function useSetAgentModel() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { name: string; model: string }) =>
+      api.setAgentModel(input.name, input.model),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["agents"] });
+    },
+  });
+}
+
 export function useCancel(runId: string | null) {
   const queryClient = useQueryClient();
   return useMutation({

@@ -167,8 +167,12 @@ waits are harmless:
   ```
 
   `--session` continues the id or creates it on the first send, so the backend can mint the id
-  upfront. Session state persists because the per-instance directory is mounted at OpenCode's
-  data home; nothing else about the container survives.
+  upfront. Session state persists because the per-instance directory is mounted at
+  `/opencode-session` with `XDG_DATA_HOME=/opencode-session` (OpenCode stores under
+  `<data home>/opencode`). The mount is a top-level path, **not** `~/.local/share/opencode`:
+  Docker pre-creates bind-mount targets as root, which would leave `~/.local` root-owned
+  inside the container and break OpenCode's own `~/.local/state` writes with `EACCES`.
+  Nothing else about the container survives.
 - **close** — revokes the key and deletes the instance directory. The graph's final node closes
   on success; the runner closes on failure or cancellation; a **startup reconciler** closes
   anything left behind (keeping sessions of runs that can still resume) and force-removes stray
@@ -222,7 +226,7 @@ docker run --rm --init \
   --tmpfs /run:rw,noexec,nosuid,size=64m \
   --tmpfs /home/agent:rw,noexec,nosuid,size=256m \
   --volume <host-workspace>:/workspace \  # work tree only: git metadata stays outside the mount
-  --volume <host-agents-dir>/<run>/session:/home/agent/.local/share/opencode \
+  --volume <host-agents-dir>/<run>/session:/opencode-session \
   --workdir /workspace \
   --user 1000:1000 \
   --cap-drop ALL \
@@ -231,6 +235,7 @@ docker run --rm --init \
   --pids-limit 256 --memory 2g --memory-swap 2g --cpus 2 \
   --ulimit nofile=1024:2048 \
   --env HOME=/home/agent \
+  --env XDG_DATA_HOME=/opencode-session \  # where OpenCode keeps the session store
   --env OPENFACTORY_LLM_KEY \           # forwards the backend's per-instance key, value not in argv
   openfactory-sandbox:dev \
   opencode run --standalone --archived --auto --format json \

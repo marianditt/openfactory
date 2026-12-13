@@ -145,16 +145,113 @@ def test_write_bundle_injects_the_resolved_skill(tmp_path: Path) -> None:
     assert "Never run" in builder_md
 
 
+def test_write_bundle_binds_the_switched_model(tmp_path: Path) -> None:
+
+    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    write_bundle(workspace, settings)
+    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    coder = config["providers"]["factory"]["models"]["coder"]
+    assert coder["modelID"] == "coder"
+
+    write_bundle(workspace, settings, model_id="switch/kimi-k3")
+    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    coder = config["providers"]["factory"]["models"]["coder"]
+    # The OpenCode alias stays `factory/coder`; only its binding moves to the
+    # gateway's switch namespace.
+    assert coder["modelID"] == "switch/kimi-k3"
+    assert config["model"] == settings.coder_model
+
+
+async def test_agent_send_uses_the_operators_model_choice(tmp_path: Path) -> None:
+    keys = _StubKeys()
+    done_stream = (
+        '{"type":"text","part":{"type":"text","text":"Done."}}\n'
+        'OPENFACTORY_RESULT: {"status":"done","summary":"ok"}'
+    )
+    sandbox = _StubSandbox(
+        _settings(tmp_path),
+        [SandboxResult(0, done_stream + "\n", "", [])],
+    )
+    settings = _settings(tmp_path)
+    agent = OpenCodeAgent(settings, store=_StubStore(model="kimi-k3"))
+    agent.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    handle = await agent.open("run_1", emit=_quiet)
+    result = await agent.send(
+        handle,
+        task="Add a report",
+        answer=None,
+        check_report=None,
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+    )
+    assert result.status == "done"
+
+    # The chosen model rides the switch namespace behind the stable alias.
+
+    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    coder = config["providers"]["factory"]["models"]["coder"]
+    assert coder["modelID"] == "switch/kimi-k3"
+    # And the session key covers the switched model.
+    assert keys.issued[0][3] == ["coder", "switch/*"]
+
+
+async def test_agent_send_without_an_override_keeps_the_default(tmp_path: Path) -> None:
+    keys = _StubKeys()
+    done_stream = (
+        '{"type":"text","part":{"type":"text","text":"Done."}}\n'
+        'OPENFACTORY_RESULT: {"status":"done","summary":"ok"}'
+    )
+    sandbox = _StubSandbox(
+        _settings(tmp_path),
+        [SandboxResult(0, done_stream + "\n", "", [])],
+    )
+    settings = _settings(tmp_path)
+    agent = OpenCodeAgent(settings, store=_StubStore(model=None))
+    agent.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    handle = await agent.open("run_1", emit=_quiet)
+    await agent.send(
+        handle,
+        task="Add a report",
+        answer=None,
+        check_report=None,
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+    )
+
+
+    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    coder = config["providers"]["factory"]["models"]["coder"]
+    assert coder["modelID"] == "coder"
+
+
 # ── persistent-session runtime ────────────────────────────────────────────────
 
 
 class _StubKeys:
     def __init__(self) -> None:
-        self.issued: list[tuple[str, str, str | None]] = []
+        self.issued: list[tuple[str, str, str | None, list[str] | None]] = []
         self.revoked: list[str] = []
 
-    async def issue(self, run_id: str, phase: str, *, duration: str | None = None):
-        self.issued.append((run_id, phase, duration))
+    async def issue(
+        self,
+        run_id: str,
+        phase: str,
+        *,
+        duration: str | None = None,
+        models: list[str] | None = None,
+    ):
+        self.issued.append((run_id, phase, duration, models))
         return GatewayKey(key=f"sk-{run_id}-{len(self.issued)}", alias=f"{run_id}-{phase}")
 
     async def revoke(self, key: GatewayKey) -> None:
@@ -180,6 +277,7 @@ class _StubSandbox:
         labels=None,
         volumes=(),
         name=None,
+        extra_env=None,
     ):
         self.calls.append(
             {
@@ -189,9 +287,20 @@ class _StubSandbox:
                 "volumes": volumes,
                 "name": name,
                 "workspace": workspace,
+                "extra_env": extra_env,
             }
         )
         return self.results.pop(0)
+
+
+class _StubStore:
+    """Just enough store for the OpenCode agent's model lookup."""
+
+    def __init__(self, model: str | None = None) -> None:
+        self.model = model
+
+    async def get_agent_model(self, agent: str) -> str | None:
+        return self.model
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -231,6 +340,8 @@ async def test_open_creates_the_instance_and_reattaches(tmp_path: Path) -> None:
     # Reattaching must not mint a second key.
     assert len(keys.issued) == 1
     assert keys.issued[0][2] == "24h"  # the per-instance TTL
+    # Session keys cover the alias and the runtime-switch namespace.
+    assert keys.issued[0][3] == ["coder", "switch/*"]
 
 
 async def test_send_mounts_the_session_and_labels_the_container(tmp_path: Path) -> None:
@@ -257,6 +368,9 @@ async def test_send_mounts_the_session_and_labels_the_container(tmp_path: Path) 
     assert call["volumes"] == [
         (str(runtime.session_dir("run_1").resolve()), SESSION_MOUNT)
     ]
+    # OpenCode finds its session store through XDG_DATA_HOME; the mount is at
+    # a top-level path so ~/.local stays creatable by the sandbox user.
+    assert call["extra_env"] == {"XDG_DATA_HOME": SESSION_MOUNT}
     assert call["name"].startswith("openfactory-job-run_1-s1")
 
 

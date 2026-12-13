@@ -124,6 +124,7 @@ class _RecordingSandbox:
         labels=None,
         volumes=(),
         name=None,
+        extra_env=None,
     ):
         self.calls.append(
             {

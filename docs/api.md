@@ -94,21 +94,40 @@ virtual-key mode, and the static-checks configuration.
   "virtual_keys": true,
   "static_check_command": "ruff check .",
   "checks_auto": false,
-  "checks_attempts": 3,
-  "agents": [
-    {
-      "name": "builder",
-      "skill": "# OpenFactory conventions\n\nYou are an agent operating inside OpenFactory…"
-    }
-  ]
+  "checks_attempts": 3
 }
 ```
 
 `model` is the concrete upstream id the agent runs, not the stable `factory/coder` alias.
 `static_check_command` is empty and `checks_auto` false when no checks are configured — the
 gate is skipped entirely in that case.
-`agents` lists every agent the factory runs with its resolved skill (the operator's
-`.openfactory/skills/<name>/SKILL.md`, else the built-in default).
+
+### `GET /api/agents`
+Every agent the factory runs: its resolved skill and its model choice. `available` is the
+connector's live catalog (best effort, empty when the endpoint is unreachable); `current` is
+the effective model — the database choice if the operator switched one, else the connector
+default.
+```json
+[
+  {
+    "name": "builder",
+    "skill": "# OpenFactory conventions\n\nYou are an agent operating inside OpenFactory…",
+    "model": {
+      "current": "kimi-k3",
+      "default": "claude-opus-5",
+      "available": ["claude-opus-5", "glm-5.3", "kimi-k3"]
+    }
+  }
+]
+```
+
+### `PUT /api/agents/{name}/model`
+Switch one agent's model. The choice is persisted in the database and used from the next run
+on — no restart, no gateway re-render. The model id is validated against the connector's
+catalog when the catalog is reachable. Request: `{"model": "kimi-k3"}`. Returns the updated
+agent entry.
+
+`GET /api/health` reports the builder's *effective* model (the database choice if any).
 
 ### `POST /api/runs`
 Create and enqueue a run.
