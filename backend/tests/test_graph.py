@@ -199,6 +199,9 @@ async def test_checks_exhaustion_asks_the_human_then_fails(settings: Settings) -
         assert [item.kind.value for item in pending] == ["graph_decision"]
         assert "Keep fixing" in pending[0].payload["choices"]
         assert "Fail the run" in pending[0].payload["choices"]
+        # The destructive choice is marked in the payload; the cockpit styles
+        # exactly these as danger buttons instead of guessing from the label.
+        assert pending[0].payload["destructive"] == ["Fail the run"]
         assert "fake failure" in (pending[0].body or "")
 
         # The human gives the agent another batch of attempts.
@@ -221,6 +224,61 @@ async def test_checks_exhaustion_asks_the_human_then_fails(settings: Settings) -
         assert "checks did not pass" in (failed_run.error or "")
         # The session is closed on the failure path, not left on disk.
         assert agent.closed == [run.id]
+
+
+async def test_gate_pause_free_text_is_not_an_action(settings: Settings) -> None:
+    """Only the defined 'Fail the run' choice fails a run — never prose.
+
+    The old behavior matched 'abort'-style prefixes in free text to fail the
+    run; free text is now reserved for agents, so an unrecognized answer takes
+    the non-destructive branch and the human is asked again.
+    """
+    settings.static_check_command = "make lint"
+    settings.checks_attempts = 1
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    agent = FakeAgent(settings, ask=False)
+    gate = FakeGate(settings, fail_times=99)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, gate=gate
+        )
+        run = await store.create_run(RunCreate(task="Add something unfixable"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        paused = await store.get_run(run.id)
+        assert paused is not None
+        assert paused.status is RunStatus.NEEDS_INPUT
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["graph_decision"]
+
+        # Prose that used to read as "give up" must keep the run alive.
+        await store.answer_interrupt(run.id, pending[0].id, "abort, this is hopeless")
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+
+        still_paused = await store.get_run(run.id)
+        assert still_paused is not None
+        assert still_paused.status is RunStatus.NEEDS_INPUT
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["graph_decision"]
+
+        # The exact choice is the only way to fail the run.
+        await store.answer_interrupt(run.id, pending[0].id, "Fail the run")
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+
+        failed_run = await store.get_run(run.id)
+        assert failed_run is not None
+        assert failed_run.status is RunStatus.FAILED
+        assert "checks did not pass" in (failed_run.error or "")
 
 
 async def test_failed_run_closes_the_session(settings: Settings) -> None:

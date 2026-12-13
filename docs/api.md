@@ -217,6 +217,12 @@ Request:
 ```
 Response: `200` + updated `Interrupt`. `409` if not pending.
 
+`agent_question` interrupts take any free-text answer — it is consumed by the agent.
+Decision interrupts (`pr_review`, `graph_decision`) take **only one of their listed
+`choices`** (exactly, e.g. `"Reject and close"`); anything else is refused with `409`
+and the interrupt stays pending. Free text is never parsed into a merge, close, or
+fail action.
+
 ### `GET /api/runs/{run_id}/diff`
 Unified diff + changed file list for the run's workspace, computed from `base_sha` to the run's
 commit.
@@ -264,8 +270,11 @@ Standard FastAPI status codes (400/404/409/503).
 - All timestamps are UTC ISO-8601.
 - `repo` accepts `owner/name`, a GitHub HTTPS URL, or `git@github.com:owner/name`. `issue` accepts
   `#123` or an issue URL. If `repo` is omitted, the backend uses `OPENFACTORY_REPO_DEFAULT`.
-- `pr_review` interrupts carry `pr_url`, `pr_number`, `branch`, `commit_sha`, `summary`, and
-  `choices` (`Approve and merge`, `Reject and close`, `Leave open`). Answering with a
-  rejection (the button, or free text starting with reject/close/decline/…) makes the graph
-  close the PR instead of merging or leaving it open.
+- `pr_review` interrupts carry `pr_url`, `pr_number`, `branch`, `commit_sha`, `summary`,
+  `choices` (`Approve and merge`, `Reject and close`, `Leave open`), and `destructive`
+  (`Reject and close` — the choices the cockpit renders as danger buttons). The answer
+  must be exactly one of the listed choices; the graph compares by equality, so prose
+  can never merge or close a PR. Decision interrupts render as buttons only in the
+  cockpit — free text is reserved for `agent_question`, where the answer goes to the
+  agent.
 - The backend enforces one running job; extra runs stay `queued`.

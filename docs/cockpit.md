@@ -93,10 +93,12 @@ seconds. The run list marks such runs with a `cancelling` chip, and the same com
 exists in the terminal: `openfactory cancel [RUN_ID]`.
 
 A `pr_review` interrupt shows the PR link and the choices **Approve and merge** /
-**Reject and close** / **Leave open**; the reject choice renders as a destructive button.
-The card's **Sync** button refreshes PR state from GitHub without resuming the run, and its
-**Reject** button closes the PR without merging — through the pending review when there is
-one, or directly when the run already ended with the PR left open.
+**Reject and close** / **Leave open** as buttons — no free-text field, because a review
+is a deterministic action answered only with its defined choices (the API refuses
+anything else). The payload's `destructive` list marks which choices render as danger
+buttons. The card's **Sync** button refreshes PR state from GitHub without resuming
+the run, and its **Reject** button closes the PR without merging — through the pending
+review when there is one, or directly when the run already ended with the PR left open.
 
 The stream and diff live in a bounded, internally scrolling region so the page keeps
 its place on mobile.
@@ -139,8 +141,9 @@ Rules:
 - `PullRequestCard` — PR number/state/branch/merged sha, an external link, a destructive
   reject action (close without merging), and a state sync action.
 - `LogStream` — SSE-backed, filterable, auto-scrolls only when pinned to the bottom.
-- `InterruptPanel` — typed interrupt cards with textarea/quick choices and a PR link for review;
-  inbox cards link back to their run.
+- `InterruptPanel` — typed interrupt cards: choice buttons for decisions (styled from the
+  payload's `destructive` list), a free-text answer for agent questions, and a PR link for
+  review; inbox cards link back to their run.
 - `DiffPanel` — custom unified-diff viewer with per-file stats and line numbers.
 
 ## Realtime

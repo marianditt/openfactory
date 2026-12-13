@@ -180,9 +180,16 @@ All human input is an interrupt with a `kind`:
 
 | kind | Raised by | Payload | Cockpit affordance |
 | --- | --- | --- | --- |
-| `agent_question` | build agent | question text, optional choices | free-text answer |
-| `graph_decision` | LangGraph node | prompt + choices (e.g. retry/abort) | choice buttons |
-| `pr_review` | review step | PR link/number, summary, branch | approve+merge / reject+close / leave open |
+| `agent_question` | build agent | question text | free-text answer (consumed by the agent) |
+| `graph_decision` | LangGraph node | prompt + choices (e.g. retry/abort) | choice buttons only |
+| `pr_review` | review step | PR link/number, summary, branch + choices | approve+merge / reject+close / leave open buttons |
+
+Deterministic actions are answered **only** with the interrupt's defined `choices` — rendered as
+buttons in the cockpit and enforced by the respond API, which refuses any other answer. The graph
+compares choices by equality; an unrecognized value takes the non-destructive branch (leave the
+PR open, keep fixing) rather than parsing prose into a merge, close, or fail. Free text is
+reserved for `agent_question`, where the answer is consumed by the agent and never matched into
+an action.
 
 OpenCode headless is one-shot, so agent questions are mediated by the graph: agents emit a
 structured sentinel, the runner parses it, and a dedicated `clarify` node raises the interrupt

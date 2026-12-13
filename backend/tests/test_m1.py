@@ -468,6 +468,155 @@ async def test_graph_pr_review_reject_closes_pr(tmp_path: Path) -> None:
         assert merge_events[-1].data.get("merged") is False
 
 
+async def test_graph_pr_review_free_text_is_not_an_action(tmp_path: Path) -> None:
+    """Only the defined choices decide a review — never free text.
+
+    The old behavior matched answer prefixes ("lgtm", "reject", …) to merge or
+    close the PR; free text is now reserved for agents, so prose falls through
+    to the non-destructive branch and the PR is left open.
+    """
+    register_repo_provider("fakepr", FakePRProvider)
+    settings = Settings(
+        _env_file=None,
+        db_path=tmp_path / "openfactory.db",
+        checkpoints_path=tmp_path / "checkpoints.db",
+        workspaces_dir=tmp_path / "workspaces",
+        mirrors_dir=tmp_path / "mirrors",
+        fixture_repo=REPO_ROOT / "fixtures" / "demo-repo",
+        testing=True,
+        repo_connector="fakepr",
+    )
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(settings, store, recorder, FakeAgent(settings), checkpointer)
+        run = await store.create_run(RunCreate(task="Add pagination", repo="owner/name"))
+
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        await store.answer_interrupt(run.id, pending[0].id, "Yes, add tests")
+
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert pending[0].kind.value == "pr_review"
+        # The destructive choice is marked in the payload; the cockpit styles
+        # exactly these as danger buttons instead of guessing from the label.
+        assert pending[0].payload["destructive"] == ["Reject and close"]
+
+        # Prose that used to read as "approve" via prefix matching.
+        await store.answer_interrupt(run.id, pending[0].id, "lgtm, ship it please")
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+        # The unrecognized answer took the non-destructive branch: no merge,
+        # no close — the PR is simply left open.
+        assert finished.pr_state == "open"
+        assert finished.merged_sha is None
+        assert "left open" in (finished.summary or "")
+
+
+async def test_respond_refuses_free_text_for_decision_interrupts(
+    tmp_path: Path,
+) -> None:
+    """The respond API is the boundary: decisions take exact choices only.
+
+    Prose that used to be prefix-matched into a merge/close/fail is refused
+    with 409 and leaves the interrupt pending. Agent questions keep free
+    text, because the answer is consumed by the agent, never matched into an
+    action.
+    """
+    from fastapi import FastAPI
+
+    from openfactory.api.routes import router
+    from openfactory.automation.graph import PR_REVIEW_CHOICES
+    from openfactory.models import InterruptKind
+
+    settings = Settings(
+        _env_file=None,
+        db_path=tmp_path / "openfactory.db",
+        workspaces_dir=tmp_path / "workspaces",
+        testing=True,
+    )
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+
+    class _IdleWorker:
+        def wake(self) -> None:
+            pass
+
+    app = FastAPI()
+    app.include_router(router)
+    app.state.settings = settings
+    app.state.store = store
+    app.state.recorder = EventRecorder(store, EventBus())
+    app.state.worker = _IdleWorker()
+
+    run = await store.create_run(RunCreate(task="Add pagination"))
+    review = await store.create_interrupt(
+        run.id,
+        InterruptKind.PR_REVIEW,
+        "Review pull request #9",
+        body="Approve, reject, or leave open.",
+        payload={
+            "choices": list(PR_REVIEW_CHOICES),
+            "destructive": ["Reject and close"],
+        },
+    )
+    question = await store.create_interrupt(
+        run.id,
+        InterruptKind.AGENT_QUESTION,
+        "The agent needs a clarification",
+        body="Should the report write to stdout?",
+        payload={},
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Prose that used to read as "approve" is refused, and the pending
+        # interrupt is left untouched for a real choice.
+        refused = await client.post(
+            f"/api/runs/{run.id}/interrupts/{review.id}/respond",
+            json={"response": "lgtm, please merge it"},
+        )
+        assert refused.status_code == 409
+        assert "defined choices" in refused.json()["detail"]
+
+        untouched = await store.get_interrupt(review.id)
+        assert untouched is not None
+        assert untouched.status is InterruptStatus.PENDING
+        assert untouched.response is None
+
+        # The exact choice is accepted.
+        accepted = await client.post(
+            f"/api/runs/{run.id}/interrupts/{review.id}/respond",
+            json={"response": "Leave open"},
+        )
+        assert accepted.status_code == 200
+        answered = await store.get_interrupt(review.id)
+        assert answered is not None
+        assert answered.response == "Leave open"
+
+        # Agent questions keep free text.
+        free = await client.post(
+            f"/api/runs/{run.id}/interrupts/{question.id}/respond",
+            json={"response": "Yes — write it to stdout."},
+        )
+        assert free.status_code == 200
+
+
 async def test_agent_model_settings_roundtrip(tmp_path: Path) -> None:
     settings = Settings(
         _env_file=None,
