@@ -449,7 +449,13 @@ def build_graph(deps: GraphDeps, checkpointer):
         # Includes committed and uncommitted workspace changes.
         base = updates.get("base_sha") or state.get("base_sha")
         _, committed = await provider.diff(workspace, base)
-        dirty = await provider.has_uncommitted_changes(workspace)
+        dirty = False
+        has_uncommitted = getattr(provider, "has_uncommitted_changes", None)
+        if has_uncommitted is not None:
+            dirty = await has_uncommitted(workspace)
+        else:
+            # Conservative fallback for custom providers: do not skip checks.
+            dirty = True
         if not committed and not dirty:
             await emit(
                 run_id,
