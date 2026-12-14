@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import subprocess
 from pathlib import Path
 
 import httpx
@@ -181,6 +182,7 @@ def test_reset_reports_undeletable_state(
     monkeypatch.chdir(tmp_path)
     buffer = io.StringIO()
     monkeypatch.setattr(cli, "console", Console(file=buffer, width=100))
+    monkeypatch.setattr(cli, "_docker_cleanup", lambda *args, **kwargs: None)
     try:
         with pytest.raises(typer.Exit) as exit_info:
             cli.reset(force=True)
@@ -216,12 +218,74 @@ def test_reset_can_keep_runtime_data(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "console", Console(file=io.StringIO(), width=100))
 
-    result = CliRunner().invoke(cli.app, ["reset", "--force", "--keep-data"])
+    result = CliRunner().invoke(cli.app, ["reset", "--force", "--keep-data", "--no-docker"])
 
     assert result.exit_code == 0
     assert (state / "data" / "run.db").is_file()
     assert not (state / "openfactory.yaml").exists()
     assert not (state / ".env").exists()
+
+
+def test_reset_cleans_docker_artifacts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _run_up(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "console", Console(file=io.StringIO(), width=100))
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
+
+    calls: list[list[str]] = []
+
+    def fake_run(command, *, cwd=None, env=None, timeout=60):
+        calls.append(list(command))
+        # compose down, network rm, image rm, volume ls/rm
+        if command[:3] == ["/usr/bin/docker", "ps", "-aq"]:
+            return subprocess.CompletedProcess(command, 0, "abc123\n", "")
+        if command[:3] == ["/usr/bin/docker", "volume", "ls"]:
+            return subprocess.CompletedProcess(command, 0, "openfactory_pgdata\n", "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(cli, "_run_cmd", fake_run)
+
+    result = CliRunner().invoke(cli.app, ["reset", "--force"])
+
+    assert result.exit_code == 0
+    assert not (tmp_path / ".openfactory").exists()
+    joined = [" ".join(c) for c in calls]
+    assert any("compose" in c and "down" in c and "--volumes" in c and "--rmi" in c and "all" in c for c in joined)
+    assert any("ps -aq --filter label=openfactory.managed=true" in c for c in joined)
+    assert any("rm -f abc123" in c for c in joined)
+    assert any("network rm openfactory-sandbox" in c for c in joined)
+    assert any("image rm -f openfactory-sandbox:dev" in c for c in joined)
+    assert any("volume rm -f openfactory_pgdata" in c for c in joined)
+
+
+def test_reset_keep_data_skips_docker_volume_removal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _run_up(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "console", Console(file=io.StringIO(), width=100))
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
+
+    calls: list[list[str]] = []
+
+    def fake_run(command, *, cwd=None, env=None, timeout=60):
+        calls.append(list(command))
+        if command[:3] == ["/usr/bin/docker", "ps", "-aq"]:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(cli, "_run_cmd", fake_run)
+
+    result = CliRunner().invoke(cli.app, ["reset", "--force", "--keep-data"])
+
+    assert result.exit_code == 0
+    assert (tmp_path / ".openfactory" / "data" / "run.db").exists() is False  # no data created in this test
+    joined = [" ".join(c) for c in calls]
+    assert any("compose" in c and "down" in c and "--rmi" in c for c in joined)
+    assert not any("compose" in c and "down" in c and "--volumes" in c for c in joined)
+    assert not any(c.startswith("/usr/bin/docker volume rm") for c in joined)
 
 
 def test_render_agent_skills_writes_custom_skills(tmp_path: Path) -> None:

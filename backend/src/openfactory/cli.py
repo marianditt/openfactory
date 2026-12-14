@@ -991,6 +991,95 @@ def doctor() -> None:
         raise typer.Exit(1)
 
 
+def _run_cmd(command: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None, timeout: int = 60) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            command,
+            cwd=cwd or Path.cwd(),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(command, 1, "", str(exc))
+
+
+def _docker_cleanup(target: Path, *, keep_data: bool) -> None:
+    """Best-effort removal of OpenFactory Docker artifacts.
+
+    Removes the Compose stack (containers, networks, volumes, images) for this
+    project, then removes OpenFactory-managed sandbox containers/images/network
+    that may live outside the Compose project.
+    """
+    docker = shutil.which("docker")
+    if docker is None:
+        console.print("[yellow]docker not found; skipping Docker cleanup.[/yellow]")
+        return
+
+    manifest = _try_manifest(target)
+    stack = _stack_root()
+    compose_env = _compose_env(manifest, stack) if manifest else dict(os.environ)
+    compose_file = target / COMPOSE_PATH
+    if compose_file.is_file():
+        args = [*_compose_base(target), "down", "--remove-orphans", "--rmi", "all"]
+        if not keep_data:
+            args.append("--volumes")
+        result = _run_cmd(args, cwd=target, env=compose_env, timeout=180)
+        if result.returncode == 0:
+            console.print("[dim]removed Compose stack (containers/networks/volumes/images)[/dim]")
+        else:
+            detail = (result.stderr or result.stdout).strip()
+            console.print(f"[yellow]compose cleanup incomplete:[/yellow] {detail or 'unknown error'}")
+
+    # Remove sandbox/managed containers (includes strays from crashed runs).
+    listed = _run_cmd(
+        [docker, "ps", "-aq", "--filter", "label=openfactory.managed=true"],
+        timeout=30,
+    )
+    ids = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+    if ids:
+        removed = _run_cmd([docker, "rm", "-f", *ids], timeout=60)
+        if removed.returncode == 0:
+            console.print(f"[dim]removed {len(ids)} OpenFactory-managed container(s)[/dim]")
+        else:
+            console.print(f"[yellow]could not remove managed containers:[/yellow] {(removed.stderr or removed.stdout).strip()}")
+
+    # Sandbox network is named explicitly and may survive compose down.
+    network = manifest.sandbox.network if manifest else "openfactory-sandbox"
+    for net in {network, "openfactory-sandbox"}:
+        result = _run_cmd([docker, "network", "rm", net], timeout=30)
+        if result.returncode == 0:
+            console.print(f"[dim]removed Docker network {net}[/dim]")
+
+    # Sandbox image is built locally and not owned by the compose project.
+    image = manifest.sandbox.image if manifest else "openfactory-sandbox:dev"
+    for img in {image, "openfactory-sandbox:dev"}:
+        result = _run_cmd([docker, "image", "rm", "-f", img], timeout=60)
+        if result.returncode == 0:
+            console.print(f"[dim]removed Docker image {img}[/dim]")
+
+    # Compose project named volumes may remain when compose file is missing.
+    if not keep_data:
+        raw_name = manifest.project.name if manifest else _project_name(target)
+        project = (
+            "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in raw_name)
+            .strip("-")
+            .lower()
+            or "openfactory"
+        )
+        vols = _run_cmd(
+            [docker, "volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={project}"],
+            timeout=30,
+        )
+        vol_ids = [line.strip() for line in vols.stdout.splitlines() if line.strip()]
+        if vol_ids:
+            removed = _run_cmd([docker, "volume", "rm", "-f", *vol_ids], timeout=60)
+            if removed.returncode == 0:
+                console.print(f"[dim]removed {len(vol_ids)} Docker volume(s)[/dim]")
+
+
 @app.command()
 def reset(
     force: Annotated[
@@ -1000,25 +1089,36 @@ def reset(
         bool,
         typer.Option("--keep-data", help="Keep runtime data and workspaces"),
     ] = False,
+    docker: Annotated[
+        bool,
+        typer.Option("--docker/--no-docker", help="Also remove OpenFactory Docker containers, networks, volumes, and images"),
+    ] = True,
 ) -> None:
-    """Delete generated configuration and runtime state."""
+    """Delete generated configuration, runtime state, and Docker artifacts."""
     target = Path.cwd()
     state_dir = target / STATE_DIR
-    if not state_dir.exists():
+    if not state_dir.exists() and not docker:
         console.print(
             f"[dim]Nothing to reset: {STATE_DIR_NAME}/ does not exist.[/dim]"
         )
         return
-    if (target / COMPOSE_PATH).is_file():
-        console.print(
-            "[dim]If the stack is running, stop it first with "
-            "`openfactory down`.[/dim]"
-        )
     if not force:
-        what = "configuration and runtime data" if not keep_data else "configuration"
-        if not typer.confirm(f"Delete {what} under {STATE_DIR_NAME}/?", default=False):
+        parts = [f"configuration{' and runtime data' if not keep_data else ''} under {STATE_DIR_NAME}/"]
+        if docker:
+            parts.append("OpenFactory Docker containers/networks/volumes/images")
+        what = " and ".join(parts)
+        if not typer.confirm(f"Delete {what}?", default=False):
             console.print("[yellow]Cancelled.[/yellow]")
             raise typer.Exit(1)
+
+    if docker:
+        _docker_cleanup(target, keep_data=keep_data)
+
+    if not state_dir.exists():
+        console.print(f"[dim]No {STATE_DIR_NAME}/ directory to remove.[/dim]")
+        console.print("Run [bold]openfactory up[/bold] to set up again.")
+        return
+
     try:
         if keep_data:
             data_dir = (target / DATA_PATH).resolve()

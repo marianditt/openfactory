@@ -51,7 +51,7 @@ smoke: ## Run the end-to-end backend smoke test
 sandbox-check: ## Verify the sandbox network blocks public egress
 	./scripts/verify_sandbox.sh
 
-reset: ## Delete generated .openfactory/ configuration and data
+reset: ## Delete generated .openfactory/ state and OpenFactory Docker artifacts
 	$(UV) run openfactory reset
 
 status: ## Show stack health and pending decisions

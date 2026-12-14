@@ -61,8 +61,9 @@ openfactory up     # initialize, start, or update
 openfactory down   # stop
 ```
 
-When you want to start over, `openfactory reset` removes the `.openfactory/` directory; add
-`--keep-data` to keep run history and workspaces.
+When you want to start over, `openfactory reset` removes the `.openfactory/` directory and
+OpenFactory Docker artifacts (containers, networks, volumes, images); add `--keep-data` to keep
+run history/workspaces and Docker volumes, or `--no-docker` to skip Docker cleanup.
 
 ### Commands
 
@@ -74,7 +75,7 @@ When you want to start over, `openfactory reset` removes the `.openfactory/` dir
 | `openfactory logs` | Follow service logs. |
 | `openfactory cancel [RUN_ID]` | Cancel a run — even one stuck in a loop; without an id, every active run. |
 | `openfactory down` | Stop OpenFactory. |
-| `openfactory reset` | Delete generated `.openfactory/` configuration and data. |
+| `openfactory reset` | Delete generated `.openfactory/` state and OpenFactory Docker artifacts. |
 
 ## Using the cockpit
 
