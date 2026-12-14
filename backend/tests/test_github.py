@@ -561,6 +561,461 @@ async def test_github_provider_rebase_reports_a_restore_conflict(
     assert _workspace_git(git_dir, workspace, "stash", "list")
 
 
+async def test_github_provider_continue_rebase_walks_sequential_conflicts(
+    tmp_path: Path, upstream: Upstream
+) -> None:
+    """Each continue resolves one conflicted commit until the move lands.
+
+    The run branch carries two commits that each collide with the moved
+    base. Every continue stages the implementer's edits and replays on
+    without an editor; the next collision is reported as just another
+    resolvable stop. Completion restores the uncommitted work taken aside
+    before the move, leaves no temporary Git state, and reports the
+    rewritten head.
+    """
+    settings = _run_settings(tmp_path, repo_default_branch="release")
+    settings.ensure_dirs()
+    provider = _provider(settings)
+    workspace = settings.workspaces_dir / "run_seq"
+    git_dir = settings.git_dirs_dir / "run_seq.git"
+
+    await provider.prepare(workspace, "owner/name")
+    (workspace / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    (await provider.commit(workspace, "OpenFactory: change value"))[1]
+    (workspace / "notes.py").write_text("run note\n", encoding="utf-8")
+    head_before = (await provider.commit(workspace, "OpenFactory: add note"))[1]
+    # Uncommitted work rides the move and must come back exactly as it was.
+    (workspace / "README.md").write_text("# Demo\n\nrun-local\n", encoding="utf-8")
+    (workspace / "scratch").mkdir()
+    (workspace / "scratch" / "todo.md").write_text("todo\n", encoding="utf-8")
+    shape_before = _workspace_git(git_dir, workspace, "status", "--porcelain")
+
+    upstream.advance("release", "upstream: change value", {"app.py": "VALUE = 99\n"})
+    upstream_sha = upstream.advance(
+        "release", "upstream: add its own note", {"notes.py": "upstream note\n"}
+    )
+
+    first_stop = await provider.rebase(workspace, "owner/name")
+    assert first_stop.status == "conflict"
+    assert first_stop.conflicts == ["app.py"]
+    assert first_stop.head_sha == head_before  # the branch itself has not moved
+
+    # Round one: ordinary text (a `=======` underline) is never mistaken for
+    # an unresolved hunk; the real conflict is resolved in the files alone.
+    (workspace / "app.py").write_text(
+        "VALUE = 2\n\nNotes\n=======\nboth intents kept\n", encoding="utf-8"
+    )
+    second_stop = await provider.continue_rebase(workspace, "owner/name")
+
+    assert second_stop.status == "conflict"
+    assert second_stop.conflicts == ["notes.py"]
+    assert second_stop.base_branch == "release"
+    assert second_stop.base_sha == upstream_sha
+    assert second_stop.head_sha == head_before
+    assert _rebase_in_progress(git_dir)
+    # The first commit's resolution was replayed; the pre-gate work is still
+    # kept aside, waiting for the move to land.
+    assert _workspace_git(git_dir, workspace, "log", "--format=%s").splitlines() == [
+        "OpenFactory: change value",
+        "upstream: add its own note",
+        "upstream: change value",
+        "initial",
+    ]
+    assert _workspace_git(git_dir, workspace, "stash", "list")
+
+    # Round two resolves the next commit's collision; the move then lands.
+    (workspace / "notes.py").write_text(
+        "run note + upstream note\n", encoding="utf-8"
+    )
+    done = await provider.continue_rebase(workspace, "owner/name")
+
+    assert done.status == "complete"
+    assert done.conflicts == []
+    assert done.base_branch == "release"
+    assert done.base_sha == upstream_sha
+    assert done.head_sha == _workspace_git(git_dir, workspace, "rev-parse", "HEAD")
+    assert done.head_sha not in {head_before, upstream_sha}
+    # Both intents survive in the replayed history, in order.
+    assert _workspace_git(git_dir, workspace, "log", "--format=%s").splitlines() == [
+        "OpenFactory: add note",
+        "OpenFactory: change value",
+        "upstream: add its own note",
+        "upstream: change value",
+        "initial",
+    ]
+    assert (workspace / "app.py").read_text(encoding="utf-8") == (
+        "VALUE = 2\n\nNotes\n=======\nboth intents kept\n"
+    )
+    assert (workspace / "notes.py").read_text(encoding="utf-8") == (
+        "run note + upstream note\n"
+    )
+    # ...and the uncommitted work is back exactly as it was.
+    assert _workspace_git(git_dir, workspace, "status", "--porcelain") == shape_before
+    assert (workspace / "README.md").read_text(encoding="utf-8") == (
+        "# Demo\n\nrun-local\n"
+    )
+    assert (workspace / "scratch" / "todo.md").read_text(encoding="utf-8") == "todo\n"
+    # No temporary state is left anywhere.
+    assert not _rebase_in_progress(git_dir)
+    assert _workspace_git(git_dir, workspace, "stash", "list") == ""
+    assert not (workspace / ".git").exists()
+    assert "test-token" not in (git_dir / "config").read_text(encoding="utf-8")
+    for path in workspace.rglob("*"):
+        if path.is_file():
+            assert "test-token" not in path.read_text(encoding="utf-8", errors="replace")
+
+
+async def test_github_provider_continue_rebase_accepts_a_deletion(
+    tmp_path: Path, upstream: Upstream
+) -> None:
+    """Deleting a conflicted file is a resolution the backend stages itself.
+
+    The implementer never runs `git rm`: removing the file from the
+    workspace is the whole resolution, and the continue records the
+    deletion into the replayed commit.
+    """
+    settings = _run_settings(tmp_path, repo_default_branch="release")
+    settings.ensure_dirs()
+    provider = _provider(settings)
+    workspace = settings.workspaces_dir / "run_delete"
+    git_dir = settings.git_dirs_dir / "run_delete.git"
+
+    await provider.prepare(workspace, "owner/name")
+    (workspace / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    await provider.commit(workspace, "OpenFactory: change value")
+    upstream_sha = upstream.advance(
+        "release", "upstream: change value", {"app.py": "VALUE = 99\n"}
+    )
+
+    stop = await provider.rebase(workspace, "owner/name")
+    assert stop.status == "conflict"
+    assert stop.conflicts == ["app.py"]
+
+    # The resolution is the file's removal — a plain file delete, nothing else.
+    (workspace / "app.py").unlink()
+
+    done = await provider.continue_rebase(workspace, "owner/name")
+
+    assert done.status == "complete"
+    assert done.base_branch == "release"
+    assert done.base_sha == upstream_sha
+    assert done.head_sha == _workspace_git(git_dir, workspace, "rev-parse", "HEAD")
+    assert not (workspace / "app.py").exists()
+    # The deletion was staged and committed: nothing tracked, nothing dirty.
+    assert _workspace_git(git_dir, workspace, "ls-tree", "--name-only", "HEAD") == (
+        "README.md"
+    )
+    assert _workspace_git(git_dir, workspace, "status", "--porcelain") == ""
+    assert _workspace_git(git_dir, workspace, "log", "--format=%s").splitlines() == [
+        "OpenFactory: change value",
+        "upstream: change value",
+        "initial",
+    ]
+    assert not _rebase_in_progress(git_dir)
+    assert _workspace_git(git_dir, workspace, "stash", "list") == ""
+
+
+async def test_github_provider_continue_rebase_refuses_leftover_markers(
+    tmp_path: Path, upstream: Upstream
+) -> None:
+    """A resolution that still contains a whole conflict hunk is refused.
+
+    The refusal is another structured conflict — never an error, never a
+    commit — so the very same round can be finished once the markers are
+    actually gone.
+    """
+    settings = _run_settings(tmp_path, repo_default_branch="release")
+    settings.ensure_dirs()
+    provider = _provider(settings)
+    workspace = settings.workspaces_dir / "run_markers"
+    git_dir = settings.git_dirs_dir / "run_markers.git"
+
+    await provider.prepare(workspace, "owner/name")
+    (workspace / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    committed_sha = (await provider.commit(workspace, "OpenFactory: change value"))[1]
+    upstream_sha = upstream.advance(
+        "release", "upstream: change value", {"app.py": "VALUE = 99\n"}
+    )
+
+    stop = await provider.rebase(workspace, "owner/name")
+    assert stop.status == "conflict"
+    assert stop.conflicts == ["app.py"]
+
+    # A bogus "resolution": the whole hunk is still in the file.
+    (workspace / "app.py").write_text(
+        "<<<<<<< ours\nVALUE = 2\n=======\nVALUE = 99\n>>>>>>> theirs\n",
+        encoding="utf-8",
+    )
+    refused = await provider.continue_rebase(workspace, "owner/name")
+
+    assert refused.status == "conflict"
+    assert refused.conflicts == ["app.py"]
+    assert refused.base_branch == "release"
+    assert refused.base_sha == upstream_sha
+    # The run branch is where it was, and the refusal names the file.
+    assert refused.head_sha == committed_sha
+    assert "app.py" in refused.output
+    # Nothing was staged or committed by the refusal: the rebase stays
+    # exactly as resolvable as it was.
+    assert "UU app.py" in _workspace_git(git_dir, workspace, "status", "--porcelain")
+    assert _rebase_in_progress(git_dir)
+    assert _workspace_git(git_dir, workspace, "log", "--format=%s").splitlines() == [
+        "upstream: change value",
+        "initial",
+    ]
+
+    # Finishing the resolution lets the same continue land the move.
+    (workspace / "app.py").write_text("VALUE = 2 and 99\n", encoding="utf-8")
+    done = await provider.continue_rebase(workspace, "owner/name")
+
+    assert done.status == "complete"
+    assert done.head_sha == _workspace_git(git_dir, workspace, "rev-parse", "HEAD")
+    assert done.head_sha != committed_sha  # the head was rewritten, not kept
+    assert (workspace / "app.py").read_text(encoding="utf-8") == "VALUE = 2 and 99\n"
+    assert not _rebase_in_progress(git_dir)
+    assert _workspace_git(git_dir, workspace, "status", "--porcelain") == ""
+
+
+async def test_github_provider_rebase_resume_survives_a_backend_restart(
+    tmp_path: Path, upstream: Upstream
+) -> None:
+    """A restarted backend resumes the on-disk move, never restarts it.
+
+    Everything about the stopped move lives in the backend-owned git dir, so
+    a brand-new provider — nothing in memory — reports the in-flight rebase
+    instead of starting another, then continues it to the end from the
+    implementer's file edits alone.
+    """
+    settings = _run_settings(tmp_path, repo_default_branch="release")
+    settings.ensure_dirs()
+    provider = _provider(settings)
+    workspace = settings.workspaces_dir / "run_restart"
+    git_dir = settings.git_dirs_dir / "run_restart.git"
+
+    await provider.prepare(workspace, "owner/name")
+    (workspace / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    committed_sha = (await provider.commit(workspace, "OpenFactory: change value"))[1]
+    upstream_sha = upstream.advance(
+        "release", "upstream: change value", {"app.py": "VALUE = 99\n"}
+    )
+    stopped = await provider.rebase(workspace, "owner/name")
+    assert stopped.status == "conflict"
+
+    # The "backend restart": a fresh provider instance with no memory of it.
+    restarted = _provider(settings)
+
+    # Re-entering rebase() resumes the stopped move — never starts another.
+    again = await restarted.rebase(workspace, "owner/name")
+    assert again.status == "conflict"
+    assert again.conflicts == ["app.py"]
+    assert again.head_sha == committed_sha
+    assert "<<<<<<<" in (workspace / "app.py").read_text(encoding="utf-8")
+
+    # The implementer edits files; the restarted backend finishes the move.
+    (workspace / "app.py").write_text("VALUE = 2 and 99\n", encoding="utf-8")
+    done = await restarted.continue_rebase(workspace, "owner/name")
+
+    assert done.status == "complete"
+    assert done.base_branch == "release"
+    assert done.base_sha == upstream_sha
+    assert done.head_sha == _workspace_git(git_dir, workspace, "rev-parse", "HEAD")
+    assert _workspace_git(git_dir, workspace, "log", "--format=%s").splitlines() == [
+        "OpenFactory: change value",
+        "upstream: change value",
+        "initial",
+    ]
+    assert not _rebase_in_progress(git_dir)
+    assert _workspace_git(git_dir, workspace, "stash", "list") == ""
+    assert not (workspace / ".git").exists()
+
+
+async def test_github_provider_restore_conflict_resumes_after_a_restart(
+    tmp_path: Path, upstream: Upstream
+) -> None:
+    """A half-done restoration is reported, resumed, and finished cleanly.
+
+    The rebase landed but putting the pre-gate uncommitted work back
+    collided. Re-entering rebase() must not stack a second move over the
+    half-restored workspace; continuing stages only the implementer's merged
+    entries, drops the spent snapshot, and leaves the untracked work exactly
+    as it was.
+    """
+    settings = _run_settings(tmp_path, repo_default_branch="release")
+    settings.ensure_dirs()
+    provider = _provider(settings)
+    workspace = settings.workspaces_dir / "run_restore_resume"
+    git_dir = settings.git_dirs_dir / "run_restore_resume.git"
+
+    await provider.prepare(workspace, "owner/name")
+    (workspace / "app.py").write_text("VALUE = 2\n", encoding="utf-8")  # unstaged
+    (workspace / "agent_note.md").write_text("keep me\n", encoding="utf-8")  # untracked
+    upstream_sha = upstream.advance(
+        "release", "upstream: change value", {"app.py": "VALUE = 99\n"}
+    )
+
+    stop = await provider.rebase(workspace, "owner/name")
+    assert stop.status == "conflict"  # the rebase landed; the restore collided
+    assert stop.conflicts == ["app.py"]
+    assert stop.head_sha == upstream_sha
+
+    # A restarted backend reports the pending restoration instead of
+    # starting a second move over the half-restored workspace.
+    restarted = _provider(settings)
+    again = await restarted.rebase(workspace, "owner/name")
+    assert again.status == "conflict"
+    assert again.conflicts == ["app.py"]
+    assert again.head_sha == stop.head_sha
+    assert "restoring" in again.output
+    # The workspace was left exactly as the collision left it.
+    assert "<<<<<<<" in (workspace / "app.py").read_text(encoding="utf-8")
+    assert (workspace / "agent_note.md").read_text(encoding="utf-8") == "keep me\n"
+    assert _workspace_git(git_dir, workspace, "stash", "list")
+
+    # The implementer merges the file; the restarted backend finishes.
+    (workspace / "app.py").write_text("VALUE = 2 and 99\n", encoding="utf-8")
+    done = await restarted.continue_rebase(workspace, "owner/name")
+
+    assert done.status == "complete"
+    assert done.base_branch == "release"
+    assert done.base_sha == upstream_sha
+    assert done.head_sha == upstream_sha  # the branch had no commits of its own
+    assert (workspace / "app.py").read_text(encoding="utf-8") == "VALUE = 2 and 99\n"
+    assert (workspace / "agent_note.md").read_text(encoding="utf-8") == "keep me\n"
+    # The snapshot is spent and dropped; the merged entry rides as staged
+    # work and the untracked file keeps its untracked shape.
+    assert _workspace_git(git_dir, workspace, "stash", "list") == ""
+    porcelain = _workspace_git(git_dir, workspace, "status", "--porcelain")
+    assert "M  app.py" in porcelain
+    assert "?? agent_note.md" in porcelain
+    assert not _rebase_in_progress(git_dir)
+    assert not (workspace / ".git").exists()
+
+
+async def test_github_provider_continue_rebase_resumes_an_interrupted_start(
+    tmp_path: Path, upstream: Upstream
+) -> None:
+    """A move interrupted before its replay began is redone, not duplicated.
+
+    The crash window inside the start step — after the mirror refresh and
+    the snapshot, before the replay — leaves the branch unrebased with its
+    uncommitted work aside. A restarted backend recognizes it and runs the
+    one move that never happened: the work goes back, the replay happens
+    once, and no snapshot is stacked.
+    """
+    from openfactory.connectors.repos import _SNAPSHOT_MESSAGE
+
+    settings = _run_settings(tmp_path, repo_default_branch="release")
+    settings.ensure_dirs()
+    provider = _provider(settings)
+    workspace = settings.workspaces_dir / "run_interrupted"
+    git_dir = settings.git_dirs_dir / "run_interrupted.git"
+    mirror = settings.mirrors_dir / "owner--name.git"
+
+    await provider.prepare(workspace, "owner/name")
+    (workspace / "feature.py").write_text("FEATURE = 1\n", encoding="utf-8")
+    await provider.commit(workspace, "OpenFactory: add feature")
+    upstream_sha = upstream.advance(
+        "release", "upstream: add guide", {"docs/guide.md": "guide\n"}
+    )
+    # Reproduce the interrupted start by hand: the move had refreshed the
+    # mirror, fetched the moved base, and taken the uncommitted work aside
+    # (with the provider's own snapshot message) — and never begun.
+    _git("--git-dir", str(mirror), "remote", "update", "--prune")
+    _workspace_git(git_dir, workspace, "fetch", "--quiet", "--prune", "origin")
+    (workspace / "dirty.md").write_text("uncommitted\n", encoding="utf-8")
+    _workspace_git(
+        git_dir,
+        workspace,
+        "stash",
+        "push",
+        "--include-untracked",
+        "-m",
+        _SNAPSHOT_MESSAGE,
+    )
+    assert _workspace_git(git_dir, workspace, "status", "--porcelain") == ""
+
+    done = await _provider(settings).continue_rebase(workspace, "owner/name")
+
+    assert done.status == "complete"
+    assert done.base_branch == "release"
+    assert done.base_sha == upstream_sha
+    assert done.head_sha == _workspace_git(git_dir, workspace, "rev-parse", "HEAD")
+    # The replayed run commit sits once on the moved base…
+    assert _workspace_git(git_dir, workspace, "log", "--format=%s").splitlines() == [
+        "OpenFactory: add feature",
+        "upstream: add guide",
+        "initial",
+    ]
+    assert (workspace / "feature.py").read_text(encoding="utf-8") == "FEATURE = 1\n"
+    assert (workspace / "docs" / "guide.md").read_text(encoding="utf-8") == "guide\n"
+    # …and the interrupted move's uncommitted work came back with it.
+    assert (workspace / "dirty.md").read_text(encoding="utf-8") == "uncommitted\n"
+    assert _workspace_git(git_dir, workspace, "stash", "list") == ""
+    assert not _rebase_in_progress(git_dir)
+
+
+async def test_github_provider_continue_rebase_restores_after_a_landed_move(
+    tmp_path: Path, upstream: Upstream
+) -> None:
+    """A restart between a landed replay and its restore only restores.
+
+    The replay had finished, but the work taken aside before it was never
+    put back. Continuing recognizes the already-reached base and finishes
+    exactly the missing step — no second rebase, nothing stacked.
+    """
+    from openfactory.connectors.repos import _SNAPSHOT_MESSAGE
+
+    settings = _run_settings(tmp_path, repo_default_branch="release")
+    settings.ensure_dirs()
+    provider = _provider(settings)
+    workspace = settings.workspaces_dir / "run_landed"
+    git_dir = settings.git_dirs_dir / "run_landed.git"
+
+    await provider.prepare(workspace, "owner/name")
+    upstream.advance("release", "upstream: add guide", {"docs/guide.md": "guide\n"})
+    landed = await provider.rebase(workspace, "owner/name")
+    assert landed.status == "complete"  # nothing was dirty, so nothing was kept
+
+    # Reproduce the crash window by hand: the pre-gate work was taken aside
+    # (with the provider's own snapshot message) but never put back.
+    (workspace / "dirty.md").write_text("uncommitted\n", encoding="utf-8")
+    _workspace_git(
+        git_dir,
+        workspace,
+        "stash",
+        "push",
+        "--include-untracked",
+        "-m",
+        _SNAPSHOT_MESSAGE,
+    )
+    assert _workspace_git(git_dir, workspace, "status", "--porcelain") == ""
+
+    done = await _provider(settings).continue_rebase(workspace, "owner/name")
+
+    assert done.status == "complete"
+    assert done.head_sha == landed.head_sha  # no second rebase happened
+    assert (workspace / "dirty.md").read_text(encoding="utf-8") == "uncommitted\n"
+    assert _workspace_git(git_dir, workspace, "stash", "list") == ""
+    assert _workspace_git(git_dir, workspace, "status", "--porcelain") == "?? dirty.md"
+    assert not _rebase_in_progress(git_dir)
+
+
+async def test_github_provider_continue_rebase_without_an_operation(
+    tmp_path: Path, upstream: Upstream
+) -> None:
+    """Continuing with nothing in flight is a loud caller error, not success."""
+    from openfactory.connectors.repos import GitError
+
+    settings = _run_settings(tmp_path, repo_default_branch="release")
+    settings.ensure_dirs()
+    provider = _provider(settings)
+    workspace = settings.workspaces_dir / "run_quiet"
+
+    await provider.prepare(workspace, "owner/name")
+    with pytest.raises(GitError):
+        await provider.continue_rebase(workspace, "owner/name")
+
+
 async def test_fixture_provider_rebase_is_an_explicit_noop(tmp_path: Path) -> None:
     """A provider without an upstream answers `noop` instead of failing."""
     settings = Settings(
@@ -584,6 +1039,16 @@ async def test_fixture_provider_rebase_is_an_explicit_noop(tmp_path: Path) -> No
     assert result.conflicts == []
     assert result.output
     # Nothing moved: the workspace is exactly the prepared checkout.
+    assert await provider.diff(workspace, base_sha) == ("", [])
+
+    # The continuation answers the same explicit noop: a provider without
+    # an upstream never stops a rebase, so there is nothing to continue.
+    continued = await provider.continue_rebase(workspace, None)
+    assert continued.status == "noop"
+    assert continued.head_sha == base_sha
+    assert continued.base_branch is None
+    assert continued.conflicts == []
+    assert continued.output
     assert await provider.diff(workspace, base_sha) == ("", [])
 
 

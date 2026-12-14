@@ -35,6 +35,11 @@ _EXCLUDE_LINES = (
     "AGENTS.md\n"
 )
 
+# The message `rebase` stamps on the stash that holds a run's uncommitted
+# work while its branch is being moved. Finding that message again later is
+# what makes a half-finished move resumable after a backend restart.
+_SNAPSHOT_MESSAGE = "openfactory: snapshot before rebase"
+
 
 class GitError(RuntimeError):
     pass
@@ -98,6 +103,41 @@ def _slug(value: str, limit: int = 48) -> str:
     return (cleaned or "task")[:limit]
 
 
+def _marked_files(conflicts: list[str]) -> str:
+    """The conflicted paths as a report list, or nothing when there are none.
+
+    Reports name the files to resolve themselves — git's own conflict lines
+    are not reliable for that, since whether they reach the captured error
+    stream depends on the git version.
+    """
+    if not conflicts:
+        return ""
+    return "\n" + "\n".join(f"- {path}" for path in conflicts)
+
+
+def _has_leftover_markers(text: str) -> bool:
+    """Whether `text` still carries a whole unresolved conflict hunk.
+
+    Git writes conflicts as `<<<<<<< label` … `=======` … `>>>>>>> label` at
+    line starts, so only that complete structure counts: ordinary text — a
+    Markdown `=======` underline, a lone arrow — never reads as unresolved.
+    """
+    opened = False
+    split = False
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if line.startswith("<<<<<<<"):
+            opened, split = True, False
+        elif opened and line.startswith("|||||||"):
+            # The diff3 style inserts the common base between the two sides.
+            continue
+        elif opened and line == "=======":
+            split = True
+        elif split and line.startswith(">>>>>>>"):
+            return True
+    return False
+
+
 @dataclass
 class RebaseResult:
     """What happened when a rebase onto the latest selected base was started.
@@ -108,8 +148,9 @@ class RebaseResult:
       was replayed onto it and the workspace kept its exact committed-versus-
       dirty shape; no temporary commit was left behind.
     - ``conflict`` — the move stopped. The workspace files carry both sides
-      of every conflict (so they can be resolved there) and ``conflicts`` /
-      ``output`` report the paths and git's own message.
+      of every conflict (so they can be resolved there by editing files
+      alone) and ``conflicts`` / ``output`` report the paths and git's own
+      message; ``continue_rebase`` finishes the move from those edits.
     - ``noop`` — the provider has no upstream, so there is nothing to rebase
       onto.
 
@@ -141,6 +182,21 @@ class RepoProvider(Protocol):
         Committed work is replayed; staged, unstaged, and untracked work is
         preserved exactly. A conflict is reported in the result — never raised
         and never discarded — with the workspace left resolvable.
+        """
+
+    async def continue_rebase(self, workspace: Path, repo_ref: str | None) -> RebaseResult:
+        """Finish a stopped move from the implementer's workspace edits.
+
+        The implementer resolved the reported conflicts by editing files
+        alone — no Git, no credentials, no `.git`. This validates the
+        resolutions (a conflicted path must be gone or carry no whole
+        conflict hunk anymore), stages the additions, modifications, and
+        deletions on their behalf, and continues the stopped rebase or the
+        pending uncommitted-work restoration without an editor. Another
+        conflict is returned — never raised — while work is still needed;
+        completion restores the uncommitted work taken aside before the
+        move, leaves no temporary state behind, and reports the new base
+        and rewritten head.
         """
 
     async def commit(self, workspace: Path, message: str) -> tuple[str, str]:
@@ -261,6 +317,17 @@ class DirectoryRepoProvider:
         return await self._rebase_noop(
             workspace,
             "the directory provider has no upstream; the workspace is already current",
+        )
+
+    async def continue_rebase(self, workspace: Path, repo_ref: str | None) -> RebaseResult:
+        """No upstream means a rebase is never stopped: nothing to continue.
+
+        The explicit ``noop`` answer keeps callers working with providers
+        without an upstream from special-casing the continuation.
+        """
+        return await self._rebase_noop(
+            workspace,
+            "the directory provider never stops a rebase; there is nothing to continue",
         )
 
     async def commit(self, workspace: Path, message: str) -> tuple[str, str]:
@@ -440,6 +507,89 @@ class GitHubRepoProvider:
         except GitError:
             return None
 
+    async def _snapshot_ref(self, workspace: Path) -> str | None:
+        """The stash ref holding the pre-rebase work snapshot, if one is kept.
+
+        The snapshot is this provider's own temporary state, so it is found by
+        its message rather than assumed to be a particular index. It exists
+        exactly while a move — or that move's restoration — is still in
+        flight; a landed move consumes it.
+        """
+        try:
+            listing = await self._wgit(workspace, "stash", "list")
+        except GitError:
+            return None
+        for line in listing.splitlines():
+            if _SNAPSHOT_MESSAGE in line:
+                return line.split(":", 1)[0].strip() or None
+        return None
+
+    async def _run_branch_head(self, workspace: Path) -> str | None:
+        """Where the run branch itself sits, even while a replay is stopped.
+
+        Mid-rebase HEAD is only the detached replay position; the branch ref
+        stays put until the replay lands, so it is the honest head to report.
+        """
+        branch = f"openfactory/{_slug(workspace.name)}"
+        try:
+            return (
+                await self._wgit(
+                    workspace, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"
+                )
+                or None
+            )
+        except GitError:
+            return None
+
+    async def _base_reached(self, workspace: Path, base: str) -> bool:
+        """Whether HEAD already carries the fetched tip of `origin/<base>`."""
+        try:
+            await self._wgit(
+                workspace,
+                "merge-base",
+                "--is-ancestor",
+                f"refs/remotes/origin/{base}",
+                "HEAD",
+            )
+            return True
+        except GitError:
+            return False
+
+    async def _stage_resolutions(
+        self, workspace: Path, unmerged: list[str], *, everything: bool = False
+    ) -> list[str]:
+        """Read the implementer's edits back and stage them as the resolution.
+
+        Every path the stopped operation marked unmerged must now be gone (a
+        deletion is a resolution) or carry no whole conflict hunk anymore.
+        Once every path passes, the edits are staged on the implementer's
+        behalf: with `everything` — a stopped rebase, whose only worktree
+        changes are the resolution's own — the whole tree is staged, exactly
+        like `commit` does; without it — a half-restored workspace — only the
+        conflicted entries are settled, so the rest keeps the exact
+        committed-versus-dirty shape the snapshot had. The still-unresolved
+        paths are returned, and nothing is staged while there are any.
+        """
+        unresolved: list[str] = []
+        for path in unmerged:
+            target = workspace / path
+            if not target.is_file():
+                continue  # deleted in the workspace: a valid resolution
+            text = target.read_text(encoding="utf-8", errors="replace")
+            if _has_leftover_markers(text):
+                unresolved.append(path)
+        if unresolved:
+            return unresolved
+        if everything:
+            await self._wgit(workspace, "add", "-A")
+        elif unmerged:
+            # `add -A -- <paths>` settles exactly the conflicted entries:
+            # present files by their content, missing ones as deletions.
+            await self._wgit(workspace, "add", "-A", "--", *unmerged)
+        # Staging settles every unmerged entry it covers; a path it still
+        # cannot reach from file edits is reported back the same way.
+        return await self._unmerged_paths(workspace)
+
     # ── RepoProvider ────────────────────────────────────────────────────────
 
     async def prepare(self, workspace: Path, repo_ref: str | None) -> str:
@@ -492,20 +642,43 @@ class GitHubRepoProvider:
         temporary WIP commit is ever left behind. A conflict is returned, not
         raised: the stopped rebase keeps both sides of every conflict in the
         workspace files, where they can be resolved, and the snapshot is kept
-        aside to be restored when the rebase continues.
+        aside to be restored when the rebase continues — `continue_rebase`
+        drives that continuation from the implementer's edits.
         """
         # A rebase stopped by an earlier attempt already is the resolvable
         # state this method produces: report it, never restart over it.
         if self._rebase_in_progress(workspace):
             base = await self._configured_base_branch(workspace)
+            conflicts = await self._unmerged_paths(workspace)
             return RebaseResult(
                 status="conflict",
                 base_branch=base,
                 base_sha=await self._remote_tip(workspace, base) if base else None,
-                conflicts=await self._unmerged_paths(workspace),
+                head_sha=await self._run_branch_head(workspace),
+                conflicts=conflicts,
                 output=(
                     "a rebase is already in progress in this workspace; resolve "
                     "the marked files and continue it instead of starting another"
+                    f"{_marked_files(conflicts)}"
+                ),
+            )
+        # A half-finished restoration of an earlier move is just as mid-flight:
+        # starting a second cycle here would stack snapshots over unresolved
+        # work. It too is reported, never restarted over.
+        if await self._snapshot_ref(workspace) is not None:
+            base = await self._configured_base_branch(workspace)
+            conflicts = await self._unmerged_paths(workspace)
+            return RebaseResult(
+                status="conflict",
+                base_branch=base,
+                base_sha=await self._remote_tip(workspace, base) if base else None,
+                head_sha=await self._run_branch_head(workspace),
+                conflicts=conflicts,
+                output=(
+                    "restoring the uncommitted work taken aside before an "
+                    "earlier move is still in progress; resolve the marked "
+                    "files and continue it instead of starting another move"
+                    f"{_marked_files(conflicts)}"
                 ),
             )
 
@@ -529,7 +702,7 @@ class GitHubRepoProvider:
                 "--quiet",
                 "--include-untracked",
                 "-m",
-                "openfactory: snapshot before rebase",
+                _SNAPSHOT_MESSAGE,
             )
 
         try:
@@ -543,7 +716,8 @@ class GitHubRepoProvider:
                 # when the rebase continues, never discarded.
                 report = (
                     f"the rebase onto origin/{base} stopped with conflicts; resolve "
-                    f"the marked files in the workspace to continue it:\n{exc}"
+                    f"the marked files in the workspace to continue it:"
+                    f"{_marked_files(conflicts)}\n{exc}"
                 )
                 if stashed:
                     report += (
@@ -559,10 +733,11 @@ class GitHubRepoProvider:
                     output=report,
                 )
             # A failure nothing can resolve must not strand the workspace:
-            # put the snapshot back and surface the error.
+            # put the snapshot back — `pop` also drops it, so no temporary
+            # state is left behind — and surface the error.
             if stashed:
                 try:
-                    await self._wgit(workspace, "stash", "apply", "--quiet", "--index")
+                    await self._wgit(workspace, "stash", "pop", "--quiet", "--index")
                 except GitError as restore_error:
                     raise GitError(
                         f"{exc}\nrestoring the workspace snapshot also failed "
@@ -571,32 +746,162 @@ class GitHubRepoProvider:
                     ) from exc
             raise
 
-        # The rebase landed: the branch (and so its head) has already moved.
-        head_after = await self._wgit(workspace, "rev-parse", "HEAD")
+        # The rebase landed: restore the pre-gate work exactly and report the
+        # move from its new head.
+        return await self._finish_move(workspace, base, base_sha, output)
 
-        if stashed:
-            # Restore the exact committed-versus-dirty shape — staged files
-            # stay staged, unstaged ones unstaged, untracked ones untracked —
-            # then drop the snapshot: nothing temporary is left behind.
-            try:
-                await self._wgit(workspace, "stash", "apply", "--quiet", "--index")
-            except GitError as exc:
-                # The branch moved but the implementer's dirty work collides
-                # with it: git has merged both sides into the workspace files,
-                # so this too is resolvable there, with the snapshot kept.
+    async def continue_rebase(self, workspace: Path, repo_ref: str | None) -> RebaseResult:
+        """Finish the stopped move from the implementer's workspace edits.
+
+        The operation still in flight decides what continuing means: a stopped
+        rebase replays its remaining commits, a half-done restoration puts the
+        pre-gate uncommitted work back. Either way the implementer only ever
+        edited files; this validates those edits, stages them, and drives Git
+        itself — so no editor, no credential, and no `.git` is ever theirs to
+        need. Both states live in the backend-owned git dir, so a restarted
+        backend resumes the same operation instead of starting another.
+        """
+        if self._rebase_in_progress(workspace):
+            return await self._continue_rebase(workspace)
+        snapshot = await self._snapshot_ref(workspace)
+        if snapshot is not None:
+            return await self._continue_restore(workspace, repo_ref, snapshot)
+        raise GitError(
+            "no stopped rebase or pending restoration is in progress in this "
+            "workspace; start a rebase first"
+        )
+
+    async def _unresolved_result(
+        self, workspace: Path, base: str | None, base_sha: str | None, unresolved: list[str]
+    ) -> RebaseResult:
+        """The report for edits that still leave whole conflict hunks behind."""
+        return RebaseResult(
+            status="conflict",
+            base_branch=base,
+            base_sha=base_sha,
+            head_sha=await self._run_branch_head(workspace),
+            conflicts=unresolved,
+            output=(
+                "these files still carry a whole conflict hunk; finish the "
+                "resolution in the workspace and the move will be continued "
+                f"for you:{_marked_files(unresolved)}"
+            ),
+        )
+
+    async def _continue_rebase(self, workspace: Path) -> RebaseResult:
+        """Stage the resolutions and replay the remaining commits."""
+        base = await self._configured_base_branch(workspace)
+        base_sha = await self._remote_tip(workspace, base) if base else None
+        onto = f"origin/{base}" if base else "the latest base"
+
+        unresolved = await self._stage_resolutions(
+            workspace, await self._unmerged_paths(workspace), everything=True
+        )
+        if unresolved:
+            return await self._unresolved_result(workspace, base, base_sha, unresolved)
+
+        try:
+            # `--continue` replays what is left with the original commit
+            # messages: the editor is pointed at `true`, so nothing ever
+            # waits on a terminal.
+            output = await self._wgit(
+                workspace, "-c", "core.editor=true", "rebase", "--continue"
+            )
+        except GitError as exc:
+            conflicts = await self._unmerged_paths(workspace)
+            if conflicts or self._rebase_in_progress(workspace):
+                # The next replayed commit stopped on conflicts of its own —
+                # the same resolvable state `rebase` reports, never an error.
+                report = (
+                    f"continuing the rebase onto {onto} stopped with new "
+                    f"conflicts; resolve the marked files in the workspace to "
+                    f"keep going:{_marked_files(conflicts)}\n{exc}"
+                )
+                if await self._snapshot_ref(workspace) is not None:
+                    report += (
+                        "\nthe uncommitted work taken aside before the rebase "
+                        "is still kept safe and is restored once it lands"
+                    )
                 return RebaseResult(
                     status="conflict",
                     base_branch=base,
                     base_sha=base_sha,
-                    head_sha=head_after,
-                    conflicts=await self._unmerged_paths(workspace),
-                    output=(
-                        f"the rebase onto origin/{base} landed, but restoring the "
-                        f"workspace conflicted; resolve the marked files:\n{exc}"
-                    ),
+                    head_sha=await self._run_branch_head(workspace),
+                    conflicts=conflicts,
+                    output=report,
                 )
-            await self._wgit(workspace, "stash", "drop", "--quiet")
+            raise
 
+        return await self._finish_move(workspace, base, base_sha, output)
+
+    async def _continue_restore(
+        self, workspace: Path, repo_ref: str | None, snapshot: str
+    ) -> RebaseResult:
+        """Finish a half-done restoration of the pre-gate uncommitted work."""
+        base = await self._configured_base_branch(workspace)
+        base_sha = await self._remote_tip(workspace, base) if base else None
+        unmerged = await self._unmerged_paths(workspace)
+
+        if unmerged:
+            # The restoration ran and collided with the moved base: its files
+            # carry both sides, exactly like a stopped rebase's, and the
+            # implementer's edits are the resolution. Only those entries are
+            # staged, so the cleanly restored work keeps its exact shape.
+            unresolved = await self._stage_resolutions(workspace, unmerged)
+            if unresolved:
+                return await self._unresolved_result(workspace, base, base_sha, unresolved)
+            # Everything the snapshot held is back in place — merged cleanly
+            # where it could be, resolved from the marked files where it could
+            # not — so the ref itself is spent.
+            await self._wgit(workspace, "stash", "drop", "--quiet", snapshot)
+            return RebaseResult(
+                status="complete",
+                base_branch=base,
+                base_sha=base_sha,
+                head_sha=await self._wgit(workspace, "rev-parse", "HEAD"),
+                output=(
+                    "the uncommitted work taken aside before the move is "
+                    "restored; the move onto the latest base is complete"
+                ),
+            )
+
+        # Nothing is marked, so the restoration itself never ran. Which step of
+        # the move was interrupted hangs on the base: a base the branch
+        # already carries means the replay landed and only the restore is
+        # missing; one it does not carry means the move was interrupted
+        # before its replay ever began, so the work goes back and the move
+        # runs again from the top — resumed, never duplicated.
+        if base and base_sha and not await self._base_reached(workspace, base):
+            try:
+                await self._wgit(workspace, "stash", "pop", "--quiet", "--index")
+            except GitError as exc:
+                return await self._pop_conflict(workspace, base, base_sha, exc)
+            return await self.rebase(workspace, repo_ref)
+        return await self._finish_move(
+            workspace,
+            base,
+            base_sha,
+            "the rebase had already landed; the uncommitted work taken aside "
+            "before it is restored",
+        )
+
+    async def _finish_move(
+        self, workspace: Path, base: str | None, base_sha: str | None, output: str
+    ) -> RebaseResult:
+        """The replay has landed: put the pre-gate work back and report the move.
+
+        `pop` restores the exact committed-versus-dirty shape — staged files
+        stay staged, untracked ones untracked — and drops the snapshot in the
+        same step, so a landed move leaves nothing temporary behind. A
+        colliding snapshot is one more resolvable stop: the workspace carries
+        both sides of the collision and the snapshot waits for the continue.
+        """
+        head_after = await self._wgit(workspace, "rev-parse", "HEAD")
+        if await self._snapshot_ref(workspace) is not None:
+            try:
+                await self._wgit(workspace, "stash", "pop", "--quiet", "--index")
+            except GitError as exc:
+                return await self._pop_conflict(workspace, base, base_sha, exc)
         return RebaseResult(
             status="complete",
             base_branch=base,
@@ -604,6 +909,36 @@ class GitHubRepoProvider:
             head_sha=head_after,
             output=output,
         )
+
+    async def _pop_conflict(
+        self, workspace: Path, base: str | None, base_sha: str | None, exc: GitError
+    ) -> RebaseResult:
+        """A snapshot `pop` that failed: resolvable, or kept and raised.
+
+        Files the pop marked conflicted carry both sides, exactly like a
+        stopped rebase's, and are resolved by editing them; a failure that
+        marked nothing is not reachable from file edits, so the snapshot is
+        kept and the error surfaced — no work is ever lost.
+        """
+        conflicts = await self._unmerged_paths(workspace)
+        if conflicts or self._rebase_in_progress(workspace):
+            return RebaseResult(
+                status="conflict",
+                base_branch=base,
+                base_sha=base_sha,
+                head_sha=await self._run_branch_head(workspace),
+                conflicts=conflicts,
+                output=(
+                    "restoring the uncommitted work taken aside before the move "
+                    "conflicted; resolve the marked files in the workspace to "
+                    f"finish:{_marked_files(conflicts)}\n{exc}"
+                ),
+            )
+        raise GitError(
+            f"restoring the workspace snapshot failed without marking any file "
+            f"conflicted ({exc}); the snapshot is kept in the run's git "
+            "metadata, so no work is lost"
+        ) from exc
 
     async def commit(self, workspace: Path, message: str) -> tuple[str, str]:
         await self._wgit(workspace, "add", "-A")
