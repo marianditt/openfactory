@@ -970,6 +970,10 @@ class GitHubRepoProvider:
         names = await self._wgit(workspace, "diff", "--name-only", base, "HEAD")
         return diff, [line for line in names.splitlines() if line.strip()]
 
+    async def has_uncommitted_changes(self, workspace: Path) -> bool:
+        status = await self._wgit(workspace, "status", "--porcelain")
+        return bool(status.strip())
+
     async def issue_context(self, repo_ref: str | None, issue: str | None) -> str:
         if not issue:
             return ""
