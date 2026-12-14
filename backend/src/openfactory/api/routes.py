@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import asyncio
 import json
 from typing import Annotated
@@ -25,6 +27,7 @@ from ..models import (
     AgentModelInfo,
     AgentModelUpdate,
     AgentPublic,
+    CheckSpec,
     ConnectorOption,
     DiffResponse,
     Event,
@@ -35,6 +38,8 @@ from ..models import (
     InterruptResponse,
     InterruptStatus,
     PublicConfig,
+    RepoCheck,
+    RepoChecksUpdate,
     Run,
     RunCreate,
     RunStatus,
@@ -568,3 +573,94 @@ async def cancel(run_id: str, request: Request) -> Run:
     )
     state.worker.wake()
     return updated
+
+
+# ── repository static checks ───────────────────────────────────────────────
+
+
+def _repo_ref(request: Request, repo: str | None) -> str:
+    repo = (repo or _state(request).settings.repo_default or "").strip()
+    if not repo:
+        raise HTTPException(
+            status_code=400,
+            detail="A repository is required. Connect a default repository first.",
+        )
+    return repo
+
+
+@router.get("/repo-checks", response_model=list[RepoCheck])
+async def list_repo_checks(request: Request, repo: str | None = None) -> list[RepoCheck]:
+    state = _state(request)
+    repo_ref = _repo_ref(request, repo)
+    rows = await state.store.list_repo_checks(repo_ref)
+    return [RepoCheck(**row) for row in rows]
+
+
+@router.put("/repo-checks", response_model=list[RepoCheck])
+async def update_repo_checks(
+    payload: RepoChecksUpdate, request: Request, repo: str | None = None
+) -> list[RepoCheck]:
+    state = _state(request)
+    repo_ref = _repo_ref(request, repo)
+    by_name: dict[str, RepoCheck] = {}
+    for item in payload.checks:
+        by_name[item.name] = item
+    saved = await state.store.replace_repo_checks(
+        repo_ref, [item.model_dump() for item in by_name.values()]
+    )
+    return [RepoCheck(**row) for row in saved]
+
+
+@router.post("/repo-checks/discover", response_model=list[RepoCheck])
+async def discover_repo_checks(request: Request, repo: str | None = None) -> list[RepoCheck]:
+    """Discover common static checks for a repo and persist them.
+
+    Strategies look for common project markers (ruff/pyproject, Makefile
+    targets, npm scripts, pytest). Manual checks are preserved.
+    """
+    from ..checks import discover_checks
+
+    state = _state(request)
+    repo_ref = _repo_ref(request, repo)
+    existing = await state.store.list_repo_checks(repo_ref)
+    manual = [RepoCheck(**row) for row in existing if row.get("source") == "manual"]
+    manual_names = {c.name for c in manual}
+
+    workspace = None
+    workspaces_dir = state.settings.workspaces_dir
+    if workspaces_dir.exists():
+        candidates = sorted(
+            workspaces_dir.glob("run_*"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for c in candidates:
+            if (
+                (c / ".git").exists()
+                or (c / "pyproject.toml").exists()
+                or (c / "package.json").exists()
+                or (c / "Makefile").exists()
+            ):
+                workspace = c
+                break
+    if workspace is None:
+        workspace = Path.cwd()
+
+    discovered: list[RepoCheck] = []
+    for spec in discover_checks(workspace):
+        if spec.name in manual_names:
+            continue
+        discovered.append(
+            RepoCheck(
+                name=spec.name,
+                command=spec.command,
+                stage=spec.stage,
+                source="discovered",
+            )
+        )
+
+    merged = manual + [c for c in discovered if c.name not in manual_names]
+    saved = await state.store.replace_repo_checks(
+        repo_ref, [c.model_dump() for c in merged]
+    )
+    return [RepoCheck(**row) for row in saved]

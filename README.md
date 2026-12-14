@@ -45,7 +45,7 @@ plugins, and runtime data. That makes it easy to identify, back up, Git-ignore, 
 directory is safe to remove at any time — `openfactory reset` does exactly that.
 
 The factory boots **disconnected**: it has no repository and no agent runtime, so its functions
-stay disabled. Open the cockpit (default `http://localhost:5173`) and use **Setup** to:
+stay disabled. Open the cockpit (default `http://localhost:5173`) and use **Settings > Connectors** to:
 
 1. **Connect a repository.** For GitHub, provide a fine-grained token with Contents and Pull
    requests access. The token is validated live and written only to `.openfactory/.env`.
@@ -80,7 +80,7 @@ When you want to start over, `openfactory reset` removes the `.openfactory/` dir
 
 The cockpit is the single place to set up and work with OpenFactory:
 
-- **Setup** — activate the factory: connect or switch the repository and the agent runtime.
+- **Connectors** (Settings) — activate/manage the repository, agent runtime, model connector, and per-repo static checks.
 - **Runs** — submit work and follow its progress. The composer picks the workflow:
   **Implement** (code the change, checks-gated, merged by review) or **Plan** (interview
   the idea, file small clustered issues).
@@ -88,19 +88,19 @@ The cockpit is the single place to set up and work with OpenFactory:
   run, the issues the planner filed with links back to your tracker; cancel
   the run from here if it goes off the rails, even mid-phase.
 - **Inbox** — answer questions and review decisions that are waiting on you.
-- **Settings** — see the active runtime and connector configuration, and choose the model a
-  predefined agent runs on.
+- **Agents** (Settings) — see agents grouped by workflow and choose each agent's model.
+- **Settings** — factory status and navigation to connectors/agents.
 
-Runs and model changes are blocked with guidance until Setup connects both a repository and an
+Runs and model changes are blocked with guidance until Connectors has both a repository and an
 agent runtime. When OpenFactory needs your input, the run pauses and the request appears in the
 Inbox until you respond.
 
 ## Connect a repository
 
-Use **Setup** in the cockpit to connect a repository; for GitHub, provide the token there. You can
-switch the repository at any time. The factory owns two predefined agents (the implementer of the
-coding workflow, the planner of the plan workflow); you cannot add agents, but you can pick each
-one's model in Settings.
+Use **Settings > Connectors** in the cockpit to connect a repository; for GitHub, provide the token there. You can
+switch the repository at any time. Static checks are configured per repository there (discover or edit commands).
+The factory owns two predefined agents (the implementer of the coding workflow, the planner of the plan workflow);
+you cannot add agents, but you can pick each one's model in Settings > Agents.
 
 For a GitHub repository, submit a task with an optional issue reference (`#123` or an issue URL).
 OpenFactory prepares an isolated workspace, opens a pull request with the result, and asks for your

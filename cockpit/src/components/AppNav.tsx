@@ -1,12 +1,5 @@
 import { NavLink } from "react-router-dom";
-import {
-  Inbox,
-  LayoutList,
-  PlugZap,
-  Settings2,
-  ShieldAlert,
-  type LucideIcon,
-} from "lucide-react";
+import { Inbox, LayoutList, Settings2, ShieldAlert, type LucideIcon } from "lucide-react";
 import { cn } from "../lib/cn";
 
 interface NavItem {
@@ -19,7 +12,6 @@ interface NavItem {
 const ITEMS: NavItem[] = [
   { to: "/", label: "Runs", icon: LayoutList, end: true },
   { to: "/inbox", label: "Inbox", icon: Inbox },
-  { to: "/setup", label: "Setup", icon: PlugZap },
   { to: "/settings", label: "Settings", icon: Settings2 },
 ];
 
@@ -35,7 +27,7 @@ function Badge({ count }: { count: number }) {
 export function MobileNav({ pending }: { pending: number }) {
   return (
     <nav className="safe-bottom fixed inset-x-0 bottom-0 z-40 border-t border-midnight-700/70 bg-void/95 pt-1.5 backdrop-blur-xl lg:hidden">
-      <div className="mx-auto grid max-w-md grid-cols-4 px-2">
+      <div className="mx-auto grid max-w-md grid-cols-3 px-2">
         {ITEMS.map((item) => {
           const showBadge = item.to === "/inbox" && pending > 0;
           return (

@@ -205,6 +205,9 @@ class RepoProvider(Protocol):
     async def diff(self, workspace: Path, base_sha: str | None = None) -> tuple[str, list[str]]:
         """Return `(unified diff, changed file paths)` for the whole run."""
 
+    async def has_uncommitted_changes(self, workspace: Path) -> bool:
+        """Whether the workspace has uncommitted/staged/untracked changes."""
+
     async def issue_context(self, repo_ref: str | None, issue: str | None) -> str:
         """Return optional issue text to add to the planning context."""
 
@@ -353,6 +356,11 @@ class DirectoryRepoProvider:
         )
         files = [line for line in names.splitlines() if line.strip()]
         return diff, files
+
+    async def has_uncommitted_changes(self, workspace: Path) -> bool:
+        home = self.settings.workspaces_dir / ".git-home"
+        status = await _git(workspace, "status", "--porcelain", home=home)
+        return bool(status.strip())
 
     async def issue_context(self, repo_ref: str | None, issue: str | None) -> str:
         return ""

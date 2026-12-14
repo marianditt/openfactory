@@ -121,43 +121,29 @@ tokens, and component inventory: [`cockpit.md`](cockpit.md).
 7. Backend marks the interrupt answered, re-queues the run for resume. The worker calls the graph
    with `Command(resume=answer)`; `clarify` returns and the graph continues — with the *same*
    agent session, so the answer arrives with the full conversation in context.
-8. The gates run the configured **static checks** — `checks` (precommit) after
-   every coding round, `verify` (prepush) once before the push/PR — and every
-   non-empty gate first completes a **rebase onto the latest selected base**
-   (ADR 0021; a no-op for providers without an upstream). The provider
-   refreshes its backend-owned mirror and the run's git dir fetches from it,
-   so the base is the upstream's fresh tip and the workspace still never sees
-   a credential; the run branch is then replayed onto it, with staged,
-   unstaged, and untracked work snapshotted aside and restored exactly when
-   the move lands — no temporary WIP commit is ever created. A stage with
-   nothing configured skips the move too. Only then do the checks run, in a
-   gate container, against the work as it would land on the fresh tip — never
-   a half-moved workspace.
-9. A rebase conflict is resolved autonomously, never by pausing the run. The
-   stopped rebase is reported into the same agent session (base, head, the
-   conflicted paths); the implementer resolves by editing files alone, and the
-   backend validates the resolutions, stages them on its behalf, and continues
-   the rebase — repeating while the move reports new conflicts, bounded by
-   `OPENFACTORY_CHECKS_ATTEMPTS` conflict rounds per rebase, a budget separate
-   from the gate's fix attempts. A question, an agent error, or an exhausted
-   bound **fails the run** with the stopped rebase left in the workspace, both
-   sides of every conflict intact for inspection. When a move lands, the
-   run's recorded base sha is refreshed — and a prepush move that rewrote the
-   run commit replaces the stale commit sha and recomputes the changed files,
-   so nothing recorded about the run points at commits that no longer exist.
-10. A failing check report goes back into the same agent session as a fix
-    prompt and the graph loops through `guard → code` (after `commit`, the fix
-    re-commits: a fix after `verify` produces a new commit). After
-    `OPENFACTORY_CHECKS_ATTEMPTS` failed fix rounds the `gate_pause` node raises
-    a `graph_decision` interrupt asking the human to keep fixing or fail the
-    run. `commit` records branch/sha and the diff against the latest base.
-11. For pull-request providers, `publish` pushes the branch and opens a PR. The backend owns the
+8. `checks` (precommit) and `verify` (prepush) are static-check gates. For each gate:
+   - **Rebase first.** The workspace is rebased onto the latest selected base. If conflicts occur,
+     the stopped rebase is left in place and the same implementer session resolves conflicted files
+     (no git commands/questions); automation stages/continues the rebase. This repeats until clean
+     or the attempt budget is exhausted (then the run fails).
+   - **Repo-touched (static, no agent).** The gate checks for committed diff against `base_sha`
+     (and uncommitted workspace changes). If no files are touched, checks are skipped.
+   - **Run configured checks.** Static checks are defined per repository (manual or discovered by
+     static strategies such as `npm run test/lint/typecheck`, `pytest`, `ruff`, `make lint/test`).
+     The repo's saved checks for the stage run in the gate container. Failures are reported back
+     into the agent session as a fix prompt; after the configured attempts
+     (`OPENFACTORY_CHECKS_ATTEMPTS`) a `graph_decision` interrupt asks the human to keep fixing or
+     fail the run. A fix routes back through `code` and then re-enters the gate (rebase → touched →
+     checks).
+9. `commit` records branch/sha and diff. `verify` runs the heavier pre-push checks the same way
+   (after rebase/touched gating); a fix after `verify` produces a new commit.
+10. For pull-request providers, `publish` pushes the branch and opens a PR. The backend owns the
     token; the job workspace was cloned from a local mirror and never had credentials.
-12. When `OPENFACTORY_PR_REVIEW=1`, `review` raises a `pr_review` interrupt. Approving resumes the
+11. When `OPENFACTORY_PR_REVIEW=1`, `review` raises a `pr_review` interrupt. Approving resumes the
     graph and merges; rejecting closes the PR on the provider; leaving it open ends the run
     with the PR still open. The cockpit can re-sync PR state from GitHub at any time, and can
     reject an open PR later from the run's PR card (`POST /pull-request/close`).
-13. The `done` node closes the agent session (key revoked, directory deleted).
+12. The `done` node closes the agent session (key revoked, directory deleted).
     Run becomes `succeeded` (or `failed` with an error event — the runner
     closes the session on that path too). Cockpit shows the diff and PR.
 

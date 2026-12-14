@@ -107,6 +107,13 @@ export interface ConnectorOption {
   description: string;
 }
 
+export interface RepoCheck {
+  name: string;
+  command: string;
+  stage: "precommit" | "prepush";
+  source: "manual" | "discovered";
+}
+
 export interface PublicConfig {
   agent: string;
   agent_runtime: string;

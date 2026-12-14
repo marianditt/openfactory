@@ -32,6 +32,7 @@ from langgraph.types import interrupt
 
 from ..agents.base import AgentHandle, AgentRunner, ConflictReport
 from ..checks import PRECOMMIT, PREPUSH, GateRunner, resolve_checks
+from ..models import CheckSpec
 from ..config import Settings
 from ..connectors.repos import RebaseResult, RepoProvider, get_repo_provider
 from ..events import EventRecorder
@@ -423,7 +424,46 @@ def build_graph(deps: GraphDeps, checkpointer):
         """
         run_id = state["run_id"]
         workspace = Path(state["workspace"])
-        specs = resolve_checks(settings, workspace, stage)
+        # Repo-scoped checks take precedence: run only checks configured for
+        # this repository (manual or discovered-then-saved). A repo with an
+        # explicit (possibly empty) saved config uses that config.
+        repo_checks = None
+        repo_ref = state.get("repo")
+        if repo_ref:
+            stored = await store.list_repo_checks(repo_ref)
+            configured = await store.get_factory_setting(f"repo_checks_configured:{repo_ref}")
+            if stored or configured == "1":
+                repo_checks = [CheckSpec(**{k: v for k, v in item.items() if k in ("name", "command", "stage")}) for item in stored]
+        specs = resolve_checks(settings, workspace, stage, repo_checks=repo_checks)
+
+        async def agent_emit(*args, **kwargs):
+            return await emit(run_id, *args, **kwargs)
+
+        provider = provider_for(state)
+        # Always rebase onto the latest base first (checks run after rebase).
+        settled, handle = await _settle_base(state, provider, phase)
+        updates = await _persist_move(state, provider, settled, phase)
+
+        # "Repo touched" is determined statically (no agent): diff against the
+        # recorded base branch/sha. Skip checks when nothing in the repo changed.
+        # Includes committed and uncommitted workspace changes.
+        base = updates.get("base_sha") or state.get("base_sha")
+        _, committed = await provider.diff(workspace, base)
+        dirty = await provider.has_uncommitted_changes(workspace)
+        if not committed and not dirty:
+            await emit(
+                run_id,
+                "phase.finished",
+                "No repo changes; checks skipped",
+                {"phase": phase, "skipped": True, "reason": "repo_not_touched"},
+            )
+            return {
+                **updates,
+                "check_report": None,
+                "check_stage": None,
+                "agent_handle": {**handle.to_dict(), "attempts": 0},
+            }
+
         if not specs:
             await emit(
                 run_id, "phase.started", "Checks skipped", {"phase": phase, "skipped": True}
@@ -434,7 +474,13 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "No checks configured",
                 {"phase": phase, "skipped": True},
             )
-            return {"check_report": None, "check_stage": None}
+            return {
+                **updates,
+                "check_report": None,
+                "check_stage": None,
+                "agent_handle": {**handle.to_dict(), "attempts": 0},
+            }
+
         label = "static" if stage == PRECOMMIT else "final"
         await emit(
             run_id,
@@ -442,13 +488,6 @@ def build_graph(deps: GraphDeps, checkpointer):
             f"Running {label} checks ({len(specs)})",
             {"phase": phase, "checks": [spec.name for spec in specs], "stage": stage},
         )
-
-        async def agent_emit(*args, **kwargs):
-            return await emit(run_id, *args, **kwargs)
-
-        provider = provider_for(state)
-        settled, handle = await _settle_base(state, provider, phase)
-        updates = await _persist_move(state, provider, settled, phase)
 
         outcome = await gate.run(workspace, specs, run_id=run_id, emit=agent_emit)
         if outcome.passed:

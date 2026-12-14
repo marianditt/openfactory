@@ -168,9 +168,20 @@ def discover_checks(workspace: Path) -> list[CheckSpec]:
 
 
 def resolve_checks(
-    settings: Settings, workspace: Path, stage: str
+    settings: Settings,
+    workspace: Path,
+    stage: str,
+    repo_checks: list[CheckSpec] | None = None,
 ) -> list[CheckSpec]:
-    """The effective checks for one gate stage, human input first."""
+    """The effective checks for one gate stage.
+
+    Per-repository checks (configured in the cockpit, stored in DB) take
+    precedence. If none are configured for the repo, fall back to the legacy
+    global settings/auto-discovery behavior.
+    """
+    if repo_checks is not None:
+        return [spec for spec in repo_checks if spec.stage == stage]
+
     manual = [spec for spec in settings.checks if spec.stage == stage]
     if stage == PRECOMMIT and settings.static_check_command:
         if not any(spec.name == "static" for spec in manual):

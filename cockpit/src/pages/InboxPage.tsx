@@ -35,14 +35,14 @@ export default function InboxPage() {
 
       {!ready && (
         <Link
-          to="/setup"
+          to="/settings/connectors"
           className="surface flex items-center gap-3 border border-amber-400/25 px-4 py-3 text-[11.5px] text-amber-100/90 transition hover:bg-amber-400/[0.05]"
         >
           <PlugZap className="h-4 w-4 shrink-0 text-amber-300" />
           <span className="min-w-0 flex-1">
-            The factory is disconnected, so nothing can pause for you yet. Activate it in setup.
+            The factory is disconnected, so nothing can pause for you yet. Activate it in connectors.
           </span>
-          <span className="shrink-0 font-medium">Open setup</span>
+          <span className="shrink-0 font-medium">Open connectors</span>
         </Link>
       )}
 

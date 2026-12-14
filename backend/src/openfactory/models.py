@@ -155,6 +155,14 @@ class CheckSpec(BaseModel):
     command: str = Field(min_length=1, max_length=2000)
     stage: Literal["precommit", "prepush"] = "precommit"
 
+class RepoCheck(CheckSpec):
+    """A static check configured for a specific repository."""
+    source: Literal["manual", "discovered"] = "manual"
+
+
+class RepoChecksUpdate(BaseModel):
+    checks: list[RepoCheck] = Field(default_factory=list)
+
 
 class AgentModelInfo(BaseModel):
     """The model one agent runs: the effective choice and its source."""

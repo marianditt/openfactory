@@ -87,10 +87,8 @@ on the work tracker, in filing order — empty for implement runs.
 ```
 
 ### `GET /api/config`
-Non-secret runtime info for the cockpit: the concrete agent model, the active agent
-runtime, active model connector, whether that connector needs a key, sandbox enabled, repo
-connector/default, PR review, virtual-key mode, the static-checks configuration, and derived
-factory readiness.
+Non-secret runtime info for the cockpit: active agent runtime, model connector, sandbox/repo
+status, legacy/global static-check settings, and derived factory readiness.
 ```json
 {
   "agent": "opencode",
@@ -104,30 +102,23 @@ factory readiness.
   "github_configured": true,
   "pr_review": true,
   "virtual_keys": true,
-  "static_check_command": "ruff check .",
+  "static_check_command": "",
   "checks_auto": false,
   "checks_attempts": 3,
   "ready": true,
   "missing": [],
   "runtime_connected": true,
   "repo_connected": true,
-  "runtimes": [
-    {
-      "name": "opencode",
-      "label": "OpenCode",
-      "description": "Headless OpenCode driven through the sandbox.",
-      "available": true,
-      "connected": true
-    }
-  ]
+  "runtimes": [],
+  "model_connectors": []
 }
 ```
 
-`model` is the concrete upstream id the agent runs, not the stable `factory/coder` alias.
-`static_check_command` is empty and `checks_auto` false when no checks are configured — the
-gate is skipped entirely in that case. `ready` is true only when a repository and an agent
-runtime are both connected; `missing` names the requirement ids (`agent_runtime`, `repository`)
-the cockpit turns into guidance.
+`model` is the configured default coder alias target (legacy/global). Agent model selection is per-agent via `/api/agents`.
+Static checks are configured per repository via `/api/repo-checks` (discover/edit/save); the legacy
+`static_check_command`/`checks_auto` fields remain as fallback for repos with no saved check config.
+`ready` is true only when a repository and an agent runtime are both connected; `missing` names the
+requirement ids (`agent_runtime`, `repository`).
 
 ### `PUT /api/setup/runtime`
 Connect or replace the agent runtime. The credential is validated live against the provider,
@@ -264,6 +255,27 @@ commit.
 ```jsonc
 { "diff": "diff --git …", "files": ["src/…"] }
 ```
+
+## Repository static checks
+
+Static checks are defined per repository. The gate runs a repo's configured checks after rebase and only when the repo is touched (static diff against the recorded base / uncommitted changes is non-empty).
+
+### `GET /api/repo-checks?repo=owner/name`
+Returns the saved checks for the repository (defaults to the configured default repo).
+```json
+[
+  { "name": "npm-test", "command": "npm run test", "stage": "precommit", "source": "discovered" }
+]
+```
+
+### `PUT /api/repo-checks?repo=owner/name`
+Replaces the saved checks for the repository.
+```json
+{ "checks": [ { "name": "pytest", "command": "python3 -m pytest -q", "stage": "prepush", "source": "manual" } ] }
+```
+
+### `POST /api/repo-checks/discover?repo=owner/name`
+Discovers common static check commands from project markers (npm scripts, pytest, ruff/pyproject, Makefile targets), merges them with existing manual checks, persists, and returns the result.
 
 ### `POST /api/runs/{run_id}/pull-request/sync`
 Refresh `pr_state`/`merged_sha` from the repository provider (GitHub). Response: `200` + `Run`.

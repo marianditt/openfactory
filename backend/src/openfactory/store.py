@@ -577,3 +577,40 @@ class Store:
                 [(key, value, now) for key, value in values.items()],
             )
             await conn.commit()
+
+    # ── repo static checks ───────────────────────────────────────────────
+    # Static checks belong to a repository. Stored explicitly (manual or
+    # discovered-then-saved) so the gate runs exactly what the user configured.
+
+    async def list_repo_checks(self, repo: str) -> list[dict[str, Any]]:
+        rows = await self._read_all(
+            "SELECT repo, name, command, stage, source, updated_at FROM repo_checks "
+            "WHERE repo = ? ORDER BY name ASC",
+            (repo,),
+        )
+        return [dict(row) for row in rows]
+
+    async def replace_repo_checks(self, repo: str, checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        now = _iso(utcnow())
+        async with self._write_lock, connect(self.db_path) as conn:
+            await conn.execute("DELETE FROM repo_checks WHERE repo = ?", (repo,))
+            for item in checks:
+                await conn.execute(
+                    "INSERT INTO repo_checks (repo, name, command, stage, source, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        repo,
+                        item["name"],
+                        item["command"],
+                        item.get("stage", "precommit"),
+                        item.get("source", "manual"),
+                        now,
+                    ),
+                )
+            await conn.execute(
+                "INSERT INTO factory_settings (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (f"repo_checks_configured:{repo}", "1", now),
+            )
+            await conn.commit()
+        return await self.list_repo_checks(repo)

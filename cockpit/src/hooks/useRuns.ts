@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
-import type { Run, RunWorkflow } from "../lib/types";
+import type { RepoCheck, Run, RunWorkflow } from "../lib/types";
 
 const ACTIVE = new Set<Run["status"]>(["queued", "running", "needs_input"]);
 
@@ -8,17 +8,16 @@ export function useConfig() {
   return useQuery({ queryKey: ["config"], queryFn: api.config, staleTime: 60_000 });
 }
 
-function useSetupMutation<TInput>(
-  mutationFn: (input: TInput) => Promise<unknown>,
-) {
+function useSetupMutation<TInput>(mutationFn: (input: TInput) => Promise<unknown>) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn,
     onSuccess: () => {
       // Activation changes what every screen may do, so refresh the derived
-      // readiness and the agent/model catalog together.
+      // readiness and the agent/model/catalog data together.
       queryClient.invalidateQueries({ queryKey: ["config"] });
       queryClient.invalidateQueries({ queryKey: ["agents"] });
+      queryClient.invalidateQueries({ queryKey: ["repo-checks"] });
     },
   });
 }
@@ -140,13 +139,39 @@ export function useSetAgentModel() {
   });
 }
 
+export function useRepoChecks(repo?: string | null) {
+  return useQuery({
+    queryKey: ["repo-checks", repo ?? ""],
+    queryFn: () => api.repoChecks(repo ?? undefined),
+    staleTime: 10_000,
+  });
+}
+
+export function useSaveRepoChecks(repo?: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (checks: RepoCheck[]) => api.saveRepoChecks(checks, repo ?? undefined),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["repo-checks", repo ?? ""] });
+    },
+  });
+}
+
+export function useDiscoverRepoChecks(repo?: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.discoverRepoChecks(repo ?? undefined),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["repo-checks", repo ?? ""] });
+    },
+  });
+}
+
 export function useCancel(runId: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: () => api.cancel(runId!),
     onSuccess: (run) => {
-      // The response carries `cancel_requested` while the worker is still
-      // stopping the run; seeding the cache shows "Cancelling…" immediately.
       queryClient.setQueryData(["run", run.id], run);
       queryClient.invalidateQueries({ queryKey: ["run", runId] });
       queryClient.invalidateQueries({ queryKey: ["runs"] });
@@ -173,8 +198,6 @@ export function useRejectPullRequest(runId: string | null) {
       queryClient.setQueryData(["run", run.id], run);
       queryClient.invalidateQueries({ queryKey: ["run", runId] });
       queryClient.invalidateQueries({ queryKey: ["runs"] });
-      // Rejecting may resolve a pending `pr_review` interrupt instead of the
-      // respond endpoint, so the inbox must converge too.
       queryClient.invalidateQueries({ queryKey: ["interrupts", runId] });
       queryClient.invalidateQueries({ queryKey: ["inbox"] });
     },

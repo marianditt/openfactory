@@ -16,13 +16,12 @@ function SetupPrompt() {
         <div className="min-w-0 flex-1">
           <p className="text-[13px] font-semibold text-ink">Activate the factory to dispatch</p>
           <p className="mt-1 text-[11.5px] leading-relaxed text-ink-muted">
-            Connect a repository and an agent runtime in the cockpit. Predefined agents,
-            models, and runs stay disabled until both are ready.
+            Connect a repository and an agent runtime. Agents and runs stay disabled until both are ready.
           </p>
         </div>
-        <Link to="/setup">
+        <Link to="/settings/connectors">
           <Button variant="primary" size="sm">
-            Open setup
+            Open connectors
             <ArrowRight className="h-3.5 w-3.5" />
           </Button>
         </Link>
@@ -46,7 +45,7 @@ export default function RunsPage() {
           <h1 className="text-lg font-semibold tracking-tight text-ink">Dispatch</h1>
           <p className="text-[11px] text-ink-faint">
             {ready
-              ? `sandboxed ${config.data?.agent_runtime ?? "agent"} · ${config.data?.model ?? "…"} · one job at a time`
+              ? `sandboxed ${config.data?.agent_runtime ?? "agent"} · per-agent models · one job at a time`
               : "connect a repository and an agent runtime to start"}
           </p>
         </div>

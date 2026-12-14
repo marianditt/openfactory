@@ -4,6 +4,7 @@ import type {
   FactoryReadiness,
   Interrupt,
   PublicConfig,
+  RepoCheck,
   Run,
   RunEvent,
   RunWorkflow,
@@ -68,6 +69,17 @@ export const api = {
     request<AgentInfo>(`/agents/${name}/model`, {
       method: "PUT",
       body: JSON.stringify({ model }),
+    }),
+  repoChecks: (repo?: string | null) =>
+    request<RepoCheck[]>(`/repo-checks${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`),
+  saveRepoChecks: (checks: RepoCheck[], repo?: string | null) =>
+    request<RepoCheck[]>(`/repo-checks${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`, {
+      method: "PUT",
+      body: JSON.stringify({ checks }),
+    }),
+  discoverRepoChecks: (repo?: string | null) =>
+    request<RepoCheck[]>(`/repo-checks/discover${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`, {
+      method: "POST",
     }),
   runs: () => request<Run[]>("/runs"),
   run: (id: string) => request<Run>(`/runs/${id}`),

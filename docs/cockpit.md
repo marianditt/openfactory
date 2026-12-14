@@ -7,50 +7,44 @@ it obvious when a human decision is required.
 
 ## Navigation
 
-Four pages, reachable from a persistent navigation shell:
+Pages, reachable from a persistent navigation shell:
 
 | Page | Route | Purpose |
 | --- | --- | --- |
 | Runs | `/` | Dispatch a task, browse runs, jump into one. |
 | Inbox | `/inbox` | Every pending interrupt across all runs. |
-| Setup | `/setup` | Activate the factory: connect or switch the repository and agent runtime. |
-| Settings | `/settings` | Agent models, connector status, sandbox, PR review, keys. |
+| Settings | `/settings` | Settings hub (links to connectors/agents/checks). |
+| Connectors | `/settings/connectors` | Activate/manage runtime, model connector, repository, and per-repo static checks. |
+| Agents | `/settings/agents` | Agents grouped by workflow; model selected per agent. |
 | Run detail | `/runs/:id` | One run: status, phases, live stream, changes, attention. |
 
-- **Mobile (< lg)** — a fixed bottom tab bar with Runs / Inbox / Setup / Settings.
+- **Mobile (< lg)** — a fixed bottom tab bar with Runs / Inbox / Settings.
 - **Desktop (>= lg)** — a left rail with the same destinations; the page content
   sits in a centered column.
 - All pages scroll naturally. The shell keeps a sticky top bar.
 
 Deep links work: the dev server and nginx both fall back to `index.html`.
 
-## Activation and setup
+## Activation and connectors
 
 A fresh factory boots disconnected: no repository and no agent runtime, so it cannot
-run anything. Setup is the only place to change that, and it is repeatable — the
-operator can switch the runtime or repository at any time without restarting the stack.
+run anything. Connectors (under Settings) is the place to change that, and it is repeatable —
+the operator can switch the runtime or repository at any time without restarting the stack.
 
 - **Factory status** shows two requirements: agent runtime and repository, each with a
   connected/not-connected state. The factory is ready only when both are connected.
 - **Agent runtime** — pick a coding-agent runtime (OpenCode today; unavailable runtimes are
   marked *coming soon*), paste its API key, and the key is validated live before it is saved.
-  Validation is a no-cost auth check (listing the connector's models), so connecting never
-  depends on the preset model being billable — an OpenCode Go key connects fine even while
-  the preset still points at the balance-billed Console endpoint.
   The key is write-only: it goes to `.openfactory/.env` and is never returned by the API.
-  Saving or clearing it recreates only the model gateway so LiteLLM reads the new credential;
-  the backend, cockpit, and run state keep running. *Replace key* and *Disconnect* are available
-  once connected.
-- **Model connector** — the preset the model gateway routes through; pick the one your OpenCode
-  plan pays for (Console pay-as-you-go, Go subscription, or a custom OpenAI-compatible endpoint).
-  Switching applies the preset's endpoint and default models (the implementer and the planner
-  each follow their preset), persists the choice in the
-  database, `.env`, and the manifest (so `openfactory up` re-renders the same gateway), and
-  recreates only the gateway service. The model picker
-  can change either agent's model afterwards and preflights each candidate model.
+  Saving or clearing it recreates only the model gateway so LiteLLM reads the new credential.
+- **Model connector** — the preset the model gateway routes through. Switching applies the preset
+  and recreates only the gateway service. Model choice is per agent (Agents page), not global.
 - **Repository** — enter `owner/name`, an optional default branch, and a repository token.
-  The token is validated for read and push access before it is saved. *Switch repository* and
-  *Disconnect* are available once connected.
+  The token is validated for read and push access before it is saved.
+- **Static checks (per repository)** — define or discover static checks for the connected repo.
+  Discover applies static strategies (npm lint/typecheck/test, pytest, ruff, make lint/test);
+  Edit lets you add/remove/change commands and stage (`precommit`/`prepush`). Saved checks run
+  after rebase and only when the repo is touched (static `base_sha..HEAD` diff is non-empty).
 - **Gating** — while either requirement is missing, an amber banner and a Runs-page prompt
   replace the composer, Inbox explains that nothing can pause yet, agent model switches are
   disabled, and `POST /api/runs` returns guidance instead of creating a run.

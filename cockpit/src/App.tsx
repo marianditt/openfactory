@@ -3,11 +3,12 @@ import { PlugZap } from "lucide-react";
 import { MobileNav, SideNav } from "./components/AppNav";
 import { TopBar } from "./components/TopBar";
 import { useConfig, useInbox } from "./hooks/useRuns";
+import AgentsPage from "./pages/AgentsPage";
+import ConnectorsPage from "./pages/ConnectorsPage";
 import InboxPage from "./pages/InboxPage";
 import RunPage from "./pages/RunPage";
 import RunsPage from "./pages/RunsPage";
 import SettingsPage from "./pages/SettingsPage";
-import SetupPage from "./pages/SetupPage";
 
 function ActivationBanner() {
   return (
@@ -19,10 +20,10 @@ function ActivationBanner() {
           runs and model changes.
         </span>
         <Link
-          to="/setup"
+          to="/settings/connectors"
           className="shrink-0 rounded-md border border-amber-400/40 px-2 py-0.5 font-medium text-amber-200 transition hover:bg-amber-400/15"
         >
-          Open setup
+          Open connectors
         </Link>
       </div>
     </div>
@@ -34,11 +35,15 @@ export default function App() {
   const inbox = useInbox();
   const location = useLocation();
   const pending = inbox.data?.length ?? 0;
-  const showBanner = Boolean(config.data && !config.data.ready && location.pathname !== "/setup");
+  const showBanner = Boolean(
+    config.data &&
+      !config.data.ready &&
+      !location.pathname.startsWith("/settings/connectors"),
+  );
 
   return (
     <div className="flex min-h-screen flex-col">
-      <TopBar config={config.data} pending={pending} />
+      <TopBar config={config.data} />
       {showBanner && <ActivationBanner />}
 
       <div className="flex flex-1">
@@ -48,8 +53,10 @@ export default function App() {
             <Route path="/" element={<RunsPage />} />
             <Route path="/runs/:runId" element={<RunPage />} />
             <Route path="/inbox" element={<InboxPage />} />
-            <Route path="/setup" element={<SetupPage />} />
             <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/settings/connectors" element={<ConnectorsPage />} />
+            <Route path="/settings/agents" element={<AgentsPage />} />
+            <Route path="/setup" element={<Navigate to="/settings/connectors" replace />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </main>
