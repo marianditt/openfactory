@@ -565,6 +565,14 @@ class Store:
         rows = await self._read_all("SELECT key, value FROM factory_settings")
         return {row["key"]: row["value"] for row in rows}
 
+    async def get_factory_setting(self, key: str) -> str | None:
+        rows = await self._read_all(
+            "SELECT value FROM factory_settings WHERE key = ?", (key,)
+        )
+        if not rows:
+            return None
+        return str(rows[0]["value"])
+
     async def set_factory_settings(self, values: dict[str, str]) -> None:
         if not values:
             return
