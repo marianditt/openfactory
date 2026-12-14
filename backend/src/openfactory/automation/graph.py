@@ -3,13 +3,17 @@
     intake → guard → code → checks → commit → verify → publish → review → merge → done
 
 `code` may pause through `clarify` when the agent asks a question. `checks`
-(pre-commit) and `verify` (pre-push) run the static-checks gate: failures go
-back into the same persistent agent session as a report to fix, and once the
-configured fix attempts are exhausted a `gate_pause` interrupt lets the human
-decide between continuing or failing the run. Everything with side effects
-happens before its interrupt, so resuming never repeats a commit or a push;
-a fix after `verify` produces a *new* commit. Providers that do not support
-pull requests stop after `verify`.
+(pre-commit) and `verify` (pre-push) run the static-checks gate: every
+non-empty gate first completes a rebase onto the latest selected base (a
+conflict is resolved autonomously by the same persistent session, bounded
+by the configured attempts, and never pauses the run), so the checks always
+judge the work as it would land on the fresh tip. Failures go back into the
+same session as a report to fix, and once the configured fix attempts are
+exhausted a `gate_pause` interrupt lets the human decide between continuing
+or failing the run. Everything with side effects happens before its
+interrupt, so resuming never repeats a commit or a push; a fix after `verify`
+produces a *new* commit. Providers that do not support pull requests stop
+after `verify`.
 
 The agent session itself lives on disk (see `agents.runtime`); the graph
 state carries only a small handle, so restarts, interrupts, and idle waits
@@ -26,10 +30,10 @@ from pathlib import Path
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from ..agents.base import AgentHandle, AgentRunner
+from ..agents.base import AgentHandle, AgentRunner, ConflictReport
 from ..checks import PRECOMMIT, PREPUSH, GateRunner, resolve_checks
 from ..config import Settings
-from ..connectors.repos import RepoProvider, get_repo_provider
+from ..connectors.repos import RebaseResult, RepoProvider, get_repo_provider
 from ..events import EventRecorder
 from ..store import Store
 from .state import RunState
@@ -230,8 +234,193 @@ def build_graph(deps: GraphDeps, checkpointer):
             "question": result.question if result.status == "question" else None,
         }
 
+    async def _settle_base(
+        state: RunState, provider: RepoProvider, phase: str
+    ) -> tuple[RebaseResult, AgentHandle]:
+        """Complete the move onto the latest selected base, without the human.
+
+        The provider refreshes its mirror and replays the run branch onto the
+        base here — inside the gate, before any check runs — so the checks only
+        ever judge the work as it would land on the fresh tip, never a
+        half-moved workspace. A conflict is resolved through the persistent
+        implementer session: the stopped rebase is reported to it as the
+        round's input, its file edits are staged, and the rebase is continued
+        — repeating while the move reports new conflicts, bounded by
+        `checks_attempts` sends per rebase. A question, an agent error, or an
+        exhausted bound fails the run with the latest report; the cockpit is
+        never interrupted mid-move, and no check runs before the move lands.
+
+        Returns the settled `RebaseResult` and the (possibly reattached)
+        session handle.
+        """
+        run_id = state["run_id"]
+        workspace = Path(state["workspace"])
+        repo = state.get("repo")
+
+        async def agent_emit(*args, **kwargs):
+            return await emit(run_id, *args, **kwargs)
+
+        result = await provider.rebase(workspace, repo)
+        if result.status != "conflict":
+            return result, handle_of(state)
+
+        previous = handle_of(state)
+        handle = previous
+        for send in range(1, settings.checks_attempts + 1):
+            await emit(
+                run_id,
+                "log",
+                f"The rebase onto {result.base_branch or 'the latest base'} "
+                f"stopped with {len(result.conflicts)} conflict(s); the "
+                f"implementer resolves them (round {send} of "
+                f"{settings.checks_attempts}).",
+                {
+                    "stream": "system",
+                    "phase": phase,
+                    "conflicts": list(result.conflicts),
+                    "round": send,
+                },
+            )
+            # Reattach the persistent implementer. The conflict bound is its
+            # own, per rebase; the gate's fix-attempt budget rides untouched.
+            handle = await agent.open(run_id, emit=agent_emit)
+            handle.attempts = previous.attempts
+            report = ConflictReport(
+                base_branch=result.base_branch,
+                base_sha=result.base_sha,
+                head_sha=result.head_sha,
+                conflicts=list(result.conflicts),
+                output=result.output,
+            )
+            outcome = None
+            for attempt in range(settings.agent_rate_limit_retries + 1):
+                outcome = await agent.send(
+                    handle,
+                    task=state["task"],
+                    answer=None,
+                    check_report=None,
+                    conflict_report=report,
+                    workspace=workspace,
+                    repo_context=state.get("repo_context") or "",
+                    emit=agent_emit,
+                    run_id=run_id,
+                )
+                if outcome.status != "rate_limited":
+                    break
+                if attempt < settings.agent_rate_limit_retries:
+                    wait = settings.agent_rate_limit_backoff * (attempt + 1)
+                    await emit(
+                        run_id,
+                        "log",
+                        f"Rate limited; retrying in {wait}s",
+                        {"stream": "system", "phase": phase, "retry": attempt + 1},
+                    )
+                    await asyncio.sleep(wait)
+            latest = result.output.strip()[:_REPORT_IN_EVENT]
+            if outcome is not None and outcome.status == "rate_limited":
+                raise RuntimeError(
+                    outcome.error
+                    or "the implementer stayed rate-limited while resolving the "
+                    "rebase conflicts; try again later"
+                )
+            if outcome.status == "question":
+                raise RuntimeError(
+                    "the implementer asked a question during a rebase conflict "
+                    "round; conflict rounds are autonomous, so the run fails "
+                    f"instead of pausing for an answer: {outcome.question or outcome.text}"
+                    f"\n\n{latest}"
+                )
+            if outcome.status == "error":
+                raise RuntimeError(
+                    (outcome.error or "the implementer failed to resolve the rebase conflicts")
+                    + f"\n\n{latest}"
+                )
+            if outcome.status != "done":
+                raise RuntimeError(
+                    "the implementer returned an unknown status during a rebase "
+                    f"conflict round: {outcome.status}"
+                )
+            result = await provider.continue_rebase(workspace, repo)
+            if result.status != "conflict":
+                await emit(
+                    run_id,
+                    "log",
+                    "The rebase conflicts were resolved; the run branch now "
+                    "sits on the latest base.",
+                    {"stream": "system", "phase": phase},
+                )
+                return result, handle
+        raise RuntimeError(
+            "the rebase onto the latest base could not be completed within "
+            f"{settings.checks_attempts} conflict-resolution attempt(s) by the "
+            "implementer; the stopped rebase is left in the workspace with both "
+            f"sides of every conflict:\n{result.output.strip()[:_REPORT_IN_EVENT]}"
+        )
+
+    async def _persist_move(
+        state: RunState, provider: RepoProvider, result: RebaseResult, phase: str
+    ) -> RunState:
+        """Record a landed move: refreshed base, rewritten commit, diff metadata.
+
+        A landed rebase reports the base it moved onto and where the run
+        branch now sits. The refreshed `base_sha` is what every later diff —
+        the commit's, the API's — is computed from, so it is persisted to the
+        store right away. When the move rewrote an existing run commit (the
+        prepush case), the stale `commit_sha` is replaced and the committed
+        diff metadata is recomputed against the moved base, so nothing recorded
+        about the run points at commits that no longer exist.
+        """
+        run_id = state["run_id"]
+        workspace = Path(state["workspace"])
+        base = result.base_sha
+        head = result.head_sha
+        old_base = state.get("base_sha")
+        old_commit = state.get("commit_sha")
+        base_moved = bool(base and base != old_base)
+        rewritten = bool(old_commit and head and head != old_commit)
+        if not base_moved and not rewritten:
+            return {}
+        updates: RunState = {}
+        store_fields: dict = {}
+        if base_moved:
+            updates["base_sha"] = base
+            store_fields["base_sha"] = base
+        if rewritten:
+            updates["commit_sha"] = head
+            store_fields["commit_sha"] = head
+            _, files = await provider.diff(
+                workspace, base or old_base
+            )
+            updates["changed_files"] = files
+        await store.update_run(run_id, **store_fields)
+        if base_moved:
+            await emit(
+                run_id,
+                "log",
+                f"The base moved to {base[:10]}; the run branch was rebased "
+                "onto it.",
+                {"stream": "system", "phase": phase, "base_sha": base, "head_sha": head},
+            )
+        if rewritten:
+            await emit(
+                run_id,
+                "log",
+                f"The rebase rewrote the run commit {old_commit[:10]} → "
+                f"{head[:10]}.",
+                {"stream": "system", "phase": phase, "commit_sha": head, "base_sha": base},
+            )
+        return updates
+
     async def _gate(state: RunState, phase: str, stage: str) -> RunState:
-        """Run one gate stage; on failure authorize a fix round or pause."""
+        """Run one gate stage; on failure authorize a fix round or pause.
+
+        Every non-empty gate — first rounds and fix rounds alike — first
+        completes the workspace's rebase onto the latest selected base (see
+        `_settle_base`), so checks never run against a half-moved workspace,
+        and a landed move refreshes the recorded base (and the run commit when
+        it was rewritten) before the checks run. Stages with no checks stay
+        skipped, move and all.
+        """
         run_id = state["run_id"]
         workspace = Path(state["workspace"])
         specs = resolve_checks(settings, workspace, stage)
@@ -257,8 +446,11 @@ def build_graph(deps: GraphDeps, checkpointer):
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
 
+        provider = provider_for(state)
+        settled, handle = await _settle_base(state, provider, phase)
+        updates = await _persist_move(state, provider, settled, phase)
+
         outcome = await gate.run(workspace, specs, run_id=run_id, emit=agent_emit)
-        handle = handle_of(state)
         if outcome.passed:
             await emit(
                 run_id,
@@ -267,6 +459,7 @@ def build_graph(deps: GraphDeps, checkpointer):
                 {"phase": phase, "passed": True, "failed": []},
             )
             return {
+                **updates,
                 "check_report": None,
                 "check_stage": None,
                 "agent_handle": {**handle.to_dict(), "attempts": 0},
@@ -292,6 +485,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             },
         )
         return {
+            **updates,
             "check_report": report,
             "check_stage": phase,
             "agent_handle": handle.to_dict(),
