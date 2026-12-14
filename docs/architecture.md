@@ -109,28 +109,55 @@ tokens, and component inventory: [`cockpit.md`](cockpit.md).
 1. User submits `{task, repo?, issue?}` in the cockpit → `POST /api/runs`.
 2. Backend inserts a `queued` run and emits `run.created`.
 3. Worker claims it (atomically `queued → running`) and emits `run.status` + `phase.started`.
-4. LangGraph runs `intake → code`. The `code` node opens the run's **persistent
-   agent session** on disk and sends the task; the implementer may return a
-   clarifying question.
+4. LangGraph runs the implement graph
+   `intake → guard → code → checks → commit → verify → publish → review → merge → done`;
+   the `guard` nodes re-check cancellation, and every loop below re-enters
+   through them. The `code` node opens the run's **persistent agent session**
+   on disk and sends the task; the implementer may return a clarifying
+   question.
 5. If a question exists, the `clarify` node calls LangGraph `interrupt()`; the run becomes
    `needs_input` and an `agent_question` interrupt is stored/emitted. The worker stops.
 6. Cockpit shows the card; user answers → `POST /api/runs/{id}/interrupts/{iid}/respond`.
 7. Backend marks the interrupt answered, re-queues the run for resume. The worker calls the graph
    with `Command(resume=answer)`; `clarify` returns and the graph continues — with the *same*
    agent session, so the answer arrives with the full conversation in context.
-8. `checks` runs the configured **static checks** in a gate container. Failures
-   are reported back into the agent session as a fix prompt; after the
-   configured attempts (`OPENFACTORY_CHECKS_ATTEMPTS`) a `graph_decision`
-   interrupt asks the human to keep fixing or fail the run. `commit` records
-   branch/sha and diff, and `verify` runs the heavier pre-push checks the same
-   way (a fix after `verify` produces a new commit).
-9. For pull-request providers, `publish` pushes the branch and opens a PR. The backend owns the
-   token; the job workspace was cloned from a local mirror and never had credentials.
-10. When `OPENFACTORY_PR_REVIEW=1`, `review` raises a `pr_review` interrupt. Approving resumes the
+8. The gates run the configured **static checks** — `checks` (precommit) after
+   every coding round, `verify` (prepush) once before the push/PR — and every
+   non-empty gate first completes a **rebase onto the latest selected base**
+   (ADR 0021; a no-op for providers without an upstream). The provider
+   refreshes its backend-owned mirror and the run's git dir fetches from it,
+   so the base is the upstream's fresh tip and the workspace still never sees
+   a credential; the run branch is then replayed onto it, with staged,
+   unstaged, and untracked work snapshotted aside and restored exactly when
+   the move lands — no temporary WIP commit is ever created. A stage with
+   nothing configured skips the move too. Only then do the checks run, in a
+   gate container, against the work as it would land on the fresh tip — never
+   a half-moved workspace.
+9. A rebase conflict is resolved autonomously, never by pausing the run. The
+   stopped rebase is reported into the same agent session (base, head, the
+   conflicted paths); the implementer resolves by editing files alone, and the
+   backend validates the resolutions, stages them on its behalf, and continues
+   the rebase — repeating while the move reports new conflicts, bounded by
+   `OPENFACTORY_CHECKS_ATTEMPTS` conflict rounds per rebase, a budget separate
+   from the gate's fix attempts. A question, an agent error, or an exhausted
+   bound **fails the run** with the stopped rebase left in the workspace, both
+   sides of every conflict intact for inspection. When a move lands, the
+   run's recorded base sha is refreshed — and a prepush move that rewrote the
+   run commit replaces the stale commit sha and recomputes the changed files,
+   so nothing recorded about the run points at commits that no longer exist.
+10. A failing check report goes back into the same agent session as a fix
+    prompt and the graph loops through `guard → code` (after `commit`, the fix
+    re-commits: a fix after `verify` produces a new commit). After
+    `OPENFACTORY_CHECKS_ATTEMPTS` failed fix rounds the `gate_pause` node raises
+    a `graph_decision` interrupt asking the human to keep fixing or fail the
+    run. `commit` records branch/sha and the diff against the latest base.
+11. For pull-request providers, `publish` pushes the branch and opens a PR. The backend owns the
+    token; the job workspace was cloned from a local mirror and never had credentials.
+12. When `OPENFACTORY_PR_REVIEW=1`, `review` raises a `pr_review` interrupt. Approving resumes the
     graph and merges; rejecting closes the PR on the provider; leaving it open ends the run
     with the PR still open. The cockpit can re-sync PR state from GitHub at any time, and can
     reject an open PR later from the run's PR card (`POST /pull-request/close`).
-11. The `done` node closes the agent session (key revoked, directory deleted).
+13. The `done` node closes the agent session (key revoked, directory deleted).
     Run becomes `succeeded` (or `failed` with an error event — the runner
     closes the session on that path too). Cockpit shows the diff and PR.
 
@@ -209,6 +236,10 @@ interrupts(id, run_id, kind, title, body, payload, status, response, created_at,
 - `workflow` selects the graph (`implement` default, `plan`); `issue_links` is the JSON array
   of issues a plan run filed, in order. Both decode tolerantly: a garbage or legacy value
   degrades to the coding pipeline / "nothing filed yet", never a crash.
+- `base_sha` and `commit_sha` are live metadata, not just intake records: a gate rebase that
+  moves the run onto a newer tip refreshes them (a prepush move that rewrites the run commit
+  replaces the stale sha), so every later diff is computed against the latest base and nothing
+  recorded about the run points at commits that no longer exist.
 - `events` is append-only and drives SSE replay (`Last-Event-ID`).
 - LangGraph checkpoints live in a separate SQLite database managed by the checkpointer.
 - Persistent agent sessions live on disk under `.openfactory/data/agents/<run>/`:
@@ -269,23 +300,32 @@ The agent is untrusted. Layered controls:
 7. **Git credential isolation** — the backend keeps a token-bearing mirror. Jobs get a
    credential-free clone (git metadata outside the mount, no `.git` in the workspace). The backend
    commits via the separate git dir, then pushes from the backend and opens the PR. The token is
-   passed per git command and never written to config or remotes. Because the workspace is chowned
+   passed per git command and never written to config or remotes. The pre-gate rebase rides the
+   same boundary: the backend refreshes the mirror, fetches the run's git dir from it, and drives
+   the rebase while the agent only ever edits files. Because the workspace is chowned
    to the agent uid, backend git passes `safe.directory` explicitly.
 
 ## 8. Git isolation & credentials
 
 ```
 backend mirror (has PAT)
-      │  clone file:///… (no credentials)
+      │  clone file:///… (no credentials)                     prepare
       ▼
-job workspace (sandbox, no remote creds)
-      │  agent edits + backend commit
+job workspace (sandbox, no remote creds, no .git)
+      │  agent edits files; backend snapshots WIP, fetches
+      │  the mirror, rebases before every gate, commits    (no credentials)
       ▼
 backend  git push <github-url>   (PAT passed per command, backend only)
       │  REST API
       ▼
 GitHub → PR → review/merge
 ```
+
+Only the backend ever touches Git metadata and credentials: the agent's whole interface to the
+repository is the workspace's files. Every git operation — the token-bearing mirror refresh, the
+per-run fetch from that local mirror, the pre-gate rebase and its continuation, the commit, and
+the push — runs against the git dir outside the sandbox mount, with the token passed per command
+and never written to config or remotes.
 
 Local-directory providers (including the test factory's fixture) skip mirror/push/PR; the
 workspace/commit/diff path is the same.
@@ -329,16 +369,24 @@ Details, exact config, and the result protocol:
 
 ### Static checks gate
 
-The `checks` node runs **precommit** checks after every coding round and the
-`verify` node runs **prepush** checks once before the push/PR — each in a
-short-lived gate container (same hardened sandbox image, workspace mounted, no
-model access, no egress). A failing report is sent back into the same agent
-session with instructions to fix; when the configured fix attempts are
-exhausted, a `graph_decision` interrupt lets the human continue or fail the
-run. Checks come from settings, the manifest, or opt-in per-repo discovery
-(ruff, make targets, npm scripts, pytest); nothing configured means nothing
-runs. Commands execute with `bash -lc`, so the image must contain the
-toolchain.
+Each gate — `checks` (**precommit**, after every coding round) and `verify`
+(**prepush**, once before the push/PR) — opens by completing the workspace's
+rebase onto the latest selected base: the provider refreshes its backend-owned
+mirror, the run's git dir fetches from it, committed work is replayed, and
+staged, unstaged, and untracked work rides through in a snapshot that is
+restored exactly when the move lands. Only then do the configured checks run,
+in a short-lived gate container (same hardened sandbox image, workspace
+mounted, no model access, no egress), judging the work as it would land on the
+fresh tip. A rebase conflict is reported into the same agent session and
+resolved by editing files; the backend validates the resolutions, stages them,
+and continues the rebase — autonomously, bounded by `OPENFACTORY_CHECKS_ATTEMPTS`
+conflict rounds per rebase, and never by pausing the run (ADR 0021). A failing
+check report is sent back into the same agent session with instructions to
+fix; when the configured fix attempts are exhausted, a `graph_decision`
+interrupt lets the human continue or fail the run. Checks come from settings,
+the manifest, or opt-in per-repo discovery (ruff, make targets, npm scripts,
+pytest); nothing configured means nothing runs — no move and no checks.
+Commands execute with `bash -lc`, so the image must contain the toolchain.
 
 ## 10. LiteLLM gateway
 
