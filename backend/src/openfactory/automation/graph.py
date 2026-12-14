@@ -435,6 +435,22 @@ def build_graph(deps: GraphDeps, checkpointer):
             if stored or configured == "1":
                 repo_checks = [CheckSpec(**{k: v for k, v in item.items() if k in ("name", "command", "stage")}) for item in stored]
         specs = resolve_checks(settings, workspace, stage, repo_checks=repo_checks)
+        if not specs:
+            await emit(
+                run_id, "phase.started", "Checks skipped", {"phase": phase, "skipped": True}
+            )
+            await emit(
+                run_id,
+                "phase.finished",
+                "No checks configured",
+                {"phase": phase, "skipped": True},
+            )
+            handle = handle_of(state)
+            return {
+                "check_report": None,
+                "check_stage": None,
+                "agent_handle": {**handle.to_dict(), "attempts": 0},
+            }
 
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
@@ -462,23 +478,6 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "phase.finished",
                 "No repo changes; checks skipped",
                 {"phase": phase, "skipped": True, "reason": "repo_not_touched"},
-            )
-            return {
-                **updates,
-                "check_report": None,
-                "check_stage": None,
-                "agent_handle": {**handle.to_dict(), "attempts": 0},
-            }
-
-        if not specs:
-            await emit(
-                run_id, "phase.started", "Checks skipped", {"phase": phase, "skipped": True}
-            )
-            await emit(
-                run_id,
-                "phase.finished",
-                "No checks configured",
-                {"phase": phase, "skipped": True},
             )
             return {
                 **updates,

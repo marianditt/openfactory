@@ -109,7 +109,7 @@ class Upstream:
             path.write_text(text, encoding="utf-8")
         _git("add", "-A", cwd=self.source)
         _git("commit", "-m", message, cwd=self.source)
-        _git("push", "--quiet", str(self.remote), f"{branch}:{branch}")
+        _git("push", "--quiet", str(self.remote), f"{branch}:{branch}", cwd=self.source)
         return _git("rev-parse", "HEAD", cwd=self.source)
 
 
@@ -1050,6 +1050,26 @@ async def test_fixture_provider_rebase_is_an_explicit_noop(tmp_path: Path) -> No
     assert continued.conflicts == []
     assert continued.output
     assert await provider.diff(workspace, base_sha) == ("", [])
+
+
+async def test_github_provider_has_uncommitted_changes(
+    tmp_path: Path, upstream: Upstream
+) -> None:
+    settings = _run_settings(tmp_path)
+    settings.ensure_dirs()
+    provider = GitHubRepoProvider(settings)
+    workspace = settings.workspaces_dir / "run_dirty"
+    git_dir = settings.git_dirs_dir / "run_dirty.git"
+
+    await provider.prepare(workspace, "owner/name")
+
+    assert await provider.has_uncommitted_changes(workspace) is False
+    (workspace / "notes.txt").write_text("dirty\n", encoding="utf-8")
+    assert await provider.has_uncommitted_changes(workspace) is True
+
+    # staged changes also count
+    _workspace_git(git_dir, workspace, "add", "notes.txt")
+    assert await provider.has_uncommitted_changes(workspace) is True
 
 
 async def test_github_issue_tracker_files_issues(settings: Settings) -> None:

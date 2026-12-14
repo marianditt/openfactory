@@ -184,6 +184,15 @@ async def test_garbage_rows_decode_to_defaults(tmp_path: Path) -> None:
     assert run.issue_links == []
 
 
+async def test_factory_setting_round_trip(store: Store) -> None:
+    assert await store.get_factory_setting("missing") is None
+    await store.set_factory_settings({"repo_checks_configured:owner/name": "1", "x": "y"})
+    assert await store.get_factory_setting("repo_checks_configured:owner/name") == "1"
+    assert await store.get_factory_setting("x") == "y"
+    # plural API still works
+    assert (await store.get_factory_settings())["x"] == "y"
+
+
 async def test_migration_adds_cancel_requested(tmp_path: Path) -> None:
     """Databases created before the flag existed gain the column."""
     db_path = tmp_path / "legacy.db"

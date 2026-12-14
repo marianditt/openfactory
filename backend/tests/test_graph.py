@@ -565,6 +565,28 @@ async def test_cancel_wins_over_a_pending_question(settings: Settings) -> None:
 # ── the gate's rebase onto the latest selected base ─────────────────────────
 
 
+async def test_empty_gate_stage_skips_rebase_and_checks(settings: Settings) -> None:
+    """A stage with no configured checks is skipped without running git/gate work."""
+
+    settings.static_check_command = None
+    settings.checks = []
+    settings.checks_auto = False
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    provider = _scripted(settings)
+    agent = FakeAgent(settings, ask=False)
+    gate = RecordingGate(settings, provider.order)
+
+    run_id = await _drive(settings, store, agent, gate)
+
+    finished = await store.get_run(run_id)
+    assert finished is not None
+    assert finished.status is RunStatus.SUCCEEDED
+    # No checks configured => no rebase, no gate execution.
+    assert provider.order == []
+
+
 async def test_gate_completes_a_rebase_before_every_check_round(
     settings: Settings,
 ) -> None:
