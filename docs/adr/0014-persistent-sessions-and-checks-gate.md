@@ -49,6 +49,18 @@ persistence is *for*. After `OPENFACTORY_CHECKS_ATTEMPTS` failed fix rounds the 
 containers use the same hardened sandbox image (workspace mounted, no key, no egress), so the
 toolchain must be baked into the image.
 
+> **Update (2026-12-14):** a non-empty gate no longer opens on the tree the agent happened to
+> leave behind. It first completes a rebase onto the latest selected base — the provider refreshes
+> its mirror, the run's git dir fetches from it (no credential reaches the workspace), committed
+> work is replayed, and staged, unstaged, and untracked work is snapshotted aside and restored
+> exactly when the move lands. A stopped rebase is resolved through the same persistent session:
+> the implementer edits the conflicted files, the backend stages and continues the rebase,
+> autonomously and bounded by `OPENFACTORY_CHECKS_ATTEMPTS` conflict rounds per rebase — never by
+> pausing the run, which instead fails with the stopped rebase preserved in the workspace. A
+> landed move refreshes the recorded base, and a prepush move that rewrote the run commit replaces
+> the stale head. The full contract — WIP preservation, crash-resumable half-moves, base/head
+> metadata — is [ADR 0021](0021-pre-gate-rebase-and-conflict-ownership.md).
+
 Checks are configured by name, human input first: the simple
 `OPENFACTORY_STATIC_CHECK_COMMAND`, the manifest's `checks:` list (multi-language, staged), and
 opt-in per-repo auto-discovery (ruff, make targets, npm scripts, pytest). Nothing configured —
@@ -67,3 +79,5 @@ the default — executes nothing, so the gate never surprises a deployment.
 - The graph re-runs `commit` when a verify failure is fixed, producing a new commit — a
   deliberate exception to "never repeat side effects on resume", since each re-entry is a new
   commit rather than a repeated one.
+- Every non-empty gate now costs a mirror refresh and a fetch before its checks run; a stage
+  with nothing configured skips the move entirely, so the default deployment pays nothing.
