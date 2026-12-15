@@ -153,6 +153,77 @@ async def test_sandbox_cancellation_stops_the_container(
     assert len(removed) == 1
 
 
+async def test_sandbox_rebuilds_a_pruned_image_and_retries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A reset that prunes the local image must not fail the next run."""
+    # The backend sees the factory directory mounted read-only, with the
+    # checkout one level below it — the layout used by the running stack.
+    checkout = tmp_path / "openfactory" / "docker" / "sandbox"
+    checkout.mkdir(parents=True)
+    (checkout / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    settings = Settings(
+        _env_file=None,
+        host_workspaces_dir=tmp_path,
+        project_dir=tmp_path,
+    )
+    monkeypatch.setattr(DockerSandbox, "_binary", lambda self: "/usr/bin/docker")
+    calls: list[list[str]] = []
+
+    class _Stream:
+        def __init__(self, data: bytes = b"") -> None:
+            self.data = data
+            self.sent = False
+
+        async def read(self, n: int = -1) -> bytes:
+            if self.sent:
+                return b""
+            self.sent = True
+            return self.data
+
+    class _Process:
+        def __init__(self, code: int, stderr: bytes = b"") -> None:
+            self.returncode: int | None = code
+            self.stdout = _Stream()
+            self.stderr = _Stream(stderr)
+            self._stderr = stderr
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            return self.returncode or 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"", self._stderr
+
+    async def fake_exec(*argv: str, **_kwargs: object) -> _Process:
+        calls.append(list(argv))
+        if argv[1] == "run":
+            if sum(call[1] == "run" for call in calls) == 1:
+                return _Process(
+                    125,
+                    b"Unable to find image 'openfactory-sandbox:dev' locally\n"
+                    b"pull access denied for openfactory-sandbox\n",
+                )
+            return _Process(0)
+        if argv[1] == "build":
+            return _Process(0)
+        raise AssertionError(f"unexpected docker call: {argv}")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    result = await DockerSandbox(settings).run(
+        tmp_path, ["opencode", "run"], run_id="run_pruned"
+    )
+
+    assert result.returncode == 0
+    builds = [call for call in calls if call[1] == "build"]
+    assert len(builds) == 1
+    assert "-t" in builds[0] and "openfactory-sandbox:dev" in builds[0]
+    assert builds[0][-1] == str(checkout)
+    assert sum(call[1] == "run" for call in calls) == 2
+
+
 async def test_gateway_issues_and_revokes_virtual_key() -> None:
     calls: list[tuple[str, str]] = []
 
@@ -296,6 +367,12 @@ def test_compose_gives_litellm_a_key_database() -> None:
     assert "5432" in litellm["environment"]["DATABASE_URL"]
     # The key database must never be reachable from job sandboxes.
     assert services["litellm-db"]["networks"] == ["default"]
+    # LiteLLM must be healthy before the backend starts, otherwise runs fail
+    # with "could not reach the LiteLLM gateway" (DNS/connect race on reset/up).
+    assert litellm["healthcheck"]["test"]
+    backend = services["backend"]
+    depends = backend["depends_on"]
+    assert depends["litellm"]["condition"] == "service_healthy"
 
 
 def test_compose_never_clobbers_env_file_secrets() -> None:

@@ -165,7 +165,13 @@ def _ensure_state_dir(target: Path) -> Path:
     """
     state = target / STATE_DIR
     data = state / "data"
-    for path in (state, data, data / "postgres", state / "skills"):
+    for path in (
+        state,
+        data,
+        data / "postgres",
+        state / "skills",
+        state / "openfactory_plugins",
+    ):
         try:
             path.mkdir(parents=True, exist_ok=True)
         except PermissionError:
@@ -1073,6 +1079,56 @@ def _run_cmd(command: list[str], *, cwd: Path | None = None, env: dict[str, str]
         return subprocess.CompletedProcess(command, 1, "", str(exc))
 
 
+_OF_COMPOSE_SERVICES = {"litellm-db", "litellm", "backend", "cockpit"}
+
+
+def _discover_compose_project(target: Path) -> str | None:
+    """Find a running OpenFactory stack when the generated Compose file is gone.
+
+    `reset` must shut the factory down before deleting its state. A previous
+    reset (or a deleted `.openfactory/`) can leave containers running with no
+    Compose file to drive `compose down`; their labels still identify the
+    project, so use those to stop the stack instead of orphaning it.
+    """
+    docker = shutil.which("docker")
+    if docker is None:
+        return None
+    listed = _run_cmd(
+        [docker, "ps", "-aq", "--filter", "label=com.docker.compose.project"],
+        timeout=30,
+    )
+    ids = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+    matches: list[tuple[str, str]] = []
+    for container_id in ids:
+        inspected = _run_cmd(
+            [
+                docker,
+                "inspect",
+                container_id,
+                "--format",
+                '{{index .Config.Labels "com.docker.compose.project"}}|'
+                '{{index .Config.Labels "com.docker.compose.service"}}|'
+                '{{index .Config.Labels "com.docker.compose.project.working_dir"}}',
+            ],
+            timeout=20,
+        )
+        parts = inspected.stdout.strip().split("|")
+        if len(parts) < 2:
+            continue
+        project, service = parts[0].strip(), parts[1].strip()
+        workdir = parts[2].strip() if len(parts) > 2 else ""
+        if project and service in _OF_COMPOSE_SERVICES:
+            matches.append((project, workdir))
+
+    for project, workdir in matches:
+        try:
+            if workdir and Path(workdir).resolve() == target.resolve():
+                return project
+        except OSError:
+            continue
+    return matches[0][0] if matches else None
+
+
 def _docker_cleanup(target: Path, *, keep_data: bool) -> None:
     """Best-effort removal of OpenFactory Docker artifacts.
 
@@ -1088,9 +1144,38 @@ def _docker_cleanup(target: Path, *, keep_data: bool) -> None:
     manifest = _try_manifest(target)
     stack = _stack_root()
     compose_env = _compose_env(manifest, stack) if manifest else dict(os.environ)
+    project_name = manifest.project.name if manifest else _project_name(target)
     compose_file = target / COMPOSE_PATH
+    compose_base: list[str] | None = None
     if compose_file.is_file():
-        args = [*_compose_base(target), "down", "--remove-orphans", "--rmi", "all"]
+        compose_base = _compose_base(target)
+    else:
+        # State may already be gone from an earlier reset. Recover the running
+        # project from container labels and drive the in-tree Compose file so
+        # shutdown never depends on generated files that reset deletes.
+        discovered = _discover_compose_project(target)
+        if discovered:
+            project_name = discovered
+            if stack and (stack / "compose.yaml").is_file():
+                compose_env = dict(compose_env)
+                compose_env["OPENFACTORY_PROJECT_NAME"] = discovered
+                compose_env["OPENFACTORY_BACKEND_CONTEXT"] = str(stack / "backend")
+                compose_env["OPENFACTORY_COCKPIT_CONTEXT"] = str(stack / "cockpit")
+                # Compose interpolates ${PWD} for host bind mounts; subprocess
+                # does not update PWD when it changes the working directory.
+                compose_env["PWD"] = str(target)
+                compose_base = [
+                    "docker",
+                    "compose",
+                    "-p",
+                    discovered,
+                    "-f",
+                    str(stack / "compose.yaml"),
+                    "--project-directory",
+                    str(target),
+                ]
+    if compose_base:
+        args = [*compose_base, "down", "--remove-orphans", "--rmi", "all"]
         if not keep_data:
             args.append("--volumes")
         result = _run_cmd(args, cwd=target, env=compose_env, timeout=180)
@@ -1100,12 +1185,21 @@ def _docker_cleanup(target: Path, *, keep_data: bool) -> None:
             detail = (result.stderr or result.stdout).strip()
             console.print(f"[yellow]compose cleanup incomplete:[/yellow] {detail or 'unknown error'}")
 
-    # Remove sandbox/managed containers (includes strays from crashed runs).
+    # Remove any remaining OpenFactory containers — Compose services are labelled
+    # too, so this also catches a stack whose generated Compose file is gone.
     listed = _run_cmd(
         [docker, "ps", "-aq", "--filter", "label=openfactory.managed=true"],
         timeout=30,
     )
     ids = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+    image_ids: set[str] = set()
+    for container_id in ids:
+        inspected = _run_cmd(
+            [docker, "inspect", container_id, "--format", "{{.Image}}"], timeout=20
+        )
+        image_id = inspected.stdout.strip()
+        if image_id:
+            image_ids.add(image_id)
     if ids:
         removed = _run_cmd([docker, "rm", "-f", *ids], timeout=60)
         if removed.returncode == 0:
@@ -1113,15 +1207,31 @@ def _docker_cleanup(target: Path, *, keep_data: bool) -> None:
         else:
             console.print(f"[yellow]could not remove managed containers:[/yellow] {(removed.stderr or removed.stdout).strip()}")
 
-    # Sandbox network is named explicitly and may survive compose down.
+    # Compose networks are labelled as managed, so remove both the explicit
+    # sandbox name (legacy installs) and any labelled network still present.
     network = manifest.sandbox.network if manifest else "openfactory-sandbox"
-    for net in {network, "openfactory-sandbox"}:
+    labelled = _run_cmd(
+        [docker, "network", "ls", "-q", "--filter", "label=openfactory.managed=true"],
+        timeout=30,
+    )
+    network_names = {
+        line.strip() for line in labelled.stdout.splitlines() if line.strip()
+    }
+    for net in {network, "openfactory-sandbox", *network_names}:
         result = _run_cmd([docker, "network", "rm", net], timeout=30)
         if result.returncode == 0:
             console.print(f"[dim]removed Docker network {net}[/dim]")
 
-    # Sandbox image is built locally and not owned by the compose project.
+    # Sandbox image is local-only; backend/cockpit images carry the same label
+    # so they are removed even when Compose could not drive the shutdown.
     image = manifest.sandbox.image if manifest else "openfactory-sandbox:dev"
+    labelled_images = _run_cmd(
+        [docker, "images", "-q", "--filter", "label=openfactory.managed=true"],
+        timeout=30,
+    )
+    image_refs = {
+        line.strip() for line in labelled_images.stdout.splitlines() if line.strip()
+    }
     legacy = {
         image,
         "openfactory-sandbox:dev",
@@ -1129,6 +1239,8 @@ def _docker_cleanup(target: Path, *, keep_data: bool) -> None:
         "openfactory-agent:dev",
         "openfactory-gate:dev",
         "openfactory-egress:dev",
+        *image_ids,
+        *image_refs,
     }
     for img in legacy:
         result = _run_cmd([docker, "image", "rm", "-f", img], timeout=60)
@@ -1137,9 +1249,8 @@ def _docker_cleanup(target: Path, *, keep_data: bool) -> None:
 
     # Compose project named volumes may remain when compose file is missing.
     if not keep_data:
-        raw_name = manifest.project.name if manifest else _project_name(target)
         project = (
-            "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in raw_name)
+            "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in project_name)
             .strip("-")
             .lower()
             or "openfactory"

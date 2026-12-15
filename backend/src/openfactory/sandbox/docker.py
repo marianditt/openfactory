@@ -84,6 +84,16 @@ def _safe_name(value: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_.-]", "-", value)[:60]
 
 
+def _image_missing(stderr: str) -> bool:
+    """True when `docker run` failed because its local image was pruned."""
+    lowered = stderr.lower()
+    return (
+        "unable to find image" in lowered
+        or "pull access denied" in lowered
+        or "repository does not exist" in lowered
+    )
+
+
 class DockerSandbox:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -222,41 +232,14 @@ class DockerSandbox:
                 pass
         await self._force_remove(name)
 
-    async def run(
+    async def _execute(
         self,
-        workspace: Path,
-        command: list[str],
-        *,
-        run_id: str,
-        on_line=None,
-        llm_key: str | None = None,
-        labels: dict[str, str] | None = None,
-        volumes: list[tuple[str, str]] = (),
-        name: str | None = None,
-        extra_env: dict[str, str] | None = None,
+        argv: list[str],
+        env: dict[str, str],
+        name: str,
+        on_line,
     ) -> SandboxResult:
-        if os.geteuid() == 0:
-            self._chown_tree(workspace)
-        host_workspace = self.settings.host_workspace_for(workspace)
-        # One run now performs several sends and gate rounds; a short unique
-        # suffix keeps container names collision-free across them.
-        name = name or _safe_name(f"openfactory-job-{run_id}-{uuid.uuid4().hex[:8]}")
-        # The run label is always the true run id, so every container stays
-        # attributable to its run for the cancel sweep; caller labels ride along.
-        labels = {**(labels or {}), RUN_LABEL: run_id}
-        argv = self.build_command(
-            host_workspace,
-            command,
-            name=name,
-            llm_key=llm_key,
-            labels=labels,
-            volumes=volumes,
-            extra_env=extra_env,
-        )
-        env = dict(os.environ)
-        if llm_key:
-            env["OPENFACTORY_LLM_KEY"] = llm_key
-
+        """Start one sandbox container and stream it to completion."""
         process = await asyncio.create_subprocess_exec(
             *argv,
             stdout=asyncio.subprocess.PIPE,
@@ -296,6 +279,108 @@ class DockerSandbox:
             stderr="".join(stderr_parts),
             command=argv,
         )
+
+    def _sandbox_context(self) -> Path | None:
+        """Locate the sandbox Dockerfile in the checkout mounted into the backend.
+
+        Compose mounts the factory directory (not necessarily the checkout) at
+        `OPENFACTORY_PROJECT_DIR`, so look both at its root and one level down
+        for the usual `openfactory/docker/sandbox` layout.
+        """
+        candidates: list[Path] = []
+        if self.settings.sandbox_build_context is not None:
+            candidates.append(self.settings.sandbox_build_context)
+        project = self.settings.project_dir
+        for base in (project, *project.parents):
+            candidates.extend(
+                [base / "docker" / "sandbox", base / "openfactory" / "docker" / "sandbox"]
+            )
+        for context in candidates:
+            if (context / "Dockerfile").is_file():
+                return context
+        return None
+
+    async def _rebuild_image(self) -> None:
+        """Rebuild the local sandbox image from the mounted checkout.
+
+        `openfactory reset` prunes this image while the Compose stack can remain
+        up, so a later run would otherwise fail with Docker trying to pull a
+        purely local tag. The checkout is mounted read-only into the backend at
+        the same host path, which gives the Docker daemon a valid build context.
+        """
+        image = self.settings.sandbox_image
+        context = self._sandbox_context()
+        if context is None:
+            raise SandboxError(
+                f"sandbox image {image} is missing and no Dockerfile was found under "
+                f"{self.settings.project_dir}. Run `openfactory up` from the "
+                "OpenFactory checkout to rebuild it."
+            )
+        logger.info("rebuilding sandbox image %s from %s", image, context)
+        build = await asyncio.create_subprocess_exec(
+            self._binary(),
+            "build",
+            "-t",
+            image,
+            str(context),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await build.communicate()
+        except asyncio.CancelledError:
+            if build.returncode is None:
+                build.kill()
+                await build.wait()
+            raise
+        if build.returncode != 0:
+            detail = (stderr or stdout).decode(errors="replace").strip()
+            raise SandboxError(
+                f"could not rebuild sandbox image {image}: {detail[-2000:]}"
+            )
+
+    async def run(
+        self,
+        workspace: Path,
+        command: list[str],
+        *,
+        run_id: str,
+        on_line=None,
+        llm_key: str | None = None,
+        labels: dict[str, str] | None = None,
+        volumes: list[tuple[str, str]] = (),
+        name: str | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> SandboxResult:
+        if os.geteuid() == 0:
+            self._chown_tree(workspace)
+        host_workspace = self.settings.host_workspace_for(workspace)
+        # One run now performs several sends and gate rounds; a short unique
+        # suffix keeps container names collision-free across them.
+        name = name or _safe_name(f"openfactory-job-{run_id}-{uuid.uuid4().hex[:8]}")
+        # The run label is always the true run id, so every container stays
+        # attributable to its run for the cancel sweep; caller labels ride along.
+        labels = {**(labels or {}), RUN_LABEL: run_id}
+        argv = self.build_command(
+            host_workspace,
+            command,
+            name=name,
+            llm_key=llm_key,
+            labels=labels,
+            volumes=volumes,
+            extra_env=extra_env,
+        )
+        env = dict(os.environ)
+        if llm_key:
+            env["OPENFACTORY_LLM_KEY"] = llm_key
+
+        result = await self._execute(argv, env, name, on_line)
+        if result.returncode == 125 and _image_missing(result.stderr):
+            # The image is local-only: Docker's pull error is a symptom, not a
+            # real registry problem. Rebuild once from the checkout and retry.
+            await self._rebuild_image()
+            result = await self._execute(argv, env, name, on_line)
+        return result
 
 
 async def remove_run_containers(settings: Settings, run_id: str) -> int:

@@ -98,7 +98,13 @@ class GatewayKeyManager:
             async with self._client() as client:
                 response = await client.post("/key/generate", json=payload)
         except httpx.HTTPError as exc:
-            raise GatewayKeyError(f"could not reach the LiteLLM gateway: {exc}") from exc
+            raise GatewayKeyError(
+                "could not reach the LiteLLM gateway "
+                f"({self.settings.litellm_base_url}): {exc}. "
+                "Is the `litellm` service running and healthy? "
+                "Try `openfactory status` / `docker compose ... ps` and "
+                "`openfactory up` to reconcile the stack."
+            ) from exc
         if response.status_code >= 400:
             raise GatewayKeyError(
                 f"LiteLLM refused to issue a virtual key ({response.status_code}): "

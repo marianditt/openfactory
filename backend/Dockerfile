@@ -11,6 +11,10 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git docker-cli docker-compose \
     && rm -rf /var/lib/apt/lists/*
 
+# `openfactory reset` sweeps images by label so it can clean up even when the
+# generated Compose file is already gone.
+LABEL openfactory.managed=true
+
 WORKDIR /app
 COPY pyproject.toml ./
 COPY src ./src

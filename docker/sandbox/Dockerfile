@@ -1,5 +1,9 @@
 FROM node:22-bookworm-slim
 
+# Lets `openfactory reset` remove this local-only image even when the generated
+# Compose stack (and therefore its image list) is already gone.
+LABEL openfactory.managed=true
+
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update \

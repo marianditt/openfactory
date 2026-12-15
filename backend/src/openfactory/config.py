@@ -191,6 +191,22 @@ class Settings(BaseSettings):
     # Sandbox
     sandbox_image: str = "openfactory-sandbox:dev"
     sandbox_network: str = "openfactory-sandbox"
+    # Host path of the OpenFactory checkout, mounted read-only into the backend
+    # container by Compose. Used to rebuild the local sandbox image when it was
+    # pruned (e.g. by `openfactory reset`) while the stack stayed up.
+    project_dir: Path = Field(
+        default_factory=Path.cwd,
+        validation_alias=AliasChoices("OPENFACTORY_PROJECT_DIR", "project_dir"),
+    )
+    # Optional explicit build context; when unset, the sandbox Dockerfile is
+    # discovered under the project directory (including a checkout kept as a
+    # subdirectory of the factory directory).
+    sandbox_build_context: Path | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "OPENFACTORY_SANDBOX_BUILD_CONTEXT", "sandbox_build_context"
+        ),
+    )
     sandbox_litellm_base_url: str = "http://litellm:4000/v1"
     sandbox_timeout: int = 1800
     sandbox_uid: int = 1000

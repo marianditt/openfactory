@@ -260,6 +260,78 @@ def test_reset_cleans_docker_artifacts(
     assert any("volume rm -f openfactory_pgdata" in c for c in joined)
 
 
+def test_reset_stops_the_stack_even_without_generated_compose(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Reset must shut down running containers after state was already deleted."""
+    source = _fake_stack(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "console", Console(file=io.StringIO(), width=100))
+    monkeypatch.setattr(
+        cli.shutil,
+        "which",
+        lambda name: "/usr/bin/docker" if name == "docker" else None,
+    )
+    monkeypatch.setattr(cli, "_discover_compose_project", lambda target: "marian")
+    calls: list[list[str]] = []
+
+    def fake_run(command, *, cwd=None, env=None, timeout=60):
+        calls.append(list(command))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(cli, "_run_cmd", fake_run)
+
+    result = CliRunner().invoke(cli.app, ["reset", "--force"])
+
+    assert result.exit_code == 0, result.output
+    joined = [" ".join(call) for call in calls]
+    assert any(
+        "compose" in call
+        and "-p marian" in call
+        and f"-f {source / 'compose.yaml'}" in call
+        and "down" in call
+        and "--rmi all" in call
+        for call in joined
+    )
+
+
+def test_up_rebuilds_the_sandbox_image_a_reset_removed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Up restores the local sandbox image that reset prunes."""
+    source = tmp_path / "checkout"
+    context = source / "docker" / "sandbox"
+    context.mkdir(parents=True)
+    (context / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (source / "backend").mkdir()
+    (source / "backend" / "Dockerfile").write_text("", encoding="utf-8")
+    (source / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    target = tmp_path / "project"
+    target.mkdir()
+    monkeypatch.chdir(target)
+    monkeypatch.setattr(cli, "_stack_root", lambda: source)
+    monkeypatch.setattr(cli, "_compose", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(cli, "_preflight_registry", lambda *args, **kwargs: None)
+    calls: list[list[str]] = []
+
+    def fake_run(command, **kwargs):
+        calls.append(list(command))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+
+    result = CliRunner().invoke(cli.app, ["up"])
+
+    assert result.exit_code == 0, result.output
+    assert any(
+        call[:2] == ["docker", "build"]
+        and "-t" in call
+        and "openfactory-sandbox:dev" in call
+        and str(context) in call
+        for call in calls
+    )
+
+
 def test_reset_keep_data_skips_docker_volume_removal(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
