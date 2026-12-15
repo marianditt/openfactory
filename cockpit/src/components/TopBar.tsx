@@ -15,9 +15,11 @@ export function TopBar({ config }: { config?: PublicConfig }) {
             <span className="text-[14px] font-semibold tracking-tight text-ink glow-text">
               OpenFactory
             </span>
-            <span className="hidden rounded-full border border-midnight-600/60 px-1.5 py-px text-[9px] font-medium uppercase tracking-[0.18em] text-ink-faint sm:inline">
-              m0
-            </span>
+            {config?.version ? (
+              <span className="hidden rounded-full border border-midnight-600/60 px-1.5 py-px text-[9px] font-medium tracking-[0.12em] text-ink-faint sm:inline">
+                v{config.version.replace(/^v/, "")}
+              </span>
+            ) : null}
           </div>
           <div className="hidden text-[10px] uppercase tracking-[0.22em] text-ink-faint sm:block">
             agentic development OS

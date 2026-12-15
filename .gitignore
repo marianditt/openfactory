@@ -8,6 +8,9 @@ venv/
 .ruff_cache/
 .mypy_cache/
 
+# Go CLI build output
+bin/
+
 # Node / cockpit
 node_modules/
 dist/

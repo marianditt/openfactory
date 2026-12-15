@@ -78,7 +78,8 @@ services:
       OPENFACTORY_SANDBOX_NETWORK: openfactory-sandbox
       OPENFACTORY_SANDBOX_LITELLM_BASE_URL: http://litellm:4000/v1
       OPENFACTORY_PLUGIN_PATH: /plugins
-      # Per-agent skills rendered from the manifest (read-only for the backend).
+      # Per-agent skills: the backend seeds the defaults here on startup and
+      # an operator's edit always wins.
       OPENFACTORY_SKILLS_DIR: /skills
       # The generated state dir, mounted read-write so cockpit setup can persist
       # secrets back to the canonical .env file.
@@ -94,7 +95,7 @@ services:
       - ./.openfactory:/state
       - ${PWD}:${PWD}:ro
       - ./.openfactory/openfactory_plugins:/plugins:ro
-      - ./.openfactory/skills:/skills:ro
+      - ./.openfactory/skills:/skills
       - /var/run/docker.sock:/var/run/docker.sock
     ports:
       - "${OPENFACTORY_API_PORT:-8000}:8000"

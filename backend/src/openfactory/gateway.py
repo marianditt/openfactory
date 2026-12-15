@@ -29,7 +29,8 @@ GATEWAY_SERVICE = "litellm"
 _TIMEOUT_SECONDS = 90
 
 
-def _compose_command() -> list[str] | None:
+def compose_command() -> list[str] | None:
+    """The Compose invocation available to this install, or ``None``."""
     binary = shutil.which("docker-compose")
     if binary:
         return [binary]
@@ -54,7 +55,7 @@ def gateway_recreate_command() -> list[str] | None:
     if not Path(compose_file).is_file():
         logger.warning("gateway apply skipped: %s is not available", compose_file)
         return None
-    compose = _compose_command()
+    compose = compose_command()
     if compose is None:
         logger.warning("gateway apply skipped: Docker Compose is not installed")
         return None
@@ -80,9 +81,12 @@ async def apply_runtime_credentials(settings: Settings) -> bool:
     if command is None:
         return False
     env = dict(os.environ)
-    # Compose interpolates ${PWD} in the stack file. Inside the backend
-    # container PWD is not the host project, so pin it to the mounted path.
+    # The stack files interpolate the host project path through the invoking
+    # process: `${PWD}` in the dev Compose file, `${OPENFACTORY_STATE_DIR}` in
+    # the release one. Inside the backend container neither points at the host
+    # project, so pin both to the mounted path Compose must see.
     env["PWD"] = env["OPENFACTORY_PROJECT_DIR"]
+    env["OPENFACTORY_STATE_DIR"] = env["OPENFACTORY_PROJECT_DIR"]
     logger.info("applying runtime credentials: recreating the %s gateway", GATEWAY_SERVICE)
     process = await asyncio.create_subprocess_exec(
         *command,

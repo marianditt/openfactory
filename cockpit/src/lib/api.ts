@@ -8,6 +8,8 @@ import type {
   Run,
   RunEvent,
   RunWorkflow,
+  SystemUpgrade,
+  SystemVersion,
 } from "./types";
 
 const BASE = "/api";
@@ -112,6 +114,12 @@ export const api = {
     request<Run>(`/runs/${id}/pull-request/sync`, { method: "POST" }),
   closePullRequest: (id: string) =>
     request<Run>(`/runs/${id}/pull-request/close`, { method: "POST" }),
+  systemVersion: () => request<SystemVersion>("/system/version"),
+  upgradeStack: () =>
+    request<SystemUpgrade>("/system/upgrade", {
+      method: "POST",
+      body: JSON.stringify({ force: false }),
+    }),
 };
 
 export function runEventUrl(id: string, after = 0): string {

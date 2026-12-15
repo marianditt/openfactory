@@ -66,9 +66,6 @@ End your final answer with an `OPENFACTORY_RESULT:` JSON line (see the
 implementer agent definition for the exact shapes).
 """
 
-# Backwards-compatible name for plugins and older imports.
-DEFAULT_BUILDER_SKILL = DEFAULT_IMPLEMENTER_SKILL
-
 DEFAULT_PLANNER_SKILL = """\
 ---
 name: openfactory
@@ -122,8 +119,8 @@ OPENCODE_AGENTS = {
 def agent_skill(settings: Settings, agent: str, default: str) -> str:
     """Resolve one agent's skill: the operator's file, or the factory default.
 
-    `openfactory up` renders `agents.<name>.skill` from the manifest to
-    `<skills_dir>/<name>/SKILL.md`; editing that file applies immediately.
+    ``<skills_dir>/<agent>/SKILL.md`` is the runtime artifact the backend reads
+    (mounted at /skills in Compose). Editing the file applies immediately.
     """
     path = settings.skills_dir / agent / "SKILL.md"
     try:
@@ -134,6 +131,31 @@ def agent_skill(settings: Settings, agent: str, default: str) -> str:
     except OSError:
         pass
     return default
+
+
+def ensure_default_skill_files(settings: Settings) -> None:
+    """Write each agent's default skill to the skills dir when missing.
+
+    The skills directory is mounted read-write into the backend, so seeding at
+    startup keeps one source of truth — these constants — instead of shipping
+    copies with the installer. Existing files are never overwritten: an
+    operator's edit always wins.
+    """
+    defaults = {
+        "implementer": DEFAULT_IMPLEMENTER_SKILL,
+        "planner": DEFAULT_PLANNER_SKILL,
+    }
+    for name, content in defaults.items():
+        path = settings.skills_dir / name / "SKILL.md"
+        if path.is_file():
+            continue
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        except OSError:
+            # Read-only mount or unwritable dir: the in-code default still
+            # backs every run, so this is never fatal.
+            continue
 
 
 def resolved_agent_skills(settings: Settings) -> dict[str, str]:

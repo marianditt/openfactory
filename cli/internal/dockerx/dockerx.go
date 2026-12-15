@@ -1,0 +1,279 @@
+// Package dockerx wraps the docker CLI: requirement checks, label-swept
+// cleanup for reset/uninstall, the sandbox network reconcile, registry
+// preflight, and — critically — path deletion that never needs sudo. When
+// the invoking user cannot delete root-owned leftovers (created by Docker
+// before the state tree was pre-created), a throwaway busybox container
+// removes them through the daemon instead.
+package dockerx
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/marianditt/openfactory/cli/internal/compose"
+)
+
+// ManagedLabel marks everything OpenFactory created, so reset and uninstall
+// can sweep it even when the generated Compose file is already gone.
+const ManagedLabel = "openfactory.managed=true"
+
+// ProjectName is the fixed Compose project of the factory (see compose.Stack).
+var ProjectName = compose.ProjectName
+
+// wipeImage removes root-owned leftovers through the Docker daemon.
+const wipeImage = "busybox:stable"
+
+// run executes a docker command, capturing output.
+func run(args ...string) (string, error) {
+	command := exec.Command("docker", args...)
+	var stdout, stderr strings.Builder
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	err := command.Run()
+	if err != nil {
+		return stdout.String(), fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
+}
+
+// Run executes a docker command and returns its output.
+func Run(args ...string) (string, error) { return run(args...) }
+
+// Available reports whether the docker CLI exists and the daemon answers.
+func Available() error {
+	if _, err := exec.LookPath("docker"); err != nil {
+		return fmt.Errorf("docker was not found on PATH")
+	}
+	if _, err := run("version", "--format", "{{.Server.Version}}"); err != nil {
+		return fmt.Errorf("the Docker daemon is not reachable (%s)", err)
+	}
+	return nil
+}
+
+// ComposeAvailable reports whether the compose CLI plugin answers.
+func ComposeAvailable() (string, error) {
+	out, err := run("compose", "version", "--short")
+	if err != nil {
+		return "", fmt.Errorf("docker compose is not available")
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// ImageExists reports whether an image reference is present locally.
+func ImageExists(ref string) bool {
+	_, err := run("image", "inspect", ref)
+	return err == nil
+}
+
+// registryDenied reports whether a pull would fail because of a stale
+// registry login: a bad credential makes registries deny even public images.
+func registryDenied(ref string) bool {
+	command := exec.Command("docker", "manifest", "inspect", ref)
+	output, err := command.CombinedOutput()
+	if err == nil {
+		return false
+	}
+	lowered := strings.ToLower(string(output))
+	return strings.Contains(lowered, "denied") || strings.Contains(lowered, "unauthorized")
+}
+
+// PreflightRegistry fails fast on images that cannot be pulled because of
+// a stale ghcr.io login, with the fix spelled out, instead of letting
+// compose die with a raw registry error mid-up.
+func PreflightRegistry(images []string) error {
+	for _, image := range images {
+		if ImageExists(image) {
+			continue
+		}
+		if !registryDenied(image) {
+			continue
+		}
+		return fmt.Errorf(
+			"%s could not be pulled: the registry denied access.\n"+
+				"This is usually a stale ghcr.io login, not a missing image:\n"+
+				"  docker logout ghcr.io\n"+
+				"then run openfactory up again.\n"+
+				"For private ghcr images, sign in again: docker login ghcr.io", image)
+	}
+	return nil
+}
+
+// ImageRefsFromCompose extracts the image references a stack file pins.
+func ImageRefsFromCompose(path string) []string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	pattern := regexp.MustCompile(`(?m)^\s*image:\s*(\S+)`)
+	var refs []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if match := pattern.FindStringSubmatch(line); match != nil {
+			refs = append(refs, strings.Trim(match[1], `"'`))
+		}
+	}
+	return refs
+}
+
+// SandboxNetworkNeedsRecreate reports whether the sandbox network exists
+// with the stale internal flag older installs created it with; Compose cannot
+// flip the flag in place, so up recreates the network first.
+func SandboxNetworkNeedsRecreate(name string) bool {
+	out, err := run("network", "inspect", name, "--format", "{{.Internal}}")
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(out) == "true"
+}
+
+// RemoveNetwork removes a network, best effort.
+func RemoveNetwork(name string) error {
+	_, err := run("network", "rm", name)
+	return err
+}
+
+// lines splits command output into trimmed non-empty lines.
+func lines(out string) []string {
+	var result []string
+	for _, line := range strings.Split(out, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			result = append(result, trimmed)
+		}
+	}
+	return result
+}
+
+// Cleanup removes OpenFactory Docker artifacts: the Compose stack, then
+// anything still carrying the managed label (containers, networks, images,
+// volumes). It is best effort — reset proceeds even when parts fail — and
+// reports what it did through the returned notes. projectDir is where the
+// stack file's relative paths resolve (the checkout in dev, the state
+// directory otherwise).
+func Cleanup(stateDir, projectDir, composeFile, sandboxNetwork string, keepData bool) []string {
+	var notes []string
+
+	if _, err := os.Stat(composeFile); err == nil {
+		args := []string{"compose", "-f", composeFile, "--project-directory", projectDir,
+			"down", "--remove-orphans", "--rmi", "all"}
+		if !keepData {
+			args = append(args, "--volumes")
+		}
+		if _, err := run(args...); err == nil {
+			notes = append(notes, "removed the Compose stack (containers/networks/volumes/images)")
+		} else {
+			notes = append(notes, fmt.Sprintf("compose cleanup incomplete: %v", err))
+		}
+	}
+
+	if ids := lines(mustRun("ps", "-aq", "--filter", "label="+ManagedLabel)); len(ids) > 0 {
+		if _, err := run(append([]string{"rm", "-f"}, ids...)...); err == nil {
+			notes = append(notes, fmt.Sprintf("removed %d OpenFactory-managed container(s)", len(ids)))
+		} else {
+			notes = append(notes, fmt.Sprintf("could not remove managed containers: %v", err))
+		}
+	}
+
+	networks := map[string]bool{sandboxNetwork: true}
+	for _, name := range lines(mustRun("network", "ls", "-q", "--filter", "label="+ManagedLabel)) {
+		networks[name] = true
+	}
+	for name := range networks {
+		if _, err := run("network", "rm", name); err == nil {
+			notes = append(notes, fmt.Sprintf("removed Docker network %s", name))
+		}
+	}
+
+	images := map[string]bool{
+		"openfactory-sandbox:dev": true,
+		"openfactory-agent:dev":   true,
+		"openfactory-gate:dev":    true,
+		"openfactory-egress:dev":  true,
+	}
+	for _, id := range lines(mustRun("images", "-q", "--filter", "label="+ManagedLabel)) {
+		images[id] = true
+	}
+	for image := range images {
+		if _, err := run("image", "rm", "-f", image); err == nil {
+			notes = append(notes, fmt.Sprintf("removed Docker image %s", image))
+		}
+	}
+
+	if !keepData {
+		filter := "label=com.docker.compose.project=" + ProjectName
+		if ids := lines(mustRun("volume", "ls", "-q", "--filter", filter)); len(ids) > 0 {
+			if _, err := run(append([]string{"volume", "rm", "-f"}, ids...)...); err == nil {
+				notes = append(notes, fmt.Sprintf("removed %d Docker volume(s)", len(ids)))
+			}
+		}
+	}
+	return notes
+}
+
+// mustRun runs docker ignoring failures, for label sweeps that are expected
+// to be empty.
+func mustRun(args ...string) string {
+	out, _ := run(args...)
+	return out
+}
+
+// RemoveTree deletes path as the invoking user; when permissions forbid it
+// (root-owned leftovers from older installs), a throwaway busybox container
+// wipes the contents through the Docker daemon first. Never sudo.
+func RemoveTree(path string) error {
+	if _, err := os.Stat(path); errors_IsNotExist(err) {
+		return nil
+	}
+	if err := os.RemoveAll(path); err == nil {
+		return nil
+	}
+	if err := wipeViaDocker(path); err != nil {
+		return fmt.Errorf(
+			"could not remove %s without sudo: %v\n"+
+				"Ensure the Docker daemon is running (it removes root-owned\n"+
+				"leftovers in your stead) and try again", path, err)
+	}
+	// The container wiped the contents; the (now empty) directory itself is
+	// removable by the user because its parent is writable.
+	return os.RemoveAll(path)
+}
+
+// RemoveChildrenExcept removes everything inside dir except one child.
+func RemoveChildrenExcept(dir, keep string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return RemoveTree(dir)
+	}
+	for _, entry := range entries {
+		if entry.Name() == keep {
+			continue
+		}
+		if err := RemoveTree(filepath.Join(dir, entry.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func errors_IsNotExist(err error) bool {
+	return err != nil && os.IsNotExist(err)
+}
+
+// wipeViaDocker removes the contents of path through a busybox container.
+// Docker creates missing bind-mount sources root-owned — the exact failure
+// this works around — so the path must already exist.
+func wipeViaDocker(path string) error {
+	if _, err := os.Stat(path); err != nil {
+		return err
+	}
+	if !ImageExists(wipeImage) {
+		if _, err := run("pull", wipeImage); err != nil {
+			return fmt.Errorf("could not pull %s: %v", wipeImage, err)
+		}
+	}
+	script := "rm -rf /wipe/* /wipe/.[!.]* /wipe/..?*"
+	_, err := run("run", "--rm", "-v", path+":/wipe", wipeImage, "sh", "-c", script)
+	return err
+}

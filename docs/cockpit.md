@@ -92,8 +92,7 @@ The **Cancel** button is shown while a run is queued, running, or waiting on inp
 A queued or paused run stops the moment it is clicked; a running one turns into a
 spinner-labeled **Cancelling…** (`Run.cancel_requested`) while the worker interrupts the
 graph mid-phase and stops its sandbox — the status flips to `cancelled` within a few
-seconds. The run list marks such runs with a `cancelling` chip, and the same command
-exists in the terminal: `openfactory cancel [RUN_ID]`.
+seconds. The run list marks such runs with a `cancelling` chip.
 
 A `pr_review` interrupt shows the PR link and the choices **Approve and merge** /
 **Reject and close** / **Leave open** as buttons — no free-text field, because a review

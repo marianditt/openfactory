@@ -42,13 +42,12 @@ One workspace serves one run of one workflow, so the bundle's `default_agent`, s
 `AGENTS.md` are tailored to the role that is about to run (the send command also passes
 `--agent` explicitly).
 
-The skill is **operator-editable**: the manifest's per-agent subsettings
-(`agents.implementer.skill`, `agents.planner.skill` in `openfactory.yaml`) hold the source of
-truth; `openfactory up` renders them to `.openfactory/skills/<name>/SKILL.md`,
-and the backend injects that file — falling back to the built-in default when
-it is absent. Editing the rendered file applies on the next run; editing the
-manifest applies on the next `openfactory up`. `/api/config` exposes each
-agent's resolved skill so the cockpit settings page can show it.
+The skill is **operator-editable**: the backend seeds the factory default to
+`<state>/skills/<name>/SKILL.md` on startup and injects that file — falling
+back to the built-in default when it is absent. Editing the seeded file
+applies on the next run; the factory never overwrites an operator's edit.
+`/api/config` exposes each agent's resolved skill so the cockpit settings
+page can show it.
 
 The default skills tell each agent what it is and what it must not do:
 
@@ -156,9 +155,8 @@ and files the issues you draft on the work tracker — never contact it yourself
 `.opencode/skills/openfactory/SKILL.md` is discovered automatically. It gives the agent its
 factory context — including the rule that **checks are run by the automation, never by the
 agent** — plus the sandbox rules and the result protocol. Operators can see and edit it:
-`agents.implementer.skill` in `openfactory.yaml` is the source (rendered to
-`.openfactory/skills/implementer/SKILL.md` by `up`, injected from there by the
-backend; see above).
+the backend seeds the factory default to
+`.openfactory/skills/implementer/SKILL.md` and injects it from there; see above.
 
 ## Result protocol
 

@@ -46,6 +46,9 @@ from ..models import (
     SetupConnectorUpdate,
     SetupRepositoryUpdate,
     SetupRuntimeUpdate,
+    SystemUpgrade,
+    SystemUpgradeRequest,
+    SystemVersion,
 )
 from ..opencode.bundle import resolved_agent_skills
 from ..runtimes import runtime_connected, runtime_options
@@ -58,6 +61,7 @@ from ..setup import (
     factory_readiness,
     switch_model_connector,
 )
+from ..system import UpgradeError, start_upgrade, version_status
 
 router = APIRouter(prefix="/api")
 
@@ -83,6 +87,27 @@ async def health(request: Request) -> HealthResponse:
         model=model,
         model_connector=settings.model_connector,
     )
+
+
+@router.get("/system/version", response_model=SystemVersion)
+async def system_version(request: Request) -> SystemVersion:
+    """The running version and the latest published release, best effort."""
+    return await version_status(_state(request).settings)
+
+
+@router.post("/system/upgrade", response_model=SystemUpgrade)
+async def system_upgrade(payload: SystemUpgradeRequest, request: Request) -> SystemUpgrade:
+    """Pull the latest release and recreate the running stack.
+
+    The response is sent before the swap: the helper container that performs
+    it replaces the backend serving this request. The cockpit polls
+    ``/api/health`` until the new version answers.
+    """
+    state = _state(request)
+    try:
+        return await start_upgrade(state.settings, force=payload.force)
+    except UpgradeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 async def _agent_public(name: str, skill: str, settings, store) -> AgentPublic:
@@ -178,6 +203,7 @@ async def config(request: Request) -> PublicConfig:
     return PublicConfig(
         agent="test" if settings.testing else settings.agent_runtime,
         agent_runtime=settings.agent_runtime,
+        version=__version__,
         model=settings.coder_model_id,
         sandbox_enabled=not settings.testing,
         model_connector=settings.model_connector,

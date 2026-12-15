@@ -78,13 +78,16 @@ on the work tracker, in filing order — empty for implement runs.
 ```json
 {
   "status": "ok",
-  "version": "0.1.0",
+  "version": "v1.2.3",
   "agent": "opencode",
   "agent_runtime": "opencode",
   "model": "claude-opus-5",
   "model_connector": "opencode-zen"
 }
 ```
+
+`version` is the unified release version, baked into the backend image as
+`OPENFACTORY_VERSION` at build time.
 
 ### `GET /api/config`
 Non-secret runtime info for the cockpit: active agent runtime, model connector, sandbox/repo
@@ -313,6 +316,38 @@ Stop a run. `202` + `Run`.
 
 ### `GET /api/interrupts?status=pending`
 Global interrupt inbox (across runs), for the cockpit inbox.
+
+## System
+
+Release version reporting and cockpit-driven stack upgrades. The cockpit's Settings > System
+card uses these to show the running version and roll the stack to the latest release.
+
+### `GET /api/system/version`
+```json
+{
+  "current": "v1.2.3",
+  "latest": "v1.3.0",
+  "update_available": true,
+  "release_url": "https://github.com/marianditt/openfactory/releases/tag/v1.3.0"
+}
+```
+`latest` is checked against GitHub releases (cached briefly); `null` and
+`update_available: false` when the check fails (offline, rate limited).
+
+### `POST /api/system/upgrade`
+Pull the latest release and recreate the running stack. Request: `{"force": false}` —
+`force` re-applies the latest release even when it is not newer (the repair path when a
+previous swap was interrupted). The backend downloads that release's rendered Compose file
+into the state directory and starts a detached helper container that pulls the images and
+recreates the stack. The response is sent **before** the swap:
+
+```json
+{ "status": "upgrading", "target": "v1.3.0" }
+```
+
+The cockpit then polls `GET /api/health` until the new version answers. `409` when no newer
+release exists, the release assets are incomplete, or the install is a source checkout
+(stack upgrades need an installed release; use `openfactory up` there).
 
 ## Error format
 ```jsonc

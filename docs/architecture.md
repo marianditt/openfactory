@@ -80,12 +80,14 @@ time, this is simple and adequate.
   (`IssueTracker` protocol + registry, GitHub built in), and model connectors
   (LiteLLM config), plus the local plugin registry.
 - `opencode` — bundle injection and per-invocation LiteLLM key management.
-- `paths` / `manifest` / `cli` / `scaffold` — canonical `.openfactory/` layout, manifest schema,
-  lifecycle commands, and connector scaffolding.
+- `paths` / `manifest` — canonical state layout and the manifest schema. The
+  lifecycle CLI is a separate Go module in `cli/`; connector scaffolding ships
+  as a documented template instead of generated code.
 - `gateway` — applies runtime credential changes by recreating only the LiteLLM service.
+- `system` — release version reporting and cockpit-driven stack upgrades.
 - `setup` / `runtimes` — cockpit-driven activation: readiness, runtime and repository
   connections, and the model connector preset (persisted in the database, `.env`, and the
-  manifest so `up` re-renders the same gateway).
+  manifest; the backend re-renders the gateway when the preset changes).
 - `api` — FastAPI routes + SSE.
 
 ### Packaging
@@ -148,7 +150,7 @@ tokens, and component inventory: [`cockpit.md`](cockpit.md).
     closes the session on that path too). Cockpit shows the diff and PR.
 
 A run can be stopped at any time: `POST /api/runs/{id}/cancel` (the cockpit's
-Cancel button, or `openfactory cancel`). A queued or paused run is cancelled
+Cancel button). A queued or paused run is cancelled
 immediately. A running run is *interrupted where it stands* — the runner races
 the graph against a cancellation watcher (`OPENFACTORY_CANCEL_POLL_SECONDS`,
 default 2s), so even a run stuck inside one long node (an agent in an endless
@@ -381,7 +383,8 @@ dependencies). Setup output must be git-ignored: `commit` stages untracked files
 
 - Compose service exposing an OpenAI-compatible API.
 - `model_list` maps the friendly name (`coder`) to the upstream model. It is **rendered from the
-  selected model connector** (`openfactory models render` / `make models`) instead of hand-edited.
+  selected model connector** (seeded by `openfactory up`, re-rendered by the backend on connector
+  switches) instead of hand-edited.
 - Every connector also renders a `switch/*` wildcard entry: any concrete model id the connector
   offers can ride `switch/<model>` to the same upstream. This powers **runtime model
   switching** — the operator picks an agent's model in the cockpit, the choice is persisted in
@@ -408,7 +411,7 @@ dependencies). Setup output must be git-ignored: `commit` stages untracked files
 ## 11. Extension points
 
 - **Connectors** — implement `RepoProvider`, `IssueTracker`, or `ModelConnector` and register
-  through a local plugin (`openfactory add connector repo|model <name>`; issue trackers
+  through a local plugin module dropped into `<state>/openfactory_plugins/` (issue trackers
   register through the same plugin mechanism and `OPENFACTORY_ISSUE_TRACKER`). See ADR 0010
   and ADR 0020.
 - **Agents** — add Markdown agent definitions under `.opencode/agents/` (bundled per run).
@@ -417,18 +420,19 @@ dependencies). Setup output must be git-ignored: `commit` stages untracked files
 - **Models** — add a model connector that renders LiteLLM `model_list` entries; agents keep the
   stable aliases.
 - **Generated project state** — `openfactory up` initializes and writes everything under
-  `.openfactory/`: `openfactory.yaml` (`apiVersion: openfactory/v1`, non-secret choices —
-  including the per-agent subsettings under `agents:`, each holding its skill), `.env`
-  (secrets, mode `0600`), the copied `compose.yaml`, `docker/litellm/config.yaml`,
-  `openfactory_plugins/`, rendered `skills/`, and runtime `data/`. The directory is
-  gitignored; `openfactory reset` deletes it (optionally keeping
-  `data/`). Compose runs from the generated file with the project root as its working
-  directory, so all relative paths resolve inside `.openfactory/`. `up` creates
-  the directory (and the bind-mounted `data/` and `skills/` paths) **as the invoking user
-  before Docker sees them**: Docker auto-creates missing bind-mount hosts as root, and a
-  root-owned `.openfactory/` would break every later write. If it still happens (for
-  example after running Compose by hand first), `doctor` reports it and the fix is
-  `sudo chown -R $(id -u):$(id -g) .openfactory` or `sudo rm -rf .openfactory`.
+  the state directory: `openfactory.yaml` (`apiVersion: openfactory/v1`, non-secret choices),
+  `.env` (secrets, mode `0600`), the rendered `compose.yaml`,
+  `docker/litellm/config.yaml`, `openfactory_plugins/`, `skills/`, and runtime `data/`.
+  In a source checkout the directory is `<repo>/.openfactory/`; for installed
+  releases it is `${XDG_DATA_HOME:-~/.local/share}/openfactory`. It is safe to
+  delete; `openfactory reset` removes it (optionally keeping `data/`), and
+  `openfactory uninstall` removes it with everything else OpenFactory put on
+  the machine. `up` creates the full directory tree **as the invoking user
+  before Docker sees them**: Docker auto-creates missing bind-mount hosts as
+  root, and a root-owned state directory would break every later write. If
+  root-owned leftovers exist anyway (from an older install or manual Compose
+  runs), `reset` and `uninstall` remove them through the Docker daemon —
+  sudo is never required.
 
 ## 12. Explicit non-goals
 

@@ -1,0 +1,98 @@
+"""Tests for cockpit-driven system version reporting and stack upgrades."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+from openfactory import __version__
+from openfactory.config import Settings
+from openfactory.connectors.models import render_litellm_config
+from openfactory.system import UpgradeError, _parse_version, is_newer, start_upgrade, version_status
+
+# The CLI embeds its own copy of the default gateway config; this keeps the
+# two from drifting apart (the backend re-renders on connector switches).
+CLI_ASSET = Path(__file__).resolve().parents[2] / "cli" / "internal" / "assets"
+
+
+def test_default_gateway_config_matches_the_cli_seed() -> None:
+    asset = CLI_ASSET / "litellm-config.yaml"
+    if not asset.is_file():  # source layout only; wheels ship no cli/
+        pytest.skip("cli asset layout not present")
+    assert render_litellm_config(Settings()) == asset.read_text(encoding="utf-8")
+
+
+def test_parse_version() -> None:
+    assert _parse_version("v1.2.3") == (1, 2, 3)
+    assert _parse_version("1.2.3") == (1, 2, 3)
+    assert _parse_version("v0.1") == (0, 1, 0)
+    assert _parse_version("dev") is None
+    assert _parse_version(None) is None
+    assert _parse_version("v1.2.3-rc1") is None
+
+
+def test_is_newer() -> None:
+    assert is_newer("v1.2.3", "v1.2.2")
+    assert is_newer("v1.3.0", "v1.2.9")
+    assert is_newer("v2.0.0", "v1.9.9")
+    assert not is_newer("v1.2.3", "v1.2.3")
+    assert not is_newer("v1.2.2", "v1.2.3")
+    # A dev build never compares as upgradable.
+    assert not is_newer("v1.2.3", "0.1.0-dev")
+    assert not is_newer("nonsense", "v1.2.3")
+
+
+@pytest.mark.asyncio
+async def test_version_status_tolerates_a_failed_check(monkeypatch) -> None:
+    async def unreachable(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("openfactory.system.latest_release", unreachable)
+    status = await version_status(Settings())
+    assert status.current == __version__
+    assert status.latest is None
+    assert status.update_available is False
+
+
+@pytest.mark.asyncio
+async def test_start_upgrade_requires_a_release_install(monkeypatch, tmp_path: Path) -> None:
+    # Compose sets OPENFACTORY_SELF_IMAGE only in the release stack; a dev
+    # checkout or local run must refuse with actionable guidance instead of
+    # half-starting an upgrade.
+    monkeypatch.delenv("OPENFACTORY_SELF_IMAGE", raising=False)
+    settings = Settings(state_dir=tmp_path)
+    with pytest.raises(UpgradeError, match="installed OpenFactory release"):
+        await start_upgrade(settings)
+
+
+@pytest.mark.asyncio
+async def test_start_upgrade_rejects_when_not_newer(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("OPENFACTORY_SELF_IMAGE", "ghcr.io/marianditt/openfactory-backend:v9.9.9")
+    monkeypatch.setenv("OPENFACTORY_PROJECT_DIR", str(tmp_path))
+    monkeypatch.setenv("OPENFACTORY_COMPOSE_FILE", str(tmp_path / "compose.yaml"))
+    monkeypatch.setenv("OPENFACTORY_ENV_FILE", str(tmp_path / ".env"))
+
+    async def same_release(*args, **kwargs):
+        return {"tag_name": __version__, "html_url": "https://example.com", "assets": []}
+
+    monkeypatch.setattr("openfactory.system.latest_release", same_release)
+    settings = Settings(state_dir=tmp_path)
+    with pytest.raises(UpgradeError, match="not newer"):
+        await start_upgrade(settings)
+
+
+def test_version_from_build_env(monkeypatch) -> None:
+    monkeypatch.setenv("OPENFACTORY_VERSION", "v42.0.1")
+    import importlib
+
+    import openfactory
+
+    importlib.reload(openfactory)
+    try:
+        assert openfactory.__version__ == "v42.0.1"
+    finally:
+        monkeypatch.delenv("OPENFACTORY_VERSION")
+        importlib.reload(openfactory)
+    assert os.environ.get("OPENFACTORY_VERSION") is None

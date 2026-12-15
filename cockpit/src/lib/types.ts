@@ -107,6 +107,18 @@ export interface ConnectorOption {
   description: string;
 }
 
+export interface SystemVersion {
+  current: string;
+  latest: string | null;
+  update_available: boolean;
+  release_url: string | null;
+}
+
+export interface SystemUpgrade {
+  status: string;
+  target: string | null;
+}
+
 export interface RepoCheck {
   name: string;
   command: string;
@@ -122,6 +134,8 @@ export interface RepoChecksConfig {
 export interface PublicConfig {
   agent: string;
   agent_runtime: string;
+  // The factory's release version (baked into the backend image).
+  version: string;
   model: string;
   sandbox_enabled: boolean;
   model_connector: string;

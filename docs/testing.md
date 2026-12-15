@@ -21,10 +21,10 @@ The suite is organized by what a test proves, even when a few tests live in the 
 
 | Tier | What it proves | Where |
 | --- | --- | --- |
-| **Unit** | Pure helpers and parsers: setup/readiness, connection checks, OpenCode event parsing, manifest/env rendering, connector config, checks discovery/resolution. | `backend/tests/test_cli.py`, `test_setup.py`, `test_opencode.py`, `test_checks.py`, `test_m1.py` |
+| **Unit** | Pure helpers and parsers: setup/readiness, connection checks, OpenCode event parsing, manifest rendering, connector config, checks discovery/resolution. | `backend/tests/test_setup.py`, `test_opencode.py`, `test_checks.py`, `test_m1.py` |
 | **Component** | One collaborator in isolation: SQLite store/queue, virtual-key gateway, Docker sandbox command construction, the persistent-session runtime (`open`/`send`/`close`), the containerized gate, GitHub client auth/ref parsing. | `backend/tests/test_store.py`, `test_github.py`, `test_opencode.py`, `test_checks.py`, `test_m1.py` |
 | **Integration** | Collaborators wired together: GitHub provider against a local bare remote + mocked API, plugin registry loading, the full LangGraph with the test agent, test gate, and fixture repository — including the check-fix loop, the human escalation interrupt, and cancellation (at the guard, mid-node, and over a pending question); the plan graph with the fake planner and fake issue tracker — the interview, the confirm decision, the revise loop, and filing. | `backend/tests/test_github.py`, `test_graph.py`, `test_plan.py`, `test_m1.py` |
-| **Acceptance** | User-visible flows: `openfactory up` writes a valid `.openfactory/` manifest, `.env`, and gateway config; the cockpit connects a repository and runtime to activate the factory; `reset` removes generated state; a run reaches PR review and merge. | `backend/tests/test_cli.py`, `test_setup.py`, `test_m1.py` |
+| **Acceptance** | User-visible flows: `openfactory up` seeds a valid state directory (manifest, `.env`, gateway config, Compose stack); the cockpit connects a repository and runtime to activate the factory; `reset` removes generated state; a run reaches PR review and merge. | `cli/internal/...` Go tests, `backend/tests/test_setup.py`, `test_m1.py`, `test_system.py` |
 | **End-to-end** | A real process boundary: smoke run against a running backend, sandbox egress check, and live `doctor` connectivity checks. | `scripts/smoke_backend.py`, `scripts/verify_sandbox.sh`, `openfactory doctor` |
 
 ## Running the suite
@@ -58,6 +58,5 @@ make sandbox-check
 ```
 
 For a real connectivity check without starting the stack, connect the runtime or repository in the
-cockpit, or run `openfactory doctor` against your actual model and repository. Those check the live
-`/models` and `/chat/completions` endpoints and the GitHub repository permissions, and report the
-concrete model the agent uses.
+cockpit, or run `make doctor` against your running services. The doctor reports the reachable
+backend and gateway and any pending decisions.

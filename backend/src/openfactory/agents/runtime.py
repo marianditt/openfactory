@@ -46,7 +46,7 @@ from ..connectors.models import KEY_MODELS
 from ..models import RunStatus
 from ..opencode.gateway import GatewayKey, GatewayKeyError, GatewayKeyManager
 from ..sandbox.docker import (
-    MANAGED_LABEL,
+    RUN_LABEL,
     DockerSandbox,
     SandboxError,
     SandboxResult,
@@ -410,7 +410,7 @@ def _safe_dir(value: str) -> str:
 # ── startup reconciliation ───────────────────────────────────────────────────
 #
 # The worker executes one run at a time and has not started yet when the
-# reconciler runs, so: every managed container is a stray from a crash, and
+# reconciler runs, so: every per-run container is a stray from a crash, and
 # every instance directory whose run can no longer resume is an orphan.
 
 
@@ -455,6 +455,13 @@ async def reconcile_instances(settings: Settings, store) -> list[str]:
 
 
 async def _remove_stray_containers(settings: Settings) -> None:
+    """Sweep per-run containers left behind by a crash.
+
+    Only containers carrying the run label are removed: agent sandboxes and
+    gate containers always do, while the Compose services share the managed
+    label — sweeping by that alone would remove the stack itself (including
+    the backend running this code).
+    """
     docker = shutil.which("docker")
     if docker is None:
         return
@@ -464,7 +471,7 @@ async def _remove_stray_containers(settings: Settings) -> None:
             "ps",
             "-aq",
             "--filter",
-            f"label={MANAGED_LABEL}=true",
+            f"label={RUN_LABEL}",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )

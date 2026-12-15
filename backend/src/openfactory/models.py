@@ -280,9 +280,34 @@ class HealthResponse(BaseModel):
     model_connector: str
 
 
+class SystemVersion(BaseModel):
+    """The running factory version and the latest published release."""
+
+    current: str
+    latest: str | None = None
+    update_available: bool = False
+    release_url: str | None = None
+
+
+class SystemUpgrade(BaseModel):
+    """A stack upgrade that has been kicked off from the cockpit."""
+
+    status: str = "upgrading"
+    target: str | None = None
+
+
+class SystemUpgradeRequest(BaseModel):
+    """Optional knobs for a cockpit-triggered upgrade."""
+
+    # Re-apply the latest release even when it is not strictly newer — the
+    # repair path when a previous swap was interrupted halfway.
+    force: bool = False
+
+
 class PublicConfig(BaseModel):
     agent: str = "opencode"
     agent_runtime: str = "opencode"
+    version: str = "0.0.0"
     model: str
     sandbox_enabled: bool
     model_connector: str

@@ -1,11 +1,10 @@
 SHELL := /bin/bash
 UV ?= uv
-MODEL_CONNECTOR ?= opencode-zen
 STATE_DIR ?= .openfactory
 COMPOSE ?= docker compose -f $(if $(wildcard $(STATE_DIR)/compose.yaml),$(STATE_DIR)/compose.yaml,compose.yaml) --project-directory .
-LITELLM_CONFIG ?= $(STATE_DIR)/docker/litellm/config.yaml
+CLI ?= ./bin/openfactory
 
-.PHONY: help install dev-backend dev-cockpit sandbox-image up down logs test lint models demo smoke sandbox-check reset status doctor
+.PHONY: help install cli dev-backend dev-cockpit sandbox-image up down logs test test-cli lint demo smoke sandbox-check reset status doctor
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -13,6 +12,9 @@ help: ## Show available targets
 install: ## Install backend (uv workspace) and cockpit (pnpm) dependencies
 	$(UV) sync --all-packages --all-extras
 	cd cockpit && pnpm install
+
+cli: ## Build the openfactory CLI into ./bin
+	cd cli && go build -o ../bin/openfactory ./cmd/openfactory
 
 dev-backend: ## Run the backend on :8000 (the test factory is opt-in: OPENFACTORY_TESTING=1)
 	OPENFACTORY_TESTING=$${OPENFACTORY_TESTING:-0} $(UV) run uvicorn openfactory.api.app:app --reload --port 8000
@@ -23,23 +25,25 @@ dev-cockpit: ## Run the cockpit dev server on :5173
 sandbox-image: ## Build the sandbox image used for real OpenCode runs
 	docker build -t $${OPENFACTORY_SANDBOX_IMAGE:-openfactory-sandbox:dev} -f docker/sandbox/Dockerfile docker/sandbox
 
-models: ## Render the LiteLLM config from the selected model connector
-	$(UV) run openfactory models render --connector $(MODEL_CONNECTOR) --output $(LITELLM_CONFIG)
-
-up: models ## Start the full stack with Docker Compose
-	$(COMPOSE) up --build
+up: cli ## Start the full stack (dev: builds from the checkout via the CLI)
+	$(CLI) up
 
 down: ## Stop the stack
-	$(COMPOSE) down
+	$(CLI) down
 
 logs: ## Tail stack logs
 	$(COMPOSE) logs -f
 
-test: ## Run backend tests
+test: ## Run backend and CLI tests
 	$(UV) run pytest backend/tests
+	$(MAKE) test-cli
 
-lint: ## Lint backend and typecheck cockpit
+test-cli: ## Run the Go CLI tests
+	cd cli && go test ./...
+
+lint: ## Lint backend, vet the CLI, and typecheck the cockpit
 	$(UV) run ruff check backend
+	cd cli && go vet ./...
 	cd cockpit && pnpm typecheck
 
 demo: ## Fire a demo run at a locally running backend
@@ -51,11 +55,11 @@ smoke: ## Run the end-to-end backend smoke test
 sandbox-check: ## Verify the sandbox network blocks public egress
 	./scripts/verify_sandbox.sh
 
-reset: ## Delete generated .openfactory/ state and OpenFactory Docker artifacts
-	$(UV) run openfactory reset
+reset: cli ## Delete generated .openfactory/ state and OpenFactory Docker artifacts
+	$(CLI) reset
 
-status: ## Show stack health and pending decisions
-	$(UV) run openfactory status
+status: cli ## Show stack health and pending decisions
+	$(CLI) status
 
-doctor: ## Diagnose prerequisites and configuration
-	$(UV) run openfactory doctor
+doctor: cli ## Diagnose prerequisites and configuration
+	$(CLI) doctor

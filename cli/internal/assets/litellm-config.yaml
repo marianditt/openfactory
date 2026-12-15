@@ -9,6 +9,11 @@ model_list:
     model: openai/claude-haiku-5-5
     api_base: https://opencode.ai/inference/openai/v1
     api_key: os.environ/OPENCODE_API_KEY
+- model_name: switch/*
+  litellm_params:
+    model: openai/*
+    api_base: https://opencode.ai/inference/openai/v1
+    api_key: os.environ/OPENCODE_API_KEY
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
 litellm_settings:

@@ -9,11 +9,13 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
+from .. import __version__
 from ..agents import get_agent_runner
 from ..automation.runner import GraphRunner
 from ..config import get_settings
 from ..connectors.plugins import load_plugins
 from ..events import EventBus, EventRecorder
+from ..opencode.bundle import ensure_default_skill_files
 from ..setup import hydrate_factory_settings
 from ..store import Store
 from ..worker import Worker
@@ -28,6 +30,9 @@ async def lifespan(app: FastAPI):
     )
     settings = get_settings()
     settings.ensure_dirs()
+    # Seed each agent's default skill file when missing so operators can see
+    # and edit it; the in-code default still backs runs until then.
+    ensure_default_skill_files(settings)
     load_plugins(settings)
     if settings.testing:
         # Explicit local test mode: register the fixture provider. Production
@@ -75,7 +80,7 @@ async def lifespan(app: FastAPI):
 def create_app() -> FastAPI:
     app = FastAPI(
         title="OpenFactory",
-        version="0.1.0",
+        version=__version__,
         description="A cockpit-driven factory for agentic software development.",
         lifespan=lifespan,
     )

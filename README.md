@@ -30,25 +30,26 @@ connectors for repositories, issue trackers, and models. See
 
 ## Get started
 
-Install the OpenFactory CLI (see [Contributing](CONTRIBUTING.md) to build from source).
-
-### Start the factory
+Install OpenFactory with the installer — the only requirements are Linux and Docker:
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/marianditt/openfactory/main/scripts/install.sh | sh
 openfactory up
 ```
 
-`openfactory up` initializes the factory on first run, then starts or updates it. It writes
-everything OpenFactory generates under a single `.openfactory/` directory: the manifest, the
-`.env` file with secrets, the Compose stack, the rendered model gateway config, connector
-plugins, and runtime data. That makes it easy to identify, back up, Git-ignore, or delete. The
-directory is safe to remove at any time — `openfactory reset` does exactly that.
+`openfactory up` initializes the factory on first run, then starts or updates it. It never
+builds images: the backend, cockpit, and sandbox are pulled from ghcr.io, pinned to the
+installed CLI's release. It writes everything OpenFactory generates under a single state
+directory — `<repo>/.openfactory/` when run inside a source checkout,
+`${XDG_DATA_HOME:-~/.local/share}/openfactory` otherwise — so state is easy to identify,
+back up, or delete. The directory is safe to remove at any time — `openfactory reset`
+does exactly that, without sudo.
 
 The factory boots **disconnected**: it has no repository and no agent runtime, so its functions
 stay disabled. Open the cockpit (default `http://localhost:5173`) and use **Settings > Connectors** to:
 
 1. **Connect a repository.** For GitHub, provide a fine-grained token with Contents and Pull
-   requests access. The token is validated live and written only to `.openfactory/.env`.
+   requests access. The token is validated live and written only to the state directory's `.env`.
 2. **Connect an agent runtime.** Pick a provider (OpenCode today) and paste its API key. The key
    is validated against the provider before it is saved.
 
@@ -57,25 +58,34 @@ runtime switches, and runs are all managed here — not in the CLI. Settings are
 the repository, runtime, or an agent's model at any time without restarting the stack.
 
 ```bash
-openfactory up     # initialize, start, or update
-openfactory down   # stop
+openfactory up       # initialize, start, or update
+openfactory down     # stop
 ```
-
-When you want to start over, `openfactory reset` removes the `.openfactory/` directory and
-OpenFactory Docker artifacts (containers, networks, volumes, images); add `--keep-data` to keep
-run history/workspaces and Docker volumes, or `--no-docker` to skip Docker cleanup.
 
 ### Commands
 
 | Command | What it does |
 | --- | --- |
 | `openfactory up` | Initialize the factory on first run, then start or update the stack. |
-| `openfactory status` | Show services, health, the active model, and pending decisions. |
-| `openfactory doctor` | Check the system, configuration, credentials, model/GitHub connections, and running services. |
-| `openfactory logs` | Follow service logs. |
-| `openfactory cancel [RUN_ID]` | Cancel a run — even one stuck in a loop; without an id, every active run. |
 | `openfactory down` | Stop OpenFactory. |
-| `openfactory reset` | Delete generated `.openfactory/` state and OpenFactory Docker artifacts. |
+| `openfactory status` | Show services, health, version, and pending decisions. |
+| `openfactory doctor` | Check Docker, the state directory, and the running services. |
+| `openfactory reset` | Delete generated state and OpenFactory Docker artifacts — never sudo. |
+| `openfactory upgrade` | Upgrade the CLI binary and the factory stack to the latest release. |
+| `openfactory uninstall` | Remove OpenFactory without remains (contains reset). |
+
+### Releases and upgrades
+
+Every push to `main` publishes a release: one semver tags the CLI binary, the backend, cockpit,
+and sandbox images, and the rendered Compose stack. Upgrade from the terminal with
+`openfactory upgrade`, or from the cockpit: **Settings > System** shows the running version, checks
+for the latest release, and can roll the stack to it (the cockpit reconnects and shows the new
+version). The CLI binary upgrades itself with `openfactory upgrade`.
+
+To start over, `openfactory reset` removes the state directory and OpenFactory Docker artifacts
+(containers, networks, volumes, images); add `--keep-data` to keep run history/workspaces, or
+`--no-docker` to skip Docker cleanup. `openfactory uninstall` goes further and also removes the
+command and its shell completions. Neither ever requires sudo.
 
 ## Using the cockpit
 

@@ -1,22 +1,19 @@
 """Project state written by `openfactory up`.
 
-Everything OpenFactory generates lives under `.openfactory/`: the manifest, the
-`.env` file, the copied Compose stack, the rendered gateway config, runtime data,
-and connector plugin scaffolds. That keeps the host project clean and makes a
+Everything OpenFactory generates lives under the state directory: the
+manifest, the `.env` file, the Compose stack, the gateway config, runtime
+data, and connector plugin scaffolds. That keeps the host clean and makes a
 full reset a single directory delete.
 """
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from .config import Settings
 from .models import CheckSpec
-from .opencode.bundle import DEFAULT_IMPLEMENTER_SKILL, DEFAULT_PLANNER_SKILL
 from .paths import (  # noqa: F401 - re-exported for callers of this module
     COMPOSE_NAME,
     COMPOSE_PATH,
@@ -100,14 +97,10 @@ class ChecksConfig(BaseModel):
 class AgentConfig(BaseModel):
     """Subsettings for one agent the factory runs.
 
-    The skill is the markdown injected into every workspace for this agent
-    (`.opencode/skills/openfactory/SKILL.md`, one directory per agent name).
-    `openfactory up` renders it to `.openfactory/skills/<name>/SKILL.md`,
-    which the backend reads at bundle-writing time. More per-agent knobs
-    (model alias, prompts) will grow here as agents are added.
+    Per-agent skills live as files under `<state>/skills/<name>/SKILL.md`;
+    the backend seeds the defaults and an operator's edit always wins. More
+    per-agent knobs (model alias, prompts) will grow here as agents are added.
     """
-
-    skill: str = DEFAULT_IMPLEMENTER_SKILL
 
 
 class PluginsConfig(BaseModel):
@@ -123,12 +116,11 @@ class Manifest(BaseModel):
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     checks: ChecksConfig = Field(default_factory=ChecksConfig)
     # One subsetting per agent. Today: the implementer of the coding workflow
-    # and the planner of the plan workflow — each entry keeps its own skill
-    # and knobs.
+    # and the planner of the plan workflow — each entry keeps its own knobs.
     agents: dict[str, AgentConfig] = Field(
         default_factory=lambda: {
             "implementer": AgentConfig(),
-            "planner": AgentConfig(skill=DEFAULT_PLANNER_SKILL),
+            "planner": AgentConfig(),
         }
     )
     plugins: PluginsConfig = Field(default_factory=PluginsConfig)
@@ -146,115 +138,12 @@ class Manifest(BaseModel):
         upgraded = dict(agents)
         if "builder" in upgraded:
             upgraded.setdefault("implementer", upgraded.pop("builder"))
-        # A planner-less manifest still gets the planner's default entry so
-        # `up` renders its skill and the cockpit lists it.
+        # A planner-less manifest still gets the planner's entry so the
+        # cockpit lists it. Old manifests may carry a `skill` key per agent;
+        # it is ignored (skills are files under the state dir now).
         if "planner" not in upgraded:
-            upgraded["planner"] = {"skill": DEFAULT_PLANNER_SKILL}
+            upgraded["planner"] = {}
         return {**data, "agents": upgraded}
-
-    def settings(self) -> Settings:
-        """Build settings from the manifest (without reading the current env file)."""
-        models = self.models
-        sandbox = self.sandbox
-        checks = self.checks
-        return Settings(
-            env=self.runtime.env,
-            agent_runtime=self.runtime.agent_runtime,
-            coder_model=models.coder_alias,
-            planner_model=models.planner_alias,
-            model_connector=models.connector,
-            zen_base_url=models.zen_base_url,
-            zen_coder_model=models.zen_coder_model,
-            zen_planner_model=models.zen_planner_model,
-            openai_base_url=models.openai_base_url,
-            openai_coder_model=models.openai_coder_model,
-            openai_planner_model=models.openai_planner_model,
-            repo_connector=self.repository.connector,
-            repo_default=self.repository.default,
-            repo_default_branch=self.repository.default_branch,
-            pr_review=self.repository.pr_review,
-            sandbox_image=sandbox.image,
-            sandbox_network=sandbox.network,
-            sandbox_timeout=sandbox.timeout,
-            sandbox_uid=sandbox.uid,
-            sandbox_gid=sandbox.gid,
-            sandbox_virtual_keys=sandbox.virtual_keys,
-            checks_auto=checks.auto,
-            checks_attempts=checks.attempts,
-            checks=list(checks.checks),
-            plugin_path=Path(self.plugins.path),
-        )
-
-    def env_lines(self, *, secrets: dict[str, str] | None = None) -> list[str]:
-        secrets = secrets or {}
-        models = self.models
-        sandbox = self.sandbox
-        lines = [
-            "# Generated by `openfactory up`. Secrets live only in this file.",
-            "",
-            "# Runtime",
-            f"OPENFACTORY_ENV={self.runtime.env}",
-            f"OPENFACTORY_AGENT_RUNTIME={self.runtime.agent_runtime}",
-            f"OPENFACTORY_API_PORT={self.runtime.api_port}",
-            f"OPENFACTORY_COCKPIT_PORT={self.runtime.cockpit_port}",
-            "",
-            "# Repository connector",
-            f"OPENFACTORY_REPO_CONNECTOR={self.repository.connector}",
-        ]
-        if self.repository.default:
-            lines.append(f"OPENFACTORY_REPO_DEFAULT={self.repository.default}")
-        if self.repository.default_branch:
-            lines.append(f"OPENFACTORY_REPO_DEFAULT_BRANCH={self.repository.default_branch}")
-        lines.append(f"OPENFACTORY_PR_REVIEW={1 if self.repository.pr_review else 0}")
-        lines += [
-            "",
-            "# Models",
-            f"OPENFACTORY_MODEL_CONNECTOR={models.connector}",
-            f"OPENFACTORY_CODER_MODEL={models.coder_alias}",
-            f"OPENFACTORY_PLANNER_MODEL={models.planner_alias}",
-            f"OPENFACTORY_ZEN_BASE_URL={models.zen_base_url}",
-            f"OPENFACTORY_ZEN_CODER_MODEL={models.zen_coder_model}",
-            f"OPENFACTORY_ZEN_PLANNER_MODEL={models.zen_planner_model}",
-            f"OPENFACTORY_OPENAI_BASE_URL={models.openai_base_url}",
-            f"OPENFACTORY_OPENAI_CODER_MODEL={models.openai_coder_model}",
-            f"OPENFACTORY_OPENAI_PLANNER_MODEL={models.openai_planner_model}",
-            "",
-            "# Static checks (gate container before commit and push)",
-            f"OPENFACTORY_CHECKS_AUTO={1 if self.checks.auto else 0}",
-            f"OPENFACTORY_CHECKS_ATTEMPTS={self.checks.attempts}",
-        ]
-        if self.checks.checks:
-            # The named list is the full-featured source (see docs); the JSON
-            # encoding keeps the .env file self-contained.
-            lines.append(
-                "OPENFACTORY_CHECKS="
-                + json.dumps(
-                    [check.model_dump(mode="json") for check in self.checks.checks]
-                )
-            )
-        lines += [
-            "",
-            "# Sandbox",
-            f"OPENFACTORY_SANDBOX_IMAGE={sandbox.image}",
-            f"OPENFACTORY_SANDBOX_NETWORK={sandbox.network}",
-            f"OPENFACTORY_SANDBOX_TIMEOUT={sandbox.timeout}",
-            f"OPENFACTORY_SANDBOX_UID={sandbox.uid}",
-            f"OPENFACTORY_SANDBOX_GID={sandbox.gid}",
-            f"OPENFACTORY_SANDBOX_VIRTUAL_KEYS={1 if sandbox.virtual_keys else 0}",
-            f"OPENFACTORY_PLUGIN_PATH={self.plugins.path}",
-            "",
-            "# Gateway",
-            f"LITELLM_MASTER_KEY={secrets.get('LITELLM_MASTER_KEY', 'sk-openfactory-master')}",
-            f"LITELLM_DB_PASSWORD={secrets.get('LITELLM_DB_PASSWORD', 'openfactory-local')}",
-            f"OPENCODE_API_KEY={secrets.get('OPENCODE_API_KEY', '')}",
-            f"OPENFACTORY_OPENAI_API_KEY={secrets.get('OPENFACTORY_OPENAI_API_KEY', '')}",
-            f"OPENFACTORY_GITHUB_TOKEN={secrets.get('OPENFACTORY_GITHUB_TOKEN', '')}",
-            "",
-            "# Cockpit dev proxy",
-            "VITE_API_PROXY_TARGET=http://127.0.0.1:8000",
-            "",
-        ]
-        return lines
 
 
 def load_manifest(path: Path | str = str(MANIFEST_PATH)) -> Manifest:
@@ -274,18 +163,6 @@ def load_manifest(path: Path | str = str(MANIFEST_PATH)) -> Manifest:
     return Manifest.model_validate(raw)
 
 
-class _ManifestDumper(yaml.SafeDumper):
-    """Safe dumper that keeps multiline strings (agent skills) readable."""
-
-
-def _represent_str(dumper: yaml.Dumper, data: str):
-    style = "|" if "\n" in data else None
-    return dumper.represent_scalar("tag:yaml.org,2002:str", data, style=style)
-
-
-_ManifestDumper.add_representer(str, _represent_str)
-
-
 def save_manifest(manifest: Manifest, path: Path | str = str(MANIFEST_PATH)) -> Path:
     file = Path(path)
     file.parent.mkdir(parents=True, exist_ok=True)
@@ -293,20 +170,8 @@ def save_manifest(manifest: Manifest, path: Path | str = str(MANIFEST_PATH)) -> 
         yaml.dump(
             manifest.model_dump(mode="json"),
             sort_keys=False,
-            Dumper=_ManifestDumper,
             allow_unicode=True,
         ),
         encoding="utf-8",
     )
-    return file
-
-
-def write_env(path: Path | str, manifest: Manifest, *, secrets: dict[str, str] | None = None) -> Path:
-    file = Path(path)
-    file.parent.mkdir(parents=True, exist_ok=True)
-    file.write_text("\n".join(manifest.env_lines(secrets=secrets)), encoding="utf-8")
-    try:
-        file.chmod(0o600)
-    except OSError:
-        pass
     return file

@@ -1,14 +1,21 @@
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   ArrowRight,
+  ArrowUpCircle,
   Bot,
+  CheckCircle2,
   GitBranch,
+  Loader2,
   PlugZap,
+  RefreshCw,
   Settings2,
   ShieldCheck,
   Workflow,
 } from "lucide-react";
+import { api } from "../lib/api";
 import { useConfig } from "../hooks/useRuns";
+import type { SystemVersion } from "../lib/types";
 import { cn } from "../lib/cn";
 
 function CardLink({
@@ -45,6 +52,106 @@ function CardLink({
       </div>
       <ArrowRight className="h-4 w-4 shrink-0 text-ink-faint" />
     </Link>
+  );
+}
+
+const stripV = (value: string) => value.replace(/^v/, "");
+
+function SystemCard() {
+  const [system, setSystem] = useState<SystemVersion | null>(null);
+  const [phase, setPhase] = useState<"idle" | "upgrading" | "done">("idle");
+  const [message, setMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    api.systemVersion().then(setSystem).catch(() => setSystem(null));
+  }, []);
+
+  const upgrade = async () => {
+    if (phase === "upgrading") return;
+    setMessage(null);
+    setPhase("upgrading");
+    try {
+      const started = await api.upgradeStack();
+      // The upgrade helper replaces the backend serving this request; poll
+      // until the new version answers (the in-between requests just fail).
+      const target = started.target ? stripV(started.target) : null;
+      const deadline = Date.now() + 5 * 60_000;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+        try {
+          const health = await api.health();
+          if (!target || stripV(health.version) === target) {
+            setPhase("done");
+            setMessage(`OpenFactory ${health.version} is running.`);
+            api.systemVersion().then(setSystem).catch(() => undefined);
+            return;
+          }
+        } catch {
+          /* the old backend is gone; the new one is not up yet */
+        }
+      }
+      setPhase("idle");
+      setMessage("The upgrade is still rolling out — this page reconnects when the new backend answers.");
+    } catch (error) {
+      setPhase("idle");
+      setMessage(error instanceof Error ? error.message : "the upgrade could not be started");
+    }
+  };
+
+  const current = system?.current ? `v${stripV(system.current)}` : "unknown";
+  const latest = system?.latest ? `v${stripV(system.latest)}` : null;
+
+  return (
+    <section className="surface p-4">
+      <h2 className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
+        System
+      </h2>
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-[11.5px]">
+        <span className="inline-flex items-center gap-1.5 text-ink-muted">
+          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300/80" />
+          Running <span className="font-medium text-ink">{current}</span>
+        </span>
+        {phase === "upgrading" ? (
+          <span className="inline-flex items-center gap-1.5 text-amber-200/90">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            Upgrading{latest ? ` to ${latest}` : ""} — the cockpit reconnects when the new version answers.
+          </span>
+        ) : system?.update_available && latest ? (
+          <span className="inline-flex items-center gap-1.5 text-amber-200/90">
+            <ArrowUpCircle className="h-3.5 w-3.5" />
+            {latest} is available
+          </span>
+        ) : latest ? (
+          <span className="inline-flex items-center gap-1.5 text-ink-faint">
+            <RefreshCw className="h-3 w-3" />
+            {latest} is the latest release
+          </span>
+        ) : (
+          <span className="inline-flex items-center gap-1.5 text-ink-faint">
+            <RefreshCw className="h-3 w-3" />
+            Release check unavailable
+          </span>
+        )}
+        {phase !== "upgrading" && system?.update_available ? (
+          <button
+            type="button"
+            onClick={upgrade}
+            className="ml-auto rounded-lg border border-glow/40 bg-glow/10 px-2.5 py-1 text-[11px] font-medium text-glow-soft transition hover:bg-glow/20"
+          >
+            Upgrade
+          </button>
+        ) : null}
+      </div>
+      {message ? (
+        <p className="mt-2 text-[11px] leading-relaxed text-ink-faint">{message}</p>
+      ) : (
+        <p className="mt-2 text-[11px] leading-relaxed text-ink-faint">
+          Upgrading pulls the release images and recreates the stack. The{" "}
+          <span className="font-mono">openfactory</span> command upgrades itself
+          separately with <span className="font-mono">openfactory upgrade</span>.
+        </p>
+      )}
+    </section>
   );
 }
 
@@ -112,6 +219,8 @@ export default function SettingsPage() {
           meta={data?.repo_default ?? "per repo"}
         />
       </div>
+
+      <SystemCard />
 
       <section className="surface p-4">
         <h2 className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">

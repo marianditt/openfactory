@@ -15,6 +15,7 @@ OpenFactory, start with the [README](README.md).
 
 | Tool | Why |
 | --- | --- |
+| Go 1.25+ | The `openfactory` CLI (`cli/`) |
 | Python 3.11+ | Backend (`requires-python = ">=3.11"`) |
 | [`uv`](https://docs.astral.sh/uv/) | Python workspace + dependency management |
 | Node.js 22 + [pnpm](https://pnpm.io/) | Cockpit dev server and typecheck |
@@ -29,7 +30,11 @@ a production configuration.
 ## Repository layout
 
 ```
-backend/            Python control plane
+cli/               The openfactory CLI — one static Go binary
+  cmd/openfactory/ entrypoint and command dispatch
+  internal/        state resolution, bootstrap, compose/docker wrappers, upgrade
+  internal/assets/ the release Compose template, default gateway config, completions
+backend/           Python control plane
   src/openfactory/
     api/            FastAPI routes + SSE
     automation/     LangGraph graph, runner, state
@@ -38,23 +43,22 @@ backend/            Python control plane
     connectors/     repo providers, model connectors, GitHub client, plugin loader
     opencode/       bundle injection, NDJSON parsing, LiteLLM virtual keys
     sandbox/        hardened Docker invocation
-    manifest.py     manifest schema + generated .env rendering
-    paths.py        canonical `.openfactory/` locations for generated files
-    cli.py          lifecycle, diagnostics, connector scaffolds, reset
-    scaffold.py     connector templates
+    manifest.py     manifest schema
+    paths.py        canonical state locations for generated files
+    system.py       release version reporting + cockpit-driven stack upgrades
     config.py       pydantic settings
     db.py/store.py  SQLite schema, migrations, persistence
     worker.py       in-process queue (one job at a time)
 cockpit/            React + TypeScript cockpit
   src/
-    pages/          Runs, Run detail, Inbox, Setup, Settings
+    pages/          Runs, Run detail, Inbox, Settings
     components/     nav, composer, phase graph, log stream, diff, interrupts, PR card
     hooks/          TanStack Query + SSE
     lib/            API client, types, formatting
-docker/             LiteLLM config and the sandbox image
+docker/sandbox/     the sandbox image
 fixtures/           Fixture repo used only by the test factory
 docs/               Architecture, API, OpenCode integration, models, roadmap, ADRs
-scripts/            Demo, smoke test, sandbox verification
+scripts/            Installer, demo, smoke test, sandbox verification
 ```
 
 ## Set up a development environment
@@ -63,17 +67,18 @@ scripts/            Demo, smoke test, sandbox verification
 git clone https://github.com/marianditt/openfactory.git
 cd openfactory
 make install          # uv sync --all-packages --all-extras + pnpm install
+make cli              # builds ./bin/openfactory from cli/
 ```
 
-`make install` installs the backend workspace and cockpit dependencies. A local env file is
-optional for test-factory work; copy `.env.example` to `.openfactory/.env` (or a root `.env` for
-quick overrides) when you need non-default settings. Generated project state — manifest, secrets,
-Compose stack, gateway config, plugins, and data — all lives under `.openfactory/`; delete it with
-`uv run openfactory reset`. The `openfactory` console script is installed into the workspace
-virtualenv, so run it as `uv run openfactory …` (or activate `.venv`). Check your setup with:
+`make install` installs the backend workspace and cockpit dependencies; `make cli` builds the
+lifecycle CLI. A local env file is optional for test-factory work; copy `.env.example` to
+`.openfactory/.env` (or a root `.env` for quick overrides) when you need non-default settings.
+Generated project state — manifest, secrets, Compose stack, gateway config, plugins, and data —
+all lives under `.openfactory/` when you work in the checkout (dev mode); delete it with
+`./bin/openfactory reset`. Check your setup with:
 
 ```bash
-uv run openfactory doctor
+make doctor
 ```
 
 ## Run locally with hot reload
@@ -97,8 +102,7 @@ OPENFACTORY_DEMO_ANSWER="Yes, add a test" make demo   # answer the clarify inter
 ```
 
 Without `OPENFACTORY_TESTING=1`, `make dev-backend` runs the real OpenCode agent. You then need a
-model key (a local endpoint can be keyless), a rendered LiteLLM config, and the sandbox image
-(see below).
+model key (a local endpoint can be keyless) and the sandbox image (see below).
 
 ## Tests and checks
 
@@ -108,8 +112,8 @@ component, integration, acceptance, and end-to-end tiers.
 Run these before opening a pull request:
 
 ```bash
-make test             # pytest backend/tests (async tests run in auto mode)
-make lint             # ruff check backend + cockpit tsc --noEmit
+make test             # pytest backend/tests + go test ./... (cli)
+make lint             # ruff + go vet + cockpit tsc --noEmit
 cd cockpit && pnpm build   # production build
 ```
 
@@ -122,43 +126,34 @@ make sandbox-check    # verify the sandbox network blocks public egress
 
 Guidelines:
 
-- Add tests for new behavior and bug fixes. Parser, graph-routing, and connector edge cases are
-  especially valuable.
+- Add tests for new behavior and bug fixes. Parser, graph-routing, connector, and CLI-resolution
+  edge cases are especially valuable.
 - GitHub provider tests use a local bare remote plus a mocked API, so they need **no PAT** and no
   network. Follow that pattern for network-facing code.
 - Keep the test agent deterministic so tests stay stable.
 - Never import `openfactory.testing` from production modules. The test factory is guarded by
   `Settings(testing=True)` and production startup rejects fixture/fake defaults.
 
-## Build images
+## Releases
 
-```bash
-make sandbox-image                 # builds openfactory-sandbox:dev
-docker compose build backend cockpit
-```
-
-`openfactory up` builds these automatically; the explicit commands are useful when iterating on the
-Dockerfiles.
+Pushes to `main` are releases (`.github/workflows/release.yml`): tests run, the next semver is
+derived from Conventional Commits (`feat` → minor, `fix` → patch, breaking → major, default
+patch), and one version tags the CLI binaries (linux amd64/arm64, with checksums), the
+backend/cockpit/sandbox images on ghcr.io, and the rendered Compose stack — all attached to a
+GitHub Release. The default gateway config in `cli/internal/assets/litellm-config.yaml` must stay
+byte-identical to the backend's rendered default; `test_system.py` enforces it.
 
 ## Extending OpenFactory
 
 ### Add a model or repository connector
 
-```bash
-uv run openfactory add connector model my-gateway
-uv run openfactory add connector repo my-forge
-```
-
-Scaffolds are written to `.openfactory/openfactory_plugins/` (or `plugins.path` in
-`.openfactory/openfactory.yaml`) and are imported at backend startup. Each plugin registers itself
-with `register_model_connector` or `register_repo_provider`. Inspect what is loaded with:
-
-```bash
-uv run openfactory models connectors
-```
-
-Select your connector with `OPENFACTORY_MODEL_CONNECTOR` / `OPENFACTORY_REPO_CONNECTOR`. See
-[`docs/models.md`](docs/models.md) and [`docs/architecture.md`](docs/architecture.md#11-extension-points).
+Connector plugins are Python modules dropped into `<state>/openfactory_plugins/` (or the path in
+`OPENFACTORY_PLUGIN_PATH`); they are imported at backend startup and register themselves with
+`register_model_connector` or `register_repo_provider`. Copy the pattern from an existing connector
+in `backend/src/openfactory/connectors/models.py`, then select yours with
+`OPENFACTORY_MODEL_CONNECTOR` / `OPENFACTORY_REPO_CONNECTOR`. See
+[`docs/models.md`](docs/models.md) and
+[`docs/architecture.md`](docs/architecture.md#11-extension-points).
 
 ### Add agents, skills, or tools
 
@@ -177,23 +172,24 @@ decisions, and review steps must surface there as interrupts.
 
 - **Python** — `ruff` (`E, F, I, UP, B`, line length 100), type hints, `async`/`await` throughout the
   backend. Run `make lint`.
+- **Go** — stdlib only in `cli/`; `gofmt` clean, `go vet` part of `make lint`.
 - **TypeScript** — strict mode; run `pnpm typecheck` (part of `make lint`).
 - **Security boundaries** — the sandbox is untrusted. Keep mounts workspace-only, pass secrets only
   through the backend, and never hand the sandbox a GitHub token or the LiteLLM master key. See
   [`docs/architecture.md#7-security-model`](docs/architecture.md#7-security-model).
-- **Generated/runtime files** — do not commit `.openfactory/`; it contains the generated manifest,
-  secrets, Compose stack, gateway config, plugins, and databases, and is gitignored.
+- **Generated/runtime files** — do not commit the state directory; it contains the generated
+  manifest, secrets, Compose stack, gateway config, plugins, and databases, and is gitignored.
 
 ## Pull request workflow
 
 1. Branch from `main`.
-2. Keep commits small and focused; write clear messages.
+2. Keep commits small and focused; write clear messages (Conventional Commits drive release bumps).
 3. Run `make test` and `make lint` (plus `pnpm build` for cockpit changes).
 4. Update docs and add an ADR when behavior or architecture changes.
 5. Open a pull request describing the change and how you verified it; link related issues.
 
-There is no CI pipeline configured yet, so local checks are the gate. Please paste the relevant
-output in the PR.
+CI runs the test suite and publishes releases from `main`; the same checks run locally through
+`make test` and `make lint`.
 
 ## Reporting issues and security
 

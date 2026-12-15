@@ -38,20 +38,18 @@ Out of scope: GitHub, PRs, push, cockpit setup, multi-repo, auth, parallelism.
 - Sandbox hardening pass: internal network verified, egress allowlist tested, resource limits,
   permission regression tests.
 - LiteLLM per-job virtual keys + retry/fallback policy + error surfacing.
-- `openfactory` CLI (Typer + Rich): `up/down/status/doctor/reset`,
-  `add connector` (scaffolds boilerplate + extension point), `migrate`. It only runs the stack;
-  activation and configuration happen in the cockpit. Wraps Docker Compose.
-- Generated `.openfactory/` state: manifest, `.env`, Compose stack, gateway config, plugins, data.
+- Generated state directory: manifest, `.env`, Compose stack, gateway config, plugins, data.
 
 Acceptance criteria:
-- [ ] From a clean machine, `openfactory up` yields a running stack that activates from the
+- [x] From a clean machine, `openfactory up` yields a running stack that activates from the
   cockpit (connect a repository and an agent runtime).
-  *Verified from a checkout; publishing versioned images is the remaining distribution step.*
+  *Verified: `curl | sh` installs the CLI (Linux, Docker only), `up` pulls pinned release images
+  from ghcr.io — never builds — and the state lives under the XDG data home (the checkout's
+  `.openfactory/` in dev).*
 - [x] A GitHub issue produces a PR; the sandbox never sees the PAT (mirror + credential-free clone;
   covered by provider/graph tests against a local remote and a mocked API).
 - [x] Cockpit can approve and merge, reject and close, or leave a PR open; status round-trips
   from GitHub (`pr_review` interrupt + Sync).
-- [x] `openfactory add connector` produces a documented scaffold that is imported at startup.
 
 Also delivered: `.openfactory/` state generation (manifest, `.env`, stack, gateway, plugins, data),
 connector registry, hardened Docker sandbox (virtual keys, network boundary, resource limits), and

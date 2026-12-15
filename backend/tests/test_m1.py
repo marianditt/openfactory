@@ -15,7 +15,7 @@ from openfactory.connectors.models import get_model_connector
 from openfactory.connectors.plugins import load_plugins
 from openfactory.connectors.repos import register_repo_provider
 from openfactory.events import EventBus, EventRecorder
-from openfactory.manifest import AgentConfig, Manifest, load_manifest, save_manifest, write_env
+from openfactory.manifest import AgentConfig, Manifest, load_manifest, save_manifest
 from openfactory.models import InterruptStatus, RunCreate, RunStatus
 from openfactory.opencode.gateway import GatewayKeyManager
 from openfactory.sandbox.docker import DockerSandbox, _pump_stream
@@ -306,53 +306,48 @@ def test_generated_env_beats_legacy_root_env(
     assert Settings().db_path == Path("generated.db")
 
 
-def test_manifest_roundtrip_and_env(tmp_path: Path) -> None:
+def test_manifest_roundtrip(tmp_path: Path) -> None:
     manifest = Manifest()
     file = save_manifest(manifest, tmp_path / "openfactory.yaml")
     loaded = load_manifest(file)
     assert loaded.project.name == "openfactory"
-    env = write_env(tmp_path / ".env", loaded, secrets={"OPENFACTORY_GITHUB_TOKEN": "tok"})
-    text = env.read_text(encoding="utf-8")
-    assert "OPENFACTORY_GITHUB_TOKEN=tok" in text
-    assert "OPENFACTORY_MODEL_CONNECTOR=opencode-zen" in text
-    assert "OPENFACTORY_API_PORT=8000" in text
-    assert "LITELLM_DB_PASSWORD=openfactory-local" in text
-    assert oct(env.stat().st_mode & 0o777) == "0o600"
+    assert loaded.apiVersion == "openfactory/v1"
+    # The generated .env is owned by the CLI; the manifest records only the
+    # non-secret choices and never carries credentials.
+    raw = file.read_text(encoding="utf-8")
+    assert "LITELLM_MASTER_KEY" not in raw
+    assert "OPENCODE_API_KEY" not in raw
 
 
-def test_manifest_agents_skill_roundtrip(tmp_path: Path) -> None:
-    from openfactory.opencode.bundle import DEFAULT_IMPLEMENTER_SKILL, DEFAULT_PLANNER_SKILL
-
-    # Defaults: the implementer and the planner, each with its factory skill.
+def test_manifest_agents_roundtrip(tmp_path: Path) -> None:
+    # Defaults: the implementer and the planner, one entry each. Skills are
+    # files under the state dir now; the manifest carries no skill bodies.
     manifest = Manifest()
     assert set(manifest.agents) == {"implementer", "planner"}
-    assert manifest.agents["implementer"].skill == DEFAULT_IMPLEMENTER_SKILL
-    assert manifest.agents["planner"].skill == DEFAULT_PLANNER_SKILL
-
-    # A save/load roundtrip preserves the skill exactly, default or custom,
-    # and the YAML keeps it as a readable literal block.
     file = save_manifest(manifest, tmp_path / "openfactory.yaml")
     raw = file.read_text(encoding="utf-8")
     assert "agents:" in raw
-    assert "implementer:" in raw
-    assert "planner:" in raw
-    assert "skill: |" in raw
-    assert load_manifest(file).agents["implementer"].skill == DEFAULT_IMPLEMENTER_SKILL
-    assert load_manifest(file).agents["planner"].skill == DEFAULT_PLANNER_SKILL
+    assert "skill:" not in raw
+    assert set(load_manifest(file).agents) == {"implementer", "planner"}
 
     # A manifest written before the plan workflow loads with the planner's
-    # default entry, so `up` renders its skill and the cockpit lists it.
+    # entry added; manifests written with per-agent skills ignore them.
     legacy = save_manifest(
         Manifest(agents={"implementer": AgentConfig()}), tmp_path / "legacy.yaml"
     )
-    assert load_manifest(legacy).agents["planner"].skill == DEFAULT_PLANNER_SKILL
+    assert set(load_manifest(legacy).agents) == {"implementer", "planner"}
 
-    custom = Manifest(
-        agents={"implementer": AgentConfig(skill="# Custom skill\n\nStay terse.\n")}
+    with_skill = tmp_path / "with-skill.yaml"
+    with_skill.write_text(
+        "apiVersion: openfactory/v1\n"
+        "agents:\n"
+        "  implementer:\n"
+        "    skill: |\n"
+        "      Old inline skill bodies are ignored.\n",
+        encoding="utf-8",
     )
-    file = save_manifest(custom, tmp_path / "custom.yaml")
-    assert load_manifest(file).agents["implementer"].skill == "# Custom skill\n\nStay terse.\n"
-    assert load_manifest(file).agents["planner"].skill == DEFAULT_PLANNER_SKILL
+    loaded = load_manifest(with_skill)
+    assert set(loaded.agents) == {"implementer", "planner"}
 
 
 def test_compose_gives_litellm_a_key_database() -> None:

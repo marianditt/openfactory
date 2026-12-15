@@ -85,17 +85,19 @@ OPENFACTORY_OPENAI_PLANNER_MODEL=my-cheap-planner
 OPENFACTORY_OPENAI_API_KEY=...
 ```
 
-Then render the gateway config and start the stack:
+Then start the stack:
 
 ```bash
-make models                       # writes .openfactory/docker/litellm/config.yaml
-make up                           # renders, then starts the Compose stack
+make up                           # seeds .openfactory/ and starts the Compose stack
 ```
 
-`make models` is also a dependency of `make up`. The model connector preset is recorded in
-`.openfactory/openfactory.yaml` when the factory initializes, and `openfactory up` re-renders the
-gateway from it. Changing the agent runtime credential in the cockpit recreates only the gateway
-service so LiteLLM reads the new key; the rest of the stack stays up.
+`openfactory up` seeds the default gateway config at
+`.openfactory/docker/litellm/config.yaml` (matching the connector preset) on
+first run. The preset is recorded in `.openfactory/openfactory.yaml`; when
+the cockpit switches connectors, the backend re-renders the gateway config
+and persists the preset. Changing the agent runtime credential in the
+cockpit recreates only the gateway service so LiteLLM reads the new key; the
+rest of the stack stays up.
 
 ### OpenCode notes
 
@@ -153,13 +155,11 @@ top bar and Settings page.
 
 Implement the `ModelConnector` protocol (`backend/src/openfactory/connectors/models.py`):
 a `name`, a `description`, and `litellm_config(settings)` returning a LiteLLM mapping. Register
-it with `register_model_connector`, or scaffold a local plugin with:
+it with `register_model_connector`, or drop it into the plugins directory
+(`<state>/openfactory_plugins/`, or the path in `OPENFACTORY_PLUGIN_PATH`) as a module that
+registers itself at import time — copy the pattern from an existing connector.
 
-```bash
-openfactory add connector model my-gateway
-```
-
-The backend imports plugins from the manifest's plugin path at startup. Milestone 2 evolves this
+The backend imports plugins from the plugin path at startup. Milestone 2 evolves this
 into packaging/entry points.
 
 ## Failure handling

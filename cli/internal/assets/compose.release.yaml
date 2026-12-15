@@ -1,0 +1,139 @@
+# OpenFactory release stack — pull-based, state-dir agnostic.
+#
+# `openfactory up` renders this file into the state directory (replacing
+# __VERSION__ with the installed CLI's release) and starts it with
+# docker compose. All host paths derive from OPENFACTORY_STATE_DIR, so the
+# same file serves any state directory. Release builds attach a fully
+# rendered copy (version baked in) as the release's `compose.yaml` asset;
+# the cockpit's stack upgrade applies that asset the same way.
+name: openfactory
+
+services:
+  litellm-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${LITELLM_DB_PASSWORD:-openfactory-local}
+      POSTGRES_DB: litellm
+    volumes:
+      - ${OPENFACTORY_STATE_DIR}/data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    labels:
+      - openfactory.managed=true
+    networks:
+      - default
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    restart: unless-stopped
+    command: ["--config", "/app/config.yaml", "--host", "0.0.0.0", "--port", "4000"]
+    volumes:
+      - ${OPENFACTORY_STATE_DIR}/docker/litellm/config.yaml:/app/config.yaml:ro
+    env_file:
+      - path: ${OPENFACTORY_STATE_DIR}/.env
+        required: false
+    environment:
+      # Secrets come from env_file (the state .env) and must NOT be
+      # re-declared here: `environment:` overrides env_file, and ${VAR:-}
+      # interpolation reads the compose process (or --env-file), so a missing
+      # shell export would clobber the real key with an empty string.
+      # Virtual keys are stored in Postgres; without it LiteLLM refuses
+      # /key/generate with "DB not connected".
+      DATABASE_URL: postgresql://litellm:${LITELLM_DB_PASSWORD:-openfactory-local}@litellm-db:5432/litellm
+    ports:
+      - "4000:4000"
+    depends_on:
+      litellm-db:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=5)\"",
+        ]
+      interval: 5s
+      timeout: 10s
+      retries: 24
+      start_period: 30s
+    labels:
+      - openfactory.managed=true
+    networks:
+      - default
+      - sandbox
+
+  backend:
+    image: ghcr.io/marianditt/openfactory-backend:__VERSION__
+    restart: unless-stopped
+    env_file:
+      - path: ${OPENFACTORY_STATE_DIR}/.env
+        required: false
+    environment:
+      OPENFACTORY_DB_PATH: /data/openfactory.db
+      OPENFACTORY_WORKSPACES_DIR: /data/workspaces
+      OPENFACTORY_GIT_DIRS_DIR: /data/gitdirs
+      OPENFACTORY_MIRRORS_DIR: /data/mirrors
+      # Host path Docker must bind-mount into job containers.
+      OPENFACTORY_HOST_WORKSPACES_DIR: ${OPENFACTORY_STATE_DIR}/data/workspaces
+      # Same bridge for persistent agent sessions (mounted per send).
+      OPENFACTORY_HOST_AGENTS_DIR: ${OPENFACTORY_STATE_DIR}/data/agents
+      OPENFACTORY_AGENTS_DIR: /data/agents
+      OPENFACTORY_LITELLM_BASE_URL: http://litellm:4000
+      OPENFACTORY_SANDBOX_NETWORK: openfactory-sandbox
+      OPENFACTORY_SANDBOX_LITELLM_BASE_URL: http://litellm:4000/v1
+      OPENFACTORY_PLUGIN_PATH: /plugins
+      # Per-agent skills: the backend seeds the defaults here on startup and
+      # an operator's edit always wins.
+      OPENFACTORY_SKILLS_DIR: /skills
+      # The generated state dir, mounted read-write so cockpit setup can
+      # persist secrets back to the canonical .env file.
+      OPENFACTORY_STATE_DIR: /state
+      # Credential changes and stack upgrades drive Compose from inside the
+      # backend. The state dir is mounted at its own host path below so the
+      # Compose CLI can read the stack and the daemon resolves host paths.
+      OPENFACTORY_PROJECT_DIR: ${OPENFACTORY_STATE_DIR}
+      OPENFACTORY_COMPOSE_FILE: ${OPENFACTORY_STATE_DIR}/compose.yaml
+      OPENFACTORY_ENV_FILE: ${OPENFACTORY_STATE_DIR}/.env
+      # The image the upgrade helper orchestrates Compose from (this service).
+      OPENFACTORY_SELF_IMAGE: ghcr.io/marianditt/openfactory-backend:__VERSION__
+    volumes:
+      - ${OPENFACTORY_STATE_DIR}/data:/data
+      - ${OPENFACTORY_STATE_DIR}:/state
+      - ${OPENFACTORY_STATE_DIR}:${OPENFACTORY_STATE_DIR}:ro
+      - ${OPENFACTORY_STATE_DIR}/openfactory_plugins:/plugins:ro
+      - ${OPENFACTORY_STATE_DIR}/skills:/skills
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "${OPENFACTORY_API_PORT:-8000}:8000"
+    depends_on:
+      litellm:
+        condition: service_healthy
+    labels:
+      - openfactory.managed=true
+    networks:
+      - default
+
+  cockpit:
+    image: ghcr.io/marianditt/openfactory-cockpit:__VERSION__
+    restart: unless-stopped
+    ports:
+      - "${OPENFACTORY_COCKPIT_PORT:-5173}:80"
+    depends_on:
+      - backend
+    labels:
+      - openfactory.managed=true
+    networks:
+      - default
+
+networks:
+  default:
+    labels:
+      - openfactory.managed=true
+  sandbox:
+    name: openfactory-sandbox
+    labels:
+      - openfactory.managed=true
