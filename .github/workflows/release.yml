@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: astral-sh/setup-uv@v5
-      - run: uv sync --all-packages
+      - run: uv sync --all-packages --all-extras
       - run: uv run ruff check backend
       - run: uv run pytest backend/tests
 
