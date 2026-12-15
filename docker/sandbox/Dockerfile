@@ -7,13 +7,17 @@ RUN apt-get update \
         ca-certificates \
         curl \
         git \
+        make \
         python3 \
         python3-pip \
+        python3-venv \
         ripgrep \
-    # pytest and ruff back the static-checks gate (`checks`/`verify` phases);
-    # the gate has no network egress, so the toolchain must live in the image.
-    && pip3 install --break-system-packages pytest ruff \
-    && npm install -g @opencode/cli \
+        unzip \
+    # pytest and ruff back the static-checks gate (`checks`/`test` phases).
+    # uv and pnpm let repos run their own Makefile targets; the image cannot
+    # install them from inside the gate, so they ship with the image.
+    && pip3 install --break-system-packages pytest ruff uv \
+    && npm install -g @opencode/cli pnpm \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 

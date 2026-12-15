@@ -114,6 +114,11 @@ export interface RepoCheck {
   source: "manual" | "discovered";
 }
 
+export interface RepoChecksConfig {
+  checks: RepoCheck[];
+  setup_command: string;
+}
+
 export interface PublicConfig {
   agent: string;
   agent_runtime: string;

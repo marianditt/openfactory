@@ -260,22 +260,30 @@ commit.
 
 Static checks are defined per repository. The gate runs a repo's configured checks after rebase and only when the repo is touched (static diff against the recorded base / uncommitted changes is non-empty).
 
+All three endpoints read/write `{ "checks": [...], "setup_command": "..." }` (defaults to the configured default repo when `repo` is omitted). `setup_command` is an optional idempotent shell command run in a subshell in the gate container before each check (a `cd` in setup does not move the check's working directory) — use it to install dependencies (e.g. `uv sync --all-extras && cd cockpit && pnpm install --frozen-lockfile`). Installed files must be git-ignored, since the commit stages untracked files.
+
 ### `GET /api/repo-checks?repo=owner/name`
-Returns the saved checks for the repository (defaults to the configured default repo).
+Returns the saved configuration for the repository.
 ```json
-[
-  { "name": "npm-test", "command": "npm run test", "stage": "precommit", "source": "discovered" }
-]
+{
+  "checks": [
+    { "name": "npm-test", "command": "npm run test", "stage": "precommit", "source": "discovered" }
+  ],
+  "setup_command": ""
+}
 ```
 
 ### `PUT /api/repo-checks?repo=owner/name`
-Replaces the saved checks for the repository.
+Replaces the saved checks and setup command for the repository.
 ```json
-{ "checks": [ { "name": "pytest", "command": "python3 -m pytest -q", "stage": "prepush", "source": "manual" } ] }
+{
+  "checks": [ { "name": "pytest", "command": "python3 -m pytest -q", "stage": "prepush", "source": "manual" } ],
+  "setup_command": "uv sync --all-extras"
+}
 ```
 
 ### `POST /api/repo-checks/discover?repo=owner/name`
-Discovers common static check commands from project markers (npm scripts, pytest, ruff/pyproject, Makefile targets), merges them with existing manual checks, persists, and returns the result.
+Discovers common static check commands from project markers (npm scripts, pytest, ruff/pyproject, Makefile targets), merges them with existing manual checks, persists, and returns the result. The saved `setup_command` is preserved.
 
 ### `POST /api/runs/{run_id}/pull-request/sync`
 Refresh `pr_state`/`merged_sha` from the repository provider (GitHub). Response: `200` + `Run`.

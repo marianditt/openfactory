@@ -372,7 +372,10 @@ fix; when the configured fix attempts are exhausted, a `graph_decision`
 interrupt lets the human continue or fail the run. Checks come from settings,
 the manifest, or opt-in per-repo discovery (ruff, make targets, npm scripts,
 pytest); nothing configured means nothing runs — no move and no checks.
-Commands execute with `bash -lc`, so the image must contain the toolchain.
+Commands execute with `bash -lc`. The image ships the base toolchain (`uv`,
+`pnpm`, `ruff`, `pytest`), and a repo can save an idempotent `setup_command`
+that the gate runs in the same container before each check (e.g. to install
+dependencies). Setup output must be git-ignored: `commit` stages untracked files.
 
 ## 10. LiteLLM gateway
 

@@ -17,8 +17,12 @@ Checks come from three places, merged by name (first match wins):
 3. Auto-discovery from the target repository (opt in with
    `OPENFACTORY_CHECKS_AUTO=1`): ruff, make targets, npm scripts, pytest.
 
-The gate container joins the sandbox network and has no egress, so commands
-must rely on tooling baked into the sandbox image (ruff, pytest, node…).
+The gate container joins the sandbox network (which may allow egress), and an
+optional per-repository setup command can install dependencies before checks.
+Setup runs once in its own gate container before the checks; installed files
+persist in the mounted workspace, so check containers see them. Its output is
+kept separate (and trimmed) so setup noise does not bury check diagnostics.
+The sandbox image still provides the base toolchain (`uv`, `pnpm`, `ruff`, `pytest`).
 """
 
 from __future__ import annotations
@@ -87,8 +91,13 @@ class GateRunner(Protocol):
         *,
         run_id: str,
         emit,
+        setup_command: str = "",
     ) -> GateOutcome:
-        """Run every check; collect per-check results without early exit."""
+        """Run every check; collect per-check results without early exit.
+
+        `setup_command` (when set) is executed in the same gate container as
+        each check, before that check's command.
+        """
 
 
 # ── discovery ────────────────────────────────────────────────────────────────
@@ -215,8 +224,40 @@ class DockerGate:
         *,
         run_id: str,
         emit,
+        setup_command: str = "",
     ) -> GateOutcome:
         results: list[CheckResult] = []
+        if setup_command:
+            await emit(
+                "log",
+                "Running checks setup",
+                {"stream": "checks", "command": setup_command},
+            )
+            # Run setup once in its own container. Workspace files (.venv,
+            # node_modules) persist across gate containers, so checks see the
+            # installed dependencies without mixing setup noise into check
+            # output (which would bury the actual failure diagnostics).
+            setup_result = await self._run_one(
+                workspace,
+                CheckSpec(name="setup", command=setup_command),
+                run_id,
+            )
+            if setup_result.output:
+                for line in setup_result.output.splitlines()[-20:]:
+                    await emit("log", line, {"stream": "checks", "check": "setup"})
+            if not setup_result.passed:
+                await emit(
+                    "log",
+                    "Setup failed; checks were not run.",
+                    {"stream": "checks", "check": "setup"},
+                )
+                return GateOutcome(results=[setup_result])
+            await emit(
+                "log",
+                "Setup finished.",
+                {"stream": "checks", "check": "setup"},
+            )
+
         for check in checks:
             await emit(
                 "log",

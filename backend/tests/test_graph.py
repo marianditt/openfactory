@@ -120,14 +120,20 @@ class RecordingGate(FakeGate):
         self.order = order
         self.fail_stages = fail_stages or {}
 
-    async def run(self, workspace: Path, checks, *, run_id: str, emit):
+    async def run(self, workspace: Path, checks, *, run_id: str, emit, setup_command: str = ""):
         stage = checks[0].stage if checks else "precommit"
         self.order.append(f"gate:{stage}")
         saved, self.fail_times = self.fail_times, self.fail_stages.get(
             stage, self.fail_times
         )
         try:
-            return await super().run(workspace, checks, run_id=run_id, emit=emit)
+            return await super().run(
+                workspace,
+                checks,
+                run_id=run_id,
+                emit=emit,
+                setup_command=setup_command,
+            )
         finally:
             self.fail_times = saved
 
@@ -229,7 +235,7 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         assert "interrupt.created" in types
         assert "artifact.updated" in types
         phases = {event.data.get("phase") for event in events if event.type == "phase.started"}
-        assert {"intake", "clarify", "code", "checks", "commit", "verify", "done"} <= phases
+        assert {"intake", "clarify", "code", "rebase", "checks", "commit", "test", "done"} <= phases
 
 
 async def test_checks_failure_feeds_report_back_into_the_session(
@@ -277,7 +283,7 @@ async def test_checks_failure_feeds_report_back_into_the_session(
         assert failed[0].data["failed"] == ["static"]
 
 
-async def test_checks_verify_stage_fixes_before_push(settings: Settings) -> None:
+async def test_checks_test_stage_fixes_before_push(settings: Settings) -> None:
     settings.checks = [CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")]
     settings.ensure_dirs()
     store = Store(settings.db_path)
@@ -299,8 +305,8 @@ async def test_checks_verify_stage_fixes_before_push(settings: Settings) -> None
         assert finished is not None
         assert finished.status is RunStatus.SUCCEEDED
 
-        # One failed verify round, one fix, then a passing verify before done.
-        assert len(_gate_events(await store.list_events(run.id), "verify")) == 2
+        # One failed test round, one fix, then a passing test before done.
+        assert len(_gate_events(await store.list_events(run.id), "test")) == 2
         reports = [report for report in agent.sent_reports if report]
         assert len(reports) == 1
         assert "fake failure #1" in reports[0]
@@ -594,7 +600,7 @@ async def test_gate_completes_a_rebase_before_every_check_round(
 
     The gate refreshes the base before `GateRunner.run` on every non-empty
     entry: the first precommit round, its fix round, the first prepush
-    round, and — because a fix after `verify` re-enters through `checks` —
+    round, and — because a fix after `test` re-enters through `checks` —
     that fix's precommit round and the prepush retry. No check ever runs
     while a move is unfinished.
     """
@@ -623,9 +629,9 @@ async def test_gate_completes_a_rebase_before_every_check_round(
         "rebase",
         "gate:precommit",  # the fix round, moved onto the fresh tip first
         "rebase",
-        "gate:prepush",  # fails; the fix after verify re-enters via checks
+        "gate:prepush",  # fails; the fix after test re-enters via checks
         "rebase",
-        "gate:precommit",  # the post-verify fix round moves first too
+        "gate:precommit",  # the post-test fix round moves first too
         "rebase",
         "gate:prepush",  # the retry judges the rewritten commit
     ]
@@ -694,7 +700,7 @@ async def test_rebase_conflict_in_a_fix_round_resolves_before_checks(
     assert any("conflicts were resolved" in message for message in messages)
 
 
-async def test_verify_stage_rebase_conflict_resolves_before_push(
+async def test_test_stage_rebase_conflict_resolves_before_push(
     settings: Settings,
 ) -> None:
     """The prepush gate resolves its own conflicts before the final checks."""
@@ -703,7 +709,7 @@ async def test_verify_stage_rebase_conflict_resolves_before_push(
     store = Store(settings.db_path)
     await store.init()
     provider = _scripted(settings)
-    # The precommit gate is empty, so the run's first move happens at verify.
+    # The precommit gate is empty, so the run's first move happens at test.
     provider.rebases = [_conflict_step]
     provider.continues = [RebaseResult(status="complete", base_branch="main")]
     agent = FakeAgent(settings, ask=False)
@@ -884,7 +890,7 @@ async def test_checks_stage_rebase_move_is_reflected_in_the_diff(
     assert "upstream.txt" not in artifacts[0].data["files"]
 
 
-async def test_verify_rebase_rewrite_refreshes_the_commit(
+async def test_test_rebase_rewrite_refreshes_the_commit(
     settings: Settings,
 ) -> None:
     """A prepush move cannot leave a stale commit SHA in the run's record.
@@ -952,3 +958,30 @@ async def test_verify_rebase_rewrite_refreshes_the_commit(
     assert artifacts[0].data["commit_sha"] == provider.saw["head"]
     assert "upstream.txt" not in artifacts[0].data["files"]
     assert "src/demo/factory_report.py" in artifacts[0].data["files"]
+
+
+async def test_repo_checks_setup_command_reaches_the_gate(settings: Settings) -> None:
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    await store.replace_repo_checks(
+        "owner/repo",
+        [CheckSpec(name="lint", command="echo check").model_dump()],
+        setup_command="echo install",
+    )
+    recorder = EventRecorder(store, EventBus())
+    agent = FakeAgent(settings, ask=False)
+    gate = FakeGate(settings)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(settings, store, recorder, agent, checkpointer, gate=gate)
+        run = await store.create_run(RunCreate(task="Add a helper", repo="owner/repo"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+    finished = await store.get_run(run.id)
+    assert finished is not None
+    assert finished.status is RunStatus.SUCCEEDED
+    assert gate.calls
+    assert gate.last_setup_command == "echo install"

@@ -162,6 +162,14 @@ class RepoCheck(CheckSpec):
 
 class RepoChecksUpdate(BaseModel):
     checks: list[RepoCheck] = Field(default_factory=list)
+    # Shell command run in the gate container before each check, e.g. to
+    # install dependencies. Empty means the checks run against the bare
+    # workspace. Kept per repository because toolchains differ by project.
+    setup_command: str = Field(default="", max_length=4000)
+
+
+class RepoChecksConfig(RepoChecksUpdate):
+    """The complete saved checks configuration for one repository."""
 
 
 class AgentModelInfo(BaseModel):

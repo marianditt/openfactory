@@ -31,7 +31,7 @@ import {
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
-import type { PublicConfig, RepoCheck, RuntimeOption } from "../lib/types";
+import type { PublicConfig, RepoCheck, RepoChecksConfig, RuntimeOption } from "../lib/types";
 import { cn } from "../lib/cn";
 
 function Requirement({ ok, label, detail }: { ok: boolean; label: string; detail: string }) {
@@ -234,11 +234,13 @@ function StaticChecksCard({ repo }: { repo: string | null }) {
   const save = useSaveRepoChecks(repo);
   const discover = useDiscoverRepoChecks(repo);
   const [rows, setRows] = useState<RepoCheck[]>([]);
+  const [setupCommand, setSetupCommand] = useState("");
   const [dirty, setDirty] = useState(false);
 
   useEffect(() => {
     if (checksQuery.data) {
-      setRows(checksQuery.data);
+      setRows(checksQuery.data.checks);
+      setSetupCommand(checksQuery.data.setup_command);
       setDirty(false);
     }
   }, [checksQuery.data]);
@@ -276,11 +278,24 @@ function StaticChecksCard({ repo }: { repo: string | null }) {
             {discover.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />} Discover checks
           </Button>
           <Button variant="outline" size="sm" onClick={add} disabled={!repo}><Plus className="h-3.5 w-3.5" /> Add check</Button>
-          <Button variant={dirty ? "primary" : "outline"} size="sm" onClick={() => save.mutate(rows)} disabled={!repo || save.isPending || !dirty}>
+          <Button variant={dirty ? "primary" : "outline"} size="sm" onClick={() => save.mutate({ checks: rows, setup_command: setupCommand } satisfies RepoChecksConfig)} disabled={!repo || save.isPending || !dirty}>
             {save.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />} Save
           </Button>
         </div>
         <p className="text-[10px] text-ink-faint/70">Discover mode applies static strategies (npm test/lint/typecheck, pytest, ruff, make lint/test) and saves found checks. Edit mode lets you add/remove/change commands.</p>
+
+        <div className="space-y-1">
+          <label htmlFor="checks-setup" className="text-[11px] font-medium text-ink-muted">Setup command (optional)</label>
+          <textarea
+            id="checks-setup"
+            value={setupCommand}
+            onChange={(e) => { setSetupCommand(e.target.value); setDirty(true); }}
+            placeholder="uv sync --all-extras && cd cockpit && pnpm install --frozen-lockfile"
+            rows={3}
+            className="w-full rounded-lg border border-midnight-600/70 bg-midnight-900/80 p-2 font-mono text-xs text-ink placeholder:text-ink-faint"
+          />
+          <p className="text-[10px] text-ink-faint/70">Runs in the gate container before each check. Use it to install dependencies; keep it idempotent. Output must be git-ignored, or the commit stage will stage it.</p>
+        </div>
 
         {checksQuery.isLoading && <p className="text-[11px] text-ink-faint">Loading checks…</p>}
         {checksQuery.error && <p className="text-[11px] text-rose-300">{(checksQuery.error as Error).message}</p>}

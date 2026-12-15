@@ -24,6 +24,7 @@ class FakeGate:
             )
         self.fail_times = fail_times
         self.calls: dict[str, int] = {}
+        self.last_setup_command = ""
 
     async def run(
         self,
@@ -32,7 +33,9 @@ class FakeGate:
         *,
         run_id: str,
         emit,
+        setup_command: str = "",
     ) -> GateOutcome:
+        self.last_setup_command = setup_command
         stage = checks[0].stage if checks else "precommit"
         count = self.calls.get(stage, 0) + 1
         self.calls[stage] = count

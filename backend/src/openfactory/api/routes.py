@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import asyncio
 import json
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
@@ -27,7 +26,6 @@ from ..models import (
     AgentModelInfo,
     AgentModelUpdate,
     AgentPublic,
-    CheckSpec,
     ConnectorOption,
     DiffResponse,
     Event,
@@ -39,6 +37,7 @@ from ..models import (
     InterruptStatus,
     PublicConfig,
     RepoCheck,
+    RepoChecksConfig,
     RepoChecksUpdate,
     Run,
     RunCreate,
@@ -588,31 +587,40 @@ def _repo_ref(request: Request, repo: str | None) -> str:
     return repo
 
 
-@router.get("/repo-checks", response_model=list[RepoCheck])
-async def list_repo_checks(request: Request, repo: str | None = None) -> list[RepoCheck]:
+def _repo_checks_config(rows: list[dict], setup_command: str) -> RepoChecksConfig:
+    return RepoChecksConfig(
+        checks=[RepoCheck(**row) for row in rows],
+        setup_command=setup_command,
+    )
+
+
+@router.get("/repo-checks", response_model=RepoChecksConfig)
+async def list_repo_checks(request: Request, repo: str | None = None) -> RepoChecksConfig:
     state = _state(request)
     repo_ref = _repo_ref(request, repo)
     rows = await state.store.list_repo_checks(repo_ref)
-    return [RepoCheck(**row) for row in rows]
+    return _repo_checks_config(rows, await state.store.get_repo_checks_setup(repo_ref))
 
 
-@router.put("/repo-checks", response_model=list[RepoCheck])
+@router.put("/repo-checks", response_model=RepoChecksConfig)
 async def update_repo_checks(
     payload: RepoChecksUpdate, request: Request, repo: str | None = None
-) -> list[RepoCheck]:
+) -> RepoChecksConfig:
     state = _state(request)
     repo_ref = _repo_ref(request, repo)
     by_name: dict[str, RepoCheck] = {}
     for item in payload.checks:
         by_name[item.name] = item
     saved = await state.store.replace_repo_checks(
-        repo_ref, [item.model_dump() for item in by_name.values()]
+        repo_ref,
+        [item.model_dump() for item in by_name.values()],
+        setup_command=payload.setup_command,
     )
-    return [RepoCheck(**row) for row in saved]
+    return _repo_checks_config(saved, await state.store.get_repo_checks_setup(repo_ref))
 
 
-@router.post("/repo-checks/discover", response_model=list[RepoCheck])
-async def discover_repo_checks(request: Request, repo: str | None = None) -> list[RepoCheck]:
+@router.post("/repo-checks/discover", response_model=RepoChecksConfig)
+async def discover_repo_checks(request: Request, repo: str | None = None) -> RepoChecksConfig:
     """Discover common static checks for a repo and persist them.
 
     Strategies look for common project markers (ruff/pyproject, Makefile
@@ -661,6 +669,9 @@ async def discover_repo_checks(request: Request, repo: str | None = None) -> lis
 
     merged = manual + [c for c in discovered if c.name not in manual_names]
     saved = await state.store.replace_repo_checks(
-        repo_ref, [c.model_dump() for c in merged]
+        repo_ref,
+        [c.model_dump() for c in merged],
+        # Discovery only changes checks; keep the operator's setup command.
+        setup_command=await state.store.get_repo_checks_setup(repo_ref),
     )
-    return [RepoCheck(**row) for row in saved]
+    return _repo_checks_config(saved, await state.store.get_repo_checks_setup(repo_ref))

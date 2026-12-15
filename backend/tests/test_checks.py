@@ -201,3 +201,70 @@ async def test_docker_gate_reports_a_sandbox_error_as_a_failure(tmp_path: Path) 
     )
     assert outcome.passed is False
     assert "docker was not found" in outcome.report
+
+
+async def test_docker_gate_runs_setup_once_before_checks(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    sandbox = _RecordingSandbox(
+        settings,
+        [
+            SandboxResult(0, "+ dep==1.0\n", "", ["bash", "-lc", "make install"]),
+            SandboxResult(0, "ok\n", "", ["bash", "-lc", "ruff check ."]),
+            SandboxResult(0, "ok\n", "", ["bash", "-lc", "pytest"]),
+        ],
+    )
+    gate = DockerGate(settings, sandbox=sandbox)
+    emitted: list[tuple] = []
+
+    async def emit(*args, **kwargs):
+        emitted.append((args, kwargs))
+
+    outcome = await gate.run(
+        tmp_path,
+        [
+            CheckSpec(name="lint", command="ruff check ."),
+            CheckSpec(name="test", command="pytest"),
+        ],
+        run_id="run_x",
+        emit=emit,
+        setup_command="make install",
+    )
+
+    assert outcome.passed is True
+    # Setup runs in its own container; installed files persist in the mounted
+    # workspace, and the check commands stay clean (no setup noise mixed in).
+    assert [call["command"] for call in sandbox.calls] == [
+        ["bash", "-lc", "make install"],
+        ["bash", "-lc", "ruff check ."],
+        ["bash", "-lc", "pytest"],
+    ]
+    assert any("Running checks setup" in str(item) for item in emitted)
+    assert any("Setup finished." in str(item) for item in emitted)
+
+
+async def test_docker_gate_setup_failure_skips_checks(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    sandbox = _RecordingSandbox(
+        settings,
+        [SandboxResult(1, "", "uv: not found\n", ["bash", "-lc", "make install"])],
+    )
+    gate = DockerGate(settings, sandbox=sandbox)
+
+    async def emit(*args, **kwargs):
+        return None
+
+    outcome = await gate.run(
+        tmp_path,
+        [CheckSpec(name="lint", command="ruff check .")],
+        run_id="run_x",
+        emit=emit,
+        setup_command="make install",
+    )
+
+    assert outcome.passed is False
+    assert [result.name for result in outcome.results] == ["setup"]
+    assert "uv: not found" in outcome.report
+    # The check never ran.
+    assert [call["command"] for call in sandbox.calls] == [
+        ["bash", "-lc", "make install"],
+    ]

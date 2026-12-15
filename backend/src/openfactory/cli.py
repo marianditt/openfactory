@@ -214,6 +214,66 @@ def _compose_env(manifest: Manifest, stack: Path | None) -> dict[str, str]:
     return env
 
 
+def _reconcile_sandbox_network(manifest: Manifest, cwd: Path, env: dict[str, str]) -> None:
+    """Recreate the sandbox network when its config no longer matches.
+
+    Docker cannot flip an existing network's `internal` flag in place. Older
+    installs created `openfactory-sandbox` as internal; the current setup needs
+    egress so the (single) sandbox can download packages. When a stale config is
+    detected, we stop the stack if needed, recreate the network, and let `up`
+    bring everything back — so upgrades self-heal without manual docker commands.
+    Data/settings in .openfactory are preserved.
+    """
+    docker = shutil.which("docker")
+    if docker is None:
+        return
+    name = manifest.sandbox.network
+    inspect = _run_cmd([docker, "network", "inspect", name, "--format", "{{.Internal}}"], timeout=20)
+    if inspect.returncode != 0:
+        return  # missing or unreachable; compose up will create it
+    internal = inspect.stdout.strip().lower() == "true"
+    if not internal:
+        return
+
+    attached = _run_cmd(
+        [docker, "network", "inspect", name, "--format", "{{len .Containers}}"],
+        timeout=20,
+    )
+    count = (attached.stdout or "0").strip()
+    if count not in {"0", "<no value>"}:
+        # The network is in use (usually by the running stack). Bring the stack
+        # down so we can recreate the network cleanly, then continue with up.
+        console.print(
+            f"[dim]upgrading sandbox network[/dim] {name} [dim](restarting stack to apply network change)[/dim]"
+        )
+        _run_cmd([*_compose_base(cwd), "down", "--remove-orphans"], cwd=cwd, env=env, timeout=180)
+
+    removed = _run_cmd([docker, "network", "rm", name], timeout=20)
+    if removed.returncode == 0:
+        console.print(
+            f"[dim]recreated sandbox network[/dim] {name} [dim](egress enabled for package downloads)[/dim]"
+        )
+        return
+
+    # If removal still failed (some stray container attached), report clearly.
+    attached2 = _run_cmd(
+        [docker, "network", "inspect", name, "--format", "{{len .Containers}}"],
+        timeout=20,
+    )
+    count2 = (attached2.stdout or "0").strip()
+    if count2 not in {"0", "<no value>"}:
+        console.print(
+            f"[yellow]sandbox network {name} needs upgrade but is still in use by "
+            "other containers. Run `openfactory reset` (or stop the containers using it) "
+            "and then `openfactory up`.[/yellow]"
+        )
+    else:
+        console.print(
+            f"[yellow]could not refresh sandbox network {name}:[/yellow] "
+            f"{(removed.stderr or removed.stdout).strip()}"
+        )
+
+
 def _registry_images(cwd: Path, env: dict[str, str]) -> list[str]:
     """List registry images referenced by the stack (built services excluded)."""
     try:
@@ -296,24 +356,30 @@ def _preflight_registry(cwd: Path, env: dict[str, str]) -> None:
 
 
 def _ensure_sandbox_image(manifest: Manifest, stack: Path | None) -> None:
+    """Build (or refresh) the sandbox image so `up` always runs the current one.
+
+    The build is cached by Docker, so the common no-change case is fast, while
+    Dockerfile/tooling updates (e.g. adding make / package managers) are picked
+    up automatically on `openfactory up` without manual docker commands.
+    """
     if stack is None:
         return
     image = manifest.sandbox.image
-    inspect = subprocess.run(
-        ["docker", "image", "inspect", image],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if inspect.returncode == 0:
-        return
     context = stack / "docker" / "sandbox"
     if not (context / "Dockerfile").is_file():
+        inspect = subprocess.run(
+            ["docker", "image", "inspect", image],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if inspect.returncode == 0:
+            return
         console.print(
             f"[yellow]sandbox image {image} is missing and no Dockerfile was found.[/yellow]"
         )
         return
-    console.print(f"[dim]building sandbox image[/dim] {image}")
+    console.print(f"[dim]ensuring sandbox image[/dim] {image}")
     completed = subprocess.run(
         ["docker", "build", "-t", image, str(context)],
         check=False,
@@ -668,8 +734,9 @@ def up(
     console.print(f"[dim]rendered[/dim] {gateway.relative_to(target)}")
     for skill in _render_agent_skills(manifest, target):
         console.print(f"[dim]rendered[/dim] {skill.relative_to(target)}")
-    _ensure_sandbox_image(manifest, stack)
     compose_env = _compose_env(manifest, stack)
+    _reconcile_sandbox_network(manifest, target, compose_env)
+    _ensure_sandbox_image(manifest, stack)
     _preflight_registry(target, compose_env)
     args = ["up"]
     if build:
@@ -1055,7 +1122,15 @@ def _docker_cleanup(target: Path, *, keep_data: bool) -> None:
 
     # Sandbox image is built locally and not owned by the compose project.
     image = manifest.sandbox.image if manifest else "openfactory-sandbox:dev"
-    for img in {image, "openfactory-sandbox:dev"}:
+    legacy = {
+        image,
+        "openfactory-sandbox:dev",
+        # Older split-sandbox images (safe to remove if present).
+        "openfactory-agent:dev",
+        "openfactory-gate:dev",
+        "openfactory-egress:dev",
+    }
+    for img in legacy:
         result = _run_cmd([docker, "image", "rm", "-f", img], timeout=60)
         if result.returncode == 0:
             console.print(f"[dim]removed Docker image {img}[/dim]")

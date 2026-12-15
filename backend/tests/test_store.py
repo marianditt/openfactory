@@ -227,3 +227,17 @@ async def test_migration_adds_cancel_requested(tmp_path: Path) -> None:
     assert await store.is_cancel_requested(run.id) is True
     await store.finish_run(run.id, RunStatus.CANCELLED, error="cancelled by user")
     assert await store.is_cancel_requested(run.id) is False
+
+
+async def test_repo_checks_setup_command_round_trip(store: Store) -> None:
+    assert await store.get_repo_checks_setup("owner/repo") == ""
+
+    await store.replace_repo_checks("owner/repo", [], setup_command="  uv sync --all-extras  ")
+    assert await store.get_repo_checks_setup("owner/repo") == "uv sync --all-extras"
+
+    # Replacing checks without the argument leaves the setup command untouched.
+    await store.replace_repo_checks("owner/repo", [])
+    assert await store.get_repo_checks_setup("owner/repo") == "uv sync --all-extras"
+
+    await store.set_repo_checks_setup("owner/repo", "make install")
+    assert await store.get_repo_checks_setup("owner/repo") == "make install"

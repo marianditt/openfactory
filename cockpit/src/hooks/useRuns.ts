@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
-import type { RepoCheck, Run, RunWorkflow } from "../lib/types";
+import type { RepoChecksConfig, Run, RunWorkflow } from "../lib/types";
 
 const ACTIVE = new Set<Run["status"]>(["queued", "running", "needs_input"]);
 
@@ -150,7 +150,7 @@ export function useRepoChecks(repo?: string | null) {
 export function useSaveRepoChecks(repo?: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (checks: RepoCheck[]) => api.saveRepoChecks(checks, repo ?? undefined),
+    mutationFn: (config: RepoChecksConfig) => api.saveRepoChecks(config, repo ?? undefined),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["repo-checks", repo ?? ""] });
     },

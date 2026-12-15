@@ -43,8 +43,10 @@ the operator can switch the runtime or repository at any time without restarting
   The token is validated for read and push access before it is saved.
 - **Static checks (per repository)** — define or discover static checks for the connected repo.
   Discover applies static strategies (npm lint/typecheck/test, pytest, ruff, make lint/test);
-  Edit lets you add/remove/change commands and stage (`precommit`/`prepush`). Saved checks run
-  after rebase and only when the repo is touched (static `base_sha..HEAD` diff is non-empty).
+  Edit lets you add/remove/change commands and stage (`precommit`/`prepush`). An optional setup
+  command installs dependencies before each check in the gate container; keep it idempotent and
+  ensure its output is git-ignored. Saved checks run after rebase and only when the repo is
+  touched (static `base_sha..HEAD` diff is non-empty).
 - **Gating** — while either requirement is missing, an amber banner and a Runs-page prompt
   replace the composer, Inbox explains that nothing can pause yet, agent model switches are
   disabled, and `POST /api/runs` returns guidance instead of creating a run.

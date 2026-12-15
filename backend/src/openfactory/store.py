@@ -598,7 +598,20 @@ class Store:
         )
         return [dict(row) for row in rows]
 
-    async def replace_repo_checks(self, repo: str, checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    async def get_repo_checks_setup(self, repo: str) -> str:
+        """The repo's gate setup command ('' when none was configured)."""
+        return (await self.get_factory_setting(f"repo_checks_setup:{repo}")) or ""
+
+    async def set_repo_checks_setup(self, repo: str, command: str) -> None:
+        await self.set_factory_settings({f"repo_checks_setup:{repo}": command.strip()})
+
+    async def replace_repo_checks(
+        self,
+        repo: str,
+        checks: list[dict[str, Any]],
+        *,
+        setup_command: str | None = None,
+    ) -> list[dict[str, Any]]:
         now = _iso(utcnow())
         async with self._write_lock, connect(self.db_path) as conn:
             await conn.execute("DELETE FROM repo_checks WHERE repo = ?", (repo,))
@@ -615,10 +628,13 @@ class Store:
                         now,
                     ),
                 )
-            await conn.execute(
+            settings = {f"repo_checks_configured:{repo}": "1"}
+            if setup_command is not None:
+                settings[f"repo_checks_setup:{repo}"] = setup_command.strip()
+            await conn.executemany(
                 "INSERT INTO factory_settings (key, value, updated_at) VALUES (?, ?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                (f"repo_checks_configured:{repo}", "1", now),
+                [(key, value, now) for key, value in settings.items()],
             )
             await conn.commit()
         return await self.list_repo_checks(repo)

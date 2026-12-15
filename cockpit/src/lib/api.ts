@@ -4,7 +4,7 @@ import type {
   FactoryReadiness,
   Interrupt,
   PublicConfig,
-  RepoCheck,
+  RepoChecksConfig,
   Run,
   RunEvent,
   RunWorkflow,
@@ -71,14 +71,14 @@ export const api = {
       body: JSON.stringify({ model }),
     }),
   repoChecks: (repo?: string | null) =>
-    request<RepoCheck[]>(`/repo-checks${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`),
-  saveRepoChecks: (checks: RepoCheck[], repo?: string | null) =>
-    request<RepoCheck[]>(`/repo-checks${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`, {
+    request<RepoChecksConfig>(`/repo-checks${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`),
+  saveRepoChecks: (config: RepoChecksConfig, repo?: string | null) =>
+    request<RepoChecksConfig>(`/repo-checks${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`, {
       method: "PUT",
-      body: JSON.stringify({ checks }),
+      body: JSON.stringify(config),
     }),
   discoverRepoChecks: (repo?: string | null) =>
-    request<RepoCheck[]>(`/repo-checks/discover${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`, {
+    request<RepoChecksConfig>(`/repo-checks/discover${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`, {
       method: "POST",
     }),
   runs: () => request<Run[]>("/runs"),
