@@ -21,7 +21,9 @@ command -v docker >/dev/null 2>&1 || say "warning: docker is not on PATH yet —
 
 case "$(uname -m)" in
   x86_64) ARCH=amd64 ;;
-  aarch64 | arm64) ARCH=arm64 ;;
+  aarch64 | arm64)
+    die "OpenFactory releases are linux/amd64 only for now. arm64 support is on the roadmap."
+    ;;
   *) die "unsupported architecture $(uname -m)." ;;
 esac
 

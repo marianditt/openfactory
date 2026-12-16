@@ -94,51 +94,38 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: set up cross-platform builds
-        uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-
-      - name: build and push the backend image
-        uses: docker/build-push-action@v6
-        with:
-          context: ./backend
-          platforms: linux/amd64,linux/arm64
-          push: true
-          build-args: OPENFACTORY_VERSION=${{ steps.semver.outputs.version }}
-          tags: |
-            ${{ env.REGISTRY }}/marianditt/openfactory-backend:${{ steps.semver.outputs.version }}
-            ${{ env.REGISTRY }}/marianditt/openfactory-backend:sha-${{ github.sha }}
-
-      - name: build and push the cockpit image
-        uses: docker/build-push-action@v6
-        with:
-          context: ./cockpit
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ env.REGISTRY }}/marianditt/openfactory-cockpit:${{ steps.semver.outputs.version }}
-            ${{ env.REGISTRY }}/marianditt/openfactory-cockpit:sha-${{ github.sha }}
-
-      - name: build and push the sandbox image
-        uses: docker/build-push-action@v6
-        with:
-          context: ./docker/sandbox
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ env.REGISTRY }}/marianditt/openfactory-sandbox:${{ steps.semver.outputs.version }}
-            ${{ env.REGISTRY }}/marianditt/openfactory-sandbox:sha-${{ github.sha }}
+      # Single-platform (linux/amd64) images, built with the runner's own
+      # daemon-side BuildKit: no buildx builder container, no QEMU setup, and
+      # therefore no dependency on Docker Hub, whose anonymous pull quota is
+      # routinely exhausted on shared GitHub-hosted runner IPs. Re-enabling
+      # arm64 means restoring the buildx/binfmt setup steps (consider mirroring
+      # those helper images into ghcr first).
+      - name: build and push the images
+        run: |
+          set -eu
+          VERSION="${{ steps.semver.outputs.version }}"
+          SHA_TAG="sha-${{ github.sha }}"
+          build_and_push() {
+            name="$1"; context="$2"; shift 2
+            docker build \
+              -t "ghcr.io/marianditt/openfactory-$name:$VERSION" \
+              -t "ghcr.io/marianditt/openfactory-$name:$SHA_TAG" \
+              "$@" "$context"
+            docker push "ghcr.io/marianditt/openfactory-$name:$VERSION"
+            docker push "ghcr.io/marianditt/openfactory-$name:$SHA_TAG"
+          }
+          build_and_push backend ./backend --build-arg "OPENFACTORY_VERSION=$VERSION"
+          build_and_push cockpit ./cockpit
+          build_and_push sandbox ./docker/sandbox
 
       - name: build the CLI binaries
         run: |
           set -eu
           mkdir -p release
           cd cli
-          for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
-              -ldflags "-s -w -X github.com/marianditt/openfactory/cli/internal/version.Version=${{ steps.semver.outputs.version }}" \
-              -o "../release/openfactory-linux-$arch" ./cmd/openfactory
-          done
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+            -ldflags "-s -w -X github.com/marianditt/openfactory/cli/internal/version.Version=${{ steps.semver.outputs.version }}" \
+            -o ../release/openfactory-linux-amd64 ./cmd/openfactory
           cd ../release
           sha256sum openfactory-linux-* > checksums.txt
 
@@ -152,7 +139,6 @@ jobs:
           tag_name: ${{ steps.semver.outputs.version }}
           files: |
             release/openfactory-linux-amd64
-            release/openfactory-linux-arm64
             release/checksums.txt
             release/compose.yaml
             scripts/install.sh
