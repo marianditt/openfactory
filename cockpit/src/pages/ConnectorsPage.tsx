@@ -229,17 +229,27 @@ function RepositoryCard({ config }: { config: PublicConfig }) {
   );
 }
 
+// Rows carry a client-only stable identity (`rowId`). Keying a row by its
+// editable `name` remounted it on every keystroke, stealing focus from the
+// name input; the row id must never change while the fields are edited.
+type CheckRow = RepoCheck & { rowId: string };
+
+let checkRowSeq = 0;
+const newCheckRow = (check: RepoCheck): CheckRow => ({ ...check, rowId: `check-row-${++checkRowSeq}` });
+
+const toRepoChecks = (rows: CheckRow[]): RepoCheck[] => rows.map(({ rowId, ...check }) => check);
+
 function StaticChecksCard({ repo }: { repo: string | null }) {
   const checksQuery = useRepoChecks(repo);
   const save = useSaveRepoChecks(repo);
   const discover = useDiscoverRepoChecks(repo);
-  const [rows, setRows] = useState<RepoCheck[]>([]);
+  const [rows, setRows] = useState<CheckRow[]>([]);
   const [setupCommand, setSetupCommand] = useState("");
   const [dirty, setDirty] = useState(false);
 
   useEffect(() => {
     if (checksQuery.data) {
-      setRows(checksQuery.data.checks);
+      setRows(checksQuery.data.checks.map((check) => newCheckRow(check)));
       setSetupCommand(checksQuery.data.setup_command);
       setDirty(false);
     }
@@ -254,7 +264,7 @@ function StaticChecksCard({ repo }: { repo: string | null }) {
     setDirty(true);
   };
   const add = () => {
-    setRows((prev) => [...prev, { name: `check-${prev.length + 1}`, command: "", stage: "precommit", source: "manual" }]);
+    setRows((prev) => [...prev, newCheckRow({ name: `check-${prev.length + 1}`, command: "", stage: "precommit", source: "manual" })]);
     setDirty(true);
   };
 
@@ -278,7 +288,7 @@ function StaticChecksCard({ repo }: { repo: string | null }) {
             {discover.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />} Discover checks
           </Button>
           <Button variant="outline" size="sm" onClick={add} disabled={!repo}><Plus className="h-3.5 w-3.5" /> Add check</Button>
-          <Button variant={dirty ? "primary" : "outline"} size="sm" onClick={() => save.mutate({ checks: rows, setup_command: setupCommand } satisfies RepoChecksConfig)} disabled={!repo || save.isPending || !dirty}>
+          <Button variant={dirty ? "primary" : "outline"} size="sm" onClick={() => save.mutate({ checks: toRepoChecks(rows), setup_command: setupCommand } satisfies RepoChecksConfig)} disabled={!repo || save.isPending || !dirty}>
             {save.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />} Save
           </Button>
         </div>
@@ -309,7 +319,7 @@ function StaticChecksCard({ repo }: { repo: string | null }) {
             </div>
           ) : (
             rows.map((row, index) => (
-              <div key={`${row.name}-${index}`} className="grid gap-2 rounded-lg border border-midnight-700/50 bg-midnight-950/40 p-2.5 sm:grid-cols-[160px_1fr_120px_120px_40px] sm:items-center">
+              <div key={row.rowId} className="grid gap-2 rounded-lg border border-midnight-700/50 bg-midnight-950/40 p-2.5 sm:grid-cols-[160px_1fr_120px_120px_40px] sm:items-center">
                 <Input value={row.name} onChange={(e) => update(index, { name: e.target.value })} placeholder="name" className="font-mono text-xs" />
                 <Input value={row.command} onChange={(e) => update(index, { command: e.target.value })} placeholder="command (e.g. npm run test)" className="font-mono text-xs" />
                 <select value={row.stage} onChange={(e) => update(index, { stage: e.target.value as RepoCheck["stage"] })} className="h-9 rounded-lg border border-midnight-600/70 bg-midnight-900/80 px-2 text-xs text-ink">

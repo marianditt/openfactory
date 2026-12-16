@@ -38,12 +38,12 @@ test: ## Run backend and CLI tests
 	$(UV) run pytest backend/tests
 	$(MAKE) test-cli
 
-test-cli: ## Run the Go CLI tests
-	cd cli && go test ./...
+test-cli: ## Run the Go CLI tests (skipped when Go is not installed)
+	@if command -v go >/dev/null 2>&1; then cd cli && go test ./...; else echo "test-cli: Go toolchain not found - skipping CLI tests (release CI runs them via actions/setup-go)"; fi
 
 lint: ## Lint backend, vet the CLI, and typecheck the cockpit
 	$(UV) run ruff check backend
-	cd cli && go vet ./...
+	@if command -v go >/dev/null 2>&1; then cd cli && go vet ./...; else echo "lint: Go toolchain not found - skipping CLI vet (release CI runs it via actions/setup-go)"; fi
 	cd cockpit && pnpm typecheck
 
 demo: ## Fire a demo run at a locally running backend
