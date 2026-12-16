@@ -71,7 +71,10 @@ func Up(flags Flags, foreground bool) error {
 		}
 	}
 
-	args := []string{"up"}
+	// --remove-orphans: a version bump can drop services (v0.3.0 removed the
+	// LiteLLM sidecar); without this their containers keep running alongside
+	// the new stack, silently holding memory the release no longer uses.
+	args := []string{"up", "--remove-orphans"}
 	if resolved.Dev {
 		args = append(args, "--build")
 	}
