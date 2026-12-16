@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 
 import httpx
@@ -75,6 +76,16 @@ async def test_start_upgrade_rejects_when_not_newer(monkeypatch, tmp_path: Path)
         return {"tag_name": __version__, "html_url": "https://example.com", "assets": []}
 
     monkeypatch.setattr("openfactory.system.latest_release", same_release)
+    # The docker gate runs before the version comparison; stub the lookup so
+    # the rejection under test never depends on the host having Docker.
+    real_which = shutil.which
+
+    def fake_which(name, *args, **kwargs):
+        if name == "docker":
+            return "/usr/bin/docker"
+        return real_which(name, *args, **kwargs)
+
+    monkeypatch.setattr("openfactory.system.shutil.which", fake_which)
     settings = Settings(state_dir=tmp_path)
     with pytest.raises(UpgradeError, match="not newer"):
         await start_upgrade(settings)
