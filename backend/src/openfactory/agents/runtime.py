@@ -42,6 +42,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from ..checks import sweep_gate_copies
 from ..config import Settings
 from ..connectors.models import KEY_MODELS
 from ..models import RunStatus
@@ -421,17 +422,23 @@ async def reconcile_instances(settings: Settings, store) -> list[str]:
 async def reconcile_instances_detailed(settings: Settings, store) -> dict[str, Any]:
     """Reconcile as above, with counts for the startup diagnostic record.
 
-    The returned dict has ``closed`` (instance ids) and
-    ``stray_containers_removed`` (count). Cleanup behaviour is unchanged;
-    this only exposes what the existing code already determines.
+    The returned dict has ``closed`` (instance ids),
+    ``stray_containers_removed`` (count), and ``gate_copies_removed`` (count).
+    Cleanup behaviour is unchanged; this only exposes what the existing code
+    already determines.
     """
     closed: list[str] = []
     stray = 0 if settings.testing else await _remove_stray_containers(settings)
+    gate_copies = 0 if settings.testing else sweep_gate_copies(settings)
 
     runtime = AgentRuntime(settings, store=store)
     agents_dir = settings.agents_dir
     if not agents_dir.is_dir():
-        return {"closed": closed, "stray_containers_removed": stray}
+        return {
+            "closed": closed,
+            "stray_containers_removed": stray,
+            "gate_copies_removed": gate_copies,
+        }
 
     keep = {RunStatus.QUEUED, RunStatus.NEEDS_INPUT}
     for instance in sorted(path for path in agents_dir.iterdir() if path.is_dir()):
@@ -455,7 +462,11 @@ async def reconcile_instances_detailed(settings: Settings, store) -> dict[str, A
         closed.append(instance.name)
     if closed:
         logger.warning("reconciled orphaned agent instances: %s", ", ".join(closed))
-    return {"closed": closed, "stray_containers_removed": stray}
+    return {
+        "closed": closed,
+        "stray_containers_removed": stray,
+        "gate_copies_removed": gate_copies,
+    }
 
 
 async def _remove_stray_containers(settings: Settings) -> int:

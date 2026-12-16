@@ -9,6 +9,7 @@ from openfactory.checks import (
 )
 from openfactory.config import Settings
 from openfactory.models import CheckSpec
+from openfactory.sandbox import SandboxError
 from openfactory.sandbox.docker import SandboxResult
 
 
@@ -138,8 +139,67 @@ class _RecordingSandbox:
         return self.results.pop(0)
 
 
+class _PollutingSandbox:
+    """Stands in for DockerSandbox; writes tool junk into whatever it mounts.
+
+    What a real check does through its installers and build tools — a `.venv`,
+    `node_modules`, a big build artifact — recorded per invocation with a
+    snapshot of one workspace file, so tests can see what the gate saw.
+    """
+
+    def __init__(self, settings: Settings, results: list[SandboxResult]) -> None:
+        self.settings = settings
+        self.results = list(results)
+        self.mounts: list[Path] = []
+        self.snapshots: list[str] = []
+
+    async def run(
+        self,
+        workspace,
+        command,
+        *,
+        run_id,
+        on_line=None,
+        llm_key=None,
+        labels=None,
+        volumes=(),
+        name=None,
+        extra_env=None,
+    ):
+        mount = Path(workspace)
+        self.mounts.append(mount)
+        if (mount / "app.py").exists():
+            self.snapshots.append((mount / "app.py").read_text(encoding="utf-8"))
+        (mount / ".venv").mkdir()
+        (mount / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+        (mount / "node_modules").mkdir()
+        (mount / "node_modules" / "left-pad.js").write_text(
+            "module.exports = () => 1\n", encoding="utf-8"
+        )
+        (mount / "build-dump.bin").write_bytes(b"\0" * (2 * 1024 * 1024))
+        return self.results.pop(0)
+
+
+class _RaisingSandbox:
+    """Stands in for DockerSandbox; records the mount, then fails hard."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.mounts: list[Path] = []
+
+    async def run(self, workspace, *args, **kwargs):
+        self.mounts.append(Path(workspace))
+        raise SandboxError("docker was not found")
+
+
+async def _noop_emit(*args, **kwargs) -> None:
+    return None
+
+
 async def test_docker_gate_runs_all_checks_and_builds_a_report(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
     sandbox = _RecordingSandbox(
         settings,
         [
@@ -156,7 +216,7 @@ async def test_docker_gate_runs_all_checks_and_builds_a_report(tmp_path: Path) -
         emitted.append((args, kwargs))
 
     outcome = await gate.run(
-        tmp_path,
+        workspace,
         [
             CheckSpec(name="format", command="ruff format --check ."),
             CheckSpec(name="lint", command="ruff check ."),
@@ -192,12 +252,14 @@ async def test_docker_gate_reports_a_sandbox_error_as_a_failure(tmp_path: Path) 
             raise SandboxError("docker was not found")
 
     gate = DockerGate(settings, sandbox=_BrokenSandbox(settings, []))
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
 
     async def emit(*args, **kwargs):
         return None
 
     outcome = await gate.run(
-        tmp_path, [CheckSpec(name="lint", command="ruff check .")], run_id="run_x", emit=emit
+        workspace, [CheckSpec(name="lint", command="ruff check .")], run_id="run_x", emit=emit
     )
     assert outcome.passed is False
     assert "docker was not found" in outcome.report
@@ -205,6 +267,7 @@ async def test_docker_gate_reports_a_sandbox_error_as_a_failure(tmp_path: Path) 
 
 async def test_docker_gate_runs_setup_once_before_checks(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
+    (tmp_path / "ws").mkdir()
     sandbox = _RecordingSandbox(
         settings,
         [
@@ -220,7 +283,7 @@ async def test_docker_gate_runs_setup_once_before_checks(tmp_path: Path) -> None
         emitted.append((args, kwargs))
 
     outcome = await gate.run(
-        tmp_path,
+        tmp_path / "ws",
         [
             CheckSpec(name="lint", command="ruff check ."),
             CheckSpec(name="test", command="pytest"),
@@ -231,8 +294,9 @@ async def test_docker_gate_runs_setup_once_before_checks(tmp_path: Path) -> None
     )
 
     assert outcome.passed is True
-    # Setup runs in its own container; installed files persist in the mounted
-    # workspace, and the check commands stay clean (no setup noise mixed in).
+    # Setup runs once in its own container, in the same staged copy as the
+    # checks: installed files are visible to this round's checks (and are
+    # thrown away with the copy afterwards).
     assert [call["command"] for call in sandbox.calls] == [
         ["bash", "-lc", "make install"],
         ["bash", "-lc", "ruff check ."],
@@ -249,12 +313,14 @@ async def test_docker_gate_setup_failure_skips_checks(tmp_path: Path) -> None:
         [SandboxResult(1, "", "uv: not found\n", ["bash", "-lc", "make install"])],
     )
     gate = DockerGate(settings, sandbox=sandbox)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
 
     async def emit(*args, **kwargs):
         return None
 
     outcome = await gate.run(
-        tmp_path,
+        workspace,
         [CheckSpec(name="lint", command="ruff check .")],
         run_id="run_x",
         emit=emit,
@@ -268,3 +334,130 @@ async def test_docker_gate_setup_failure_skips_checks(tmp_path: Path) -> None:
     assert [call["command"] for call in sandbox.calls] == [
         ["bash", "-lc", "make install"],
     ]
+
+
+async def test_gate_pollution_dies_with_the_copy(tmp_path: Path) -> None:
+    """Checks write freely — and none of it reaches the run's real workspace.
+
+    A gate that installs a `.venv`, links `node_modules`, and drops a big
+    build artifact into its working directory must leave the original
+    workspace exactly as the agent made it, and the copy must be gone.
+    """
+    settings = _settings(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    before = sorted(path.name for path in workspace.iterdir())
+
+    sandbox = _PollutingSandbox(
+        settings,
+        [SandboxResult(0, "ok\n", "", ["bash", "-lc", "make lint"])],
+    )
+    gate = DockerGate(settings, sandbox=sandbox)
+
+    outcome = await gate.run(
+        workspace,
+        [CheckSpec(name="lint", command="make lint")],
+        run_id="run_x",
+        emit=_noop_emit,
+    )
+
+    assert outcome.passed is True
+    # The original is untouched: exactly what the agent left.
+    assert sorted(path.name for path in workspace.iterdir()) == before
+    # The gate worked on a throwaway copy under the stage tree, not the
+    # original…
+    mount = sandbox.mounts[0]
+    assert mount != workspace
+    assert mount.is_relative_to(settings.workspaces_dir / ".gate")
+    # …and the copy (junk included) is gone afterwards.
+    assert not mount.exists()
+
+
+async def test_gate_removes_the_copy_when_the_sandbox_fails(tmp_path: Path) -> None:
+    """A sandbox error mid-gate still cleans the staged copy up."""
+    settings = _settings(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    sandbox = _RaisingSandbox(settings)
+    gate = DockerGate(settings, sandbox=sandbox)
+
+    outcome = await gate.run(
+        workspace,
+        [CheckSpec(name="lint", command="make lint")],
+        run_id="run_x",
+        emit=_noop_emit,
+    )
+
+    assert outcome.passed is False
+    assert "docker was not found" in outcome.report
+    assert not sandbox.mounts[0].exists()
+    assert sorted(path.name for path in workspace.iterdir()) == ["app.py"]
+
+
+async def test_gate_fix_round_runs_on_a_fresh_copy(tmp_path: Path) -> None:
+    """A failing round, an agent fix in the original, a passing re-gate.
+
+    The second round must stage a *fresh* copy (carrying the fix, not the
+    first round's junk), and every copy must be deleted afterwards.
+    """
+    settings = _settings(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    sandbox = _PollutingSandbox(
+        settings,
+        [
+            SandboxResult(1, "", "E501 line too long\n", ["bash", "-lc", "make lint"]),
+            SandboxResult(0, "ok\n", "", ["bash", "-lc", "make lint"]),
+        ],
+    )
+    gate = DockerGate(settings, sandbox=sandbox)
+
+    first = await gate.run(
+        workspace,
+        [CheckSpec(name="lint", command="make lint")],
+        run_id="run_x",
+        emit=_noop_emit,
+    )
+    assert first.passed is False
+
+    # The agent fixes the original workspace; the first round's pollution
+    # never happened there.
+    assert sorted(path.name for path in workspace.iterdir()) == ["app.py"]
+    (workspace / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+    second = await gate.run(
+        workspace,
+        [CheckSpec(name="lint", command="make lint")],
+        run_id="run_x",
+        emit=_noop_emit,
+    )
+
+    assert second.passed is True
+    # A fresh copy per round: different directories, the second one carrying
+    # the agent's fix.
+    assert sandbox.mounts[0] != sandbox.mounts[1]
+    assert sandbox.snapshots == ["VALUE = 1\n", "VALUE = 2\n"]
+    assert not sandbox.mounts[0].exists()
+    assert not sandbox.mounts[1].exists()
+    # And the original still carries only the agent's work.
+    assert sorted(path.name for path in workspace.iterdir()) == ["app.py"]
+
+
+def test_sweep_removes_crash_leftover_copies(tmp_path: Path) -> None:
+    """The boot backstop clears copies a crashed backend could not."""
+    from openfactory.checks import sweep_gate_copies
+
+    settings = _settings(tmp_path)
+    leftover = settings.workspaces_dir / ".gate" / "run_dead" / "abc123"
+    leftover.mkdir(parents=True)
+    (leftover / "junk.bin").write_bytes(b"\0" * 16)
+
+    assert sweep_gate_copies(settings) == 1
+    assert not (settings.workspaces_dir / ".gate").exists()
+    # A clean tree is a no-op.
+    assert sweep_gate_copies(settings) == 0

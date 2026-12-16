@@ -1,13 +1,21 @@
 """The static checks gate.
 
 The gate runs named shell commands in a short-lived container (the same
-hardened sandbox image, workspace mounted, no model access) before the graph
-commits and before it pushes:
+hardened sandbox image, no model access) before the graph commits and before
+it pushes:
 
 - `precommit` checks run after every coding round — lint, format, typecheck.
   Failures go back into the persistent agent session as a report to fix.
 - `prepush` checks run once before the push/PR — heavyweight suites that
   should not slow every fix round.
+
+Checks never touch the run's real workspace: every gate round copies the
+workspace to a throwaway directory and mounts the copy, so installers,
+caches, build outputs, and anything else a check writes dies with the copy.
+A check's only contract is its exit code and output — thumbs up or down,
+plus a reason for down. The original stays exactly what the implementing
+agent made, so the commit guard (see `connectors/repos.py`) faces only the
+agent's own edits.
 
 Checks come from three places, merged by name (first match wins):
 
@@ -17,18 +25,19 @@ Checks come from three places, merged by name (first match wins):
 3. Auto-discovery from the target repository (opt in with
    `OPENFACTORY_CHECKS_AUTO=1`): ruff, make targets, npm scripts, pytest.
 
-The gate container joins the sandbox network (which may allow egress), and an
-optional per-repository setup command can install dependencies before checks.
-Setup runs once in its own gate container before the checks; installed files
-persist in the mounted workspace, so check containers see them. Its output is
-kept separate (and trimmed) so setup noise does not bury check diagnostics.
-The sandbox image still provides the base toolchain (`uv`, `pnpm`, `ruff`, `pytest`).
+An optional per-repository setup command can install dependencies before
+checks; it runs once in the same copy as that round's checks, so installed
+files are visible to the checks (and only to them). The sandbox image
+provides the base toolchain (`uv`, `pnpm`, `ruff`, `pytest`).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import re
+import shutil
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,8 +47,16 @@ from .config import Settings
 from .models import CheckSpec
 from .sandbox import DockerSandbox, SandboxError
 
+logger = logging.getLogger(__name__)
+
 PRECOMMIT = "precommit"
 PREPUSH = "prepush"
+
+# Gate copies live here, under the workspaces tree: same filesystem as the
+# workspaces (so `cp --reflink=auto` is near-free where the filesystem
+# supports it) and covered by the existing host-path mapping for sandbox
+# bind mounts.
+GATE_STAGE_DIR = ".gate"
 
 # Keep reports small enough for events, interrupts, and fix prompts.
 _CHECK_OUTPUT_LIMIT = 2000
@@ -211,11 +228,60 @@ def resolve_checks(
 
 
 class DockerGate:
-    """Runs checks in the sandbox image: workspace mounted, no model key."""
+    """Runs checks against a throwaway copy of the workspace.
+
+    The copy is staged per gate round and deleted afterwards (including on
+    errors and container timeouts). Setup and the checks of one round share
+    the same copy, so installed dependencies are visible to the checks — and
+    to nothing else.
+    """
 
     def __init__(self, settings: Settings, *, sandbox: DockerSandbox | None = None) -> None:
         self.settings = settings
         self.sandbox = sandbox or DockerSandbox(settings)
+
+    def _stage_root(self, run_id: str) -> Path:
+        safe = re.sub(r"[^a-zA-Z0-9_.-]", "-", run_id)[:60]
+        return self.settings.workspaces_dir / GATE_STAGE_DIR / safe
+
+    async def _stage_copy(self, workspace: Path, run_id: str) -> Path:
+        """One throwaway copy of the workspace for this gate round.
+
+        `cp -a --reflink=auto` preserves permissions and symlinks and costs
+        almost nothing on filesystems with reflink support (btrfs, XFS); on
+        the rest it degrades to a plain copy. A staging failure is an
+        infrastructure problem, not a failed check: it propagates and fails
+        the run loudly.
+        """
+        copy_dir = self._stage_root(run_id) / uuid.uuid4().hex[:12]
+        copy_dir.mkdir(parents=True, exist_ok=True)
+        process = await asyncio.create_subprocess_exec(
+            "cp",
+            "-a",
+            "--reflink=auto",
+            f"{workspace.resolve()}/.",
+            str(copy_dir),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await process.communicate()
+        if process.returncode != 0:
+            shutil.rmtree(copy_dir, ignore_errors=True)
+            raise SandboxError(
+                "could not stage the gate's workspace copy: "
+                + stderr.decode(errors="replace").strip()[-500:]
+            )
+        return copy_dir
+
+    @staticmethod
+    async def _remove_copy(copy_dir: Path) -> None:
+        """Delete a staged copy; best effort, never raises."""
+        shutil.rmtree(copy_dir, ignore_errors=True)
+        try:
+            copy_dir.parent.rmdir()
+        except OSError:
+            # Another round's copy still lives under the run's stage root.
+            pass
 
     async def run(
         self,
@@ -227,51 +293,57 @@ class DockerGate:
         setup_command: str = "",
     ) -> GateOutcome:
         results: list[CheckResult] = []
-        if setup_command:
-            await emit(
-                "log",
-                "Running checks setup",
-                {"stream": "checks", "command": setup_command},
-            )
-            # Run setup once in its own container. Workspace files (.venv,
-            # node_modules) persist across gate containers, so checks see the
-            # installed dependencies without mixing setup noise into check
-            # output (which would bury the actual failure diagnostics).
-            setup_result = await self._run_one(
-                workspace,
-                CheckSpec(name="setup", command=setup_command),
-                run_id,
-            )
-            if setup_result.output:
-                for line in setup_result.output.splitlines()[-20:]:
-                    await emit("log", line, {"stream": "checks", "check": "setup"})
-            if not setup_result.passed:
+        copy_dir = await self._stage_copy(workspace, run_id)
+        try:
+            if setup_command:
                 await emit(
                     "log",
-                    "Setup failed; checks were not run.",
+                    "Running checks setup",
+                    {"stream": "checks", "command": setup_command},
+                )
+                # Setup runs once per round, in the same copy as the checks:
+                # its installed files are visible to this round's checks (and
+                # are thrown away with the copy afterwards) without mixing
+                # setup noise into check output.
+                setup_result = await self._run_one(
+                    copy_dir,
+                    CheckSpec(name="setup", command=setup_command),
+                    run_id,
+                )
+                if setup_result.output:
+                    for line in setup_result.output.splitlines()[-20:]:
+                        await emit("log", line, {"stream": "checks", "check": "setup"})
+                if not setup_result.passed:
+                    await emit(
+                        "log",
+                        "Setup failed; checks were not run.",
+                        {"stream": "checks", "check": "setup"},
+                    )
+                    return GateOutcome(results=[setup_result])
+                await emit(
+                    "log",
+                    "Setup finished.",
                     {"stream": "checks", "check": "setup"},
                 )
-                return GateOutcome(results=[setup_result])
-            await emit(
-                "log",
-                "Setup finished.",
-                {"stream": "checks", "check": "setup"},
-            )
 
-        for check in checks:
-            await emit(
-                "log",
-                f"Running check: {check.name}",
-                {"stream": "checks", "check": check.name, "command": check.command},
-            )
-            result = await self._run_one(workspace, check, run_id)
-            if result.output:
-                for line in result.output.splitlines()[-40:]:
-                    await emit(
-                        "log", line, {"stream": "checks", "check": check.name}
-                    )
-            results.append(result)
-        return GateOutcome(results=results)
+            for check in checks:
+                await emit(
+                    "log",
+                    f"Running check: {check.name}",
+                    {"stream": "checks", "check": check.name, "command": check.command},
+                )
+                result = await self._run_one(copy_dir, check, run_id)
+                if result.output:
+                    for line in result.output.splitlines()[-40:]:
+                        await emit(
+                            "log", line, {"stream": "checks", "check": check.name}
+                        )
+                results.append(result)
+            return GateOutcome(results=results)
+        finally:
+            # Every path — passed, failed, sandbox error, container timeout —
+            # ends here; a crashed backend is covered by the boot sweep.
+            await self._remove_copy(copy_dir)
 
     async def _run_one(
         self, workspace: Path, check: CheckSpec, run_id: str
@@ -305,3 +377,21 @@ def get_gate_runner(settings: Settings) -> GateRunner:
         return FakeGate(settings)
 
     return DockerGate(settings)
+
+
+def sweep_gate_copies(settings: Settings) -> int:
+    """Remove gate copies left behind by a crash; return the runs affected.
+
+    Copies are deleted by the gate itself on every exit path; this sweep is
+    the backstop for the one path that cannot clean up — the backend dying
+    mid-round. It runs at startup, before the worker can claim any run, so
+    nothing in the stage tree can still be in use.
+    """
+    root = settings.workspaces_dir / GATE_STAGE_DIR
+    if not root.is_dir():
+        return 0
+    count = sum(1 for entry in root.iterdir() if entry.is_dir())
+    shutil.rmtree(root, ignore_errors=True)
+    if count:
+        logger.warning("removed gate copies of %d run(s) left behind by a crash", count)
+    return count
