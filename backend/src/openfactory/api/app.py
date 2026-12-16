@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import uuid
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
@@ -17,14 +18,22 @@ from ..agents import get_agent_runner
 from ..automation.runner import GraphRunner
 from ..config import get_settings
 from ..connectors.plugins import load_plugins
-from ..diagnostics import record
+from ..diagnostics import (
+    memavailable_kb,
+    memory_sampler,
+    record,
+    rss_kb,
+    unclean_restart_evidence,
+)
 from ..events import EventBus, EventRecorder
+from ..models import HealthResponse
 from ..opencode.bundle import ensure_default_skill_files
 from ..proxy import router as gateway_proxy_router
 from ..readiness import RuntimeReadiness
 from ..setup import hydrate_factory_settings
 from ..store import Store
 from ..worker import Worker
+from .routes import health as api_health
 from .routes import router
 
 
@@ -50,6 +59,7 @@ async def lifespan(app: FastAPI):
 
     store = Store(settings.db_path)
     await store.init()
+    restarts = await unclean_restart_evidence()
     await record(
         store,
         "backend.boot",
@@ -62,8 +72,29 @@ async def lifespan(app: FastAPI):
             "agent_runtime": settings.agent_runtime,
             "model_connector": settings.model_connector,
             "testing": settings.testing,
+            "rss_kb": rss_kb(),
+            "memavailable_kb": memavailable_kb(),
+            **(restarts or {}),
         },
     )
+    if restarts and restarts.get("restart_count"):
+        # RestartCount is per container: any count above zero at boot means
+        # the previous process of THIS container died without the graceful
+        # shutdown that would have recorded `backend.stopping`. Stale runs
+        # recovered below were interrupted by that death.
+        await record(
+            store,
+            "backend.unclean_shutdown",
+            level="warning",
+            source="lifespan",
+            message=(
+                "the previous backend instance died without a graceful "
+                f"shutdown (container restart count {restarts['restart_count']}); "
+                "likely a crash or the host kernel's OOM killer — check "
+                "`journalctl -k` for an oom-kill line and free host memory"
+            ),
+            data={"boot_id": boot_id, **restarts},
+        )
     # Cockpit setup choices are authoritative for non-secret configuration.
     # Seeding from the manifest/env the first time auto-adopts existing installs.
     await hydrate_factory_settings(settings, store)
@@ -83,6 +114,7 @@ async def lifespan(app: FastAPI):
             "closed_instances": reconciliation["closed"],
             "closed_instance_count": len(reconciliation["closed"]),
             "stray_containers_removed": reconciliation["stray_containers_removed"],
+            "gate_copies_removed": reconciliation.get("gate_copies_removed", 0),
         },
     )
     bus = EventBus()
@@ -116,6 +148,11 @@ async def lifespan(app: FastAPI):
         app.state.runner = runner
 
         await worker.start()
+        # Memory telemetry: the growth curve that ends in a kernel OOM kill
+        # becomes a handful of `backend.memory` rows instead of a mystery.
+        sampler = asyncio.create_task(
+            memory_sampler(store), name="openfactory-memory-sampler"
+        )
         await record(
             store,
             "backend.ready",
@@ -133,6 +170,7 @@ async def lifespan(app: FastAPI):
                 message="backend shutting down",
                 data={"boot_id": boot_id},
             )
+            sampler.cancel()
             await worker.stop()
             await http_client.aclose()
             await record(
@@ -165,6 +203,17 @@ def create_app() -> FastAPI:
     @app.get("/")
     async def root() -> dict[str, str]:
         return {"name": "openfactory", "docs": "/docs", "api": "/api"}
+
+    @app.get("/health", response_model=HealthResponse, include_in_schema=False)
+    async def health_alias(request: Request) -> HealthResponse:
+        """The conventional health path, answering what `/api/health` answers.
+
+        Generic pollers (container orchestrators, uptime monitors, anything an
+        operator points at the factory) probe `/health` by convention; the
+        API-prefixed route is the documented one, this alias keeps the
+        convention working instead of 404ing.
+        """
+        return await api_health(request)
 
     return app
 

@@ -89,6 +89,9 @@ on the work tracker, in filing order — empty for implement runs.
 `version` is the unified release version, baked into the backend image as
 `OPENFACTORY_VERSION` at build time.
 
+`GET /health` is an alias that answers the same payload, for pollers that
+probe the conventional health path instead of the API prefix.
+
 ### `GET /api/config`
 Non-secret runtime info for the cockpit: active agent runtime, model connector, sandbox/repo
 status, legacy/global static-check settings, and derived factory readiness.
