@@ -103,6 +103,90 @@ def _slug(value: str, limit: int = 48) -> str:
     return (cleaned or "task")[:limit]
 
 
+def _split_nul(raw: str) -> list[str]:
+    """Split NUL-separated git output (`-z`) into paths, tolerating padding."""
+    return [part for part in raw.split("\x00") if part]
+
+
+def _format_bytes(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if value < 1024 or unit == "GiB":
+            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+        value /= 1024
+    return f"{size} B"
+
+
+# How many offending paths a guard rejection lists before folding the rest
+# into a count; the point is to point a human at the damage, not to mirror
+# the whole tree into an error message.
+_GUARD_LISTING_LIMIT = 25
+
+
+def guard_staged_commit(
+    workspace: Path, staged: list[str], settings: Settings
+) -> None:
+    """Reject a commit that would sweep an unreasonable amount of data.
+
+    The gate runs on a throwaway copy, so what reaches the commit is what the
+    implementing agent itself left behind. `git add -A` stages all of it — this
+    guard refuses the commit when the staged set exceeds the configured limits
+    (file count, single-file size, total size), listing the offenders. Loud
+    by design and never silently dropping or excluding anything: the commit
+    simply does not happen.
+    """
+    reasons: list[str] = []
+    if settings.commit_max_files and len(staged) > settings.commit_max_files:
+        reasons.append(
+            f"{len(staged)} staged files exceed the limit of "
+            f"{settings.commit_max_files}"
+        )
+    oversized: list[tuple[int, str]] = []
+    total = 0
+    largest: list[tuple[int, str]] = []
+    for path in staged:
+        try:
+            # lstat: a staged symlink commits its target path, not the
+            # target's content, so the link's own size is the honest number.
+            size = (workspace / path).lstat().st_size
+        except OSError:
+            # A staged deletion has no file to size; it counts, weighs nothing.
+            continue
+        total += size
+        largest.append((size, path))
+        if (
+            settings.commit_max_file_bytes
+            and size > settings.commit_max_file_bytes
+        ):
+            oversized.append((size, path))
+    if settings.commit_max_total_bytes and total > settings.commit_max_total_bytes:
+        reasons.append(
+            f"the staged change totals {_format_bytes(total)}, over the "
+            f"{_format_bytes(settings.commit_max_total_bytes)} limit"
+        )
+    if oversized:
+        limit = _format_bytes(settings.commit_max_file_bytes)
+        reasons.append(
+            f"{len(oversized)} file(s) exceed the {limit} single-file limit"
+        )
+    if not reasons:
+        return
+    offenders = oversized or largest
+    offenders.sort(reverse=True)
+    listing = "\n".join(
+        f"- {_format_bytes(size)}  {path}" for size, path in offenders[:_GUARD_LISTING_LIMIT]
+    )
+    if len(offenders) > _GUARD_LISTING_LIMIT:
+        listing += f"\n- … and {len(offenders) - _GUARD_LISTING_LIMIT} more"
+    raise GitError(
+        "the pre-commit guard rejected this change:\n"
+        + "\n".join(f"- {reason}" for reason in reasons)
+        + "\nlargest staged files:\n"
+        + listing
+        + "\nnothing was committed; clean up the workspace and retry"
+    )
+
+
 def _marked_files(conflicts: list[str]) -> str:
     """The conflicted paths as a report list, or nothing when there are none.
 
@@ -336,6 +420,10 @@ class DirectoryRepoProvider:
     async def commit(self, workspace: Path, message: str) -> tuple[str, str]:
         home = self.settings.workspaces_dir / ".git-home"
         await _git(workspace, "add", "-A", home=home)
+        staged = _split_nul(
+            await _git(workspace, "diff", "--cached", "--name-only", "-z", home=home)
+        )
+        guard_staged_commit(workspace, staged, self.settings)
         await _git(
             workspace, "commit", "--quiet", "--allow-empty", "-m", message, home=home
         )
@@ -950,6 +1038,10 @@ class GitHubRepoProvider:
 
     async def commit(self, workspace: Path, message: str) -> tuple[str, str]:
         await self._wgit(workspace, "add", "-A")
+        staged = _split_nul(
+            await self._wgit(workspace, "diff", "--cached", "--name-only", "-z")
+        )
+        guard_staged_commit(workspace, staged, self.settings)
         await self._wgit(
             workspace,
             "commit",

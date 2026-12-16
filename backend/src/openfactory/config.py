@@ -124,6 +124,30 @@ class Settings(BaseSettings):
     checks_auto: bool = False
     # Fix rounds the agent gets before the human is asked to continue or fail.
     checks_attempts: int = Field(default=3, ge=1)
+    # Pre-commit safety limits. The gate runs on a throwaway workspace copy,
+    # so these catch what the implementing agent itself leaves behind: a
+    # commit that would sweep an unreasonable number of files or an
+    # unreasonable amount of data is rejected loudly (the error lists the
+    # offending paths) instead of polluting the branch. Zero disables a
+    # limit.
+    commit_max_files: int = Field(
+        default=500,
+        validation_alias=AliasChoices(
+            "OPENFACTORY_COMMIT_MAX_FILES", "commit_max_files"
+        ),
+    )
+    commit_max_file_bytes: int = Field(
+        default=5 * 1024 * 1024,
+        validation_alias=AliasChoices(
+            "OPENFACTORY_COMMIT_MAX_FILE_BYTES", "commit_max_file_bytes"
+        ),
+    )
+    commit_max_total_bytes: int = Field(
+        default=25 * 1024 * 1024,
+        validation_alias=AliasChoices(
+            "OPENFACTORY_COMMIT_MAX_TOTAL_BYTES", "commit_max_total_bytes"
+        ),
+    )
     mirrors_dir: Path = Field(
         default=DATA_PATH / "mirrors",
         validation_alias=AliasChoices(

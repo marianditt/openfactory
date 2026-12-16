@@ -15,7 +15,7 @@ from openfactory.connectors.github import (
     git_auth_args,
     parse_repo_ref,
 )
-from openfactory.connectors.repos import GitHubRepoProvider
+from openfactory.connectors.repos import GitError, GitHubRepoProvider
 from openfactory.connectors.repos import _git as provider_git
 from openfactory.testing import FixtureRepoProvider
 
@@ -1109,3 +1109,97 @@ async def test_github_issue_tracker_files_issues(settings: Settings) -> None:
         await tracker.create_issue(None, title="Add a report", body="Goal")
     with pytest.raises(IssueTrackerError):
         await tracker.create_issue("not-a-repo", title="Add a report", body="Goal")
+
+
+async def test_commit_guard_rejects_an_oversized_change(
+    tmp_path: Path, upstream: Upstream, remote_root: Path
+) -> None:
+    """A staged change beyond the size limits is refused, loudly.
+
+    The gate works on throwaway copies, so this is the backstop against what
+    the implementing agent itself leaves behind: a multi-megabyte blob must
+    never ride into the branch on the back of a two-line fix.
+    """
+    settings = _run_settings(
+        tmp_path,
+        repo_default_branch="release",
+        commit_max_file_bytes=512 * 1024,
+    )
+    settings.ensure_dirs()
+    provider = _provider(settings)
+    workspace = settings.workspaces_dir / "run_guard"
+    git_dir = settings.git_dirs_dir / "run_guard.git"
+
+    await provider.prepare(workspace, "owner/name")
+    head_before = _workspace_git(git_dir, workspace, "rev-parse", "HEAD")
+
+    (workspace / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    (workspace / "model.bin").write_bytes(b"\0" * (2 * 1024 * 1024))
+
+    with pytest.raises(GitError) as excinfo:
+        await provider.commit(workspace, "OpenFactory: change value")
+
+    message = str(excinfo.value)
+    assert "pre-commit guard" in message
+    assert "model.bin" in message
+    assert "512.0 KiB" in message
+    # Refused means refused: nothing was committed.
+    assert _workspace_git(git_dir, workspace, "rev-parse", "HEAD") == head_before
+
+
+async def test_commit_guard_rejects_a_file_count_explosion(
+    tmp_path: Path, upstream: Upstream, remote_root: Path
+) -> None:
+    """A change staging far too many files is refused, with the paths listed."""
+    settings = _run_settings(
+        tmp_path,
+        repo_default_branch="release",
+        commit_max_files=2,
+    )
+    settings.ensure_dirs()
+    provider = _provider(settings)
+    workspace = settings.workspaces_dir / "run_guard_count"
+    git_dir = settings.git_dirs_dir / "run_guard_count.git"
+
+    await provider.prepare(workspace, "owner/name")
+    head_before = _workspace_git(git_dir, workspace, "rev-parse", "HEAD")
+
+    (workspace / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    for index in range(4):
+        (workspace / f"generated-{index}.txt").write_text(f"file {index}\n", encoding="utf-8")
+
+    with pytest.raises(GitError) as excinfo:
+        await provider.commit(workspace, "OpenFactory: change value")
+
+    message = str(excinfo.value)
+    assert "staged files exceed the limit of 2" in message
+    assert "generated-0.txt" in message
+    assert _workspace_git(git_dir, workspace, "rev-parse", "HEAD") == head_before
+
+
+async def test_commit_guard_can_be_disabled(
+    tmp_path: Path, upstream: Upstream, remote_root: Path
+) -> None:
+    """Zero disables each limit; the same oversized change then commits."""
+    settings = _run_settings(
+        tmp_path,
+        repo_default_branch="release",
+        commit_max_file_bytes=0,
+        commit_max_files=0,
+        commit_max_total_bytes=0,
+    )
+    settings.ensure_dirs()
+    provider = _provider(settings)
+    workspace = settings.workspaces_dir / "run_guard_off"
+    git_dir = settings.git_dirs_dir / "run_guard_off.git"
+
+    await provider.prepare(workspace, "owner/name")
+    head_before = _workspace_git(git_dir, workspace, "rev-parse", "HEAD")
+
+    (workspace / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    (workspace / "model.bin").write_bytes(b"\0" * (2 * 1024 * 1024))
+
+    branch, sha = await provider.commit(workspace, "OpenFactory: change value")
+
+    assert sha != head_before
+    assert branch.startswith("openfactory/")
