@@ -5,12 +5,21 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import httpx
 import pytest
 
 from openfactory import __version__
 from openfactory.config import Settings
 from openfactory.connectors.models import render_litellm_config
-from openfactory.system import UpgradeError, _parse_version, is_newer, start_upgrade, version_status
+from openfactory.system import (
+    UpgradeError,
+    _download_compose,
+    _parse_version,
+    _upgrade_helper_command,
+    is_newer,
+    start_upgrade,
+    version_status,
+)
 
 # The CLI embeds its own copy of the default gateway config; this keeps the
 # two from drifting apart (the backend re-renders on connector switches).
@@ -81,6 +90,42 @@ async def test_start_upgrade_rejects_when_not_newer(monkeypatch, tmp_path: Path)
     settings = Settings(state_dir=tmp_path)
     with pytest.raises(UpgradeError, match="not newer"):
         await start_upgrade(settings)
+
+
+@pytest.mark.asyncio
+async def test_download_rejects_an_incompatible_compose_file(monkeypatch) -> None:
+    original = httpx.AsyncClient
+
+    def client_factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(
+            lambda request: httpx.Response(200, text="services:\n  openfactory-backend: {}\n")
+        )
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr("openfactory.system.httpx.AsyncClient", client_factory)
+    with pytest.raises(UpgradeError, match="compatible"):
+        await _download_compose("https://example.com/compose.yaml")
+
+
+def test_upgrade_helper_carries_the_host_paths(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("OPENFACTORY_PROJECT_DIR", str(tmp_path))
+    command = _upgrade_helper_command(
+        "docker",
+        "image:test",
+        str(tmp_path),
+        str(tmp_path / "compose.yaml"),
+        str(tmp_path / ".env"),
+        "compose up -d --wait",
+    )
+    flags = dict(
+        command[i + 1].split("=", 1) for i in range(len(command) - 1) if command[i] == "-e"
+    )
+    assert flags["OPENFACTORY_STATE_DIR"] == str(tmp_path)
+    assert flags["OPENFACTORY_PROJECT_DIR"] == str(tmp_path)
+    assert flags["OPENFACTORY_COMPOSE_FILE"] == str(tmp_path / "compose.yaml")
+    assert flags["OPENFACTORY_ENV_FILE"] == str(tmp_path / ".env")
+    assert command[-1] == "compose up -d --wait"
+    assert f"{tmp_path}:{tmp_path}" in command  # the state directory bind mount
 
 
 def test_version_from_build_env(monkeypatch) -> None:

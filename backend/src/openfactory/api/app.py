@@ -19,6 +19,7 @@ from ..connectors.plugins import load_plugins
 from ..diagnostics import record
 from ..events import EventBus, EventRecorder
 from ..opencode.bundle import ensure_default_skill_files
+from ..readiness import RuntimeReadiness
 from ..setup import hydrate_factory_settings
 from ..store import Store
 from ..worker import Worker
@@ -91,7 +92,7 @@ async def lifespan(app: FastAPI):
         runner = GraphRunner(
             settings, store, recorder, agent, checkpointer, planner=planner
         )
-        worker = Worker(store, recorder, runner)
+        worker = Worker(store, recorder, runner, RuntimeReadiness(settings))
 
         app.state.settings = settings
         app.state.store = store

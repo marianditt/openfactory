@@ -89,10 +89,18 @@ func Up(flags Flags, foreground bool) error {
 		ui.OK("OpenFactory %s is up", version.Version)
 		ui.Plain("  cockpit  http://127.0.0.1:%d", cockpit)
 		ui.Plain("  api      http://127.0.0.1:%d", api)
-		ui.Plain("The factory boots disconnected: connect a repository and an")
-		ui.Plain("agent runtime in the cockpit to activate it.")
+		ui.Plain(activationHint(seeded.CreatedManifest || seeded.CreatedEnv || seeded.CreatedGateway))
 	}
 	return nil
+}
+
+// activationHint is only shown on a first boot: upgrades and re-applies must
+// not claim the factory was reset when the existing setup was preserved.
+func activationHint(firstBoot bool) string {
+	if firstBoot {
+		return "The factory boots disconnected: connect a repository and an agent runtime to activate it."
+	}
+	return "Existing factory setup and run state were preserved."
 }
 
 // ensureDevSandbox builds the local sandbox image from the checkout so dev

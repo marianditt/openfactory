@@ -19,6 +19,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
+import shlex
 import shutil
 import time
 from pathlib import Path
@@ -146,9 +148,64 @@ async def _download_compose(url: str) -> str:
             "try again in a moment"
         )
     content = response.text
-    if "openfactory-backend:" not in content:
-        raise UpgradeError("the downloaded Compose file does not look like an OpenFactory stack")
+    required = ("openfactory-backend:", "litellm:", "litellm-db:", "OPENFACTORY_STATE_DIR")
+    if not all(token in content for token in required):
+        raise UpgradeError(
+            "the downloaded Compose file does not look like a compatible "
+            "OpenFactory stack (missing gateway, database, or state mount)"
+        )
     return content
+
+
+async def _compose_supports_wait(compose: list[str]) -> bool:
+    """Whether this Compose CLI has ``up --wait`` (v2 and newer)."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *compose,
+            "version",
+            "--short",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        output, _ = await asyncio.wait_for(process.communicate(), timeout=10)
+    except (OSError, TimeoutError):
+        return False
+    if process.returncode != 0:
+        return False
+    match = re.search(r"v?(\d+)\.", output.decode("utf-8", "replace"))
+    return bool(match and int(match.group(1)) >= 2)
+
+
+def _upgrade_helper_command(
+    docker: str,
+    image: str,
+    state: str,
+    compose_file: str,
+    env_file: str,
+    helper: str,
+) -> list[str]:
+    """Build the detached Compose helper invocation with host path variables."""
+    command = [docker, "run", "-d", "--rm", "--label", "openfactory.managed=true"]
+    for name, value in (
+        ("OPENFACTORY_STATE_DIR", state),
+        ("OPENFACTORY_PROJECT_DIR", os.environ.get("OPENFACTORY_PROJECT_DIR") or state),
+        ("OPENFACTORY_COMPOSE_FILE", compose_file),
+        ("OPENFACTORY_ENV_FILE", env_file),
+    ):
+        command.extend(["-e", f"{name}={value}"])
+    command.extend(
+        [
+            "-v",
+            "/var/run/docker.sock:/var/run/docker.sock",
+            "-v",
+            f"{state}:{state}",
+            image,
+            "sh",
+            "-c",
+            helper,
+        ]
+    )
+    return command
 
 
 async def start_upgrade(settings: Settings, *, force: bool = False) -> SystemUpgrade:
@@ -189,33 +246,30 @@ async def start_upgrade(settings: Settings, *, force: bool = False) -> SystemUpg
     content = await _download_compose(asset)
     compose_path = Path(compose_file)
     compose_path.parent.mkdir(parents=True, exist_ok=True)
+    if compose_path.is_file():
+        # A failed upgrade should be reversible from the state directory alone.
+        backup = compose_path.with_name(compose_path.name + ".bak")
+        try:
+            backup.write_bytes(compose_path.read_bytes())
+        except OSError:
+            logger.warning("could not back up the previous Compose file", exc_info=True)
     temp = compose_path.with_suffix(".yaml.new")
     temp.write_text(content, encoding="utf-8")
     os.replace(temp, compose_path)
 
-    compose = " ".join(compose_command() or ["docker", "compose"])
-    base = f"{compose} -f {compose_file} --project-directory {state} --env-file {env_file}"
-    helper = (
-        f"{base} pull && {base} up -d --remove-orphans"
+    compose = compose_command() or ["docker", "compose"]
+    base = shlex.join(
+        [*compose, "-f", compose_file, "--project-directory", state, "--env-file", env_file]
     )
-    command = [
-        docker,
-        "run",
-        "-d",
-        "--rm",
-        "--label",
-        "openfactory.managed=true",
-        "-e",
-        f"OPENFACTORY_STATE_DIR={state}",
-        "-v",
-        "/var/run/docker.sock:/var/run/docker.sock",
-        "-v",
-        f"{state}:{state}",
-        image,
-        "sh",
-        "-c",
-        helper,
-    ]
+    # Without --wait the helper exits as soon as Compose starts the containers,
+    # so the new backend can be serving runs while the gateway is still warming
+    # up. Compose v2 can wait for health; v1 falls back to the old behaviour.
+    wait = " --wait" if await _compose_supports_wait(compose) else ""
+    helper = f"{base} pull && {base} up -d --remove-orphans{wait}"
+    # The helper recreates the stack from inside a container: pass the same
+    # path variables the host invocation used so Compose interpolation and the
+    # mounted state directory do not silently drift to a different factory.
+    command = _upgrade_helper_command(docker, image, state, compose_file, env_file, helper)
     process = await asyncio.create_subprocess_exec(
         *command,
         stdout=asyncio.subprocess.PIPE,

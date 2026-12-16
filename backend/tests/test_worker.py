@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+from openfactory.config import Settings
 from openfactory.events import EventBus, EventRecorder
 from openfactory.models import RunCreate, RunStatus
+from openfactory.readiness import Readiness, RuntimeReadiness, always_ready
 from openfactory.store import Store
 from openfactory.worker import Worker
 
@@ -36,7 +38,9 @@ async def test_worker_records_stale_recovery_and_execution_exception(
     async def failing_run_is_finished() -> bool:
         return await _status(store, failing_run.id) is RunStatus.FAILED
 
-    worker = Worker(store, EventRecorder(store, EventBus()), _FailingRunner())
+    settings = Settings(_env_file=None, db_path=tmp_path / "openfactory.db", testing=True)
+    readiness = RuntimeReadiness(settings, probe=always_ready(), settle_seconds=0)
+    worker = Worker(store, EventRecorder(store, EventBus()), _FailingRunner(), readiness)
     await worker.start()
     try:
         await _wait_for(failing_run_is_finished)
@@ -54,6 +58,59 @@ async def test_worker_records_stale_recovery_and_execution_exception(
     assert errors[0].level == "error"
     assert errors[0].run_id == failing_run.id
     assert errors[0].data == {"exception": "RuntimeError"}
+
+
+async def test_worker_holds_queued_runs_until_services_are_ready(tmp_path: Path) -> None:
+    store = Store(tmp_path / "openfactory.db")
+    await store.init()
+    run = await store.create_run(RunCreate(task="wait for the gateway"))
+
+    state = {"ready": False}
+
+    async def probe() -> Readiness:
+        if state["ready"]:
+            return Readiness(True)
+        return Readiness(False, ("model gateway is unreachable (ConnectError)",))
+
+    settings = Settings(_env_file=None, db_path=tmp_path / "openfactory.db", testing=True)
+    readiness = RuntimeReadiness(settings, probe=probe, settle_seconds=0, cache_seconds=0)
+
+    class _RecordingRunner:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(self, _run) -> None:
+            self.calls += 1
+            await store.finish_run(_run.id, RunStatus.SUCCEEDED)
+
+    runner = _RecordingRunner()
+    worker = Worker(store, EventRecorder(store, EventBus()), runner, readiness)
+    await worker.start()
+    try:
+        await _wait_for(
+            lambda: _has_diagnostic(store, "worker.readiness_blocked")
+        )
+        assert runner.calls == 0
+        assert await _status(store, run.id) is RunStatus.QUEUED
+
+        async def run_succeeded() -> bool:
+            return await _status(store, run.id) is RunStatus.SUCCEEDED
+
+        state["ready"] = True
+        worker.wake()
+        await _wait_for(run_succeeded)
+    finally:
+        await worker.stop()
+
+    assert runner.calls == 1
+    blocked = await store.list_system_events(kind="worker.readiness_blocked")
+    assert blocked[0].level == "warning"
+    assert blocked[0].data["reasons"] == ["model gateway is unreachable (ConnectError)"]
+    assert len(await store.list_system_events(kind="worker.readiness_recovered")) == 1
+
+
+async def _has_diagnostic(store: Store, kind: str) -> bool:
+    return bool(await store.list_system_events(kind=kind))
 
 
 async def _status(store: Store, run_id: str):

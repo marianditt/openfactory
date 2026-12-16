@@ -9,19 +9,28 @@ from .automation.runner import GraphRunner
 from .diagnostics import record
 from .events import EventRecorder
 from .models import RunStatus
+from .readiness import RuntimeReadiness
 from .store import Store
 
 logger = logging.getLogger(__name__)
 
 
 class Worker:
-    def __init__(self, store: Store, recorder: EventRecorder, runner: GraphRunner) -> None:
+    def __init__(
+        self,
+        store: Store,
+        recorder: EventRecorder,
+        runner: GraphRunner,
+        readiness: RuntimeReadiness,
+    ) -> None:
         self.store = store
         self.recorder = recorder
         self.runner = runner
+        self.readiness = readiness
         self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._stopping = False
+        self._blocked = False
 
     def wake(self) -> None:
         self._wake.set()
@@ -52,6 +61,37 @@ class Worker:
 
     async def _loop(self) -> None:
         while not self._stopping:
+            # Keep queued runs queued while the gateway is still warming up or
+            # restarting. A wake-up re-probes immediately; otherwise the poll
+            # below retries once a second.
+            status = await self.readiness.check()
+            if not status.ready:
+                if not self._blocked:
+                    self._blocked = True
+                    logger.warning("worker waiting for runtime readiness: %s", status.message)
+                    await record(
+                        self.store,
+                        "worker.readiness_blocked",
+                        level="warning",
+                        source="worker",
+                        message=status.message,
+                        data={"reasons": list(status.reasons)},
+                    )
+                self._wake.clear()
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=1.0)
+                except TimeoutError:
+                    pass
+                continue
+            if self._blocked:
+                self._blocked = False
+                await record(
+                    self.store,
+                    "worker.readiness_recovered",
+                    source="worker",
+                    message="runtime services are ready; claiming queued runs",
+                )
+
             run = await self.store.claim_next()
             if run is None:
                 self._wake.clear()
