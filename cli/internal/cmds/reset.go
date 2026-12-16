@@ -2,7 +2,6 @@ package cmds
 
 import (
 	"github.com/marianditt/openfactory/cli/internal/dockerx"
-	"github.com/marianditt/openfactory/cli/internal/envfile"
 	"github.com/marianditt/openfactory/cli/internal/ui"
 )
 
@@ -32,10 +31,10 @@ func Reset(flags Flags, force, keepData, noDocker bool) error {
 	}
 
 	if !noDocker {
-		network := envfile.Get(envfile.Read(resolved.EnvFile()),
-			"OPENFACTORY_SANDBOX_NETWORK", "openfactory-sandbox")
 		stack := runStack(resolved)
-		for _, note := range dockerx.Cleanup(resolved.Dir, stack.ProjectDir, resolved.ComposeFile(), network, keepData) {
+		for _, note := range dockerx.Cleanup(
+			resolved.Dir, stack.ProjectDir, resolved.ComposeFile(), sandboxNetworks(resolved.EnvFile()), keepData,
+		) {
 			ui.Step("%s", note)
 		}
 	}

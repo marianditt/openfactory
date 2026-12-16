@@ -56,6 +56,19 @@ func CockpitPort(envFile string) int {
 	return port
 }
 
+// sandboxNetworks lists every Docker network the state's sandboxes use:
+// the internal agent network and the egress-enabled checks network, plus
+// the retired pre-split `openfactory-sandbox` name, which is swept even
+// when the .env no longer mentions it.
+func sandboxNetworks(envFile string) []string {
+	values := envfile.Read(envFile)
+	return []string{
+		envfile.Get(values, "OPENFACTORY_AGENT_NETWORK", "openfactory-agent"),
+		envfile.Get(values, "OPENFACTORY_CHECKS_NETWORK", "openfactory-gate"),
+		"openfactory-sandbox",
+	}
+}
+
 // Confirm asks a yes/no question on a real terminal; --force callers skip it.
 func Confirm(question string) bool {
 	fmt.Printf("%s ", question)

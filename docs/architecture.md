@@ -29,7 +29,10 @@ Milestone 1. It is the source of truth for how the pieces fit together.
   like a repo connector is the source of code, a model connector decides
   what the alias resolves to (OpenCode Console/Go, an OpenAI-compatible gateway, later
   Anthropic/AWS…). See [`models.md`](models.md).
-- **Sandbox** — an ephemeral container that runs headless OpenCode against a credential-free clone.
+- **Sandbox** — an ephemeral container with a per-role profile. The *agent*
+  sandbox runs headless OpenCode: a minimal image on an internal network.
+  The *checks* (gate) sandbox runs repo toolchains: a full image on an
+  egress-enabled network, with a per-round docker-in-docker sidecar.
 - **Gateway proxy** — the backend's built-in forwarding proxy. All model traffic flows through
   it; it validates per-run gateway tokens, resolves the stable aliases, and holds the only copy
   of the upstream credential.
@@ -47,8 +50,10 @@ Cockpit ──REST + SSE──▶ Backend ──SQLite──▶ runs / events / 
                           │                                  ├─ RepoProvider (GitHub; test: fixture)
                           │                                  └─ IssueTracker (plan runs; GitHub; test: fake)
                           │
-                          ├─ SandboxDriver ──docker run──▶ sandbox container (OpenCode, persistent session)
-                          │                          └──▶ gate container (static checks)
+                          ├─ SandboxDriver ──docker run──▶ agent sandbox (minimal image, internal network,
+                          │                                OpenCode, persistent session)
+                          │                          └──▶ gate sandbox (toolchain image, egress network,
+                          │                                bash -lc checks; dind sidecar for e2e)
                           │
                           └─ Gateway proxy (in-process) ──▶ upstream provider(s)
 ```
@@ -286,16 +291,26 @@ The agent is untrusted. Layered controls:
    sandbox. A token that expires while the run is paused on an interrupt is
    re-minted on the next send. GitHub tokens never enter the sandbox (or the
    gate).
-4. **Network egress** — the sandbox joins a dedicated Docker network with
-   internet egress (dependency installs need it); its model traffic goes
-   through the backend's gateway proxy, which is the only place a provider
-   credential exists.
+4. **Network egress** — the split sandboxes have opposite needs, so they get
+   opposite networks. The **agent** joins an *internal* Docker network with no
+   internet route; its only other member is the backend's gateway proxy,
+   which is the only place a provider credential exists. The **gate** joins an
+   egress-enabled network: dependency installs and docker-in-docker image
+   pulls need it, and no OpenFactory service — so no model token — is
+   reachable from there.
 5. **Process hardening** — non-root user, `--cap-drop ALL`, `no-new-privileges`, pids/memory/CPU
-   limits, wall-clock timeout.
-6. **OpenCode permissions** — explicit deny for `external_directory`, `.git/**`, factory-managed
-   config, pushes, and network tools. `--auto` resolves any remaining `ask` to allow, while
-   configured `deny` rules still win. The container and the git-dir split are the real
-   boundaries; permissions are defense in depth.
+   limits, wall-clock timeout. The gate's `/tmp` tmpfs allows exec (`go test`
+   executes the binaries it links there; the agent's stays noexec), and its
+   e2e Docker is a per-round privileged `docker:dind` sidecar — never the
+   host socket, which the gate must not reach because it executes
+   agent-written repo code.
+6. **OpenCode permissions** — explicit deny for `shell` (the agent never runs
+   commands; the gate owns checks, the backend owns git), plus
+   `external_directory`, `.git/**`, factory-managed config, pushes, and
+   network tools. `--auto` resolves any remaining `ask` to allow, while
+   configured `deny` rules still win. The container and the git-dir split are
+   the real boundaries; permissions are defense in depth — and the agent image
+   contains no shell to run anything with even if one leaked through.
 7. **Git credential isolation** — the backend keeps a token-bearing mirror. Jobs get a
    credential-free clone (git metadata outside the mount, no `.git` in the workspace). The backend
    commits via the separate git dir, then pushes from the backend and opens the PR. The token is
@@ -374,9 +389,12 @@ rebase onto the latest selected base: the provider refreshes its backend-owned
 mirror, the run's git dir fetches from it, committed work is replayed, and
 staged, unstaged, and untracked work rides through in a snapshot that is
 restored exactly when the move lands. Only then do the configured checks run,
-in a short-lived gate container (same hardened sandbox image, workspace
-mounted, no model access, no egress), judging the work as it would land on the
-fresh tip. A rebase conflict is reported into the same agent session and
+in a short-lived gate container (the toolchain image, workspace mounted, no
+model access, egress-enabled), judging the work as it would land on the
+fresh tip. E2e suites get a real Docker: every gate round starts a throwaway
+privileged docker-in-docker sidecar on the gate network, and the round's
+containers talk to it via `DOCKER_HOST` — the host daemon is never exposed
+to the gate, because the gate executes agent-written repo code. A rebase conflict is reported into the same agent session and
 resolved by editing files; the backend validates the resolutions, stages them,
 and continues the rebase — autonomously, bounded by `OPENFACTORY_CHECKS_ATTEMPTS`
 conflict rounds per rebase, and never by pausing the run (ADR 0021). A failing
@@ -385,10 +403,13 @@ fix; when the configured fix attempts are exhausted, a `graph_decision`
 interrupt lets the human continue or fail the run. Checks come from settings,
 the manifest, or opt-in per-repo discovery (ruff, make targets, npm scripts,
 pytest); nothing configured means nothing runs — no move and no checks.
-Commands execute with `bash -lc`. The image ships the base toolchain (`uv`,
-`pnpm`, `ruff`, `pytest`), and a repo can save an idempotent `setup_command`
-that the gate runs in the same container before each check (e.g. to install
-dependencies). Setup output must be git-ignored: `commit` stages untracked files.
+Commands execute with `bash -lc`. The gate image ships the toolchain (`uv`,
+`pnpm`, `ruff`, `pytest`, Go, make, git, the Docker CLI and compose plugin) —
+setup and each check run in separate containers sharing only the staged copy,
+so tools cannot be installed from inside the gate. A repo can save an
+idempotent `setup_command` that the gate runs before each check's container
+(e.g. to install dependencies); only the dependencies land in the copy.
+Setup output must be git-ignored: `commit` stages untracked files.
 
 ## 10. Model-gateway proxy
 

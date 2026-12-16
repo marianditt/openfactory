@@ -118,15 +118,26 @@ func ImageRefsFromCompose(path string) []string {
 	return refs
 }
 
-// SandboxNetworkNeedsRecreate reports whether the sandbox network exists
-// with the stale internal flag older installs created it with; Compose cannot
-// flip the flag in place, so up recreates the network first.
-func SandboxNetworkNeedsRecreate(name string) bool {
+// The egress stances a sandbox network must have. The agent network is
+// internal — no route to the internet, the backend's gateway proxy is the
+// only reachable member. The checks network has egress — dependency pulls
+// and docker-in-docker image fetches need it.
+const (
+	WantInternal = true
+	WantEgress    = false
+)
+
+// NetworkNeedsRecreate reports whether the named network exists with the
+// wrong egress stance: Compose cannot flip `internal` in place, so `up`
+// removes the stale network and lets the stack recreate it with the
+// declared stance. A missing network needs no recreate.
+func NetworkNeedsRecreate(name string, wantInternal bool) bool {
 	out, err := run("network", "inspect", name, "--format", "{{.Internal}}")
 	if err != nil {
 		return false
 	}
-	return strings.TrimSpace(out) == "true"
+	internal := strings.TrimSpace(out) == "true"
+	return internal != wantInternal
 }
 
 // RemoveNetwork removes a network, best effort.
@@ -151,8 +162,10 @@ func lines(out string) []string {
 // volumes). It is best effort — reset proceeds even when parts fail — and
 // reports what it did through the returned notes. projectDir is where the
 // stack file's relative paths resolve (the checkout in dev, the state
-// directory otherwise).
-func Cleanup(stateDir, projectDir, composeFile, sandboxNetwork string, keepData bool) []string {
+// directory otherwise). networks are every sandbox network the state may
+// have created, current names first and legacy ones after (a pre-split
+// install created `openfactory-sandbox`).
+func Cleanup(stateDir, projectDir, composeFile string, networks []string, keepData bool) []string {
 	var notes []string
 
 	if _, err := os.Stat(composeFile); err == nil {
@@ -176,21 +189,30 @@ func Cleanup(stateDir, projectDir, composeFile, sandboxNetwork string, keepData 
 		}
 	}
 
-	networks := map[string]bool{sandboxNetwork: true}
-	for _, name := range lines(mustRun("network", "ls", "-q", "--filter", "label="+ManagedLabel)) {
-		networks[name] = true
+	managed := map[string]bool{}
+	for _, name := range networks {
+		if name != "" {
+			managed[name] = true
+		}
 	}
-	for name := range networks {
+	for _, name := range lines(mustRun("network", "ls", "-q", "--filter", "label="+ManagedLabel)) {
+		managed[name] = true
+	}
+	for name := range managed {
 		if _, err := run("network", "rm", name); err == nil {
 			notes = append(notes, fmt.Sprintf("removed Docker network %s", name))
 		}
 	}
 
 	images := map[string]bool{
+		// Current split images.
+		"openfactory-agent:dev": true,
+		"openfactory-gate:dev":  true,
+		// Retired names kept here so `reset` still sweeps them from older
+		// installs (the pre-split image and the anticipated names early
+		// cleanups listed).
 		"openfactory-sandbox:dev": true,
-		"openfactory-agent:dev":   true,
-		"openfactory-gate:dev":    true,
-		"openfactory-egress:dev":  true,
+		"openfactory-egress:dev": true,
 	}
 	for _, id := range lines(mustRun("images", "-q", "--filter", "label="+ManagedLabel)) {
 		images[id] = true

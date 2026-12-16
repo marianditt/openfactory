@@ -30,6 +30,13 @@ read-only root, no-new-privileges, and a network that can reach only the gateway
   - the `openfactory-sandbox` network, which is `internal` and whose only other member is LiteLLM.
 - `scripts/verify_sandbox.sh` checks the boundary: internal network, gateway reachable, public
   egress blocked.
+- **Update (2026-12-16):** verified as designed again — after the interim
+  single-sandbox period let the network go egress-enabled for gate dependency
+  installs, the sandbox split
+  ([ADR 0023](0023-separate-agent-and-checks-sandboxes.md)) restored the
+  internal network for the agent and moved the gate to its own egress network.
+  The socket rule this ADR states is why the gate gets docker-in-docker
+  instead of the host socket: the gate runs agent-written repo code.
 
 ## Consequences
 

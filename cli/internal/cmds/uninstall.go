@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 
 	"github.com/marianditt/openfactory/cli/internal/dockerx"
-	"github.com/marianditt/openfactory/cli/internal/envfile"
 	"github.com/marianditt/openfactory/cli/internal/ui"
 )
 
@@ -34,10 +33,10 @@ func Uninstall(flags Flags, force bool) error {
 		}
 	}
 
-	network := envfile.Get(envfile.Read(resolved.EnvFile()),
-		"OPENFACTORY_SANDBOX_NETWORK", "openfactory-sandbox")
 	stack := runStack(resolved)
-	for _, note := range dockerx.Cleanup(resolved.Dir, stack.ProjectDir, resolved.ComposeFile(), network, false) {
+	for _, note := range dockerx.Cleanup(
+		resolved.Dir, stack.ProjectDir, resolved.ComposeFile(), sandboxNetworks(resolved.EnvFile()), false,
+	) {
 		ui.Step("%s", note)
 	}
 	if err := dockerx.RemoveTree(resolved.Dir); err != nil {

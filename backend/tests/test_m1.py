@@ -29,7 +29,10 @@ def test_sandbox_command_hardening_and_secret_handling(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     settings = Settings(
-        _env_file=None, host_workspaces_dir=tmp_path, sandbox_uid=1234, sandbox_gid=2345
+        _env_file=None,
+        host_workspaces_dir=tmp_path,
+        sandbox_uid=1234,
+        sandbox_gid=2345,
     )
     monkeypatch.setattr(DockerSandbox, "_binary", lambda self: "/usr/bin/docker")
     sandbox = DockerSandbox(settings)
@@ -49,6 +52,28 @@ def test_sandbox_command_hardening_and_secret_handling(
     assert "OPENFACTORY_GITHUB_TOKEN" not in argv
     assert "GITHUB_TOKEN" not in argv
     assert "1234:2345" in argv
+    # The agent role: its own image and internal network, and the noexec
+    # tmpfs flags.
+    assert settings.agent_image in argv
+    assert settings.agent_network in argv
+    assert "/tmp:rw,noexec,nosuid,size=256m,mode=1777" in argv
+
+
+def test_sandbox_role_profiles(tmp_path: Path) -> None:
+    """The checks role gets the gate image/network, roomier limits, and an
+    exec-capable /tmp (go test links and runs its test binaries there)."""
+    settings = Settings(
+        _env_file=None, host_workspaces_dir=tmp_path, sandbox_uid=1234, sandbox_gid=2345
+    )
+    sandbox = DockerSandbox(settings)
+    argv = sandbox.build_command(tmp_path, ["bash", "-lc", "make test"], name="gate", role="checks")
+
+    assert settings.checks_image in argv
+    assert settings.checks_network in argv
+    assert "/tmp:rw,exec,nosuid,size=512m,mode=1777" in argv, "gate /tmp must allow exec"
+    # Memory follows the roomier gate profile.
+    index = argv.index("--memory")
+    assert argv[index + 1] == "4g"
 
 
 async def test_pump_stream_splits_lines_without_a_length_limit() -> None:
@@ -102,7 +127,7 @@ async def test_sandbox_cancellation_stops_the_container(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A cancelled sandbox wait must not leave its container running."""
-    settings = Settings(_env_file=None, host_workspaces_dir=tmp_path, sandbox_timeout=60)
+    settings = Settings(_env_file=None, host_workspaces_dir=tmp_path, agent_timeout=60)
     monkeypatch.setattr(DockerSandbox, "_binary", lambda self: "/usr/bin/docker")
     launched: list[list[str]] = []
     removed: list[str] = []
@@ -157,7 +182,7 @@ async def test_sandbox_rebuilds_a_pruned_image_and_retries(
     """A reset that prunes the local image must not fail the next run."""
     # The backend sees the factory directory mounted read-only, with the
     # checkout one level below it — the layout used by the running stack.
-    checkout = tmp_path / "openfactory" / "docker" / "sandbox"
+    checkout = tmp_path / "openfactory" / "docker" / "agent"
     checkout.mkdir(parents=True)
     (checkout / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
     settings = Settings(
@@ -217,7 +242,7 @@ async def test_sandbox_rebuilds_a_pruned_image_and_retries(
     assert result.returncode == 0
     builds = [call for call in calls if call[1] == "build"]
     assert len(builds) == 1
-    assert "-t" in builds[0] and "openfactory-sandbox:dev" in builds[0]
+    assert "-t" in builds[0] and "openfactory-agent:dev" in builds[0]
     assert builds[0][-1] == str(checkout)
     assert sum(call[1] == "run" for call in calls) == 2
 
@@ -311,6 +336,44 @@ def test_manifest_roundtrip(tmp_path: Path) -> None:
     assert "OPENCODE_API_KEY" not in raw
 
 
+def test_manifest_upgrades_a_flat_sandbox_section(tmp_path: Path) -> None:
+    """A pre-split manifest's single image/network/timeout becomes the agent
+    profile's; the checks profile gets its defaults."""
+    legacy = tmp_path / "openfactory.yaml"
+    legacy.write_text(
+        "\n".join(
+            [
+                "apiVersion: openfactory/v1",
+                "project:",
+                "  name: openfactory",
+                "sandbox:",
+                "  image: openfactory-sandbox:dev",
+                "  network: openfactory-sandbox",
+                "  timeout: 1800",
+                "  uid: 1000",
+                "  gid: 1000",
+                "  virtual_keys: true",
+                "checks:",
+                "  auto: false",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    manifest = load_manifest(legacy)
+    assert manifest.sandbox.agent.image == "openfactory-sandbox:dev"
+    assert manifest.sandbox.agent.network == "openfactory-sandbox"
+    assert manifest.sandbox.agent.timeout == 1800
+    assert manifest.sandbox.checks.image == "openfactory-gate:dev"
+    assert manifest.sandbox.checks.network == "openfactory-gate"
+    assert manifest.sandbox.checks.timeout == 3600
+    assert manifest.sandbox.uid == 1000
+    # A second save/load keeps the upgraded shape (idempotent migration).
+    reloaded = load_manifest(save_manifest(manifest, tmp_path / "again.yaml"))
+    assert reloaded.sandbox.agent.image == "openfactory-sandbox:dev"
+    assert reloaded.sandbox.checks.network == "openfactory-gate"
+
+
 def test_manifest_agents_roundtrip(tmp_path: Path) -> None:
     # Defaults: the implementer and the planner, one entry each. Skills are
     # files under the state dir now; the manifest carries no skill bodies.
@@ -352,13 +415,22 @@ def test_compose_serves_the_gateway_from_the_backend() -> None:
     assert "litellm" not in services
     assert "litellm-db" not in services
     backend = services["backend"]
-    # Sandboxes reach the proxy over the sandbox network only.
-    assert "sandbox" in backend["networks"]
+    # Agent sandboxes reach the proxy over the internal agent network only.
+    assert "agent" in backend["networks"]
     assert (
-        backend["environment"]["OPENFACTORY_SANDBOX_GATEWAY_BASE_URL"]
+        backend["environment"]["OPENFACTORY_AGENT_GATEWAY_BASE_URL"]
         == "http://backend:8000/gateway/v1"
     )
     assert "depends_on" not in backend
+    networks = stack["networks"]
+    # The split: the agent network is internal (no egress — the gateway
+    # proxy is its only other member); the checks network has egress for
+    # dependency pulls and docker-in-docker, and no OpenFactory service
+    # joins it.
+    assert networks["agent"]["internal"] is True
+    assert "internal" not in networks["checks"]
+    assert set(services) == {"backend", "cockpit"}
+    assert "agent" not in services["cockpit"].get("networks", [])
 
 
 def test_compose_never_clobbers_env_file_secrets() -> None:

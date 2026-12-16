@@ -17,11 +17,12 @@ services:
       # Same bridge for persistent agent sessions (mounted per send).
       OPENFACTORY_AGENTS_DIR: /data/agents
       OPENFACTORY_HOST_AGENTS_DIR: ${PWD}/.openfactory/data/agents
-      # Sandboxes reach the backend's model-gateway proxy on the sandbox
-      # network: they present a per-run token, and only the backend holds
-      # the real provider credential.
-      OPENFACTORY_SANDBOX_NETWORK: openfactory-sandbox
-      OPENFACTORY_SANDBOX_GATEWAY_BASE_URL: http://backend:8000/gateway/v1
+      # The agent sandbox reaches the backend's model-gateway proxy on the
+      # internal agent network: they present a per-run token, and only the
+      # backend holds the real provider credential. No egress — that network
+      # has no route to the internet.
+      OPENFACTORY_AGENT_NETWORK: openfactory-agent
+      OPENFACTORY_AGENT_GATEWAY_BASE_URL: http://backend:8000/gateway/v1
       OPENFACTORY_PLUGIN_PATH: /plugins
       # Per-agent skills: the backend seeds the defaults here on startup and
       # an operator's edit always wins.
@@ -48,7 +49,7 @@ services:
       - openfactory.managed=true
     networks:
       - default
-      - sandbox
+      - agent
 
   cockpit:
     build: ${OPENFACTORY_COCKPIT_CONTEXT:-./cockpit}
@@ -66,7 +67,18 @@ networks:
   default:
     labels:
       - openfactory.managed=true
-  sandbox:
-    name: openfactory-sandbox
+  # The agent sandbox network. Internal: no route to the internet; the
+  # backend's gateway proxy is the only other member, so agent containers
+  # can reach the model gateway and nothing else.
+  agent:
+    name: openfactory-agent
+    internal: true
+    labels:
+      - openfactory.managed=true
+  # The checks (gate) sandbox network. Egress-enabled: gate containers pull
+  # dependencies and the per-round docker-in-docker sidecar pulls images.
+  # No OpenFactory service joins it — the gate never gets a model token.
+  checks:
+    name: openfactory-gate
     labels:
       - openfactory.managed=true

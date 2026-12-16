@@ -49,6 +49,13 @@ persistence is *for*. After `OPENFACTORY_CHECKS_ATTEMPTS` failed fix rounds the 
 containers use the same hardened sandbox image (workspace mounted, no key, no egress), so the
 toolchain must be baked into the image.
 
+> **Update (2026-12-16):** the gate has its own sandbox now — a toolchain image
+> on an egress-enabled network, with Docker-in-docker for e2e suites
+> ([ADR 0023](0023-separate-agent-and-checks-sandboxes.md)). "No egress" above
+> described the interim period in reverse: egress became a gate requirement
+> (dependency installs), and the split gave the *agent* its no-egress network
+> back while the gate kept the toolchain baked into its image.
+
 > **Update (2026-12-14):** a non-empty gate no longer opens on the tree the agent happened to
 > leave behind. It first completes a rebase onto the latest selected base — the provider refreshes
 > its mirror, the run's git dir fetches from it (no credential reaches the workspace), committed
@@ -76,6 +83,11 @@ the default — executes nothing, so the gate never surprises a deployment.
   conversation, and the key file is never mounted. The git dir remains outside every mount.
 - The gate image is the deployment's responsibility: commands must not need network egress.
   `bash -lc` gives repo commands a normal PATH.
+  **Update (2026-12-16):** superseded by
+  [ADR 0023](0023-separate-agent-and-checks-sandboxes.md) — the gate network
+  now *provides* egress (dependency installs, dind pulls), the gate image
+  ships the full toolchain, and `bash -lc`'s PATH reset is asserted at image
+  build time.
 - The graph re-runs `commit` when a verify failure is fixed, producing a new commit — a
   deliberate exception to "never repeat side effects on resume", since each re-entry is a new
   commit rather than a repeated one.

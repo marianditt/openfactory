@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import ClassVar
 
 from openfactory.checks import (
     PRECOMMIT,
@@ -18,6 +19,9 @@ def _settings(tmp_path: Path, **overrides) -> Settings:
         _env_file=None,
         agents_dir=tmp_path / "agents",
         workspaces_dir=tmp_path / "workspaces",
+        # Unit tests exercise the gate's copy/report logic; the dind wiring
+        # has its own test with a fake sidecar.
+        checks_dind=False,
     )
     values.update(overrides)
     return Settings(**values)
@@ -120,6 +124,7 @@ class _RecordingSandbox:
         command,
         *,
         run_id,
+        role="agent",
         on_line=None,
         llm_key=None,
         labels=None,
@@ -134,6 +139,7 @@ class _RecordingSandbox:
                 "volumes": volumes,
                 "llm_key": llm_key,
                 "name": name,
+                "extra_env": extra_env,
             }
         )
         return self.results.pop(0)
@@ -159,6 +165,7 @@ class _PollutingSandbox:
         command,
         *,
         run_id,
+        role="agent",
         on_line=None,
         llm_key=None,
         labels=None,
@@ -461,3 +468,84 @@ def test_sweep_removes_crash_leftover_copies(tmp_path: Path) -> None:
     assert not (settings.workspaces_dir / ".gate").exists()
     # A clean tree is a no-op.
     assert sweep_gate_copies(settings) == 0
+
+
+class _FakeDind:
+    """Stands in for DindSidecar; records lifecycle without touching Docker."""
+
+    instances: ClassVar[list["_FakeDind"]] = []
+
+    def __init__(self, settings, run_id, *, data_dir) -> None:
+        self.run_id = run_id
+        self.data_dir = Path(data_dir)
+        self.stopped = False
+        type(self).instances.append(self)
+
+    async def start(self) -> str:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        return f"tcp://dind-{self.run_id}:2375"
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+
+async def test_gate_runs_checks_against_the_dind_sidecar(tmp_path: Path) -> None:
+    """A round with dind enabled points every container at the sidecar.
+
+    Setup and each check get `DOCKER_HOST`; the sidecar and its data
+    directory are removed with the round, whatever the outcome.
+    """
+    settings = _settings(tmp_path, checks_dind=True)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    sandbox = _RecordingSandbox(
+        settings,
+        [
+            SandboxResult(0, "+ dep\n", "", ["bash", "-lc", "make install"]),
+            SandboxResult(0, "ok\n", "", ["bash", "-lc", "docker version"]),
+        ],
+    )
+    gate = DockerGate(settings, sandbox=sandbox, dind_factory=_FakeDind)
+
+    outcome = await gate.run(
+        workspace,
+        [CheckSpec(name="e2e", command="docker version")],
+        run_id="run_dind",
+        emit=_noop_emit,
+        setup_command="make install",
+    )
+
+    assert outcome.passed is True
+    dind = _FakeDind.instances[-1]
+    assert dind.stopped, "the sidecar must be stopped with the round"
+    assert not dind.data_dir.exists(), "the sidecar's data dir must be cleaned"
+    for call in sandbox.calls:
+        assert call["extra_env"] == {"DOCKER_HOST": f"tcp://dind-{dind.run_id}:2375"}
+
+
+async def test_gate_reports_a_dind_startup_failure(tmp_path: Path) -> None:
+    """A sidecar that never comes up fails the round loudly as one result."""
+
+    class _BrokenDind(_FakeDind):
+        async def start(self) -> str:
+            raise SandboxError("the docker-in-docker sidecar did not become ready")
+
+    settings = _settings(tmp_path, checks_dind=True)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    sandbox = _RecordingSandbox(settings, [])
+    gate = DockerGate(settings, sandbox=sandbox, dind_factory=_BrokenDind)
+
+    outcome = await gate.run(
+        workspace,
+        [CheckSpec(name="e2e", command="docker version")],
+        run_id="run_dead",
+        emit=_noop_emit,
+    )
+
+    assert outcome.passed is False
+    assert outcome.results[0].name == "docker"
+    assert "sidecar" in outcome.results[0].output
+    assert sandbox.calls == [], "no check container may run without the daemon"
+    dind = _BrokenDind.instances[-1]
+    assert dind.stopped

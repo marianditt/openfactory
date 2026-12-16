@@ -66,6 +66,7 @@ async def test_start_upgrade_requires_a_release_install(monkeypatch, tmp_path: P
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which("docker") is None, reason="the upgrade path requires the docker CLI")
 async def test_start_upgrade_rejects_when_not_newer(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("OPENFACTORY_SELF_IMAGE", "ghcr.io/marianditt/openfactory-backend:v9.9.9")
     monkeypatch.setenv("OPENFACTORY_PROJECT_DIR", str(tmp_path))
@@ -76,16 +77,9 @@ async def test_start_upgrade_rejects_when_not_newer(monkeypatch, tmp_path: Path)
         return {"tag_name": __version__, "html_url": "https://example.com", "assets": []}
 
     monkeypatch.setattr("openfactory.system.latest_release", same_release)
-    # The docker gate runs before the version comparison; stub the lookup so
-    # the rejection under test never depends on the host having Docker.
-    real_which = shutil.which
-
-    def fake_which(name, *args, **kwargs):
-        if name == "docker":
-            return "/usr/bin/docker"
-        return real_which(name, *args, **kwargs)
-
-    monkeypatch.setattr("openfactory.system.shutil.which", fake_which)
+    # The docker availability gate runs before the version comparison; with
+    # Docker present the test exercises the real path, and a host without
+    # it skips honestly instead of faking the lookup.
     settings = Settings(state_dir=tmp_path)
     with pytest.raises(UpgradeError, match="not newer"):
         await start_upgrade(settings)

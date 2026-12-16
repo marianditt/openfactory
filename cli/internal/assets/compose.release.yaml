@@ -25,11 +25,12 @@ services:
       # Same bridge for persistent agent sessions (mounted per send).
       OPENFACTORY_HOST_AGENTS_DIR: ${OPENFACTORY_STATE_DIR}/data/agents
       OPENFACTORY_AGENTS_DIR: /data/agents
-      # Sandboxes reach the backend's model-gateway proxy on the sandbox
-      # network: they present a per-run token, and only the backend holds
-      # the real provider credential.
-      OPENFACTORY_SANDBOX_NETWORK: openfactory-sandbox
-      OPENFACTORY_SANDBOX_GATEWAY_BASE_URL: http://backend:8000/gateway/v1
+      # The agent sandbox reaches the backend's model-gateway proxy on the
+      # internal agent network: they present a per-run token, and only the
+      # backend holds the real provider credential. No egress — that network
+      # has no route to the internet.
+      OPENFACTORY_AGENT_NETWORK: openfactory-agent
+      OPENFACTORY_AGENT_GATEWAY_BASE_URL: http://backend:8000/gateway/v1
       OPENFACTORY_PLUGIN_PATH: /plugins
       # Per-agent skills: the backend seeds the defaults here on startup and
       # an operator's edit always wins.
@@ -58,7 +59,7 @@ services:
       - openfactory.managed=true
     networks:
       - default
-      - sandbox
+      - agent
 
   cockpit:
     image: ghcr.io/marianditt/openfactory-cockpit:__VERSION__
@@ -76,7 +77,14 @@ networks:
   default:
     labels:
       - openfactory.managed=true
-  sandbox:
-    name: openfactory-sandbox
+  # The agent sandbox network: internal, gateway-only reachability.
+  agent:
+    name: openfactory-agent
+    internal: true
+    labels:
+      - openfactory.managed=true
+  # The checks (gate) sandbox network: egress-enabled for dependency pulls.
+  checks:
+    name: openfactory-gate
     labels:
       - openfactory.managed=true

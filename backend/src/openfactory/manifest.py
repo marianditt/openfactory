@@ -72,13 +72,54 @@ class RepositoryConfig(BaseModel):
     pr_review: bool = True
 
 
+class AgentSandboxConfig(BaseModel):
+    """The agent sandbox: minimal image, internal network, gateway-only reach."""
+
+    image: str = "openfactory-agent:dev"
+    network: str = "openfactory-agent"
+    timeout: int = 3600
+
+
+class ChecksSandboxConfig(BaseModel):
+    """The checks (gate) sandbox: toolchain image, egress for dependency pulls."""
+
+    image: str = "openfactory-gate:dev"
+    network: str = "openfactory-gate"
+    timeout: int = 3600
+
+
 class SandboxConfig(BaseModel):
-    image: str = "openfactory-sandbox:dev"
-    network: str = "openfactory-sandbox"
-    timeout: int = 1800
+    agent: AgentSandboxConfig = Field(default_factory=AgentSandboxConfig)
+    checks: ChecksSandboxConfig = Field(default_factory=ChecksSandboxConfig)
     uid: int = 1000
     gid: int = 1000
     virtual_keys: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _upgrade_flat_sandbox(cls, data: object) -> object:
+        """Adopt manifests written before the agent/checks sandbox split.
+
+        The pre-split `sandbox:` section carried one image/network/timeout used
+        for both roles; the image and network were the agent's (it existed
+        first), and the timeout becomes both roles' default.
+        """
+        if not isinstance(data, dict) or "image" not in data or "agent" in data:
+            return data
+        upgraded = dict(data)
+        image = upgraded.pop("image", None)
+        network = upgraded.pop("network", None)
+        timeout = upgraded.pop("timeout", None)
+        agent: dict = {}
+        if image is not None:
+            agent["image"] = image
+        if network is not None:
+            agent["network"] = network
+        if timeout is not None:
+            agent["timeout"] = timeout
+        if agent:
+            upgraded["agent"] = agent
+        return upgraded
 
 
 class ChecksConfig(BaseModel):

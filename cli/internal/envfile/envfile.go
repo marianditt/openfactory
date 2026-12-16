@@ -64,3 +64,24 @@ func Upsert(path, key, value string) error {
 	}
 	return os.WriteFile(path, []byte(strings.TrimSpace(string(raw))+"\n"+prefix+value+"\n"), 0o600)
 }
+
+// Remove deletes every KEY=VALUE line for key, preserving everything else.
+// Used by migrations that retire a legacy key after carrying its value to
+// the current one.
+func Remove(path, key string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	prefix := key + "="
+	var kept []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), prefix) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	content := strings.Join(kept, "\n")
+	content = strings.TrimSuffix(content, "\n\n")
+	return os.WriteFile(path, []byte(content), 0o600)
+}

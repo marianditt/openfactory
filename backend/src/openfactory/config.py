@@ -212,36 +212,95 @@ class Settings(BaseSettings):
     openai_coder_model: str = "gpt-4.1"
     openai_planner_model: str = "gpt-4.1-mini"
 
-    # Sandbox
-    sandbox_image: str = "openfactory-sandbox:dev"
-    sandbox_network: str = "openfactory-sandbox"
+    # Sandboxes — one profile per role.
+    #
+    # The agent sandbox runs headless OpenCode and nothing else: a minimal
+    # image (opencode + ripgrep) on an internal network whose only other
+    # member is the backend's gateway proxy. The checks (gate) sandbox runs
+    # repo toolchains and e2e suites: a full toolchain image on an
+    # egress-enabled network (dependency installs, Docker-in-docker pulls).
+    # Legacy OPENFACTORY_SANDBOX_* keys map onto the agent profile.
+    agent_image: str = Field(
+        default="openfactory-agent:dev",
+        validation_alias=AliasChoices(
+            "OPENFACTORY_AGENT_IMAGE", "OPENFACTORY_SANDBOX_IMAGE", "agent_image"
+        ),
+    )
+    agent_network: str = Field(
+        default="openfactory-agent",
+        validation_alias=AliasChoices(
+            "OPENFACTORY_AGENT_NETWORK", "OPENFACTORY_SANDBOX_NETWORK", "agent_network"
+        ),
+    )
+    agent_timeout: int = Field(
+        default=3600,
+        validation_alias=AliasChoices(
+            "OPENFACTORY_AGENT_TIMEOUT", "OPENFACTORY_SANDBOX_TIMEOUT", "agent_timeout"
+        ),
+    )
+    checks_image: str = Field(
+        default="openfactory-gate:dev",
+        validation_alias=AliasChoices("OPENFACTORY_CHECKS_IMAGE", "checks_image"),
+    )
+    checks_network: str = Field(
+        default="openfactory-gate",
+        validation_alias=AliasChoices("OPENFACTORY_CHECKS_NETWORK", "checks_network"),
+    )
+    checks_timeout: int = Field(
+        default=3600,
+        validation_alias=AliasChoices("OPENFACTORY_CHECKS_TIMEOUT", "checks_timeout"),
+    )
+    # Docker-in-docker for e2e checks: a privileged `docker:dind` sidecar per
+    # gate round, reachable only from the gate network. Disable on hosts that
+    # cannot run privileged containers; docker-dependent checks then fail
+    # loudly instead of silently passing.
+    checks_dind: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("OPENFACTORY_CHECKS_DIND", "checks_dind"),
+    )
+    checks_dind_image: str = Field(
+        default="docker:dind",
+        validation_alias=AliasChoices("OPENFACTORY_CHECKS_DIND_IMAGE", "checks_dind_image"),
+    )
     # Host path of the OpenFactory checkout, mounted read-only into the backend
-    # container by Compose. Used to rebuild the local sandbox image when it was
+    # container by Compose. Used to rebuild local sandbox images when they were
     # pruned (e.g. by `openfactory reset`) while the stack stayed up.
     project_dir: Path = Field(
         default_factory=Path.cwd,
         validation_alias=AliasChoices("OPENFACTORY_PROJECT_DIR", "project_dir"),
     )
-    # Optional explicit build context; when unset, the sandbox Dockerfile is
-    # discovered under the project directory (including a checkout kept as a
-    # subdirectory of the factory directory).
-    sandbox_build_context: Path | None = Field(
+    # Optional explicit build contexts; when unset, the per-role Dockerfiles
+    # are discovered under the project directory (including a checkout kept as
+    # a subdirectory of the factory directory). The legacy single
+    # sandbox_build_context key maps onto the agent context.
+    agent_build_context: Path | None = Field(
         default=None,
-        validation_alias=AliasChoices("OPENFACTORY_SANDBOX_BUILD_CONTEXT", "sandbox_build_context"),
+        validation_alias=AliasChoices(
+            "OPENFACTORY_AGENT_BUILD_CONTEXT", "OPENFACTORY_SANDBOX_BUILD_CONTEXT",
+            "agent_build_context",
+        ),
     )
-    # Where the sandbox reaches the backend's model-gateway proxy. Compose
+    checks_build_context: Path | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "OPENFACTORY_CHECKS_BUILD_CONTEXT", "checks_build_context"
+        ),
+    )
+    # Where the agent sandbox reaches the backend's model-gateway proxy. Compose
     # overrides this with the container-network URL; the default serves a
     # backend running on the host (the sandbox's docker run adds the
     # host-gateway entry).
-    sandbox_gateway_base_url: str = Field(
+    agent_gateway_base_url: str = Field(
         default="http://host.docker.internal:8000/gateway/v1",
         validation_alias=AliasChoices(
+            "OPENFACTORY_AGENT_GATEWAY_BASE_URL",
+            # Older installs pinned these names; the LiteLLM one predates the
+            # in-process gateway proxy.
             "OPENFACTORY_SANDBOX_GATEWAY_BASE_URL",
-            # Pre-proxy installs pointed the sandbox at the LiteLLM sidecar.
             "OPENFACTORY_SANDBOX_LITELLM_BASE_URL",
+            "agent_gateway_base_url",
         ),
     )
-    sandbox_timeout: int = 1800
     sandbox_uid: int = 1000
     sandbox_gid: int = 1000
 

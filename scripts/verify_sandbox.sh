@@ -1,45 +1,79 @@
 #!/usr/bin/env bash
-# Verify the sandbox boundary: the gateway must be reachable from the sandbox
-# network. Public egress is reported but not treated as a hard failure because
-# the current dogfood setup may allow dependency downloads in the same sandbox.
+# Verify the split sandbox boundaries:
+#
+#   agent network  — internal: no internet egress, the backend's gateway is
+#                    reachable. Hard failures: egress open, gateway missing.
+#   checks network — egress-enabled: dependency installs and the
+#                    docker-in-docker sidecar's image pulls need it.
+#
+# Probes run from the gate image (it has curl; the minimal agent image
+# deliberately does not) attached to each network in turn.
 set -euo pipefail
 
-NETWORK="${OPENFACTORY_SANDBOX_NETWORK:-openfactory-sandbox}"
-IMAGE="${OPENFACTORY_SANDBOX_IMAGE:-openfactory-sandbox:dev}"
-GATEWAY="${OPENFACTORY_SANDBOX_LITELLM_BASE_URL:-http://litellm:4000}"
+AGENT_NETWORK="${OPENFACTORY_AGENT_NETWORK:-openfactory-agent}"
+CHECKS_NETWORK="${OPENFACTORY_CHECKS_NETWORK:-openfactory-gate}"
+PROBE_IMAGE="${OPENFACTORY_CHECKS_IMAGE:-openfactory-gate:dev}"
+GATEWAY="${OPENFACTORY_AGENT_GATEWAY_BASE_URL:-http://backend:8000/gateway/v1}"
 
 fail=0
 
-say() { printf '  %-42s %s\n' "$1" "$2"; }
+say() { printf '  %-46s %s\n' "$1" "$2"; }
+
+probe() {  # probe <network> <url> [max-time]
+  docker run --rm --network "$1" "$PROBE_IMAGE" \
+    curl -sf -o /dev/null --max-time "${3:-5}" "$2" >/dev/null 2>&1
+}
 
 echo "sandbox boundary check"
-internal="$(docker network inspect "$NETWORK" --format '{{.Internal}}' 2>/dev/null || echo missing)"
+
+# ── agent network ────────────────────────────────────────────────────────────
+internal="$(docker network inspect "$AGENT_NETWORK" --format '{{.Internal}}' 2>/dev/null || echo missing)"
 if [[ "$internal" == "true" ]]; then
-  say "network $NETWORK is internal" "ok"
+  say "agent network $AGENT_NETWORK internal" "ok"
 else
-  say "network $NETWORK is internal" "no (egress allowed)"
-fi
-
-if ! docker network inspect "$NETWORK" --format '{{range .Containers}}{{.Name}} {{end}}' | grep -q litellm; then
-  say "litellm attached to $NETWORK" "FAIL"
-  fail=1
-else
-  say "litellm attached to $NETWORK" "ok"
-fi
-
-if docker run --rm --network "$NETWORK" "$IMAGE" \
-  curl -sf --max-time 5 "$GATEWAY/health/liveliness" >/dev/null 2>&1; then
-  say "gateway reachable from sandbox" "ok"
-else
-  say "gateway reachable from sandbox" "FAIL"
+  say "agent network $AGENT_NETWORK internal" "FAIL (egress possible)"
   fail=1
 fi
 
-if docker run --rm --network "$NETWORK" "$IMAGE" \
-  curl -sf --max-time 5 https://example.com >/dev/null 2>&1; then
-  say "public egress" "reachable (allowed in current setup)"
+if docker network inspect "$AGENT_NETWORK" --format '{{range .Containers}}{{.Name}} {{end}}' 2>/dev/null \
+  | grep -q backend; then
+  say "backend attached to $AGENT_NETWORK" "ok"
 else
-  say "public egress" "blocked"
+  say "backend attached to $AGENT_NETWORK" "FAIL"
+  fail=1
+fi
+
+# Any HTTP answer proves reachability; the gateway may well 404 a bare path.
+status="$(docker run --rm --network "$AGENT_NETWORK" "$PROBE_IMAGE" \
+  curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$GATEWAY" 2>/dev/null || echo 000)"
+if [[ "$status" != "000" ]]; then
+  say "gateway reachable from the agent network ($status)" "ok"
+else
+  say "gateway reachable from the agent network" "FAIL"
+  fail=1
+fi
+
+if probe "$AGENT_NETWORK" https://example.com; then
+  say "public egress from the agent network" "FAIL (reachable)"
+  fail=1
+else
+  say "public egress from the agent network" "blocked"
+fi
+
+# ── checks network ───────────────────────────────────────────────────────────
+internal="$(docker network inspect "$CHECKS_NETWORK" --format '{{.Internal}}' 2>/dev/null || echo missing)"
+if [[ "$internal" == "true" ]]; then
+  say "checks network $CHECKS_NETWORK egress-enabled" "FAIL (internal)"
+  fail=1
+else
+  say "checks network $CHECKS_NETWORK egress-enabled" "ok"
+fi
+
+if probe "$CHECKS_NETWORK" https://example.com; then
+  say "public egress from the checks network" "ok (dependency pulls work)"
+else
+  say "public egress from the checks network" "FAIL"
+  fail=1
 fi
 
 if [[ "$fail" -ne 0 ]]; then

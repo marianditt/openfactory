@@ -64,7 +64,7 @@ func EnsureTree(state string) error {
 
 // envContent renders the generated .env: defaults for everything the cockpit
 // can switch later, and empty secrets.
-func envContent(prod bool, sandboxImage string) string {
+func envContent(prod bool, agentImage, gateImage string) string {
 	mode := "dev"
 	if prod {
 		mode = "prod"
@@ -80,9 +80,13 @@ func envContent(prod bool, sandboxImage string) string {
 	b.WriteString("OPENFACTORY_REPO_CONNECTOR=github\n")
 	b.WriteString("OPENFACTORY_MODEL_CONNECTOR=opencode-zen\n")
 	b.WriteString("OPENFACTORY_PR_REVIEW=1\n\n")
-	b.WriteString("# Sandbox\n")
-	fmt.Fprintf(&b, "OPENFACTORY_SANDBOX_IMAGE=%s\n", sandboxImage)
-	b.WriteString("OPENFACTORY_SANDBOX_NETWORK=openfactory-sandbox\n")
+	b.WriteString("# Sandboxes: the agent image is minimal (opencode only) on the internal\n")
+	b.WriteString("# agent network; the checks image is the repo toolchain on the\n")
+	b.WriteString("# egress-enabled gate network.\n")
+	fmt.Fprintf(&b, "OPENFACTORY_AGENT_IMAGE=%s\n", agentImage)
+	b.WriteString("OPENFACTORY_AGENT_NETWORK=openfactory-agent\n")
+	fmt.Fprintf(&b, "OPENFACTORY_CHECKS_IMAGE=%s\n", gateImage)
+	b.WriteString("OPENFACTORY_CHECKS_NETWORK=openfactory-gate\n")
 	b.WriteString("OPENFACTORY_SANDBOX_VIRTUAL_KEYS=1\n\n")
 	b.WriteString("# Model credentials (the backend's proxy holds them server-side)\n")
 	b.WriteString("OPENCODE_API_KEY=\n")
@@ -91,6 +95,14 @@ func envContent(prod bool, sandboxImage string) string {
 	b.WriteString("# Cockpit dev proxy\n")
 	b.WriteString("VITE_API_PROXY_TARGET=http://127.0.0.1:8000\n")
 	return b.String()
+}
+
+// imagesFor picks the seeded sandbox image pins for one mode.
+func imagesFor(dev bool, version string) (agent, gate string) {
+	if dev {
+		return product.DevAgentImage, product.DevGateImage
+	}
+	return product.AgentImage(version), product.GateImage(version)
 }
 
 // Seeded lists what EnsureState wrote, for command output.
@@ -115,24 +127,14 @@ func EnsureState(resolved statedir.Resolved, version string) (Seeded, error) {
 	}
 
 	envPath := resolved.EnvFile()
+	agentImage, gateImage := imagesFor(resolved.Dev, version)
 	if _, err := os.Stat(envPath); errors.Is(err, os.ErrNotExist) {
-		sandbox := product.DevSandboxImage
-		if !resolved.Dev {
-			sandbox = product.SandboxImage(version)
-		}
-		if err := os.WriteFile(envPath, []byte(envContent(!resolved.Dev, sandbox)), 0o600); err != nil {
+		if err := os.WriteFile(envPath, []byte(envContent(!resolved.Dev, agentImage, gateImage)), 0o600); err != nil {
 			return seeded, err
 		}
 		seeded.CreatedEnv = true
-	} else if !resolved.Dev {
-		// A pull-based install cannot use a locally built sandbox tag. Migrate
-		// version-coupled keys only; secrets and cockpit choices are untouched.
-		values := envfile.Read(envPath)
-		if image := values["OPENFACTORY_SANDBOX_IMAGE"]; image != "" && !strings.Contains(image, "/") {
-			if err := envfile.Upsert(envPath, "OPENFACTORY_SANDBOX_IMAGE", product.SandboxImage(version)); err != nil {
-				return seeded, err
-			}
-		}
+	} else if err := migrateEnv(resolved, envPath, agentImage, gateImage); err != nil {
+		return seeded, err
 	}
 
 	compose, err := renderCompose(resolved, version)
@@ -143,6 +145,61 @@ func EnsureState(resolved statedir.Resolved, version string) (Seeded, error) {
 		return seeded, err
 	}
 	return seeded, nil
+}
+
+// migrateEnv carries an existing .env across the agent/checks sandbox split.
+//
+// The legacy OPENFACTORY_SANDBOX_IMAGE value is the agent profile's image
+// (the agent sandbox existed first), so it moves onto OPENFACTORY_AGENT_IMAGE
+// and the legacy keys are retired. The network key is dropped, not carried:
+// network names belong to the regenerated Compose stack, which now declares
+// `openfactory-agent` (internal) and `openfactory-gate` (egress). The checks
+// keys did not exist before the split, so they are seeded: release pins in
+// prod, locally built tags in dev. A pull-based install cannot use locally
+// built tags, so a value without a registry host is re-pinned to the release
+// reference — operator pins (anything with a host) are kept as-is.
+func migrateEnv(resolved statedir.Resolved, envPath, agentImage, gateImage string) error {
+	if err := retireLegacySandboxKeys(envPath); err != nil {
+		return err
+	}
+	if resolved.Dev {
+		// Dev keeps locally built tags; the key rename above is all it needs.
+		return nil
+	}
+	values := envfile.Read(envPath)
+	agent := values["OPENFACTORY_AGENT_IMAGE"]
+	if agent == "" || !strings.Contains(agent, "/") {
+		if err := envfile.Upsert(envPath, "OPENFACTORY_AGENT_IMAGE", agentImage); err != nil {
+			return err
+		}
+	}
+	if gate := values["OPENFACTORY_CHECKS_IMAGE"]; gate == "" || !strings.Contains(gate, "/") {
+		if err := envfile.Upsert(envPath, "OPENFACTORY_CHECKS_IMAGE", gateImage); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// retireLegacySandboxKeys carries the legacy image pin onto the agent key
+// and removes both legacy keys, so no file holds old and new names at once.
+func retireLegacySandboxKeys(envPath string) error {
+	values := envfile.Read(envPath)
+	if image := values["OPENFACTORY_SANDBOX_IMAGE"]; image != "" {
+		if _, hasCurrent := values["OPENFACTORY_AGENT_IMAGE"]; !hasCurrent {
+			if err := envfile.Upsert(envPath, "OPENFACTORY_AGENT_IMAGE", image); err != nil {
+				return err
+			}
+		}
+	}
+	for _, legacy := range []string{"OPENFACTORY_SANDBOX_IMAGE", "OPENFACTORY_SANDBOX_NETWORK"} {
+		if _, ok := values[legacy]; ok {
+			if err := envfile.Remove(envPath, legacy); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // renderCompose produces the generated stack definition: the checkout's

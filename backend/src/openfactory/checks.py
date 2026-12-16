@@ -1,7 +1,7 @@
 """The static checks gate.
 
-The gate runs named shell commands in a short-lived container (the same
-hardened sandbox image, no model access) before the graph commits and before
+The gate runs named shell commands in a short-lived container (the toolchain
+checks image, no model access) before the graph commits and before
 it pushes:
 
 - `precommit` checks run after every coding round — lint, format, typecheck.
@@ -27,8 +27,14 @@ Checks come from three places, merged by name (first match wins):
 
 An optional per-repository setup command can install dependencies before
 checks; it runs once in the same copy as that round's checks, so installed
-files are visible to the checks (and only to them). The sandbox image
-provides the base toolchain (`uv`, `pnpm`, `ruff`, `pytest`).
+files are visible to the checks (and only to them). The toolchain (language
+runtimes, package managers, build tools) must ship in the checks image —
+setup and each check run in separate containers sharing only the staged
+copy, and the container's hardening leaves no place to install a tool to.
+The image therefore ships uv, pnpm, Go, and Docker; dependencies are what
+the setup command pulls. With Docker-in-docker enabled, every gate round
+also gets a throwaway privileged `docker:dind` sidecar, so e2e suites can
+run containers without the gate ever reaching the host daemon.
 """
 
 from __future__ import annotations
@@ -45,7 +51,7 @@ from typing import Protocol
 
 from .config import Settings
 from .models import CheckSpec
-from .sandbox import DockerSandbox, SandboxError
+from .sandbox import DindSidecar, DockerSandbox, SandboxError
 
 logger = logging.getLogger(__name__)
 
@@ -234,11 +240,25 @@ class DockerGate:
     errors and container timeouts). Setup and the checks of one round share
     the same copy, so installed dependencies are visible to the checks — and
     to nothing else.
+
+    When Docker-in-docker is enabled (the default), each round also gets a
+    throwaway privileged `docker:dind` sidecar on the gate network, and every
+    setup/check container receives `DOCKER_HOST` pointing at it — e2e suites
+    can build images and run containers without the gate ever touching the
+    host's daemon. The sidecar's data lives beside the staged copy and dies
+    with the round.
     """
 
-    def __init__(self, settings: Settings, *, sandbox: DockerSandbox | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        sandbox: DockerSandbox | None = None,
+        dind_factory=DindSidecar,
+    ) -> None:
         self.settings = settings
         self.sandbox = sandbox or DockerSandbox(settings)
+        self._dind_factory = dind_factory
 
     def _stage_root(self, run_id: str) -> Path:
         safe = re.sub(r"[^a-zA-Z0-9_.-]", "-", run_id)[:60]
@@ -294,7 +314,27 @@ class DockerGate:
     ) -> GateOutcome:
         results: list[CheckResult] = []
         copy_dir = await self._stage_copy(workspace, run_id)
+        dind = None
+        dind_data: Path | None = None
+        docker_env: dict[str, str] = {}
         try:
+            if self.settings.checks_dind:
+                # One nested daemon per round: e2e suites get a real Docker
+                # without the gate ever touching the host daemon. Its data
+                # lives beside the staged copy and is removed with the round.
+                dind_data = copy_dir.parent / f"{copy_dir.name}-dind"
+                dind = self._dind_factory(self.settings, run_id, data_dir=dind_data)
+                try:
+                    docker_env["DOCKER_HOST"] = await dind.start()
+                except SandboxError as exc:
+                    await emit("log", str(exc), {"stream": "checks", "check": "docker"})
+                    return GateOutcome(
+                        results=[
+                            CheckResult(
+                                "docker", "docker-in-docker sidecar", passed=False, output=str(exc)
+                            )
+                        ]
+                    )
             if setup_command:
                 await emit(
                     "log",
@@ -309,6 +349,7 @@ class DockerGate:
                     copy_dir,
                     CheckSpec(name="setup", command=setup_command),
                     run_id,
+                    extra_env=docker_env,
                 )
                 if setup_result.output:
                     for line in setup_result.output.splitlines()[-20:]:
@@ -332,7 +373,7 @@ class DockerGate:
                     f"Running check: {check.name}",
                     {"stream": "checks", "check": check.name, "command": check.command},
                 )
-                result = await self._run_one(copy_dir, check, run_id)
+                result = await self._run_one(copy_dir, check, run_id, extra_env=docker_env)
                 if result.output:
                     for line in result.output.splitlines()[-40:]:
                         await emit(
@@ -343,10 +384,19 @@ class DockerGate:
         finally:
             # Every path — passed, failed, sandbox error, container timeout —
             # ends here; a crashed backend is covered by the boot sweep.
+            if dind is not None:
+                await dind.stop()
+            if dind_data is not None:
+                shutil.rmtree(dind_data, ignore_errors=True)
             await self._remove_copy(copy_dir)
 
     async def _run_one(
-        self, workspace: Path, check: CheckSpec, run_id: str
+        self,
+        workspace: Path,
+        check: CheckSpec,
+        run_id: str,
+        *,
+        extra_env: dict[str, str] | None = None,
     ) -> CheckResult:
         # `bash -lc` gives repo commands a normal PATH; the image ships bash.
         command = ["bash", "-lc", check.command]
@@ -357,8 +407,10 @@ class DockerGate:
                 workspace,
                 command,
                 run_id=run_id,
+                role="checks",
                 labels={"openfactory.role": "gate"},
                 name=name,
+                extra_env=extra_env,
             )
         except SandboxError as exc:
             return CheckResult(check.name, check.command, passed=False, output=str(exc))

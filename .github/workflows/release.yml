@@ -2,8 +2,8 @@ name: release
 
 # Every push to main is a release. Conventional Commits drive the semver bump
 # (feat → minor, fix → patch, breaking change → major; default patch). One
-# unified version tags the CLI binary, the backend/cockpit/sandbox images,
-# and the rendered release Compose file.
+# unified version tags the CLI binary, the backend/cockpit images, the agent
+# and checks sandbox images, and the rendered release Compose file.
 on:
   push:
     branches: [main]
@@ -32,6 +32,8 @@ jobs:
           # The CLI module is stdlib-only: no go.sum, nothing to cache.
           cache: false
       - run: go vet ./...
+        working-directory: cli
+      - run: go test ./...
         working-directory: cli
 
       - uses: actions/setup-node@v4
@@ -126,7 +128,8 @@ jobs:
           }
           build_and_push backend ./backend --build-arg "OPENFACTORY_VERSION=$VERSION"
           build_and_push cockpit ./cockpit
-          build_and_push sandbox ./docker/sandbox
+          build_and_push agent ./docker/agent
+          build_and_push gate ./docker/checks
 
       - name: build the CLI binaries
         run: |

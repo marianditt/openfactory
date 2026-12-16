@@ -326,6 +326,11 @@ def _opencode_config(
             {"action": "edit", "resource": "opencode.jsonc", "effect": "deny"},
             {"action": "webfetch", "resource": "*", "effect": "deny"},
             {"action": "websearch", "resource": "*", "effect": "deny"},
+            # The agent never needs a shell: the gate owns checks, the backend
+            # owns git, and the minimal agent image ships no toolchain anyway.
+            # `--auto` never overrides a configured deny, so this holds even
+            # when a model tries to "just quickly" run a command.
+            {"action": "shell", "resource": "*", "effect": "deny"},
             {"action": "shell", "resource": "git push *", "effect": "deny"},
             {"action": "shell", "resource": "sudo *", "effect": "deny"},
         ],
@@ -335,7 +340,7 @@ def _opencode_config(
                 "env": ["OPENFACTORY_LLM_KEY"],
                 "package": "@opencode/ai/providers/openai-compatible",
                 "settings": {
-                    "baseURL": settings.sandbox_gateway_base_url,
+                    "baseURL": settings.agent_gateway_base_url,
                     "apiKey": "{env:OPENFACTORY_LLM_KEY}",
                 },
                 "models": {

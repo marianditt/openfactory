@@ -95,8 +95,39 @@ def _image_missing(stderr: str) -> bool:
 
 
 class DockerSandbox:
+    # Per-role container profiles. The agent sandbox is the tight one: today's
+    # hardening, unchanged. The checks (gate) sandbox runs repo toolchains and
+    # e2e suites, so `/tmp` allows exec (go test executes the binaries it
+    # links into the temp dir; pytest/pnpm do not need it, but compiled test
+    # suites do) and resource limits are roomier for Docker-in-docker.
+    _PROFILES = {
+        "agent": {
+            "memory": "2g",
+            "cpus": "2",
+            "pids_limit": "256",
+            "tmp": "/tmp:rw,noexec,nosuid,size=256m,mode=1777",
+            "home": "/home/agent:rw,noexec,nosuid,size=256m,mode=1777",
+        },
+        "checks": {
+            "memory": "4g",
+            "cpus": "2",
+            "pids_limit": "512",
+            # `exec` must be spelled out: Docker mounts tmpfs noexec by
+            # default unless exec is requested explicitly. go test links its
+            # test binaries into the temp dir and runs them from there.
+            "tmp": "/tmp:rw,exec,nosuid,size=512m,mode=1777",
+            "home": "/home/agent:rw,noexec,nosuid,size=1g,mode=1777",
+        },
+    }
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+
+    def _profile(self, role: str) -> dict:
+        try:
+            return self._PROFILES[role]
+        except KeyError:
+            raise SandboxError(f"unknown sandbox role {role!r}") from None
 
     def _binary(self) -> str:
         docker = shutil.which("docker")
@@ -114,6 +145,7 @@ class DockerSandbox:
         command: list[str],
         *,
         name: str,
+        role: str = "agent",
         llm_key: str | None = None,
         labels: dict[str, str] | None = None,
         volumes: list[tuple[str, str]] = (),
@@ -127,6 +159,7 @@ class DockerSandbox:
         `extra_env` sets plain environment variables (the LLM key keeps its
         valueless `--env` forwarding so it never appears in argv).
         """
+        profile = self._profile(role)
         uid = self.settings.sandbox_uid
         gid = self.settings.sandbox_gid
         argv = [
@@ -141,18 +174,18 @@ class DockerSandbox:
             argv.extend(["--label", f"{key}={value}"])
         argv += [
             "--network",
-            self.settings.sandbox_network,
+            self.settings.checks_network if role == "checks" else self.settings.agent_network,
             # Lets the sandbox reach a backend running on the host through
             # host.docker.internal; Compose deployments use container DNS.
             "--add-host",
             "host.docker.internal:host-gateway",
             "--read-only",
             "--tmpfs",
-            "/tmp:rw,noexec,nosuid,size=256m,mode=1777",
+            profile["tmp"],
             "--tmpfs",
             "/run:rw,noexec,nosuid,size=64m,mode=755",
             "--tmpfs",
-            "/home/agent:rw,noexec,nosuid,size=256m,mode=1777",
+            profile["home"],
             "--volume",
             f"{host_workspace}:/workspace",
         ]
@@ -170,13 +203,13 @@ class DockerSandbox:
             "--ipc",
             "private",
             "--pids-limit",
-            "256",
+            profile["pids_limit"],
             "--memory",
-            "2g",
+            profile["memory"],
             "--memory-swap",
-            "2g",
+            profile["memory"],
             "--cpus",
-            "2",
+            profile["cpus"],
             "--ulimit",
             "nofile=1024:2048",
             "--env",
@@ -188,7 +221,8 @@ class DockerSandbox:
             argv.extend(["--env", "OPENFACTORY_LLM_KEY"])
         for key, value in (extra_env or {}).items():
             argv.extend(["--env", f"{key}={value}"])
-        argv.extend([self.settings.sandbox_image, *command])
+        image = self.settings.checks_image if role == "checks" else self.settings.agent_image
+        argv.extend([image, *command])
         return argv
 
     def _chown_tree(self, workspace: Path) -> None:
@@ -242,6 +276,7 @@ class DockerSandbox:
         env: dict[str, str],
         name: str,
         on_line,
+        timeout: int,
     ) -> SandboxResult:
         """Start one sandbox container and stream it to completion."""
         process = await asyncio.create_subprocess_exec(
@@ -261,15 +296,13 @@ class DockerSandbox:
                     _pump_stream(process.stderr, stderr_parts, None),
                     process.wait(),
                 ),
-                timeout=self.settings.sandbox_timeout,
+                timeout=timeout,
             )
         except TimeoutError:
             process.kill()
             await process.wait()
             await self._force_remove(name)
-            raise SandboxError(
-                f"job exceeded the {self.settings.sandbox_timeout}s sandbox timeout"
-            ) from None
+            raise SandboxError(f"job exceeded the {timeout}s sandbox timeout") from None
         except asyncio.CancelledError:
             # The caller stopped waiting — a user cancellation or a backend
             # shutdown. No sandbox may outlive the run it belongs to, so stop
@@ -284,36 +317,37 @@ class DockerSandbox:
             command=argv,
         )
 
-    def _sandbox_context(self) -> Path | None:
-        """Locate the sandbox Dockerfile in the checkout mounted into the backend.
+    def _sandbox_context(self, role: str) -> Path | None:
+        """Locate the role's Dockerfile in the checkout mounted into the backend.
 
         Compose mounts the factory directory (not necessarily the checkout) at
         `OPENFACTORY_PROJECT_DIR`, so look both at its root and one level down
-        for the usual `openfactory/docker/sandbox` layout.
+        for the usual `openfactory/docker/<role>` layout.
         """
-        candidates: list[Path] = []
-        if self.settings.sandbox_build_context is not None:
-            candidates.append(self.settings.sandbox_build_context)
+        subdir = "checks" if role == "checks" else "agent"
+        override = getattr(self.settings, f"{role}_build_context", None)
+        candidates: list[Path] = [override] if override is not None else []
         project = self.settings.project_dir
         for base in (project, *project.parents):
             candidates.extend(
-                [base / "docker" / "sandbox", base / "openfactory" / "docker" / "sandbox"]
+                [base / "docker" / subdir, base / "openfactory" / "docker" / subdir]
             )
         for context in candidates:
             if (context / "Dockerfile").is_file():
                 return context
         return None
 
-    async def _rebuild_image(self) -> None:
-        """Rebuild the local sandbox image from the mounted checkout.
+    async def _rebuild_image(self, role: str) -> None:
+        """Rebuild the role's local sandbox image from the mounted checkout.
 
-        `openfactory reset` prunes this image while the Compose stack can remain
-        up, so a later run would otherwise fail with Docker trying to pull a
-        purely local tag. The checkout is mounted read-only into the backend at
-        the same host path, which gives the Docker daemon a valid build context.
+        `openfactory reset` prunes these images while the Compose stack can
+        remain up, so a later run would otherwise fail with Docker trying to
+        pull a purely local tag. The checkout is mounted read-only into the
+        backend at the same host path, which gives the Docker daemon a valid
+        build context.
         """
-        image = self.settings.sandbox_image
-        context = self._sandbox_context()
+        image = self.settings.checks_image if role == "checks" else self.settings.agent_image
+        context = self._sandbox_context(role)
         if context is None:
             raise SandboxError(
                 f"sandbox image {image} is missing and no Dockerfile was found under "
@@ -347,6 +381,7 @@ class DockerSandbox:
         command: list[str],
         *,
         run_id: str,
+        role: str = "agent",
         on_line=None,
         llm_key: str | None = None,
         labels: dict[str, str] | None = None,
@@ -367,21 +402,23 @@ class DockerSandbox:
             host_workspace,
             command,
             name=name,
+            role=role,
             llm_key=llm_key,
             labels=labels,
             volumes=volumes,
             extra_env=extra_env,
         )
+        timeout = self.settings.checks_timeout if role == "checks" else self.settings.agent_timeout
         env = dict(os.environ)
         if llm_key:
             env["OPENFACTORY_LLM_KEY"] = llm_key
 
-        result = await self._execute(argv, env, name, on_line)
+        result = await self._execute(argv, env, name, on_line, timeout)
         if result.returncode == 125 and _image_missing(result.stderr):
             # The image is local-only: Docker's pull error is a symptom, not a
             # real registry problem. Rebuild once from the checkout and retry.
-            await self._rebuild_image()
-            result = await self._execute(argv, env, name, on_line)
+            await self._rebuild_image(role)
+            result = await self._execute(argv, env, name, on_line, timeout)
         return result
 
 
@@ -432,3 +469,112 @@ async def remove_run_containers(settings: Settings, run_id: str) -> int:
     if ids:
         logger.warning("removed %d leftover sandbox container(s) for run %s", len(ids), run_id)
     return len(ids)
+
+
+class DindSidecar:
+    """A throwaway privileged `docker:dind` daemon for one gate round.
+
+    E2e checks need Docker inside the gate sandbox. The host's socket is not
+    an option — the gate executes repository code (Makefile targets, test
+    suites) that the implementing agent wrote, and anything that can reach the
+    host daemon is effectively privileged. So each gate round gets its own
+    short-lived nested daemon instead:
+
+    - `--privileged` is the price of a nested dockerd; it is contained by the
+      sidecar's own namespaces and dies with the round.
+    - It carries the run label, so cancellation sweeps and the startup
+      reconciler remove strays like any other sandbox container.
+    - Its `/var/lib/docker` lives in a per-round host directory, so nothing
+      (images, containers, caches) survives the round and no run can poison
+      the next one's image cache.
+    - TLS is off because the daemon is only reachable on the gate network,
+      which no OpenFactory service joins; the gate finds it by container
+      name through Docker's embedded DNS.
+
+    Callers own the data directory's lifecycle (it sits beside the round's
+    staged workspace copy, so the gate's existing cleanup removes it).
+    """
+
+    def __init__(self, settings: Settings, run_id: str, *, data_dir: Path) -> None:
+        self.settings = settings
+        self.run_id = run_id
+        self.data_dir = Path(data_dir)
+        self.name = _safe_name(f"openfactory-dind-{run_id}-{uuid.uuid4().hex[:8]}")
+        self.docker_host = f"tcp://{self.name}:2375"
+        self._started = False
+
+    async def start(self) -> str:
+        """Launch the sidecar and wait for its daemon to answer.
+
+        Returns the `DOCKER_HOST` value the gate's check containers use.
+        """
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        host_data = self.settings.host_workspace_for(self.data_dir)
+        argv = [
+            shutil.which("docker") or "docker",
+            "run",
+            "-d",
+            "--privileged",
+            "--name",
+            self.name,
+            "--label",
+            f"{MANAGED_LABEL}=true",
+            "--label",
+            f"{RUN_LABEL}={self.run_id}",
+            "--network",
+            self.settings.checks_network,
+            # The daemon is only reachable on the gate network; no TLS needed.
+            "--env",
+            "DOCKER_TLS_CERTDIR=",
+            "--volume",
+            f"{host_data}:/var/lib/docker",
+            self.settings.checks_dind_image,
+        ]
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=120)
+        if process.returncode != 0:
+            detail = (stderr or stdout).decode(errors="replace").strip()
+            raise SandboxError(f"could not start the docker-in-docker sidecar: {detail[-500:]}")
+        self._started = True
+        # dockerd needs a moment to come up; poll it through the sidecar's
+        # own CLI (`docker exec` runs inside its namespaces, against its own
+        # socket) until `docker info` answers.
+        deadline = asyncio.get_event_loop().time() + 60
+        while asyncio.get_event_loop().time() < deadline:
+            probe = await asyncio.create_subprocess_exec(
+                shutil.which("docker") or "docker",
+                "exec",
+                self.name,
+                "docker",
+                "info",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            if await probe.wait() == 0:
+                return self.docker_host
+            await asyncio.sleep(0.5)
+        await self.stop()
+        raise SandboxError("the docker-in-docker sidecar did not become ready within 60s")
+
+    async def stop(self) -> None:
+        """Force-remove the sidecar. Best effort; never raises."""
+        if not self._started:
+            return
+        try:
+            removal = await asyncio.create_subprocess_exec(
+                shutil.which("docker") or "docker",
+                "rm",
+                "-f",
+                self.name,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(removal.wait(), timeout=30)
+        except (OSError, TimeoutError):
+            logger.warning("could not remove the dind sidecar %s", self.name)
+        else:
+            self._started = False

@@ -4,7 +4,7 @@ STATE_DIR ?= .openfactory
 COMPOSE ?= docker compose -f $(if $(wildcard $(STATE_DIR)/compose.yaml),$(STATE_DIR)/compose.yaml,compose.yaml) --project-directory .
 CLI ?= ./bin/openfactory
 
-.PHONY: help install cli dev-backend dev-cockpit sandbox-image up down logs test test-cli lint demo smoke sandbox-check reset status doctor
+.PHONY: help install cli dev-backend dev-cockpit agent-image gate-image sandbox-images up down logs test test-cli lint demo smoke sandbox-check reset status doctor
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -22,8 +22,13 @@ dev-backend: ## Run the backend on :8000 (the test factory is opt-in: OPENFACTOR
 dev-cockpit: ## Run the cockpit dev server on :5173
 	cd cockpit && pnpm dev
 
-sandbox-image: ## Build the sandbox image used for real OpenCode runs
-	docker build -t $${OPENFACTORY_SANDBOX_IMAGE:-openfactory-sandbox:dev} -f docker/sandbox/Dockerfile docker/sandbox
+agent-image: ## Build the minimal OpenCode agent sandbox image
+	docker build -t $${OPENFACTORY_AGENT_IMAGE:-openfactory-agent:dev} docker/agent
+
+gate-image: ## Build the checks (gate) toolchain sandbox image
+	docker build -t $${OPENFACTORY_CHECKS_IMAGE:-openfactory-gate:dev} docker/checks
+
+sandbox-images: agent-image gate-image ## Build both sandbox images
 
 up: cli ## Start the full stack (dev: builds from the checkout via the CLI)
 	$(CLI) up
@@ -38,12 +43,12 @@ test: ## Run backend and CLI tests
 	$(UV) run pytest backend/tests
 	$(MAKE) test-cli
 
-test-cli: ## Run the Go CLI tests (skipped when Go is not installed)
-	@if command -v go >/dev/null 2>&1; then cd cli && go test ./...; else echo "test-cli: Go toolchain not found - skipping CLI tests (release CI runs them via actions/setup-go)"; fi
+test-cli: ## Run the Go CLI tests
+	cd cli && go test ./...
 
 lint: ## Lint backend, vet the CLI, and typecheck the cockpit
 	$(UV) run ruff check backend
-	@if command -v go >/dev/null 2>&1; then cd cli && go vet ./...; else echo "lint: Go toolchain not found - skipping CLI vet (release CI runs it via actions/setup-go)"; fi
+	cd cli && go vet ./...
 	cd cockpit && pnpm typecheck
 
 demo: ## Fire a demo run at a locally running backend
@@ -52,7 +57,7 @@ demo: ## Fire a demo run at a locally running backend
 smoke: ## Run the end-to-end backend smoke test
 	$(UV) run python scripts/smoke_backend.py
 
-sandbox-check: ## Verify the sandbox network blocks public egress
+sandbox-check: ## Verify the agent network blocks egress and the gate network allows it
 	./scripts/verify_sandbox.sh
 
 reset: cli ## Delete generated .openfactory/ state and OpenFactory Docker artifacts

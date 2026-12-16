@@ -16,10 +16,10 @@ push to remotes. We also want cheap per-job isolation and a clean audit trail.
 - Workspace-only bind mount; read-only root; tmpfs for `/tmp` and `$HOME`; non-root user;
   `--cap-drop ALL`, `no-new-privileges`, pids/memory/CPU limits, wall-clock timeout.
 - Clean environment: explicit allowlist of variables only.
-- Sandbox joins an `internal` Docker network whose only other member is LiteLLM → no internet or
+- Sandbox joins an `internal` Docker network whose only other member is the gateway → no internet or
   host egress.
 - OpenCode permissions explicitly deny `external_directory`, `.git/**`, factory config, pushes,
-  and network tools (defense in depth).
+  network tools, and — since the sandbox split — `shell` entirely (defense in depth).
 
 **Git**
 - Clone **per job** into the workspace rather than a `git worktree`. A worktree's `.git` points into
@@ -35,6 +35,13 @@ push to remotes. We also want cheap per-job isolation and a clean audit trail.
   addresses every workspace repo with explicit `--git-dir`/`--work-tree`, so nothing inside the
   agent-owned tree can redirect it, and each invocation passes `safe.directory` because the
   workspace is chowned to the agent uid.
+- **Update (2026-12-16):** the agent sandbox is now one of two profiles
+  ([ADR 0023](0023-separate-agent-and-checks-sandboxes.md)): the agent keeps
+  this isolation exactly (a minimal distroless image, an internal network,
+  no shell), while the static-checks gate moved to its own toolchain image on
+  an egress-enabled network. The `internal` network this ADR designed is the
+  agent network again; the egress compromise of the interim single-sandbox
+  period is gone.
 
 ## Consequences
 

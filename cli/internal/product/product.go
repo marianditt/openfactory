@@ -1,8 +1,8 @@
 // Package product names the published OpenFactory artifacts.
 //
-// One release version tags everything: the CLI binary, the backend, cockpit,
-// and sandbox images, and the release Compose file. Third-party images
-// (Postgres, LiteLLM) are pinned independently inside the Compose file.
+// One release version tags everything: the CLI binary, the backend,
+// cockpit, and the agent and checks sandbox images, and the release
+// Compose file.
 package product
 
 const (
@@ -14,7 +14,8 @@ const (
 
 	backendRef = Registry + "/openfactory-backend:"
 	cockpitRef = Registry + "/openfactory-cockpit:"
-	sandboxRef = Registry + "/openfactory-sandbox:"
+	agentRef   = Registry + "/openfactory-agent:"
+	gateRef    = Registry + "/openfactory-gate:"
 )
 
 // BackendImage returns the backend image reference for a release version.
@@ -23,8 +24,14 @@ func BackendImage(v string) string { return backendRef + v }
 // CockpitImage returns the cockpit image reference for a release version.
 func CockpitImage(v string) string { return cockpitRef + v }
 
-// SandboxImage returns the sandbox image reference for a release version.
-func SandboxImage(v string) string { return sandboxRef + v }
+// AgentImage returns the agent sandbox image reference for a release version.
+func AgentImage(v string) string { return agentRef + v }
 
-// DevSandboxImage is the locally built sandbox image used in dev mode.
-const DevSandboxImage = "openfactory-sandbox:dev"
+// GateImage returns the checks (gate) sandbox image reference for a release version.
+func GateImage(v string) string { return gateRef + v }
+
+// DevAgentImage is the locally built agent sandbox image used in dev mode.
+const DevAgentImage = "openfactory-agent:dev"
+
+// DevGateImage is the locally built checks sandbox image used in dev mode.
+const DevGateImage = "openfactory-gate:dev"

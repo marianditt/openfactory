@@ -7,8 +7,12 @@ Based on OpenCode **V2** docs (`opencode.ai/docs`). Verify against
 
 ## Install & run
 
-- Sandbox image installs the CLI with `npm install -g @opencode/cli`
-  (the npm postinstall selects the native binary for the platform).
+- The agent image is deliberately minimal: a distroless base with the pinned
+  OpenCode native binary (installed via `npm install -g @opencode/cli` in a
+  fetch stage — the npm postinstall selects the platform binary), a
+  statically linked ripgrep, and CA certificates. No shell, no node, no
+  Python: OpenCode's read/write/glob/grep tools are the agent's whole
+  interface, and the injected permissions deny `shell` outright.
 - Headless command (one-shot, machine-readable):
 
 ```bash
@@ -85,6 +89,7 @@ workflows.
     { "action": "edit", "resource": "opencode.jsonc", "effect": "deny" },
     { "action": "webfetch", "resource": "*", "effect": "deny" },
     { "action": "websearch", "resource": "*", "effect": "deny" },
+    { "action": "shell", "resource": "*", "effect": "deny" },
     { "action": "shell", "resource": "git push *", "effect": "deny" },
     { "action": "shell", "resource": "sudo *", "effect": "deny" }
   ],
@@ -111,9 +116,13 @@ Notes:
   proxy. It is stable, explicit, and routes all traffic through the backend, which
   is the only place the provider credential exists.
 - `permissions` is ordered; the **last matching rule wins**, so broad `allow` comes first and
-  specific `deny` rules follow.
+  specific `deny` rules follow. The blanket `shell` deny holds even under `--auto`, which never
+  overrides a configured deny: the agent never runs commands — the gate owns checks, the backend
+  owns git, and the minimal agent image contains no shell anyway.
 - Default OpenCode policy allows `external_directory` access; we must deny it explicitly.
-- The container network is the real egress boundary; permissions are defense in depth.
+- The container network is the real egress boundary (the agent network is internal — no internet
+  route); permissions are defense in depth. ripgrep ships in the image, so OpenCode's grep tool
+  never needs its on-demand download.
 
 ### Agent files
 
@@ -219,9 +228,12 @@ sends (`429`) surface as a structured result and are retried with backoff
 ## The checks gate
 
 Before committing, and again before pushing, the graph runs the configured **static checks** in a
-gate container — the same hardened sandbox image with the workspace mounted, but no model key and
-no session mount. Commands run with `bash -lc`; the image must contain the toolchain (the stock
-image ships `ruff`-ready Python, `pytest`, `git`, `ripgrep`, and Node).
+gate container — the toolchain image (`openfactory-gate`) with the workspace mounted, but no model
+key and no session mount. Commands run with `bash -lc`; the image must contain the toolchain (it
+ships `ruff`-ready Python, `pytest`, `uv`, `git`, `ripgrep`, Node/`pnpm`, Go, and the Docker CLI
+with the compose plugin). Every gate round also gets a throwaway privileged
+`docker:dind` sidecar, so e2e suites can build images and run containers via
+`DOCKER_HOST` without the gate ever touching the host daemon.
 
 - **precommit** (`checks` phase) runs after every coding round — lint, format, typecheck.
 - **prepush** (`verify` phase) runs once before the push/PR — heavyweight suites that should not
@@ -252,7 +264,7 @@ docker run --rm --init \
   --label openfactory.managed=true \
   --label openfactory.run=<run> \
   --label openfactory.role=agent \
-  --network openfactory-sandbox \        # egress-enabled network; the backend's gateway is reachable
+  --network openfactory-agent \        # internal: no internet route; backend + agent only
   --add-host host.docker.internal:host-gateway \  # lets a host-run backend serve the sandbox
   --read-only \
   --tmpfs /tmp:rw,noexec,nosuid,size=256m \
@@ -270,14 +282,21 @@ docker run --rm --init \
   --env HOME=/home/agent \
   --env XDG_DATA_HOME=/opencode-session \  # where OpenCode keeps the session store
   --env OPENFACTORY_LLM_KEY \           # forwards the backend's per-instance token, value not in argv
-  openfactory-sandbox:dev \
+  openfactory-agent:dev \
   opencode run --standalone --archived --auto --format json \
     --session <session-id> \
     --agent factory-implementer --model factory/coder "<prompt>"
 ```
 
-Gate containers use the same shape with `--label openfactory.role=gate`, no key, and
-`bash -lc <check-command>` instead of OpenCode.
+Gate containers use the same shape with `--label openfactory.role=gate`, no key,
+`--network openfactory-gate` (egress-enabled), roomier limits
+(`--memory 4g --pids-limit 512`), an exec-capable `/tmp`
+(`--tmpfs /tmp:rw,exec,nosuid,size=512m` — `go test` executes the binaries it
+links there; Docker mounts tmpfs `noexec` unless `exec` is spelled out), and
+`bash -lc <check-command>` plus `--env DOCKER_HOST=tcp://<dind-sidecar>:2375`
+instead of OpenCode. The sidecar: one `docker run -d --privileged docker:dind`
+per gate round, labeled with the run id, its `/var/lib/docker` on a per-round
+directory beside the staged workspace copy — nothing survives the round.
 
 The backend issues a per-instance gateway token scoped to `coder`, `planner`, and
 `switch/*` when the session opens

@@ -36,27 +36,54 @@ func Up(flags Flags, foreground bool) error {
 
 	stack := runStack(resolved)
 	envValues := envfile.Read(resolved.EnvFile())
-	sandbox := envfile.Get(envValues, "OPENFACTORY_SANDBOX_IMAGE", product.DevSandboxImage)
+	agentImage := envfile.Get(envValues, "OPENFACTORY_AGENT_IMAGE", product.DevAgentImage)
+	gateImage := envfile.Get(envValues, "OPENFACTORY_CHECKS_IMAGE", product.DevGateImage)
+	agentNetwork := envfile.Get(envValues, "OPENFACTORY_AGENT_NETWORK", "openfactory-agent")
+	checksNetwork := envfile.Get(envValues, "OPENFACTORY_CHECKS_NETWORK", "openfactory-gate")
 
 	if resolved.Dev {
-		if err := ensureDevSandbox(resolved, sandbox); err != nil {
+		if err := ensureDevSandboxImage(resolved, "agent", agentImage); err != nil {
 			return err
 		}
-	} else if !dockerx.ImageExists(sandbox) {
-		ui.Step("pulling sandbox image %s", sandbox)
-		if _, err := dockerx.Run("pull", sandbox); err != nil {
-			// Not fatal: the stack still comes up and a legacy state may pin a
-			// local sandbox tag. Runs surface the failure if it persists.
-			ui.Warn("could not pull %s: %v", sandbox, err)
+		if err := ensureDevSandboxImage(resolved, "checks", gateImage); err != nil {
+			return err
+		}
+	} else {
+		for _, image := range []string{agentImage, gateImage} {
+			if !dockerx.ImageExists(image) {
+				ui.Step("pulling sandbox image %s", image)
+				if _, err := dockerx.Run("pull", image); err != nil {
+					// Not fatal: the stack still comes up and a legacy state may pin a
+					// local sandbox tag. Runs surface the failure if it persists.
+					ui.Warn("could not pull %s: %v", image, err)
+				}
+			}
 		}
 	}
 
-	if name := envfile.Get(envValues, "OPENFACTORY_SANDBOX_NETWORK", "openfactory-sandbox"); name != "" {
-		if dockerx.SandboxNetworkNeedsRecreate(name) {
-			ui.Step("recreating sandbox network %s (egress enabled)", name)
-			if err := dockerx.RemoveNetwork(name); err != nil {
-				ui.Warn("could not remove the stale sandbox network: %v", err)
-			}
+	// Networks: the agent network must be internal (no egress — the gateway
+	// proxy is its only reachable member), the checks network must have
+	// egress (dependency installs, docker-in-docker pulls). Compose cannot
+	// flip the flag in place, so a wrong-stance network is removed and the
+	// stack recreates it with the declared stance.
+	if agentNetwork != "" && dockerx.NetworkNeedsRecreate(agentNetwork, dockerx.WantInternal) {
+		ui.Step("recreating agent network %s (internal)", agentNetwork)
+		if err := dockerx.RemoveNetwork(agentNetwork); err != nil {
+			ui.Warn("could not remove the stale agent network: %v", err)
+		}
+	}
+	if checksNetwork != "" && dockerx.NetworkNeedsRecreate(checksNetwork, dockerx.WantEgress) {
+		ui.Step("recreating checks network %s (egress enabled)", checksNetwork)
+		if err := dockerx.RemoveNetwork(checksNetwork); err != nil {
+			ui.Warn("could not remove the stale checks network: %v", err)
+		}
+	}
+	// A pre-split install left its egress-enabled `openfactory-sandbox`
+	// network behind; the new stack declares its own networks and nothing
+	// references that name anymore.
+	if legacy := "openfactory-sandbox"; legacy != agentNetwork && legacy != checksNetwork {
+		if err := dockerx.RemoveNetwork(legacy); err == nil {
+			ui.Step("removed the retired sandbox network %s", legacy)
 		}
 	}
 
@@ -106,15 +133,16 @@ func activationHint(firstBoot bool) string {
 	return "Existing factory setup and run state were preserved."
 }
 
-// ensureDevSandbox builds the local sandbox image from the checkout so dev
-// runs the current sandbox toolchain.
-func ensureDevSandbox(resolved statedir.Resolved, image string) error {
-	context := filepath.Join(resolved.Checkout, "docker", "sandbox")
+// ensureDevSandboxImage builds one role's sandbox image from the checkout so
+// dev runs the current toolchain: docker/agent (the minimal OpenCode image)
+// or docker/checks (the gate's repo toolchain).
+func ensureDevSandboxImage(resolved statedir.Resolved, role, image string) error {
+	context := filepath.Join(resolved.Checkout, "docker", role)
 	if _, err := os.Stat(filepath.Join(context, "Dockerfile")); err != nil {
 		if dockerx.ImageExists(image) {
 			return nil
 		}
-		ui.Warn("sandbox image %s is missing and the checkout has no docker/sandbox/Dockerfile", image)
+		ui.Warn("sandbox image %s is missing and the checkout has no docker/%s/Dockerfile", image, role)
 		return nil
 	}
 	ui.Step("ensuring sandbox image %s", image)

@@ -297,6 +297,28 @@ def test_write_bundle_binds_the_switched_model(tmp_path: Path) -> None:
     assert config["model"] == settings.coder_model
 
 
+def test_write_bundle_denies_shell_and_network_tools(tmp_path: Path) -> None:
+    """The agent never gets a shell or web access; the gate owns checks, the
+    backend owns git, and `--auto` never overrides a configured deny."""
+    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    write_bundle(workspace, settings)
+
+    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    permissions = config["permissions"]
+    denies = {
+        (entry["action"], entry["resource"])
+        for entry in permissions
+        if entry["effect"] == "deny"
+    }
+    assert ("shell", "*") in denies, "the blanket shell deny must be present"
+    assert ("webfetch", "*") in denies
+    assert ("websearch", "*") in denies
+    # Ordered rules: the broad allow stays first, denies after it win.
+    assert permissions[0] == {"action": "*", "resource": "*", "effect": "allow"}
+
+
 def test_write_bundle_planner_agent(tmp_path: Path) -> None:
     settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
     custom = tmp_path / "skills" / "planner" / "SKILL.md"

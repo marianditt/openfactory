@@ -55,7 +55,8 @@ cockpit/            React + TypeScript cockpit
     components/     nav, composer, phase graph, log stream, diff, interrupts, PR card
     hooks/          TanStack Query + SSE
     lib/            API client, types, formatting
-docker/sandbox/     the sandbox image
+docker/agent/         the minimal OpenCode agent sandbox image
+docker/checks/        the checks (gate) toolchain sandbox image
 fixtures/           Fixture repo used only by the test factory
 docs/               Architecture, API, OpenCode integration, models, roadmap, ADRs
 scripts/            Installer, demo, smoke test, sandbox verification
@@ -102,7 +103,8 @@ OPENFACTORY_DEMO_ANSWER="Yes, add a test" make demo   # answer the clarify inter
 ```
 
 Without `OPENFACTORY_TESTING=1`, `make dev-backend` runs the real OpenCode agent. You then need a
-model key (a local endpoint can be keyless) and the sandbox image (see below).
+model key (a local endpoint can be keyless) and the sandbox images
+(`make sandbox-images` — the minimal agent image and the gate's toolchain image).
 
 ## Tests and checks
 
@@ -121,7 +123,7 @@ End-to-end and sandbox checks (need a running stack/Docker):
 
 ```bash
 make smoke            # create → interrupt → answer → diff against a running backend
-make sandbox-check    # verify the sandbox network blocks public egress
+make sandbox-check    # verify the agent network blocks egress, the gate network allows it
 ```
 
 Guidelines:
@@ -138,10 +140,9 @@ Guidelines:
 
 Pushes to `main` are releases (`.github/workflows/release.yml`): tests run, the next semver is
 derived from Conventional Commits (`feat` → minor, `fix` → patch, breaking → major, default
-patch), and one version tags the CLI binaries (linux amd64/arm64, with checksums), the
-backend/cockpit/sandbox images on ghcr.io, and the rendered Compose stack — all attached to a
-GitHub Release. The default gateway config in `cli/internal/assets/litellm-config.yaml` must stay
-byte-identical to the backend's rendered default; `test_system.py` enforces it.
+patch), and one version tags the CLI binaries (linux amd64, with checksums), the
+backend/cockpit/agent/gate images on ghcr.io, and the rendered Compose stack — all attached to a
+GitHub Release.
 
 ## Extending OpenFactory
 
