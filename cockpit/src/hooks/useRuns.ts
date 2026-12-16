@@ -179,6 +179,16 @@ export function useCancel(runId: string | null) {
   });
 }
 
+export function useRetry(runId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.retry(runId!),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["runs"] });
+    },
+  });
+}
+
 export function useSyncPullRequest(runId: string | null) {
   const queryClient = useQueryClient();
   return useMutation({

@@ -55,6 +55,24 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_run_id
     ON events (run_id, id);
 
+-- Process-level diagnostics. Unlike `events`, these are not run-scoped: they
+-- record backend boots, startup reconciliation, stale-run recovery, and other
+-- factory-wide signals that used to exist only in ephemeral container logs.
+-- `run_id` is deliberately not a foreign key: a boot record outlives its runs.
+CREATE TABLE IF NOT EXISTS system_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    level      TEXT NOT NULL DEFAULT 'info',
+    source     TEXT,
+    message    TEXT,
+    run_id     TEXT,
+    data       TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_system_events_kind_id
+    ON system_events (kind, id);
+
 CREATE TABLE IF NOT EXISTS interrupts (
     id          TEXT PRIMARY KEY,
     run_id      TEXT NOT NULL,

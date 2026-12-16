@@ -1065,3 +1065,116 @@ def test_opencode_zen_connector_targets_console_inference() -> None:
         assert params["api_base"] == "https://opencode.ai/inference/openai/v1"
         assert params["api_key"] == "os.environ/OPENCODE_API_KEY"
         assert "extra_headers" not in params
+
+
+async def test_retry_run_creates_a_fresh_run_from_a_failed_one(tmp_path: Path) -> None:
+    from fastapi import FastAPI
+
+    from openfactory.api.routes import router
+    from openfactory.models import RunWorkflow
+
+    settings = Settings(
+        _env_file=None,
+        db_path=tmp_path / "openfactory.db",
+        testing=True,
+    )
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+
+    class _IdleWorker:
+        def __init__(self) -> None:
+            self.woke = False
+
+        def wake(self) -> None:
+            self.woke = True
+
+    worker = _IdleWorker()
+    app = FastAPI()
+    app.include_router(router)
+    app.state.settings = settings
+    app.state.store = store
+    app.state.recorder = recorder
+    app.state.worker = worker
+
+    source = await store.create_run(
+        RunCreate(
+            task="Fix the name input",
+            repo="owner/repo",
+            issue="42",
+            workflow=RunWorkflow.PLAN,
+        )
+    )
+    await store.finish_run(source.id, RunStatus.FAILED, error="boom")
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(f"/api/runs/{source.id}/retry")
+        assert response.status_code == 201
+        retry = response.json()
+        assert retry["id"] != source.id
+        assert retry["status"] == RunStatus.QUEUED.value
+        assert retry["task"] == source.task
+        assert retry["repo"] == source.repo
+        assert retry["issue"] == source.issue
+        assert retry["workflow"] == RunWorkflow.PLAN.value
+
+        refused = await client.post(f"/api/runs/{retry['id']}/retry")
+        # The retried run is still active, so it cannot be retried again.
+        assert refused.status_code == 409
+        missing = await client.post("/api/runs/run_unknown/retry")
+        assert missing.status_code == 404
+
+    assert worker.woke is True
+    original = await store.get_run(source.id)
+    assert original is not None
+    assert original.status is RunStatus.FAILED
+    events = await store.list_events(retry["id"])
+    assert events[0].type == "run.created"
+    assert events[0].data["retried_from"] == source.id
+    diagnostics = await store.list_system_events(kind="run.retried")
+    assert diagnostics[0].data == {
+        "source_run_id": source.id,
+        "source_status": RunStatus.FAILED.value,
+    }
+
+
+async def test_system_diagnostics_endpoint(tmp_path: Path) -> None:
+    from fastapi import FastAPI
+
+    from openfactory.api.routes import router
+
+    settings = Settings(
+        _env_file=None,
+        db_path=tmp_path / "openfactory.db",
+        testing=True,
+    )
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    await store.append_system_event("backend.boot", message="starting", data={"boot_id": "b"})
+    await store.append_system_event("backend.ready", data={"boot_id": "b"})
+
+    app = FastAPI()
+    app.include_router(router)
+    app.state.settings = settings
+    app.state.store = store
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/api/system/diagnostics")
+        assert response.status_code == 200
+        records = response.json()
+        assert [record["kind"] for record in records] == ["backend.boot", "backend.ready"]
+        assert records[0]["data"] == {"boot_id": "b"}
+
+        filtered = await client.get(
+            "/api/system/diagnostics",
+            params={"kind": "backend.boot", "after_id": 0, "limit": 1},
+        )
+        assert filtered.status_code == 200
+        assert [record["kind"] for record in filtered.json()] == ["backend.boot"]
+
+        after = await client.get("/api/system/diagnostics", params={"after_id": 1})
+        assert [record["kind"] for record in after.json()] == ["backend.ready"]

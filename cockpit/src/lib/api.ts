@@ -109,6 +109,7 @@ export const api = {
       body: JSON.stringify({ response }),
     }),
   cancel: (id: string) => request<Run>(`/runs/${id}/cancel`, { method: "POST" }),
+  retry: (id: string) => request<Run>(`/runs/${id}/retry`, { method: "POST" }),
   diff: (id: string) => request<DiffResponse>(`/runs/${id}/diff`),
   syncPullRequest: (id: string) =>
     request<Run>(`/runs/${id}/pull-request/sync`, { method: "POST" }),

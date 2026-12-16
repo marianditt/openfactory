@@ -121,6 +121,23 @@ class Event(BaseModel):
     created_at: datetime
 
 
+class SystemEvent(BaseModel):
+    """A process-level diagnostic record (boot, reconcile, stale recovery).
+
+    Kept separate from `Event`: those belong to a run and feed its SSE stream;
+    these explain what the backend process itself did, even when no run exists.
+    """
+
+    id: int
+    created_at: datetime
+    kind: str
+    level: str = "info"
+    source: str | None = None
+    message: str | None = None
+    run_id: str | None = None
+    data: dict[str, Any] = Field(default_factory=dict)
+
+
 class Interrupt(BaseModel):
     id: str
     run_id: str

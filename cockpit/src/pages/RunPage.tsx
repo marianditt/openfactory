@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Link, Navigate, useParams } from "react-router-dom";
+import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -11,11 +11,12 @@ import {
   ListTree,
   Loader2,
   MessageSquareDot,
+  RotateCcw,
   ScrollText,
   Server,
   Square,
 } from "lucide-react";
-import { useCancel, useDiff, useRun, useRunInterrupts } from "../hooks/useRuns";
+import { useCancel, useDiff, useRetry, useRun, useRunInterrupts } from "../hooks/useRuns";
 import { useRunEvents } from "../hooks/useRunEvents";
 import { relativeTime, shortId, shortSha } from "../lib/format";
 import { cn } from "../lib/cn";
@@ -36,6 +37,8 @@ function RunView({ runId }: { runId: string }) {
   const interrupts = useRunInterrupts(runId);
   const diff = useDiff(runId);
   const cancel = useCancel(runId);
+  const retry = useRetry(runId);
+  const navigate = useNavigate();
   const { events, connection } = useRunEvents(runId);
 
   const [tab, setTab] = useState<Tab>("stream");
@@ -44,6 +47,7 @@ function RunView({ runId }: { runId: string }) {
   const run = runQuery.data;
   const plan = run?.plan;
   const active = run ? ["queued", "running", "needs_input"].includes(run.status) : false;
+  const retriable = run ? ["failed", "cancelled"].includes(run.status) : false;
   const cancelling = cancel.isPending || Boolean(run?.cancel_requested);
   const pending = (interrupts.data ?? []).filter((item) => item.status === "pending");
   const changedFiles = diff.data?.files.length ?? 0;
@@ -56,6 +60,12 @@ function RunView({ runId }: { runId: string }) {
     } catch {
       /* clipboard unavailable */
     }
+  };
+
+  const retryRun = () => {
+    retry.mutate(undefined, {
+      onSuccess: (newRun) => navigate(`/runs/${newRun.id}`),
+    });
   };
 
   const focusAttention = () => {
@@ -118,6 +128,22 @@ function RunView({ runId }: { runId: string }) {
                   <Square className="h-3 w-3" />
                 )}
                 {cancelling ? "Cancelling…" : "Cancel"}
+              </Button>
+            )}
+            {retriable && (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={retry.isPending}
+                onClick={retryRun}
+                title="Start a fresh run with the same task and repository. Already-pushed commits or PRs are not undone."
+              >
+                {retry.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-3 w-3" />
+                )}
+                {retry.isPending ? "Retrying…" : "Retry"}
               </Button>
             )}
           </div>

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -14,6 +16,7 @@ from ..agents import get_agent_runner
 from ..automation.runner import GraphRunner
 from ..config import get_settings
 from ..connectors.plugins import load_plugins
+from ..diagnostics import record
 from ..events import EventBus, EventRecorder
 from ..opencode.bundle import ensure_default_skill_files
 from ..setup import hydrate_factory_settings
@@ -28,6 +31,7 @@ async def lifespan(app: FastAPI):
         level=logging.INFO,
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
     )
+    boot_id = uuid.uuid4().hex[:12]
     settings = get_settings()
     settings.ensure_dirs()
     # Seed each agent's default skill file when missing so operators can see
@@ -43,15 +47,41 @@ async def lifespan(app: FastAPI):
 
     store = Store(settings.db_path)
     await store.init()
+    await record(
+        store,
+        "backend.boot",
+        source="lifespan",
+        message="backend starting",
+        data={
+            "boot_id": boot_id,
+            "version": __version__,
+            "pid": os.getpid(),
+            "agent_runtime": settings.agent_runtime,
+            "model_connector": settings.model_connector,
+            "testing": settings.testing,
+        },
+    )
     # Cockpit setup choices are authoritative for non-secret configuration.
     # Seeding from the manifest/env the first time auto-adopts existing installs.
     await hydrate_factory_settings(settings, store)
     # Close orphaned agent sessions (crashed runs) and remove stray sandbox
     # containers before the worker claims anything; sessions of runs that can
     # still resume are kept on disk.
-    from ..agents.runtime import reconcile_instances
+    from ..agents.runtime import reconcile_instances_detailed
 
-    await reconcile_instances(settings, store)
+    reconciliation = await reconcile_instances_detailed(settings, store)
+    await record(
+        store,
+        "backend.reconcile",
+        source="lifespan",
+        message="startup reconciliation complete",
+        data={
+            "boot_id": boot_id,
+            "closed_instances": reconciliation["closed"],
+            "closed_instance_count": len(reconciliation["closed"]),
+            "stray_containers_removed": reconciliation["stray_containers_removed"],
+        },
+    )
     bus = EventBus()
     recorder = EventRecorder(store, bus)
     agent = get_agent_runner(settings, store=store)
@@ -71,10 +101,31 @@ async def lifespan(app: FastAPI):
         app.state.runner = runner
 
         await worker.start()
+        await record(
+            store,
+            "backend.ready",
+            source="lifespan",
+            message="backend ready",
+            data={"boot_id": boot_id},
+        )
         try:
             yield
         finally:
+            await record(
+                store,
+                "backend.stopping",
+                source="lifespan",
+                message="backend shutting down",
+                data={"boot_id": boot_id},
+            )
             await worker.stop()
+            await record(
+                store,
+                "backend.stopped",
+                source="lifespan",
+                message="backend stopped",
+                data={"boot_id": boot_id},
+            )
 
 
 def create_app() -> FastAPI:

@@ -40,6 +40,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from ..config import Settings
 from ..connectors.models import KEY_MODELS
@@ -421,14 +422,23 @@ async def reconcile_instances(settings: Settings, store) -> list[str]:
     everything else is closed (key revoked, directory deleted). Returns the
     closed instance ids.
     """
+    return list((await reconcile_instances_detailed(settings, store))["closed"])
+
+
+async def reconcile_instances_detailed(settings: Settings, store) -> dict[str, Any]:
+    """Reconcile as above, with counts for the startup diagnostic record.
+
+    The returned dict has ``closed`` (instance ids) and
+    ``stray_containers_removed`` (count). Cleanup behaviour is unchanged;
+    this only exposes what the existing code already determines.
+    """
     closed: list[str] = []
-    if not settings.testing:
-        await _remove_stray_containers(settings)
+    stray = 0 if settings.testing else await _remove_stray_containers(settings)
 
     runtime = AgentRuntime(settings)
     agents_dir = settings.agents_dir
     if not agents_dir.is_dir():
-        return closed
+        return {"closed": closed, "stray_containers_removed": stray}
 
     keep = {RunStatus.QUEUED, RunStatus.NEEDS_INPUT}
     for instance in sorted(path for path in agents_dir.iterdir() if path.is_dir()):
@@ -451,11 +461,11 @@ async def reconcile_instances(settings: Settings, store) -> list[str]:
         closed.append(instance.name)
     if closed:
         logger.warning("reconciled orphaned agent instances: %s", ", ".join(closed))
-    return closed
+    return {"closed": closed, "stray_containers_removed": stray}
 
 
-async def _remove_stray_containers(settings: Settings) -> None:
-    """Sweep per-run containers left behind by a crash.
+async def _remove_stray_containers(settings: Settings) -> int:
+    """Sweep per-run containers left behind by a crash; return the count removed.
 
     Only containers carrying the run label are removed: agent sandboxes and
     gate containers always do, while the Compose services share the managed
@@ -464,7 +474,7 @@ async def _remove_stray_containers(settings: Settings) -> None:
     """
     docker = shutil.which("docker")
     if docker is None:
-        return
+        return 0
     try:
         listing = await asyncio.create_subprocess_exec(
             docker,
@@ -493,5 +503,7 @@ async def _remove_stray_containers(settings: Settings) -> None:
             await removal.wait()
         if ids:
             logger.warning("removed %d stray sandbox container(s)", len(ids))
+        return len(ids)
     except OSError:
         logger.warning("could not sweep stray sandbox containers", exc_info=True)
+        return 0

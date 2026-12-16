@@ -217,6 +217,12 @@ async def test_migration_adds_cancel_requested(tmp_path: Path) -> None:
     # The plan workflow's columns arrive the same way.
     assert "workflow" in names
     assert "issue_links" in names
+    async with connect(db_path) as conn:
+        cursor = await conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+        tables = {row["name"] for row in await cursor.fetchall()}
+    assert "system_events" in tables
 
     # The migrated column behaves: a run row can carry and drop the flag.
     store = Store(db_path)
@@ -227,6 +233,54 @@ async def test_migration_adds_cancel_requested(tmp_path: Path) -> None:
     assert await store.is_cancel_requested(run.id) is True
     await store.finish_run(run.id, RunStatus.CANCELLED, error="cancelled by user")
     assert await store.is_cancel_requested(run.id) is False
+
+
+async def test_system_events_append_list_and_filter(store: Store) -> None:
+    boot = await store.append_system_event(
+        "backend.boot", source="lifespan", message="starting",
+        data={"boot_id": "boot-1", "version": "1.0"},
+    )
+    await store.append_system_event("backend.ready", data={"boot_id": "boot-1"})
+    stale = await store.append_system_event(
+        "runs.stale_recovered",
+        level="warning",
+        run_id="run_1",
+        message="marked 1 stale running run(s) as failed",
+        data={"count": 1, "run_ids": ["run_1"]},
+    )
+
+    assert boot.id < stale.id
+    assert boot.created_at <= stale.created_at
+    records = await store.list_system_events()
+    assert [record.kind for record in records] == [
+        "backend.boot", "backend.ready", "runs.stale_recovered"
+    ]
+    assert [record.kind for record in await store.list_system_events(kind="backend.boot")] == [
+        "backend.boot"
+    ]
+    assert [record.kind for record in await store.list_system_events(after_id=boot.id)] == [
+        "backend.ready", "runs.stale_recovered"
+    ]
+    assert stale.level == "warning"
+    assert stale.run_id == "run_1"
+    assert stale.data == {"count": 1, "run_ids": ["run_1"]}
+
+
+async def test_stale_recovery_reports_affected_run_ids(store: Store) -> None:
+    run = await store.create_run(RunCreate(task="interrupted"))
+    await store.claim_next()
+    await store.create_run(RunCreate(task="still queued"))
+
+    count, ids = await store.fail_stale_running_detailed()
+
+    assert count == 1
+    assert ids == [run.id]
+    refreshed = await store.get_run(run.id)
+    assert refreshed is not None
+    assert refreshed.status is RunStatus.FAILED
+    assert refreshed.error == "backend restarted while the run was executing"
+    # All stale runs were terminalized; a second boot finds nothing.
+    assert await store.fail_stale_running() == 0
 
 
 async def test_repo_checks_setup_command_round_trip(store: Store) -> None:

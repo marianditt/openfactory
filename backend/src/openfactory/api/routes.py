@@ -21,6 +21,7 @@ from ..connectors.models import (
     preflight_model,
 )
 from ..connectors.repos import GitError, get_repo_provider
+from ..diagnostics import record
 from ..models import (
     TERMINAL_STATUSES,
     AgentModelInfo,
@@ -46,6 +47,7 @@ from ..models import (
     SetupConnectorUpdate,
     SetupRepositoryUpdate,
     SetupRuntimeUpdate,
+    SystemEvent,
     SystemUpgrade,
     SystemUpgradeRequest,
     SystemVersion,
@@ -93,6 +95,23 @@ async def health(request: Request) -> HealthResponse:
 async def system_version(request: Request) -> SystemVersion:
     """The running version and the latest published release, best effort."""
     return await version_status(_state(request).settings)
+
+
+@router.get("/system/diagnostics", response_model=list[SystemEvent])
+async def system_diagnostics(
+    request: Request,
+    kind: str | None = None,
+    after_id: int = 0,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+) -> list[SystemEvent]:
+    """Recent process-level diagnostics (boots, reconcile, stale recovery).
+
+    Read-only and best effort: an app without a store simply reports no records.
+    """
+    store = getattr(_state(request), "store", None)
+    if store is None:
+        return []
+    return await store.list_system_events(kind=kind, after_id=after_id, limit=limit)
 
 
 @router.post("/system/upgrade", response_model=SystemUpgrade)
@@ -286,10 +305,7 @@ async def remove_repository(request: Request) -> FactoryReadiness:
     return await disconnect_repository(state.settings, store)
 
 
-@router.post("/runs", response_model=Run, status_code=status.HTTP_201_CREATED)
-async def create_run(payload: RunCreate, request: Request) -> Run:
-    state = _state(request)
-    settings = state.settings
+def _require_activated(settings) -> None:
     readiness = factory_readiness(settings)
     if not settings.testing and not readiness.ready:
         raise HTTPException(
@@ -303,6 +319,13 @@ async def create_run(payload: RunCreate, request: Request) -> Run:
                 + " in the cockpit setup."
             ),
         )
+
+
+@router.post("/runs", response_model=Run, status_code=status.HTTP_201_CREATED)
+async def create_run(payload: RunCreate, request: Request) -> Run:
+    state = _state(request)
+    settings = state.settings
+    _require_activated(settings)
     if payload.repo is None and settings.repo_default:
         payload = payload.model_copy(update={"repo": settings.repo_default})
     run = await state.store.create_run(payload)
@@ -314,6 +337,50 @@ async def create_run(payload: RunCreate, request: Request) -> Run:
     )
     state.worker.wake()
     return run
+
+
+@router.post("/runs/{run_id}/retry", response_model=Run, status_code=status.HTTP_201_CREATED)
+async def retry_run(run_id: str, request: Request) -> Run:
+    """Start a fresh run from a finished run's task and configuration.
+
+    This creates a new run rather than resuming the old one: a run interrupted
+    mid-execution may already have committed, pushed, or opened a PR, and those
+    side effects cannot be replayed safely. The source run is left untouched.
+    """
+    state = _state(request)
+    _require_activated(state.settings)
+    source = await state.store.get_run(run_id)
+    if source is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    if source.status not in {RunStatus.FAILED, RunStatus.CANCELLED}:
+        raise HTTPException(
+            status_code=409,
+            detail="only failed or cancelled runs can be retried",
+        )
+    retry = await state.store.create_run(
+        RunCreate(
+            task=source.task,
+            repo=source.repo,
+            issue=source.issue,
+            workflow=source.workflow,
+        )
+    )
+    await state.recorder.emit(
+        retry.id,
+        "run.created",
+        message=retry.task,
+        data={"run": retry.model_dump(mode="json"), "retried_from": source.id},
+    )
+    await record(
+        state.store,
+        "run.retried",
+        source="api",
+        message="retried a finished run",
+        run_id=retry.id,
+        data={"source_run_id": source.id, "source_status": source.status.value},
+    )
+    state.worker.wake()
+    return retry
 
 
 @router.get("/runs", response_model=list[Run])

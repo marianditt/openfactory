@@ -6,6 +6,7 @@ import asyncio
 import logging
 
 from .automation.runner import GraphRunner
+from .diagnostics import record
 from .events import EventRecorder
 from .models import RunStatus
 from .store import Store
@@ -26,9 +27,16 @@ class Worker:
         self._wake.set()
 
     async def start(self) -> None:
-        stale = await self.store.fail_stale_running()
+        stale, run_ids = await self.store.fail_stale_running_detailed()
         if stale:
             logger.warning("marked %s stale running run(s) as failed", stale)
+            await record(
+                self.store,
+                "runs.stale_recovered",
+                level="warning",
+                message=f"marked {stale} stale running run(s) as failed",
+                data={"count": stale, "run_ids": run_ids},
+            )
         self._task = asyncio.create_task(self._loop(), name="openfactory-worker")
 
     async def stop(self) -> None:
@@ -63,6 +71,15 @@ class Worker:
                 await self.runner.execute(run)
             except Exception as exc:  # noqa: BLE001 - last-resort guard
                 logger.exception("unhandled error executing run %s", run.id)
+                await record(
+                    self.store,
+                    "run.execution_exception",
+                    level="error",
+                    source="worker",
+                    message=str(exc) or exc.__class__.__name__,
+                    run_id=run.id,
+                    data={"exception": exc.__class__.__name__},
+                )
                 updated = await self.store.finish_run(
                     run.id, RunStatus.FAILED, error=str(exc) or exc.__class__.__name__
                 )

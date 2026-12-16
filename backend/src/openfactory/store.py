@@ -29,6 +29,7 @@ from .models import (
     RunCreate,
     RunStatus,
     RunWorkflow,
+    SystemEvent,
     utcnow,
 )
 
@@ -121,6 +122,19 @@ def _event_from_row(row: aiosqlite.Row) -> Event:
         message=row["message"],
         data=json.loads(row["data"] or "{}"),
         created_at=_dt(row["created_at"]),
+    )
+
+
+def _system_event_from_row(row: aiosqlite.Row) -> SystemEvent:
+    return SystemEvent(
+        id=row["id"],
+        created_at=_dt(row["created_at"]),
+        kind=row["kind"],
+        level=row["level"],
+        source=row["source"],
+        message=row["message"],
+        run_id=row["run_id"],
+        data=json.loads(row["data"] or "{}"),
     )
 
 
@@ -363,11 +377,22 @@ class Store:
 
     async def fail_stale_running(self) -> int:
         """Mark runs left in `running` by a previous process as failed."""
+        count, _ = await self.fail_stale_running_detailed()
+        return count
+
+    async def fail_stale_running_detailed(self) -> tuple[int, list[str]]:
+        """Same recovery as `fail_stale_running`, plus the affected run ids.
+
+        The ids let startup record which runs were interrupted by a restart;
+        the status transition itself is unchanged.
+        """
         async with self._write_lock, connect(self.db_path) as conn:
             cursor = await conn.execute(
-                "SELECT COUNT(*) FROM runs WHERE status = ?", (RunStatus.RUNNING.value,)
+                "SELECT id FROM runs WHERE status = ? ORDER BY created_at ASC",
+                (RunStatus.RUNNING.value,),
             )
-            (count,) = await cursor.fetchone()
+            ids = [row["id"] for row in await cursor.fetchall()]
+            count = len(ids)
             if count:
                 now = _iso(utcnow())
                 await conn.execute(
@@ -382,7 +407,7 @@ class Store:
                     ),
                 )
                 await conn.commit()
-        return int(count)
+        return count, ids
 
     # ── events ──────────────────────────────────────────────────────────────
 
@@ -427,6 +452,69 @@ class Store:
             (run_id, after_id, limit),
         )
         return [_event_from_row(row) for row in rows]
+
+    # ── process diagnostics ─────────────────────────────────────────────────
+    # Factory-wide and best effort: callers must never let a telemetry write
+    # affect startup, run claiming, or terminal status. See diagnostics.record.
+
+    async def append_system_event(
+        self,
+        kind: str,
+        *,
+        level: str = "info",
+        source: str | None = None,
+        message: str | None = None,
+        run_id: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> SystemEvent:
+        now = utcnow()
+        async with self._write_lock, connect(self.db_path) as conn:
+            cursor = await conn.execute(
+                """
+                INSERT INTO system_events (created_at, kind, level, source, message, run_id, data)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _iso(now),
+                    kind,
+                    level,
+                    source,
+                    message,
+                    run_id,
+                    json.dumps(data or {}),
+                ),
+            )
+            await conn.commit()
+            event_id = cursor.lastrowid
+        return SystemEvent(
+            id=event_id,
+            created_at=now,
+            kind=kind,
+            level=level,
+            source=source,
+            message=message,
+            run_id=run_id,
+            data=data or {},
+        )
+
+    async def list_system_events(
+        self,
+        kind: str | None = None,
+        after_id: int = 0,
+        limit: int = 100,
+    ) -> list[SystemEvent]:
+        clauses = ["id > ?"]
+        params: list[Any] = [after_id]
+        if kind is not None:
+            clauses.append("kind = ?")
+            params.append(kind)
+        params.append(limit)
+        rows = await self._read_all(
+            f"SELECT * FROM system_events WHERE {' AND '.join(clauses)} "
+            "ORDER BY id ASC LIMIT ?",
+            tuple(params),
+        )
+        return [_system_event_from_row(row) for row in rows]
 
     # ── interrupts ──────────────────────────────────────────────────────────
 
