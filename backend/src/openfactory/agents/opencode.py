@@ -173,7 +173,7 @@ class OpenCodeAgent:
         self.settings = settings
         self.store = store
         self.agent = agent
-        self.runtime = AgentRuntime(settings)
+        self.runtime = AgentRuntime(settings, store=store)
 
     async def _model_id(self) -> str | None:
         """The gateway model for this run's sends.

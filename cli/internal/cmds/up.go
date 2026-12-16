@@ -31,7 +31,7 @@ func Up(flags Flags, foreground bool) error {
 	if err != nil {
 		return err
 	}
-	printSeeded(seeded.CreatedManifest, seeded.CreatedEnv, seeded.CreatedGateway)
+	printSeeded(seeded.CreatedManifest, seeded.CreatedEnv)
 	ui.Step("rendered compose.yaml (openfactory %s)", version.Version)
 
 	stack := runStack(resolved)
@@ -89,7 +89,7 @@ func Up(flags Flags, foreground bool) error {
 		ui.OK("OpenFactory %s is up", version.Version)
 		ui.Plain("  cockpit  http://127.0.0.1:%d", cockpit)
 		ui.Plain("  api      http://127.0.0.1:%d", api)
-		ui.Plain(activationHint(seeded.CreatedManifest || seeded.CreatedEnv || seeded.CreatedGateway))
+		ui.Plain(activationHint(seeded.CreatedManifest || seeded.CreatedEnv))
 	}
 	return nil
 }

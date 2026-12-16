@@ -111,6 +111,23 @@ CREATE TABLE IF NOT EXISTS repo_checks (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (repo, name)
 );
+
+-- Per-run gateway tokens. The backend's forwarding proxy accepts a request
+-- only when the SHA-256 of the presented bearer token has a live row here,
+-- and swaps in the real upstream credential server-side, so a sandbox never
+-- holds the provider key. `expires_at` NULL means "does not expire" (the
+-- shared token used when per-run tokens are disabled).
+CREATE TABLE IF NOT EXISTS gateway_tokens (
+    token_hash TEXT PRIMARY KEY,
+    run_id     TEXT,
+    phase      TEXT,
+    models     TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    expires_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_gateway_tokens_expires
+    ON gateway_tokens (expires_at);
 """
 
 

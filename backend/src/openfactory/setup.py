@@ -17,12 +17,7 @@ import httpx
 
 from .config import Settings
 from .connectors.github import GitHubError, parse_repo_ref
-from .connectors.models import (
-    get_model_connector,
-    render_litellm_config,
-    validate_model_key,
-)
-from .gateway import apply_runtime_credentials
+from .connectors.models import get_model_connector, validate_model_key
 from .manifest import load_manifest, save_manifest
 from .models import (
     FactoryReadiness,
@@ -57,9 +52,6 @@ ENV_MODEL_CONNECTOR = "OPENFACTORY_MODEL_CONNECTOR"
 ENV_ZEN_BASE_URL = "OPENFACTORY_ZEN_BASE_URL"
 ENV_ZEN_CODER_MODEL = "OPENFACTORY_ZEN_CODER_MODEL"
 ENV_ZEN_PLANNER_MODEL = "OPENFACTORY_ZEN_PLANNER_MODEL"
-
-# The gateway config the LiteLLM container mounts, relative to the state dir.
-_GATEWAY_CONFIG = Path("docker") / "litellm" / "config.yaml"
 
 
 class SetupError(ValueError):
@@ -202,7 +194,6 @@ async def connect_runtime(
         settings.openai_api_key = key
     settings.agent_runtime = provider.name
     await store.set_factory_settings({KEY_AGENT_RUNTIME: provider.name})
-    await apply_runtime_credentials(settings)
     return factory_readiness(settings)
 
 
@@ -214,17 +205,17 @@ async def disconnect_runtime(settings: Settings, store: Store) -> FactoryReadine
     else:
         settings.openai_api_key = None
     await store.set_factory_settings({KEY_AGENT_RUNTIME: settings.agent_runtime})
-    await apply_runtime_credentials(settings)
     return factory_readiness(settings)
 
 
 def _update_manifest(settings: Settings) -> None:
     """Keep the manifest in sync so ``openfactory up`` re-renders the same preset.
 
-    ``up`` renders the gateway from the manifest, so a cockpit switch that
-    only touched the database and ``.env`` would be reverted by the next
-    ``up``. A missing or unparsable manifest is skipped with a warning: the
-    database and ``.env`` still authoritatively configure the running stack.
+    ``up`` renders the runtime environment from the manifest, so a cockpit
+    switch that only touched the database and ``.env`` would be reverted by
+    the next ``up``. A missing or unparsable manifest is skipped with a
+    warning: the database and ``.env`` still authoritatively configure the
+    running stack.
     """
     path = settings.state_dir / MANIFEST_NAME
     if not path.is_file():
@@ -242,26 +233,19 @@ def _update_manifest(settings: Settings) -> None:
     save_manifest(manifest, path)
 
 
-def _render_gateway_config(settings: Settings) -> Path:
-    """Re-render the LiteLLM config the gateway container mounts read-only."""
-    output = settings.state_dir / _GATEWAY_CONFIG
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(render_litellm_config(settings), encoding="utf-8")
-    return output
-
-
 async def switch_model_connector(
     settings: Settings, store: Store, payload: SetupConnectorUpdate
 ) -> FactoryReadiness:
-    """Switch the model connector preset and apply it to the running gateway.
+    """Switch the model connector preset the backend's proxy forwards to.
 
     The preset is how, for example, an OpenCode Go subscriber points the
     factory away from the balance-billed Console default: selecting
     ``opencode-go`` applies the Go endpoint and the Go default coder model.
     The choice is persisted in the database, the generated ``.env``, and the
-    manifest, then only the LiteLLM service is recreated — the backend,
-    cockpit, and run state keep running. Custom endpoints
-    (``openai-compatible``) keep the base URL and model the operator set.
+    manifest, and takes effect immediately — the gateway proxy resolves the
+    upstream from the live settings, so no service restart is needed.
+    Custom endpoints (``openai-compatible``) keep the base URL and model the
+    operator set.
     """
     try:
         connector = get_model_connector(payload.connector)
@@ -292,8 +276,6 @@ async def switch_model_connector(
     await store.set_factory_settings(db_values)
     _update_env(settings.env_file_path, env_values)
     _update_manifest(settings)
-    _render_gateway_config(settings)
-    await apply_runtime_credentials(settings)
     return factory_readiness(settings)
 
 
@@ -352,9 +334,7 @@ async def connect_repository(
     if payload.connector == "github":
         if not token:
             raise SetupError("A GitHub token is required to connect a repository.")
-        repo, message = await _validate_github(
-            payload.repo.strip(), token, settings.github_api_url
-        )
+        repo, message = await _validate_github(payload.repo.strip(), token, settings.github_api_url)
     else:
         repo = payload.repo.strip()
         message = ""

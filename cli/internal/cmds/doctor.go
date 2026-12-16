@@ -2,11 +2,9 @@ package cmds
 
 import (
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"text/tabwriter"
-	"time"
 
 	"github.com/marianditt/openfactory/cli/internal/dockerx"
 	"github.com/marianditt/openfactory/cli/internal/statedir"
@@ -56,7 +54,6 @@ func Doctor(flags Flags) error {
 		{"manifest", filepath.Join(resolved.Dir, statedir.ManifestName)},
 		{"env file", resolved.EnvFile()},
 		{"compose stack", resolved.ComposeFile()},
-		{"gateway config", filepath.Join(resolved.Dir, "docker", "litellm", "config.yaml")},
 	}
 	for _, item := range required {
 		if _, err := os.Stat(item.path); err == nil {
@@ -71,11 +68,6 @@ func Doctor(flags Flags) error {
 		add("ok", "backend", fmt.Sprintf("%s — v%s, runtime %s", base, current.Version, current.AgentRuntime))
 	} else {
 		add("warn", "backend", base+" is not reachable (is the factory up?)")
-	}
-	if reachable("http://127.0.0.1:4000/health/liveliness") {
-		add("ok", "model gateway", "http://127.0.0.1:4000 answers")
-	} else {
-		add("warn", "model gateway", "http://127.0.0.1:4000 is not reachable (is the factory up?)")
 	}
 	if pending := getJSON(base + "/api/interrupts?status=pending"); pending > 0 {
 		add("warn", "inbox", fmt.Sprintf("%d pending decision(s)", pending))
@@ -108,14 +100,4 @@ func writable(dir string) bool {
 	}
 	os.Remove(probe)
 	return true
-}
-
-func reachable(url string) bool {
-	client := &http.Client{Timeout: 3 * time.Second}
-	response, err := client.Get(url)
-	if err != nil {
-		return false
-	}
-	defer response.Body.Close()
-	return response.StatusCode == 200
 }

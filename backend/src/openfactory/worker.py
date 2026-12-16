@@ -61,9 +61,9 @@ class Worker:
 
     async def _loop(self) -> None:
         while not self._stopping:
-            # Keep queued runs queued while the gateway is still warming up or
-            # restarting. A wake-up re-probes immediately; otherwise the poll
-            # below retries once a second.
+            # Keep queued runs queued while the factory is not usable yet. A
+            # wake-up re-probes immediately; otherwise the poll below retries
+            # once a second.
             status = await self.readiness.check()
             if not status.ready:
                 if not self._blocked:

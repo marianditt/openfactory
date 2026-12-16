@@ -24,8 +24,8 @@ Layout (backend side), per instance:
                                           # mounted: session id, run id, the
                                           # per-instance key and its expiry
 
-`meta.json` keeps the key value because LiteLLM can only revoke a key it is
-handed back; the TTL bounds the blast radius if the file leaks.
+`meta.json` keeps the token value so the run can reattach after a backend
+restart; the TTL bounds the blast radius if the file leaks.
 """
 
 from __future__ import annotations
@@ -45,13 +45,13 @@ from typing import Any
 from ..config import Settings
 from ..connectors.models import KEY_MODELS
 from ..models import RunStatus
-from ..opencode.gateway import GatewayKey, GatewayKeyError, GatewayKeyManager
 from ..sandbox.docker import (
     RUN_LABEL,
     DockerSandbox,
     SandboxError,
     SandboxResult,
 )
+from ..tokens import GatewayKey, GatewayKeyError, TokenBroker
 from .base import AgentHandle, EmitFn
 
 logger = logging.getLogger(__name__)
@@ -81,7 +81,7 @@ _RATE_LIMIT_MARKERS = (
     "resource has been exhausted",
     "overloaded",
 )
-# Re-mint the key slightly before LiteLLM would expire it.
+# Re-mint the token slightly before the gateway proxy would reject it.
 _KEY_EXPIRY_MARGIN = timedelta(minutes=5)
 
 
@@ -186,11 +186,12 @@ class AgentRuntime:
         self,
         settings: Settings,
         *,
-        keys: GatewayKeyManager | None = None,
+        store=None,
+        keys: TokenBroker | None = None,
         sandbox: DockerSandbox | None = None,
     ) -> None:
         self.settings = settings
-        self.keys = keys or GatewayKeyManager(settings)
+        self.keys = keys or TokenBroker(settings, store)
         self.sandbox = sandbox or DockerSandbox(settings)
 
     # ── paths ────────────────────────────────────────────────────────────────
@@ -296,9 +297,7 @@ class AgentRuntime:
             result = await attempt()
         except SandboxError:
             raise
-        if result.returncode != 0 and looks_like_auth_failure(
-            result.stdout + result.stderr
-        ):
+        if result.returncode != 0 and looks_like_auth_failure(result.stdout + result.stderr):
             # The key may have been revoked or expired mid-run; mint a new one
             # and retry the send once.
             if emit is not None:
@@ -318,9 +317,7 @@ class AgentRuntime:
         meta.sends += 1
         meta.save(self._meta_path(instance_id))
 
-        rate_limited = result.returncode != 0 and looks_rate_limited(
-            result.stdout + result.stderr
-        )
+        rate_limited = result.returncode != 0 and looks_rate_limited(result.stdout + result.stderr)
         return SendOutcome(
             returncode=result.returncode,
             stdout=result.stdout,
@@ -329,9 +326,7 @@ class AgentRuntime:
             sends=meta.sends,
         )
 
-    async def close(
-        self, handle: AgentHandle, *, emit: EmitFn | None = None
-    ) -> None:
+    async def close(self, handle: AgentHandle, *, emit: EmitFn | None = None) -> None:
         """Revoke the instance key and delete the session state. Idempotent."""
         instance_id = handle.instance_id
         meta = _InstanceMeta.load(self._meta_path(instance_id))
@@ -357,7 +352,7 @@ class AgentRuntime:
     # ── keys ────────────────────────────────────────────────────────────────
 
     async def _mint_key(self, instance_id: str) -> GatewayKey:
-        # Session keys cover the stable `coder` alias and the switch namespace,
+        # Session tokens cover the stable `coder` alias and the switch namespace,
         # so whatever model the operator picks for the agent stays reachable.
         try:
             return await self.keys.issue(
@@ -370,16 +365,14 @@ class AgentRuntime:
             raise AgentRuntimeError(str(exc)) from exc
 
     async def _fresh_key(self, instance_id: str, meta: _InstanceMeta) -> GatewayKey:
-        """Return a usable key, re-minting when the stored one is expiring.
+        """Return a usable token, re-minting when the stored one is expiring.
 
-        An unknown expiry (LiteLLM did not report ``expires_at``) keeps the
-        stored key: minting per send would defeat the per-instance lifetime,
-        and an actually expired key is caught by the auth-retry in ``send``.
+        An unknown expiry keeps the stored token: minting per send would
+        defeat the per-instance lifetime, and an actually expired token is
+        caught by the auth-retry in ``send``.
         """
         expires = meta.key_expires_at
-        if meta.key and (
-            expires is None or expires - _KEY_EXPIRY_MARGIN > datetime.now(UTC)
-        ):
+        if meta.key and (expires is None or expires - _KEY_EXPIRY_MARGIN > datetime.now(UTC)):
             return GatewayKey(
                 key=meta.key,
                 alias=meta.key_alias,
@@ -435,7 +428,7 @@ async def reconcile_instances_detailed(settings: Settings, store) -> dict[str, A
     closed: list[str] = []
     stray = 0 if settings.testing else await _remove_stray_containers(settings)
 
-    runtime = AgentRuntime(settings)
+    runtime = AgentRuntime(settings, store=store)
     agents_dir = settings.agents_dir
     if not agents_dir.is_dir():
         return {"closed": closed, "stray_containers_removed": stray}
@@ -455,7 +448,8 @@ async def reconcile_instances_detailed(settings: Settings, store) -> dict[str, A
             await runtime.close(handle)
         except Exception:  # noqa: BLE001 - never block startup on cleanup
             logger.warning(
-                "could not close orphaned agent instance %s", instance.name,
+                "could not close orphaned agent instance %s",
+                instance.name,
                 exc_info=True,
             )
         closed.append(instance.name)
@@ -487,9 +481,7 @@ async def _remove_stray_containers(settings: Settings) -> int:
         )
         stdout, _ = await listing.communicate()
         ids = [
-            line.strip()
-            for line in stdout.decode(errors="replace").splitlines()
-            if line.strip()
+            line.strip() for line in stdout.decode(errors="replace").splitlines() if line.strip()
         ]
         for container_id in ids:
             removal = await asyncio.create_subprocess_exec(

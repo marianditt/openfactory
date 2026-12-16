@@ -12,7 +12,7 @@ func TestImageRefsFromCompose(t *testing.T) {
 	path := filepath.Join(dir, "compose.yaml")
 	content := "" +
 		"services:\n" +
-		"  litellm-db:\n" +
+		"  helper:\n" +
 		"    image: postgres:16-alpine\n" +
 		"  backend:\n" +
 		"    image: \"ghcr.io/marianditt/openfactory-backend:v1.2.3\"\n" +

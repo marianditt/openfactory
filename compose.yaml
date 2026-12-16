@@ -1,63 +1,6 @@
 name: ${OPENFACTORY_PROJECT_NAME:-openfactory}
 
 services:
-  litellm-db:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: litellm
-      POSTGRES_PASSWORD: ${LITELLM_DB_PASSWORD:-openfactory-local}
-      POSTGRES_DB: litellm
-    volumes:
-      - ./.openfactory/data/postgres:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
-      interval: 5s
-      timeout: 5s
-      retries: 12
-    labels:
-      - openfactory.managed=true
-    networks:
-      - default
-
-  litellm:
-    image: ghcr.io/berriai/litellm:main-stable
-    restart: unless-stopped
-    command: ["--config", "/app/config.yaml", "--host", "0.0.0.0", "--port", "4000"]
-    volumes:
-      - ./.openfactory/docker/litellm/config.yaml:/app/config.yaml:ro
-    env_file:
-      - path: ./.openfactory/.env
-        required: false
-    environment:
-      # Secrets come from env_file (.openfactory/.env) and must NOT be
-      # re-declared here: `environment:` overrides env_file, and ${VAR:-}
-      # interpolation reads the compose process (or --env-file), so a missing
-      # shell export would clobber the real key with an empty string.
-      # Virtual keys are stored in Postgres; without it LiteLLM refuses
-      # /key/generate with "DB not connected".
-      DATABASE_URL: postgresql://litellm:${LITELLM_DB_PASSWORD:-openfactory-local}@litellm-db:5432/litellm
-    ports:
-      - "4000:4000"
-    depends_on:
-      litellm-db:
-        condition: service_healthy
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=5)\"",
-        ]
-      interval: 5s
-      timeout: 10s
-      retries: 24
-      start_period: 30s
-    labels:
-      - openfactory.managed=true
-    networks:
-      - default
-      - sandbox
-
   backend:
     build: ${OPENFACTORY_BACKEND_CONTEXT:-./backend}
     restart: unless-stopped
@@ -74,9 +17,11 @@ services:
       # Same bridge for persistent agent sessions (mounted per send).
       OPENFACTORY_AGENTS_DIR: /data/agents
       OPENFACTORY_HOST_AGENTS_DIR: ${PWD}/.openfactory/data/agents
-      OPENFACTORY_LITELLM_BASE_URL: http://litellm:4000
+      # Sandboxes reach the backend's model-gateway proxy on the sandbox
+      # network: they present a per-run token, and only the backend holds
+      # the real provider credential.
       OPENFACTORY_SANDBOX_NETWORK: openfactory-sandbox
-      OPENFACTORY_SANDBOX_LITELLM_BASE_URL: http://litellm:4000/v1
+      OPENFACTORY_SANDBOX_GATEWAY_BASE_URL: http://backend:8000/gateway/v1
       OPENFACTORY_PLUGIN_PATH: /plugins
       # Per-agent skills: the backend seeds the defaults here on startup and
       # an operator's edit always wins.
@@ -84,8 +29,8 @@ services:
       # The generated state dir, mounted read-write so cockpit setup can persist
       # secrets back to the canonical .env file.
       OPENFACTORY_STATE_DIR: /state
-      # Credential changes recreate only the gateway through Compose. The host
-      # project is mounted at its own path below so Compose can see the stack.
+      # Stack upgrades drive Compose from inside the backend. The host project
+      # is mounted at its own path below so Compose can see the stack.
       OPENFACTORY_PROJECT_NAME: ${OPENFACTORY_PROJECT_NAME:-openfactory}
       OPENFACTORY_PROJECT_DIR: ${PWD}
       OPENFACTORY_COMPOSE_FILE: ${PWD}/.openfactory/compose.yaml
@@ -99,13 +44,11 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     ports:
       - "${OPENFACTORY_API_PORT:-8000}:8000"
-    depends_on:
-      litellm:
-        condition: service_healthy
     labels:
       - openfactory.managed=true
     networks:
       - default
+      - sandbox
 
   cockpit:
     build: ${OPENFACTORY_COCKPIT_CONTEXT:-./cockpit}

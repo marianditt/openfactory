@@ -1,7 +1,6 @@
 // Package assets embeds the release stack files the CLI seeds into the
 // state directory. They are the single source: CI renders the GitHub
-// Release `compose.yaml` asset from the same template, and a backend test
-// guards the LiteLLM config against drift from the backend's own renderer.
+// Release `compose.yaml` asset from the same template.
 package assets
 
 import (
@@ -11,9 +10,6 @@ import (
 
 //go:embed compose.release.yaml
 var releaseCompose string
-
-//go:embed litellm-config.yaml
-var litellmConfig string
 
 //go:embed manifest.yaml
 var manifest string
@@ -35,10 +31,6 @@ const VersionPlaceholder = "__VERSION__"
 func ReleaseCompose(version string) string {
 	return strings.ReplaceAll(releaseCompose, VersionPlaceholder, version)
 }
-
-// LiteLLMConfig returns the default model gateway config. It matches what
-// the backend renders for the default connector.
-func LiteLLMConfig() string { return litellmConfig }
 
 // Manifest returns the minimal factory manifest seeded on first run.
 func Manifest() string { return manifest }

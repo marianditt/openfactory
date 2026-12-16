@@ -177,7 +177,7 @@ class Settings(BaseSettings):
     # Models / connectors
     model_connector: str = "opencode-zen"
     # Console pay-as-you-go serves OpenAI chat completions under /openai/v1;
-    # LiteLLM appends /chat/completions to this base.
+    # the backend's proxy appends /chat/completions to this base.
     zen_base_url: str = "https://opencode.ai/inference/openai/v1"
     zen_coder_model: str = "claude-opus-5"
     # The planner interviews and drafts issues: a haiku/mini-class model is
@@ -203,32 +203,40 @@ class Settings(BaseSettings):
     # subdirectory of the factory directory).
     sandbox_build_context: Path | None = Field(
         default=None,
+        validation_alias=AliasChoices("OPENFACTORY_SANDBOX_BUILD_CONTEXT", "sandbox_build_context"),
+    )
+    # Where the sandbox reaches the backend's model-gateway proxy. Compose
+    # overrides this with the container-network URL; the default serves a
+    # backend running on the host (the sandbox's docker run adds the
+    # host-gateway entry).
+    sandbox_gateway_base_url: str = Field(
+        default="http://host.docker.internal:8000/gateway/v1",
         validation_alias=AliasChoices(
-            "OPENFACTORY_SANDBOX_BUILD_CONTEXT", "sandbox_build_context"
+            "OPENFACTORY_SANDBOX_GATEWAY_BASE_URL",
+            # Pre-proxy installs pointed the sandbox at the LiteLLM sidecar.
+            "OPENFACTORY_SANDBOX_LITELLM_BASE_URL",
         ),
     )
-    sandbox_litellm_base_url: str = "http://litellm:4000/v1"
     sandbox_timeout: int = 1800
     sandbox_uid: int = 1000
     sandbox_gid: int = 1000
 
-    # LiteLLM gateway credentials. These keep their conventional names (no
-    # prefix) so LiteLLM and the CLI can share them with the rest of the stack.
+    # Model credentials. `OPENCODE_API_KEY` keeps its conventional name (no
+    # prefix) so the CLI can share it with the rest of the stack. The backend's
+    # gateway proxy holds these server-side; sandboxes only ever hold a
+    # per-run token.
     opencode_api_key: str | None = Field(default=None, validation_alias="OPENCODE_API_KEY")
     openai_api_key: str | None = None
-    litellm_base_url: str = "http://localhost:4000"
-    litellm_master_key: str = Field(
-        default="sk-openfactory-master", validation_alias="LITELLM_MASTER_KEY"
-    )
-    # Issue short-lived per-invocation gateway keys instead of handing the master
-    # key to the sandbox.
+    # How long the proxy waits on the upstream model provider per request.
+    gateway_timeout: int = 600
+    # Issue short-lived per-run gateway tokens instead of one shared token.
     sandbox_virtual_keys: bool = True
     sandbox_virtual_key_ttl: str = "2h"
 
     # Persistent agent sessions. One OpenCode session per run: each send starts a
     # fresh sandbox container that mounts the per-run session directory and
     # continues the same conversation, so restarts, interrupts, and idle waits
-    # are harmless. The per-instance key is revoked when the run closes.
+    # are harmless. The per-instance token is revoked when the run closes.
     agent_key_ttl: str = "24h"
     agent_rate_limit_retries: int = 2
     agent_rate_limit_backoff: int = 60

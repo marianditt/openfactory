@@ -8,19 +8,19 @@ source, the alias is the stable handle.
 
 ## Upstream vs downstream
 
-Direction is relative to the gateway:
+Direction is relative to the gateway proxy:
 
 ```
-OpenCode (sandbox)  ──request──▶  LiteLLM  ──request──▶  model provider
-   downstream                    proxy                     upstream
+OpenCode (sandbox)  ──request──▶  backend proxy  ──request──▶  model provider
+    downstream                      (in-process)                upstream
 ```
 
-- **Downstream** — toward the consumer. OpenCode and the backend are downstream of the gateway.
+- **Downstream** — toward the consumer. OpenCode and the sandbox are downstream of the proxy.
 - **Upstream** — toward the source. The provider/model that actually generates tokens is upstream.
-- An **upstream model** is therefore the real model behind a LiteLLM alias.
+- An **upstream model** is therefore the real model behind a stable alias.
 
-Because the alias is stable, we can swap providers or models, add retries/fallbacks, and
-scope keys **without touching agent prompts or OpenCode config**.
+Because the alias is stable, we can swap providers or models and scope
+credentials **without touching agent prompts or OpenCode config**.
 
 In a pipeline sense "upstream" can also mean an earlier stage of processing. Here it
 always refers to the provider side unless stated otherwise.
@@ -29,17 +29,19 @@ always refers to the provider side unless stated otherwise.
 
 ```
 agent (factory/coder | factory/planner)
-  → OpenCode custom provider "factory" (OpenAI-compatible, baseURL = LiteLLM)
-  → LiteLLM alias ("coder" | "planner")
+  → OpenCode custom provider "factory" (OpenAI-compatible, baseURL = the backend's gateway)
+  → gateway alias ("coder" | "planner")
   → upstream model (e.g. OpenCode Console "claude-opus-5"; the planner rides a
     cheap-but-effective haiku/mini-class model such as "claude-haiku-5-5")
 ```
 
-Only LiteLLM holds the upstream API key. The sandbox sees a LiteLLM URL and a short-lived virtual
-key (`OPENFACTORY_LLM_KEY`) scoped to both agents' aliases plus the runtime-switching
-`switch/*` namespace, issued and revoked per agent invocation. The planner's interviews and
-issue drafting do not need the implementer's model — a cheaper one keeps plan runs frugal
-without touching prompts.
+Only the backend holds the upstream API key. The sandbox sees a backend URL and a
+short-lived gateway token (`OPENFACTORY_LLM_KEY`) scoped to both agents' aliases plus
+the runtime-switching `switch/*` namespace, issued and revoked per agent session.
+The proxy validates the token, rewrites the alias to the concrete model, attaches the
+real credential (and the connector's session header), and streams the answer back.
+The planner's interviews and issue drafting do not need the implementer's model — a
+cheaper one keeps plan runs frugal without touching prompts.
 
 ## Connectors
 
@@ -51,9 +53,10 @@ without touching prompts.
 
 The cockpit's setup page is the primary way to choose: switching a connector applies that
 preset's endpoint and default models (`opencode-go` → the Go endpoint with `glm-5.3`; its
-planner preset stays on a Go-side model, since Go does not serve the Claude family),
-persists the choice in the database, `.openfactory/.env`, and the manifest, then recreates
-only the gateway service. Each preset's per-model billability is checked by the picker's
+planner preset stays on a Go-side model, since Go does not serve the Claude family)
+and persists the choice in the database, `.openfactory/.env`, and the manifest. The
+proxy resolves the preset from the live settings, so the switch applies immediately —
+no service restart. Each preset's per-model billability is checked by the picker's
 live preflight — the provider's own message names the model and what it is billed from.
 
 For a manual or scripted install, the same preset is configured with:
@@ -91,18 +94,18 @@ Then start the stack:
 make up                           # seeds .openfactory/ and starts the Compose stack
 ```
 
-`openfactory up` seeds the default gateway config at
-`.openfactory/docker/litellm/config.yaml` (matching the connector preset) on
-first run. The preset is recorded in `.openfactory/openfactory.yaml`; when
-the cockpit switches connectors, the backend re-renders the gateway config
-and persists the preset. Changing the agent runtime credential in the
-cockpit recreates only the gateway service so LiteLLM reads the new key; the
-rest of the stack stays up.
+`openfactory up` seeds the generated `.env` and the manifest on first run. The
+preset is recorded in `.openfactory/openfactory.yaml`; when the cockpit
+switches connectors, it persists the preset and the backend's proxy picks it
+up from the live settings on the next request. Changing the agent runtime
+credential in the cockpit updates the `.env` and the in-memory settings the
+same way — no service restart is involved.
 
 ### OpenCode notes
 
-- OpenCode's OpenAI-compatible surfaces are sufficient for LiteLLM. Console serves chat
-  completions under `/openai/v1`; LiteLLM appends `/chat/completions` to the configured base.
+- OpenCode's OpenAI-compatible surfaces are sufficient for the gateway proxy.
+  Console serves chat completions under `/openai/v1`; the proxy appends
+  `/chat/completions` to the configured base.
 - Model IDs evolve. Check `https://opencode.ai/inference/openai/v1/models` (Console) or
   `https://opencode.ai/inference/go/openai/v1/models` (Go), then update
   `OPENFACTORY_ZEN_CODER_MODEL` and re-render.
@@ -154,7 +157,11 @@ top bar and Settings page.
 ## Adding a connector
 
 Implement the `ModelConnector` protocol (`backend/src/openfactory/connectors/models.py`):
-a `name`, a `description`, and `litellm_config(settings)` returning a LiteLLM mapping. Register
+a `name`, a `description`, and optionally the preset fields
+(`default_base_url`, `default_coder_model`, `default_planner_model`) that the
+cockpit applies when the connector is selected. The backend resolves every
+request's upstream from the active settings, so a connector only needs to
+describe its endpoint and defaults. Register
 it with `register_model_connector`, or drop it into the plugins directory
 (`<state>/openfactory_plugins/`, or the path in `OPENFACTORY_PLUGIN_PATH`) as a module that
 registers itself at import time — copy the pattern from an existing connector.
@@ -164,7 +171,10 @@ into packaging/entry points.
 
 ## Failure handling
 
-LiteLLM owns retries and fallbacks. The backend observes failures through the sandbox exit
-code, the agent's emitted result, and proxy health. Per-invocation virtual keys isolate spend and
-failures; if a key cannot be issued the run fails with the gateway error rather than falling back
-silently.
+The proxy passes provider responses through unchanged, so the provider's own
+error text (rate limits, auth, entitlement) reaches the agent's output
+intact. The backend's send loop reacts: rate-limited sends are retried with
+backoff, an auth-looking failure re-mints the session token once, and
+anything else fails the run with the surfaced message. Per-run tokens isolate
+spend and failures; if a token cannot be issued the run fails with that
+error rather than falling back silently.

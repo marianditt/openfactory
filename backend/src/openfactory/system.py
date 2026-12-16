@@ -29,7 +29,6 @@ import httpx
 
 from . import __version__
 from .config import Settings
-from .gateway import compose_command
 from .manifest import COMPOSE_NAME, ENV_NAME
 from .models import SystemUpgrade, SystemVersion
 
@@ -42,6 +41,18 @@ ASSET_COMPOSE = "compose.yaml"
 
 _CHECK_TTL_SECONDS = 600.0
 _latest_cache: dict[str, object] = {"fetched_at": 0.0, "release": None}
+
+
+def compose_command() -> list[str] | None:
+    """The Compose invocation available to this install, or ``None``."""
+    binary = shutil.which("docker-compose")
+    if binary:
+        return [binary]
+    # Compose v2 is a Docker CLI plugin. Debian's backend image installs the
+    # standalone binary, but a host-style image may only expose the plugin.
+    if shutil.which("docker"):
+        return ["docker", "compose"]
+    return None
 
 
 class UpgradeError(ValueError):
@@ -129,9 +140,7 @@ async def version_status(settings: Settings) -> SystemVersion:
 def _compose_paths(settings: Settings) -> tuple[str, str, str]:
     """(host state dir, host compose file, host env file) for this install."""
     state = os.environ.get("OPENFACTORY_PROJECT_DIR") or str(settings.state_dir)
-    compose = os.environ.get("OPENFACTORY_COMPOSE_FILE") or str(
-        Path(state) / COMPOSE_NAME
-    )
+    compose = os.environ.get("OPENFACTORY_COMPOSE_FILE") or str(Path(state) / COMPOSE_NAME)
     env_file = os.environ.get("OPENFACTORY_ENV_FILE") or str(Path(state) / ENV_NAME)
     return state, compose, env_file
 
@@ -144,15 +153,14 @@ async def _download_compose(url: str) -> str:
         raise UpgradeError(f"could not download the release Compose file: {exc}") from exc
     if response.status_code >= 400:
         raise UpgradeError(
-            f"the release Compose file returned {response.status_code}; "
-            "try again in a moment"
+            f"the release Compose file returned {response.status_code}; try again in a moment"
         )
     content = response.text
-    required = ("openfactory-backend:", "litellm:", "litellm-db:", "OPENFACTORY_STATE_DIR")
+    required = ("openfactory-backend:", "openfactory-cockpit:", "OPENFACTORY_STATE_DIR")
     if not all(token in content for token in required):
         raise UpgradeError(
             "the downloaded Compose file does not look like a compatible "
-            "OpenFactory stack (missing gateway, database, or state mount)"
+            "OpenFactory stack (missing the backend, cockpit, or state mount)"
         )
     return content
 

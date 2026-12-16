@@ -142,6 +142,10 @@ class DockerSandbox:
         argv += [
             "--network",
             self.settings.sandbox_network,
+            # Lets the sandbox reach a backend running on the host through
+            # host.docker.internal; Compose deployments use container DNS.
+            "--add-host",
+            "host.docker.internal:host-gateway",
             "--read-only",
             "--tmpfs",
             "/tmp:rw,noexec,nosuid,size=256m,mode=1777",
@@ -335,9 +339,7 @@ class DockerSandbox:
             raise
         if build.returncode != 0:
             detail = (stderr or stdout).decode(errors="replace").strip()
-            raise SandboxError(
-                f"could not rebuild sandbox image {image}: {detail[-2000:]}"
-            )
+            raise SandboxError(f"could not rebuild sandbox image {image}: {detail[-2000:]}")
 
     async def run(
         self,
@@ -409,11 +411,7 @@ async def remove_run_containers(settings: Settings, run_id: str) -> int:
     except (OSError, TimeoutError):
         logger.warning("could not list the sandbox containers for run %s", run_id)
         return 0
-    ids = [
-        line.strip()
-        for line in stdout.decode(errors="replace").splitlines()
-        if line.strip()
-    ]
+    ids = [line.strip() for line in stdout.decode(errors="replace").splitlines() if line.strip()]
     for container_id in ids:
         try:
             removal = await asyncio.create_subprocess_exec(
@@ -432,7 +430,5 @@ async def remove_run_containers(settings: Settings, run_id: str) -> int:
                 run_id,
             )
     if ids:
-        logger.warning(
-            "removed %d leftover sandbox container(s) for run %s", len(ids), run_id
-        )
+        logger.warning("removed %d leftover sandbox container(s) for run %s", len(ids), run_id)
     return len(ids)

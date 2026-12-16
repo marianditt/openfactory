@@ -270,7 +270,7 @@ async def remove_runtime(request: Request) -> FactoryReadiness:
 async def setup_connector(
     payload: SetupConnectorUpdate, request: Request
 ) -> FactoryReadiness:
-    """Switch the model connector preset (recreates only the gateway)."""
+    """Switch the model connector preset (applies immediately, no restart)."""
     state = _state(request)
     store = getattr(state, "store", None)
     if store is None:

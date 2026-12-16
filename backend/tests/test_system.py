@@ -10,7 +10,6 @@ import pytest
 
 from openfactory import __version__
 from openfactory.config import Settings
-from openfactory.connectors.models import render_litellm_config
 from openfactory.system import (
     UpgradeError,
     _download_compose,
@@ -20,17 +19,6 @@ from openfactory.system import (
     start_upgrade,
     version_status,
 )
-
-# The CLI embeds its own copy of the default gateway config; this keeps the
-# two from drifting apart (the backend re-renders on connector switches).
-CLI_ASSET = Path(__file__).resolve().parents[2] / "cli" / "internal" / "assets"
-
-
-def test_default_gateway_config_matches_the_cli_seed() -> None:
-    asset = CLI_ASSET / "litellm-config.yaml"
-    if not asset.is_file():  # source layout only; wheels ship no cli/
-        pytest.skip("cli asset layout not present")
-    assert render_litellm_config(Settings()) == asset.read_text(encoding="utf-8")
 
 
 def test_parse_version() -> None:
@@ -105,6 +93,29 @@ async def test_download_rejects_an_incompatible_compose_file(monkeypatch) -> Non
     monkeypatch.setattr("openfactory.system.httpx.AsyncClient", client_factory)
     with pytest.raises(UpgradeError, match="compatible"):
         await _download_compose("https://example.com/compose.yaml")
+
+
+@pytest.mark.asyncio
+async def test_download_accepts_a_proxy_only_compose_file(monkeypatch) -> None:
+    """A stack without the retired LiteLLM sidecar must still upgrade."""
+    original = httpx.AsyncClient
+    modern = (
+        "services:\n"
+        "  openfactory-backend:\n"
+        "    image: ghcr.io/marianditt/openfactory-backend:v9.9.9\n"
+        "  openfactory-cockpit:\n"
+        "    image: ghcr.io/marianditt/openfactory-cockpit:v9.9.9\n"
+        "volumes:\n"
+        "  - ${OPENFACTORY_STATE_DIR}:/state\n"
+    )
+
+    def client_factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(lambda request: httpx.Response(200, text=modern))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr("openfactory.system.httpx.AsyncClient", client_factory)
+    content = await _download_compose("https://example.com/compose.yaml")
+    assert "openfactory-backend:" in content
 
 
 def test_upgrade_helper_carries_the_host_paths(monkeypatch, tmp_path: Path) -> None:

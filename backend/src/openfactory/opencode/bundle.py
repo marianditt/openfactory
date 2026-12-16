@@ -207,9 +207,7 @@ def _agents_md(agent: str) -> str:
 
 
 def _agent_files(settings: Settings, agent: str = "implementer") -> dict[str, str]:
-    default_skill = (
-        DEFAULT_PLANNER_SKILL if agent == "planner" else DEFAULT_IMPLEMENTER_SKILL
-    )
+    default_skill = DEFAULT_PLANNER_SKILL if agent == "planner" else DEFAULT_IMPLEMENTER_SKILL
     return {
         ".opencode/agents/factory-implementer.md": textwrap.dedent(
             f"""\
@@ -278,9 +276,7 @@ def _agent_files(settings: Settings, agent: str = "implementer") -> dict[str, st
             OPENFACTORY_RESULT: {{"status":"done","summary":"<one line>","issues":[{{"title":"<imperative and specific>","cluster":"<coherent area>","body":"<markdown: goal, scope, touchpoints, acceptance criteria>"}}]}}
             """
         ),
-        ".opencode/skills/openfactory/SKILL.md": agent_skill(
-            settings, agent, default_skill
-        ),
+        ".opencode/skills/openfactory/SKILL.md": agent_skill(settings, agent, default_skill),
         "AGENTS.md": _agents_md(agent),
     }
 
@@ -299,6 +295,10 @@ def _opencode_config(
     (persisted in the database). OpenCode keeps sending the alias; only the
     binding changes. ``agent`` selects whose definition is the workspace's
     default; the send command also passes ``--agent`` explicitly.
+
+    The provider points at the backend's gateway proxy: OpenCode presents the
+    per-run token (`OPENFACTORY_LLM_KEY`) and the backend swaps in the real
+    upstream credential, which the sandbox never sees.
     """
     if model_id:
         coder_entry = {"modelID": model_id, "name": f"Factory Coder ({model_id})"}
@@ -335,7 +335,7 @@ def _opencode_config(
                 "env": ["OPENFACTORY_LLM_KEY"],
                 "package": "@opencode/ai/providers/openai-compatible",
                 "settings": {
-                    "baseURL": settings.sandbox_litellm_base_url,
+                    "baseURL": settings.sandbox_gateway_base_url,
                     "apiKey": "{env:OPENFACTORY_LLM_KEY}",
                 },
                 "models": {
@@ -361,9 +361,7 @@ def write_bundle(
     injected — one workspace serves one run of one workflow.
     """
     (workspace / "opencode.json").write_text(
-        json.dumps(
-            _opencode_config(settings, model_id, planner_model_id, agent), indent=2
-        ),
+        json.dumps(_opencode_config(settings, model_id, planner_model_id, agent), indent=2),
         encoding="utf-8",
     )
     for relative, content in _agent_files(settings, agent).items():

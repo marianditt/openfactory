@@ -17,10 +17,10 @@ from openfactory.connectors.repos import register_repo_provider
 from openfactory.events import EventBus, EventRecorder
 from openfactory.manifest import AgentConfig, Manifest, load_manifest, save_manifest
 from openfactory.models import InterruptStatus, RunCreate, RunStatus
-from openfactory.opencode.gateway import GatewayKeyManager
 from openfactory.sandbox.docker import DockerSandbox, _pump_stream
 from openfactory.store import Store
 from openfactory.testing import FakeAgent, FixtureRepoProvider
+from openfactory.tokens import TokenBroker, token_hash
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -102,9 +102,7 @@ async def test_sandbox_cancellation_stops_the_container(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A cancelled sandbox wait must not leave its container running."""
-    settings = Settings(
-        _env_file=None, host_workspaces_dir=tmp_path, sandbox_timeout=60
-    )
+    settings = Settings(_env_file=None, host_workspaces_dir=tmp_path, sandbox_timeout=60)
     monkeypatch.setattr(DockerSandbox, "_binary", lambda self: "/usr/bin/docker")
     launched: list[list[str]] = []
     removed: list[str] = []
@@ -224,34 +222,28 @@ async def test_sandbox_rebuilds_a_pruned_image_and_retries(
     assert sum(call[1] == "run" for call in calls) == 2
 
 
-async def test_gateway_issues_and_revokes_virtual_key() -> None:
-    calls: list[tuple[str, str]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        calls.append((request.method, request.url.path))
-        assert request.headers.get("authorization") == "Bearer master-key"
-        if request.url.path == "/key/generate":
-            import json
-
-            payload = json.loads(request.content)
-            assert payload["models"] == ["coder"]
-            assert payload["metadata"]["run_id"] == "run_1"
-            return httpx.Response(200, json={"key": "sk-virtual"})
-        return httpx.Response(200, json={})
-
+async def test_gateway_issues_and_revokes_virtual_key(tmp_path: Path) -> None:
     settings = Settings(
         _env_file=None,
         sandbox_virtual_keys=True,
-        litellm_master_key="master-key",
-        litellm_base_url="https://litellm.test",
+        db_path=tmp_path / "openfactory.db",
     )
-    manager = GatewayKeyManager(settings, transport=httpx.MockTransport(handler))
-    key = await manager.issue("run_1", "factory-implementer")
-    assert key.key == "sk-virtual"
+    store = Store(tmp_path / "openfactory.db")
+    await store.init()
+    broker = TokenBroker(settings, store)
+
+    key = await broker.issue("run_1", "factory-implementer", models=["coder"])
+    assert key.key.startswith("ofk_")
     assert key.virtual is True
-    await manager.revoke(key)
-    assert ("POST", "/key/generate") in calls
-    assert ("POST", "/key/delete") in calls
+    # The store keeps only the hash; the token itself never lands in the DB.
+    row = await store.get_gateway_token(token_hash(key.key))
+    assert row is not None
+    assert row["run_id"] == "run_1"
+    assert row["models"] == ["coder"]
+    assert await store.get_gateway_token(token_hash("ofk_not-a-real-token")) is None
+
+    await broker.revoke(key)
+    assert await store.get_gateway_token(token_hash(key.key)) is None
 
 
 def test_container_path_env_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -350,41 +342,38 @@ def test_manifest_agents_roundtrip(tmp_path: Path) -> None:
     assert set(loaded.agents) == {"implementer", "planner"}
 
 
-def test_compose_gives_litellm_a_key_database() -> None:
+def test_compose_serves_the_gateway_from_the_backend() -> None:
     import yaml
 
     stack = yaml.safe_load((REPO_ROOT / "compose.yaml").read_text(encoding="utf-8"))
     services = stack["services"]
-    assert services["litellm-db"]["image"].startswith("postgres:")
-    litellm = services["litellm"]
-    assert "litellm-db" in litellm["depends_on"]
-    assert "DATABASE_URL" in litellm["environment"]
-    assert "5432" in litellm["environment"]["DATABASE_URL"]
-    # The key database must never be reachable from job sandboxes.
-    assert services["litellm-db"]["networks"] == ["default"]
-    # LiteLLM must be healthy before the backend starts, otherwise runs fail
-    # with "could not reach the LiteLLM gateway" (DNS/connect race on reset/up).
-    assert litellm["healthcheck"]["test"]
+    # The LiteLLM sidecar and its key database are gone: the backend's own
+    # proxy is the model gateway.
+    assert "litellm" not in services
+    assert "litellm-db" not in services
     backend = services["backend"]
-    depends = backend["depends_on"]
-    assert depends["litellm"]["condition"] == "service_healthy"
+    # Sandboxes reach the proxy over the sandbox network only.
+    assert "sandbox" in backend["networks"]
+    assert (
+        backend["environment"]["OPENFACTORY_SANDBOX_GATEWAY_BASE_URL"]
+        == "http://backend:8000/gateway/v1"
+    )
+    assert "depends_on" not in backend
 
 
 def test_compose_never_clobbers_env_file_secrets() -> None:
     import yaml
 
     stack = yaml.safe_load((REPO_ROOT / "compose.yaml").read_text(encoding="utf-8"))
-    for service in ("litellm", "backend", "cockpit"):
+    for service in ("backend", "cockpit"):
         env = stack["services"][service].get("environment", {})
         # `environment:` overrides env_file; re-declaring a secret here would
         # resolve ${VAR:-} from the compose process and replace the real key
         # with an empty string when the shell does not export it.
         assert "OPENCODE_API_KEY" not in env, service
         assert "OPENFACTORY_OPENAI_API_KEY" not in env, service
-        assert "LITELLM_MASTER_KEY" not in env, service
-    # The services that need secrets load them from the generated env file.
-    for service in ("litellm", "backend"):
-        assert "env_file" in stack["services"][service], service
+    # The backend loads its secrets from the generated env file.
+    assert "env_file" in stack["services"]["backend"]
 
 
 def test_plugin_registry_loads_model_connector(tmp_path: Path) -> None:
@@ -393,16 +382,12 @@ def test_plugin_registry_loads_model_connector(tmp_path: Path) -> None:
     (plugins / "demo.py").write_text(
         """
 from dataclasses import dataclass
-from typing import Any
-from openfactory.config import Settings
 from openfactory.connectors.models import register_model_connector
 
 @dataclass
 class DemoConnector:
     name: str = "demo-plugin"
     description: str = "demo"
-    def litellm_config(self, settings: Settings) -> dict[str, Any]:
-        return {}
 
 register_model_connector(DemoConnector())
 """,
@@ -738,27 +723,20 @@ async def test_agent_model_settings_survive_reopen(tmp_path: Path) -> None:
     assert await reopened.get_agent_model("implementer") == "kimi-k3"
 
 
-def test_litellm_config_offers_runtime_model_switching() -> None:
+def test_the_proxy_resolves_aliases_per_connector_defaults() -> None:
+    """The coder alias maps to the preset default; switching rides switch/*."""
     settings = Settings(_env_file=None, zen_coder_model="glm-5.3")
-    config = get_model_connector("opencode-go").litellm_config(settings)
+    connector = get_model_connector("opencode-go")
 
-    entries = {entry["model_name"]: entry for entry in config["model_list"]}
-    assert set(entries) == {"coder", "planner", "switch/*"}
+    # Selecting the Go preset applies its endpoint and default models.
+    assert connector.default_base_url == "https://opencode.ai/inference/go/openai/v1"
+    assert connector.default_coder_model == "glm-5.3"
 
-    coder = entries["coder"]["litellm_params"]
-    planner = entries["planner"]["litellm_params"]
-    switch = entries["switch/*"]["litellm_params"]
-    # The planner rides its own alias on the same upstream, behind its
-    # cheap-but-effective default model.
-    assert planner["model"] == "openai/claude-haiku-5-5"
-    assert planner["api_base"] == coder["api_base"]
-    assert planner["api_key"] == coder["api_key"]
-    assert planner["extra_headers"] == coder["extra_headers"]
-    # The wildcard passes any concrete id to the same upstream and key.
-    assert switch["model"] == "openai/*"
-    assert switch["api_base"] == coder["api_base"]
-    assert switch["api_key"] == coder["api_key"]
-    assert switch["extra_headers"] == coder["extra_headers"]
+    from openfactory.proxy import resolve_model
+
+    settings.zen_coder_model = connector.default_coder_model
+    assert resolve_model(settings, "coder") == "glm-5.3"
+    assert resolve_model(settings, "switch/kimi-k3") == "kimi-k3"
 
 
 async def test_connector_models_fetches_the_catalog() -> None:
@@ -1034,7 +1012,7 @@ def test_opencode_free_connector_is_removed() -> None:
 
 
 def test_opencode_go_connector_sends_session_header() -> None:
-    from openfactory.connectors.models import connector_requires_key
+    from openfactory.connectors.models import connector_requires_key, upstream
 
     settings = Settings(
         _env_file=None,
@@ -1042,29 +1020,27 @@ def test_opencode_go_connector_sends_session_header() -> None:
         zen_base_url="https://opencode.ai/inference/go/openai/v1",
         zen_coder_model="kimi-k3",
     )
-    config = get_model_connector("opencode-go").litellm_config(settings)
-
-    for entry in config["model_list"]:
-        params = entry["litellm_params"]
-        assert params["api_base"] == "https://opencode.ai/inference/go/openai/v1"
-        assert params["api_key"] == "os.environ/OPENCODE_API_KEY"
-        assert params["extra_headers"] == {"x-opencode-session": "ses_openfactory"}
+    base, key, session_header = upstream(settings)
+    assert base == "https://opencode.ai/inference/go/openai/v1"
+    assert key == settings.opencode_api_key
+    # Go rejects chat requests without the stable session header; the proxy
+    # attaches it server-side on every forwarded request.
+    assert session_header is True
     assert connector_requires_key("opencode-go") is True
 
 
 def test_opencode_zen_connector_targets_console_inference() -> None:
+    from openfactory.connectors.models import upstream
+
     settings = Settings(
         _env_file=None,
         model_connector="opencode-zen",
+        zen_base_url="https://opencode.ai/inference/openai/v1",
         zen_coder_model="claude-opus-5",
     )
-    config = get_model_connector("opencode-zen").litellm_config(settings)
-
-    for entry in config["model_list"]:
-        params = entry["litellm_params"]
-        assert params["api_base"] == "https://opencode.ai/inference/openai/v1"
-        assert params["api_key"] == "os.environ/OPENCODE_API_KEY"
-        assert "extra_headers" not in params
+    base, _, session_header = upstream(settings)
+    assert base == "https://opencode.ai/inference/openai/v1"
+    assert session_header is True  # Console routes per conversation too
 
 
 async def test_retry_run_creates_a_fresh_run_from_a_failed_one(tmp_path: Path) -> None:

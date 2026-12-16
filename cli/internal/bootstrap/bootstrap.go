@@ -4,8 +4,6 @@
 package bootstrap
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -19,14 +17,13 @@ import (
 )
 
 // dataChildren are the subdirectories of data/ that Compose bind-mounts.
-var dataChildren = []string{"postgres", "workspaces", "gitdirs", "mirrors", "agents"}
+var dataChildren = []string{"workspaces", "gitdirs", "mirrors", "agents"}
 
 // tree is every directory Docker must never have to create itself.
 func tree(state string) []string {
 	dirs := []string{
 		state,
 		filepath.Join(state, "data"),
-		filepath.Join(state, "docker", "litellm"),
 		filepath.Join(state, "skills"),
 		filepath.Join(state, "openfactory_plugins"),
 	}
@@ -65,17 +62,8 @@ func EnsureTree(state string) error {
 	return os.Remove(filepath.Join(state, ".write-test"))
 }
 
-func randomSecret() string {
-	buf := make([]byte, 24)
-	if _, err := rand.Read(buf); err != nil {
-		// Never block startup on entropy; fall back to something unique-ish.
-		return fmt.Sprintf("openfactory-%d", os.Getpid())
-	}
-	return hex.EncodeToString(buf)
-}
-
 // envContent renders the generated .env: defaults for everything the cockpit
-// can switch later, random gateway credentials, and empty secrets.
+// can switch later, and empty secrets.
 func envContent(prod bool, sandboxImage string) string {
 	mode := "dev"
 	if prod {
@@ -96,9 +84,7 @@ func envContent(prod bool, sandboxImage string) string {
 	fmt.Fprintf(&b, "OPENFACTORY_SANDBOX_IMAGE=%s\n", sandboxImage)
 	b.WriteString("OPENFACTORY_SANDBOX_NETWORK=openfactory-sandbox\n")
 	b.WriteString("OPENFACTORY_SANDBOX_VIRTUAL_KEYS=1\n\n")
-	b.WriteString("# Gateway\n")
-	fmt.Fprintf(&b, "LITELLM_MASTER_KEY=sk-%s\n", randomSecret())
-	fmt.Fprintf(&b, "LITELLM_DB_PASSWORD=%s\n", randomSecret())
+	b.WriteString("# Model credentials (the backend's proxy holds them server-side)\n")
 	b.WriteString("OPENCODE_API_KEY=\n")
 	b.WriteString("OPENFACTORY_OPENAI_API_KEY=\n")
 	b.WriteString("OPENFACTORY_GITHUB_TOKEN=\n\n")
@@ -111,7 +97,6 @@ func envContent(prod bool, sandboxImage string) string {
 type Seeded struct {
 	CreatedManifest bool
 	CreatedEnv      bool
-	CreatedGateway  bool
 }
 
 // EnsureState seeds the default files. The manifest, env, and gateway config
@@ -127,14 +112,6 @@ func EnsureState(resolved statedir.Resolved, version string) (Seeded, error) {
 			return seeded, err
 		}
 		seeded.CreatedManifest = true
-	}
-
-	gateway := filepath.Join(resolved.Dir, "docker", "litellm", "config.yaml")
-	if _, err := os.Stat(gateway); errors.Is(err, os.ErrNotExist) {
-		if err := os.WriteFile(gateway, []byte(assets.LiteLLMConfig()), 0o644); err != nil {
-			return seeded, err
-		}
-		seeded.CreatedGateway = true
 	}
 
 	envPath := resolved.EnvFile()

@@ -30,8 +30,9 @@ Milestone 1. It is the source of truth for how the pieces fit together.
   what the alias resolves to (OpenCode Console/Go, an OpenAI-compatible gateway, later
   Anthropic/AWS…). See [`models.md`](models.md).
 - **Sandbox** — an ephemeral container that runs headless OpenCode against a credential-free clone.
-- **Gateway** — the LiteLLM proxy. All model traffic flows through it; it owns retries, fallbacks,
-  virtual keys, and error signals.
+- **Gateway proxy** — the backend's built-in forwarding proxy. All model traffic flows through
+  it; it validates per-run gateway tokens, resolves the stable aliases, and holds the only copy
+  of the upstream credential.
 
 ## 2. Components
 
@@ -49,7 +50,7 @@ Cockpit ──REST + SSE──▶ Backend ──SQLite──▶ runs / events / 
                           ├─ SandboxDriver ──docker run──▶ sandbox container (OpenCode, persistent session)
                           │                          └──▶ gate container (static checks)
                           │
-                          └─ LiteLLM client ──▶ LiteLLM proxy ──▶ upstream provider(s)
+                          └─ Gateway proxy (in-process) ──▶ upstream provider(s)
 ```
 
 ### Backend (modular monolith)
@@ -67,7 +68,7 @@ time, this is simple and adequate.
 - `agents` — the production OpenCode AgentRunner (one per role: implementer and
   planner) plus the persistent-session
   runtime (`open` / `send` / `close`, per-instance directories and gateway
-  keys, startup reconciliation).
+  tokens, startup reconciliation).
 - `checks` — the static-checks gate: spec resolution, per-repo discovery, and
   the containerized gate runner. Plan runs skip it entirely.
 - `testing` — test-only FakeAgent, FakePlannerAgent, FakeGate, fixture repo
@@ -78,16 +79,21 @@ time, this is simple and adequate.
 - `opencode` — config injection, command building, result-protocol parsing.
 - `connectors` — repo providers (GitHub plus the shared local-directory base), issue trackers
   (`IssueTracker` protocol + registry, GitHub built in), and model connectors
-  (LiteLLM config), plus the local plugin registry.
-- `opencode` — bundle injection and per-invocation LiteLLM key management.
+  (upstream endpoints, presets, and catalog/preflight calls), plus the local plugin registry.
+- `tokens` — per-run gateway tokens: minting, scoping, expiry, and revocation,
+  backed by the `gateway_tokens` table (SHA-256 hashes only).
+- `proxy` — the model-gateway proxy: sandbox tokens in, provider keys out.
+  Validates the bearer token, rewrites the `coder`/`planner`/`switch/*`
+  aliases to concrete models, attaches the upstream credential and session
+  header, and streams the response back.
 - `paths` / `manifest` — canonical state layout and the manifest schema. The
   lifecycle CLI is a separate Go module in `cli/`; connector scaffolding ships
   as a documented template instead of generated code.
-- `gateway` — applies runtime credential changes by recreating only the LiteLLM service.
 - `system` — release version reporting and cockpit-driven stack upgrades.
 - `setup` / `runtimes` — cockpit-driven activation: readiness, runtime and repository
   connections, and the model connector preset (persisted in the database, `.env`, and the
-  manifest; the backend re-renders the gateway when the preset changes).
+  manifest; the proxy resolves the preset from the live settings, so changes
+  apply without a restart).
 - `api` — FastAPI routes + SSE.
 
 ### Packaging
@@ -273,12 +279,17 @@ The agent is untrusted. Layered controls:
    an `openfactory.managed` label; a startup reconciler removes strays after a crash.
 2. **Clean environment** — launched with an explicit allowlist of variables; no user session env,
    no SSH keys, no cloud credentials.
-3. **Scoped credentials** — only a per-run LiteLLM virtual key is injected,
-   minted when the run's session opens and revoked when it closes. A key that
-   expires while the run is paused on an interrupt is re-minted on the next
-   send. GitHub tokens never enter the sandbox (or the gate).
-4. **Network egress** — the sandbox joins an `internal` Docker network whose only other member is
-   LiteLLM. It cannot reach the backend, the internet, or the host.
+3. **Scoped credentials** — only a per-run gateway token is injected,
+   minted when the run's session opens and revoked when it closes. The token
+   is only useful against the backend's own proxy, which swaps in the real
+   upstream credential server-side; the provider key never enters the
+   sandbox. A token that expires while the run is paused on an interrupt is
+   re-minted on the next send. GitHub tokens never enter the sandbox (or the
+   gate).
+4. **Network egress** — the sandbox joins a dedicated Docker network with
+   internet egress (dependency installs need it); its model traffic goes
+   through the backend's gateway proxy, which is the only place a provider
+   credential exists.
 5. **Process hardening** — non-root user, `--cap-drop ALL`, `no-new-privileges`, pids/memory/CPU
    limits, wall-clock timeout.
 6. **OpenCode permissions** — explicit deny for `external_directory`, `.git/**`, factory-managed
@@ -323,7 +334,7 @@ workspace/commit/diff path is the same.
 Per job the backend writes a factory-managed bundle into the workspace:
 
 ```
-opencode.json                 providers → LiteLLM, permissions, model/agent defaults
+opencode.json                 providers → the backend's gateway, permissions, model/agent defaults
 .opencode/agents/*.md         implementer and planner agent definitions
 .opencode/skills/*/SKILL.md   injected skills (factory context, checks/interview policy)
 AGENTS.md                     repository instructions, tailored to the run's agent
@@ -379,34 +390,35 @@ Commands execute with `bash -lc`. The image ships the base toolchain (`uv`,
 that the gate runs in the same container before each check (e.g. to install
 dependencies). Setup output must be git-ignored: `commit` stages untracked files.
 
-## 10. LiteLLM gateway
+## 10. Model-gateway proxy
 
-- Compose service exposing an OpenAI-compatible API.
-- `model_list` maps the friendly name (`coder`) to the upstream model. It is **rendered from the
-  selected model connector** (seeded by `openfactory up`, re-rendered by the backend on connector
-  switches) instead of hand-edited.
-- Every connector also renders a `switch/*` wildcard entry: any concrete model id the connector
-  offers can ride `switch/<model>` to the same upstream. This powers **runtime model
-  switching** — the operator picks an agent's model in the cockpit, the choice is persisted in
-  the database (`agent_settings` table), and from the next run the OpenCode alias `factory/coder`
-  (or `factory/planner`) binds to `switch/<model>`. No gateway restart is needed (wildcard routing
-  and `["coder", "planner", "switch/*"]` key scopes are verified LiteLLM behavior).
+- The backend itself is the model gateway: a FastAPI route group under
+  `/gateway/v1` that the sandbox's OpenCode provider points at. There is no
+  gateway sidecar and no gateway key database — one fewer container, and one
+  fewer proxy hop in front of the provider's own gateway.
+- Aliases are resolved server-side: the request's `coder` / `planner` maps to
+  the concrete model of the **selected model connector** (persisted in the
+  database, `.env`, and the manifest by cockpit setup; the proxy reads the
+  live settings, so a switch applies without any restart).
+- Every connector also honors a `switch/*` namespace: any concrete model id
+  the connector offers can ride `switch/<model>`. This powers **runtime model
+  switching** — the operator picks an agent's model in the cockpit, the choice
+  is persisted in the database (`agent_settings` table), and from the next run
+  the OpenCode alias `factory/coder` (or `factory/planner`) binds to
+  `switch/<model>`.
 - Agents and OpenCode reference the stable aliases (`factory/coder`, `factory/planner`);
   swapping the connector or upstream model does not touch prompts or agent config. The
   planner rides a cheap-but-effective default (haiku/mini class) — interviews and issue
   drafting do not need the implementer's model.
-- Per-session virtual keys scope the sandbox to both agents' aliases **and** the `switch/*`
-  namespace (so the operator's choice stays reachable); the backend issues and revokes them.
-  If virtual keys are disabled, the master key is the local
-  development fallback and `/api/config` reports it.
-- Virtual keys need LiteLLM's key database. Compose runs a private `postgres:16-alpine` sidecar
-  (`litellm-db`) and sets `DATABASE_URL` on the gateway; its data lives under
-  `.openfactory/data/postgres`. The sidecar joins only the internal default network, never the
-  sandbox network or the host.
-- Retries/fallbacks and error mapping live at the proxy; the backend observes failures through
-  exit codes, agent output, and proxy health/logs.
-- OpenCode reaches it through a custom OpenAI-compatible provider whose `baseURL` points at the
-  proxy inside the sandbox network.
+- The sandbox authenticates with a **per-run gateway token** (`tokens.py`,
+  `gateway_tokens` table, SHA-256 hashes only). Tokens are scoped to both
+  agents' aliases **and** the `switch/*` namespace (so the operator's choice
+  stays reachable); the backend issues and revokes them. If per-run tokens
+  are disabled, a single shared non-expiring token is used — the provider
+  credential still never enters the sandbox.
+- Error mapping stays with the factory: the proxy passes provider responses
+  through unchanged (status and body), and the backend's send loop reacts to
+  rate limits and auth failures from the agent's output.
 
 ## 11. Extension points
 
@@ -417,12 +429,12 @@ dependencies). Setup output must be git-ignored: `commit` stages untracked files
 - **Agents** — add Markdown agent definitions under `.opencode/agents/` (bundled per run).
 - **Skills** — add `SKILL.md` folders under `.opencode/skills/`.
 - **Tools** — OpenCode built-ins, MCP servers, or plugins (`mcp` / `plugins` config).
-- **Models** — add a model connector that renders LiteLLM `model_list` entries; agents keep the
-  stable aliases.
+- **Models** — add a model connector that describes an upstream endpoint and
+  its default models; agents keep the stable aliases.
 - **Generated project state** — `openfactory up` initializes and writes everything under
   the state directory: `openfactory.yaml` (`apiVersion: openfactory/v1`, non-secret choices),
   `.env` (secrets, mode `0600`), the rendered `compose.yaml`,
-  `docker/litellm/config.yaml`, `openfactory_plugins/`, `skills/`, and runtime `data/`.
+  `openfactory_plugins/`, `skills/`, and runtime `data/`.
   In a source checkout the directory is `<repo>/.openfactory/`; for installed
   releases it is `${XDG_DATA_HOME:-~/.local/share}/openfactory`. It is safe to
   delete; `openfactory reset` removes it (optionally keeping `data/`), and

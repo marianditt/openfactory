@@ -1,17 +1,12 @@
 """Runtime readiness for the background worker.
 
-Compose ``depends_on`` only guards the *first* start of a container: if the
-model gateway is later recreated or keeps restarting, the backend stays up and
-the worker would hand a queued run straight to a gateway that is still warming
-up. That is how the retries after an upgrade failed: the first could not mint a
-gateway key, and the later ones reached OpenCode but lost the gateway mid-run
-when it restarted again.
-
-This module adds a cheap, cached gate in front of run claiming. A run stays
-queued until the configured agent runtime is connected and the model gateway's
-own readiness endpoint has been healthy for a short settle window. The gate
-never changes a run's status on its own; it only decides when a queued run is
-safe to start.
+The worker must not claim a queued run while the factory is not usable: an
+unactivated factory would burn the run on the first model call. This module
+is a cheap, cached gate in front of run claiming. A run stays queued until
+the factory is activated (credentials and repository connected); the
+model-gateway proxy is part of this process, so there is no separate service
+to wait for. The gate never changes a run's status on its own; it only
+decides when a queued run is safe to start.
 """
 
 from __future__ import annotations
@@ -21,8 +16,6 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
-
-import httpx
 
 from .config import Settings
 from .setup import factory_readiness
@@ -49,10 +42,10 @@ class ReadinessProbe(Protocol):
 class RuntimeReadiness:
     """Cached gate shared by the worker loop.
 
-    ``settle_seconds`` keeps a flapping gateway from being treated as ready on
-    the first lucky poll; ``cache_seconds`` keeps a queue of runs from probing
-    the gateway on every claim. Both are short enough to react quickly when a
-    service recovers.
+    ``settle_seconds`` keeps a briefly flapping state from being treated as
+    ready on the first lucky poll; ``cache_seconds`` keeps a queue of runs
+    from re-probing on every claim. Both are short enough to react quickly
+    when the factory is activated.
     """
 
     def __init__(
@@ -60,13 +53,11 @@ class RuntimeReadiness:
         settings: Settings,
         *,
         probe: ReadinessProbe | None = None,
-        transport: httpx.AsyncBaseTransport | None = None,
         settle_seconds: float = 5.0,
         cache_seconds: float = 2.0,
     ) -> None:
         self.settings = settings
         self.probe: ReadinessProbe = probe or self._probe_services
-        self._transport = transport
         self.settle_seconds = settle_seconds
         self.cache_seconds = cache_seconds
         self._last: Readiness | None = None
@@ -103,29 +94,13 @@ class RuntimeReadiness:
         return state
 
     async def _probe_services(self) -> Readiness:
-        reasons: list[str] = []
         readiness = factory_readiness(self.settings)
-        if not readiness.ready:
-            reasons.append("the factory is not activated (" + ", ".join(readiness.missing) + ")")
-
-        # Local test mode has no Compose gateway; production reaches it through
-        # the same base URL the backend uses for virtual keys.
-        if not self.settings.testing:
-            reasons.extend(await self._probe_gateway())
-        return Readiness(not reasons, tuple(reasons))
-
-    async def _probe_gateway(self) -> tuple[str, ...]:
-        url = f"{self.settings.litellm_base_url.rstrip('/')}/health/readiness"
-        headers = {"Authorization": f"Bearer {self.settings.litellm_master_key}"}
-        try:
-            async with httpx.AsyncClient(timeout=3.0, transport=self._transport) as client:
-                response = await client.get(url, headers=headers)
-        except httpx.HTTPError as exc:
-            logger.debug("model gateway readiness probe failed", exc_info=True)
-            return (f"the model gateway is unreachable ({exc.__class__.__name__})",)
-        if response.status_code != 200:
-            return (f"the model gateway is not ready (HTTP {response.status_code})",)
-        return ()
+        if readiness.ready:
+            return Readiness(True)
+        return Readiness(
+            False,
+            ("the factory is not activated (" + ", ".join(readiness.missing) + ")",),
+        )
 
 
 def always_ready() -> Callable[[], Awaitable[Readiness]]:

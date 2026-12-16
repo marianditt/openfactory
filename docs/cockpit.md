@@ -36,9 +36,11 @@ the operator can switch the runtime or repository at any time without restarting
 - **Agent runtime** — pick a coding-agent runtime (OpenCode today; unavailable runtimes are
   marked *coming soon*), paste its API key, and the key is validated live before it is saved.
   The key is write-only: it goes to `.openfactory/.env` and is never returned by the API.
-  Saving or clearing it recreates only the model gateway so LiteLLM reads the new credential.
-- **Model connector** — the preset the model gateway routes through. Switching applies the preset
-  and recreates only the gateway service. Model choice is per agent (Agents page), not global.
+  Saving or clearing it updates the settings the backend's gateway proxy reads, so the new
+  credential applies immediately.
+- **Model connector** — the preset the backend's gateway proxy routes through. Switching
+  applies the preset immediately, with no service restart. Model choice is per agent
+  (Agents page), not global.
 - **Repository** — enter `owner/name`, an optional default branch, and a repository token.
   The token is validated for read and push access before it is saved.
 - **Static checks (per repository)** — define or discover static checks for the connected repo.

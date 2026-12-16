@@ -37,13 +37,6 @@ async def _store(settings: Settings) -> Store:
     return store
 
 
-def _noop_apply():
-    async def apply(settings_: Settings) -> bool:
-        return False
-
-    return apply
-
-
 async def test_factory_boots_disconnected(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     readiness = setup.factory_readiness(settings)
@@ -60,18 +53,9 @@ async def test_connect_runtime_persists_secret_and_readiness(
     store = await _store(settings)
 
     async def ok(settings_: Settings, **kwargs: object) -> ModelPreflight:
-        return ModelPreflight(
-            model=settings_.model_connector, ok=True, reason="ok", message="ok"
-        )
+        return ModelPreflight(model=settings_.model_connector, ok=True, reason="ok", message="ok")
 
     monkeypatch.setattr(setup, "validate_model_key", ok)
-    applied: list[bool] = []
-
-    async def record_apply(settings_: Settings) -> bool:
-        applied.append(True)
-        return True
-
-    monkeypatch.setattr(setup, "apply_runtime_credentials", record_apply)
 
     readiness = await setup.connect_runtime(
         settings, store, SetupRuntimeUpdate(provider="opencode", api_key="sk-live")
@@ -80,9 +64,6 @@ async def test_connect_runtime_persists_secret_and_readiness(
     assert readiness.runtime_connected is True
     assert "repository" in readiness.missing
     assert readiness.ready is False
-    # The operator expects the credential to work immediately, not after a
-    # full-stack restart.
-    assert applied == [True]
     env = (tmp_path / "state" / ".env").read_text(encoding="utf-8")
     assert "OPENCODE_API_KEY=sk-live" in env
     # The secret is write-only: no readiness/config model carries it back.
@@ -128,15 +109,10 @@ async def test_connect_runtime_never_depends_on_model_billability(
     settings = _settings(tmp_path)
     store = await _store(settings)
 
-    async def valid_key_but_empty_balance(
-        settings_: Settings, **kwargs: object
-    ) -> ModelPreflight:
-        return ModelPreflight(
-            model=settings_.model_connector, ok=True, reason="ok", message="ok"
-        )
+    async def valid_key_but_empty_balance(settings_: Settings, **kwargs: object) -> ModelPreflight:
+        return ModelPreflight(model=settings_.model_connector, ok=True, reason="ok", message="ok")
 
     monkeypatch.setattr(setup, "validate_model_key", valid_key_but_empty_balance)
-    monkeypatch.setattr(setup, "apply_runtime_credentials", _noop_apply())
 
     readiness = await setup.connect_runtime(
         settings, store, SetupRuntimeUpdate(provider="opencode", api_key="oc_sk-go")
@@ -164,13 +140,6 @@ async def test_switch_model_connector_applies_the_go_preset(
     store = await _store(settings)
     manifest_path = tmp_path / "state" / "openfactory.yaml"
     save_manifest(Manifest(project=ProjectConfig(name="test")), manifest_path)
-    applied: list[bool] = []
-
-    async def record_apply(settings_: Settings) -> bool:
-        applied.append(True)
-        return True
-
-    monkeypatch.setattr(setup, "apply_runtime_credentials", record_apply)
 
     readiness = await setup.switch_model_connector(
         settings, store, SetupConnectorUpdate(connector="opencode-go")
@@ -179,23 +148,19 @@ async def test_switch_model_connector_applies_the_go_preset(
     assert settings.model_connector == "opencode-go"
     assert settings.zen_base_url == "https://opencode.ai/inference/go/openai/v1"
     assert settings.zen_coder_model == "glm-5.3"
-    # Only the gateway service is recreated; the rest of the stack stays up.
-    assert applied == [True]
     env = (tmp_path / "state" / ".env").read_text(encoding="utf-8")
     assert "OPENFACTORY_MODEL_CONNECTOR=opencode-go" in env
     assert "OPENFACTORY_ZEN_BASE_URL=https://opencode.ai/inference/go/openai/v1" in env
     assert "OPENFACTORY_ZEN_CODER_MODEL=glm-5.3" in env
     # The manifest follows, so the next `openfactory up` renders the same
-    # gateway instead of reverting the cockpit choice.
+    # preset instead of reverting the cockpit choice.
     manifest = load_manifest(manifest_path)
     assert manifest.models.connector == "opencode-go"
     assert manifest.models.zen_base_url == settings.zen_base_url
     assert manifest.models.zen_coder_model == "glm-5.3"
-    gateway = (tmp_path / "state" / "docker" / "litellm" / "config.yaml").read_text(
-        encoding="utf-8"
-    )
-    assert "go/openai/v1" in gateway
-    assert "glm-5.3" in gateway
+    # No sidecar gateway config exists anymore: the proxy resolves the preset
+    # from the live settings, so nothing else is written to disk.
+    assert not (tmp_path / "state" / "docker").exists()
     stored = await store.get_factory_settings()
     assert stored[setup.KEY_MODEL_CONNECTOR] == "opencode-go"
     assert stored[setup.KEY_MODEL_BASE_URL] == settings.zen_base_url
@@ -212,7 +177,6 @@ async def test_switch_model_connector_keeps_custom_endpoint_values(
     settings.openai_base_url = "https://llm.internal:8000/v1"
     settings.openai_coder_model = "custom-coder"
     store = await _store(settings)
-    monkeypatch.setattr(setup, "apply_runtime_credentials", _noop_apply())
 
     await setup.switch_model_connector(
         settings, store, SetupConnectorUpdate(connector="openai-compatible")
@@ -224,10 +188,6 @@ async def test_switch_model_connector_keeps_custom_endpoint_values(
     env = (tmp_path / "state" / ".env").read_text(encoding="utf-8")
     assert "OPENFACTORY_MODEL_CONNECTOR=openai-compatible" in env
     assert "OPENFACTORY_ZEN_CODER_MODEL=" not in env
-    gateway = (tmp_path / "state" / "docker" / "litellm" / "config.yaml").read_text(
-        encoding="utf-8"
-    )
-    assert "llm.internal:8000" in gateway
     # No preset model means the implementer keeps its current model.
     assert await store.get_agent_model("implementer") is None
 
@@ -239,9 +199,7 @@ async def test_switch_model_connector_rejects_an_unknown_connector(
     store = await _store(settings)
 
     with pytest.raises(setup.SetupError, match="unknown model connector"):
-        await setup.switch_model_connector(
-            settings, store, SetupConnectorUpdate(connector="nope")
-        )
+        await setup.switch_model_connector(settings, store, SetupConnectorUpdate(connector="nope"))
 
 
 async def test_connect_repository_requires_a_github_token(tmp_path: Path) -> None:

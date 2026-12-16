@@ -1,47 +1,32 @@
-"""Model connectors render the LiteLLM gateway configuration.
+"""Model connectors describe the upstream the backend's proxy forwards to.
 
 A connector is the "source of models" — exactly like a repo connector is the
-source of code. Swapping the connector changes where LiteLLM forwards requests,
-while the aliases OpenCode sees (`factory/coder`, `factory/planner`) stay
-stable. Each agent rides its own alias, so the implementer and the planner can
-sit on different upstream models.
+source of code. Swapping the connector changes where the backend's gateway
+proxy (``proxy.py``) forwards sandboxed requests, while the aliases OpenCode
+sees (`factory/coder`, `factory/planner`) stay stable. Each agent rides its
+own alias, so the implementer and the planner can sit on different upstream
+models.
 
-Besides the stable aliases, every connector renders a `switch/*` wildcard
-entry that passes any concrete model id from the connector's catalog
-straight through. The backend can then switch an agent's model at runtime
-(persisted in the database, see `store.set_agent_model`): the chosen id rides
-as `switch/<model>` in the OpenCode provider's `modelID`, and LiteLLM routes it
-to the same upstream with the raw model name. Wildcard routing and
-`["coder", "planner", "switch/*"]` key restrictions are verified LiteLLM
-behavior.
+Besides the stable aliases, every connector accepts a `switch/*` namespace
+that passes any concrete model id from the connector's catalog straight
+through. The backend can then switch an agent's model at runtime (persisted
+in the database, see `store.set_agent_model`): the chosen id rides as
+`switch/<model>` in the OpenCode provider's `modelID`, and the proxy rewrites
+it to the raw model name before forwarding.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Protocol
 
 import httpx
-import yaml
 
 from ..config import Settings
 from ..models import ModelPreflight
 
 
-def _env_or_placeholder(name: str) -> str:
-    # LiteLLM understands `os.environ/NAME`; an empty value at runtime is a
-    # configuration error surfaced by the proxy, not by us.
-    return f"os.environ/{name}"
-
-
-def _qualify(model: str) -> str:
-    """LiteLLM needs a provider prefix for OpenAI-compatible endpoints."""
-    if "/" in model:
-        return model
-    return f"openai/{model}"
-
-
-def _upstream(settings: Settings) -> tuple[str, str | None, bool]:
+def upstream(settings: Settings) -> tuple[str, str | None, bool]:
     """The base URL, key, and session-header requirement of the active connector."""
     if settings.uses_opencode_connector:
         return settings.zen_base_url, settings.opencode_api_key, True
@@ -69,30 +54,24 @@ class ModelConnector(Protocol):
     name: str
     description: str
 
-    def litellm_config(self, settings: Settings) -> dict[str, Any]: ...
-
 
 @dataclass
 class OpenCodeZenConnector:
     """Route aliases to OpenCode Console's pay-as-you-go endpoint.
 
-    Console serves every paid model over an OpenAI-compatible API; LiteLLM
-    appends `/chat/completions` to the configured base URL, so the base ends in
-    `/openai/v1`. The personal API key (`oc_sk_...`) is created in the Console.
+    Console serves every paid model over an OpenAI-compatible API; the proxy
+    appends `/chat/completions` to the configured base URL, so the base ends
+    in `/openai/v1`. The personal API key (`oc_sk_...`) is created in the
+    Console.
     """
 
     name: str = "opencode-zen"
-    description: str = (
-        "OpenCode Console pay-as-you-go (https://opencode.ai/inference) via LiteLLM"
-    )
+    description: str = "OpenCode Console pay-as-you-go (https://opencode.ai/inference)"
     # The preset the cockpit applies when this connector is selected: its
     # endpoint and default models per agent. `None` keeps the current values.
     default_base_url: str | None = "https://opencode.ai/inference/openai/v1"
     default_coder_model: str | None = "claude-opus-5"
     default_planner_model: str | None = "claude-haiku-5-5"
-
-    def litellm_config(self, settings: Settings) -> dict[str, Any]:
-        return _opencode_litellm_config(settings)
 
 
 @dataclass
@@ -101,75 +80,24 @@ class OpenCodeGoConnector:
 
     Go uses a different base URL and model IDs from Console, but the same
     personal API key. Go also requires a stable `x-opencode-session` header on
-    every chat request, which this connector adds. Selecting this connector
-    applies the Go base URL and the Go default coder model.
+    every chat request, which the backend's proxy adds. Selecting this
+    connector applies the Go base URL and the Go default coder model.
     """
 
     name: str = "opencode-go"
-    description: str = "OpenCode Go (https://opencode.ai/inference/go) via LiteLLM"
+    description: str = "OpenCode Go (https://opencode.ai/inference/go)"
     default_base_url: str | None = "https://opencode.ai/inference/go/openai/v1"
     default_coder_model: str | None = "glm-5.3"
     # Go serves its own catalog, so the planner follows the verified Go model
     # rather than the Console haiku default; the picker can switch it per agent.
     default_planner_model: str | None = "glm-5.3"
 
-    def litellm_config(self, settings: Settings) -> dict[str, Any]:
-        return _opencode_litellm_config(settings, session=True)
 
-
-_SESSION_HEADER = "x-opencode-session"
+SESSION_HEADER = "x-opencode-session"
 # OpenCode Console routes and prompt-caches per conversation using this header;
 # Go rejects chat requests without it. One stable id per deployment is enough
 # for the single-job factory.
-_SESSION_ID = "ses_openfactory"
-
-
-def _opencode_litellm_config(
-    settings: Settings, *, session: bool = False
-) -> dict[str, Any]:
-    params: dict[str, Any] = {"api_key": _env_or_placeholder("OPENCODE_API_KEY")}
-    if session:
-        params["extra_headers"] = {_SESSION_HEADER: _SESSION_ID}
-    return {
-        "model_list": [
-            {
-                "model_name": "coder",
-                "litellm_params": {
-                    "model": _qualify(settings.zen_coder_model),
-                    "api_base": settings.zen_base_url,
-                    **params,
-                },
-            },
-            {
-                # The planner's alias: a cheap-but-effective default, since
-                # interviewing and drafting issues needs no flagship model.
-                "model_name": "planner",
-                "litellm_params": {
-                    "model": _qualify(settings.zen_planner_model),
-                    "api_base": settings.zen_base_url,
-                    **params,
-                },
-            },
-            {
-                # Runtime model switching: any concrete model id rides the
-                # `switch/` namespace to the same upstream.
-                "model_name": SWITCH_MODEL,
-                "litellm_params": {
-                    "model": "openai/*",
-                    "api_base": settings.zen_base_url,
-                    **params,
-                },
-            },
-        ],
-        "general_settings": {
-            "master_key": _env_or_placeholder("LITELLM_MASTER_KEY"),
-        },
-        "litellm_settings": {
-            "drop_params": True,
-            "num_retries": 2,
-            "request_timeout": 600,
-        },
-    }
+SESSION_ID = "ses_openfactory"
 
 
 @dataclass
@@ -182,44 +110,6 @@ class OpenAICompatibleConnector:
     default_base_url: str | None = None
     default_coder_model: str | None = None
     default_planner_model: str | None = None
-
-    def litellm_config(self, settings: Settings) -> dict[str, Any]:
-        return {
-            "model_list": [
-                {
-                    "model_name": "coder",
-                    "litellm_params": {
-                        "model": _qualify(settings.openai_coder_model),
-                        "api_base": settings.openai_base_url,
-                        "api_key": _env_or_placeholder("OPENFACTORY_OPENAI_API_KEY"),
-                    },
-                },
-                {
-                    "model_name": "planner",
-                    "litellm_params": {
-                        "model": _qualify(settings.openai_planner_model),
-                        "api_base": settings.openai_base_url,
-                        "api_key": _env_or_placeholder("OPENFACTORY_OPENAI_API_KEY"),
-                    },
-                },
-                {
-                    "model_name": SWITCH_MODEL,
-                    "litellm_params": {
-                        "model": "openai/*",
-                        "api_base": settings.openai_base_url,
-                        "api_key": _env_or_placeholder("OPENFACTORY_OPENAI_API_KEY"),
-                    },
-                },
-            ],
-            "general_settings": {
-                "master_key": _env_or_placeholder("LITELLM_MASTER_KEY"),
-            },
-            "litellm_settings": {
-                "drop_params": True,
-                "num_retries": 2,
-                "request_timeout": 600,
-            },
-        }
 
 
 _CONNECTORS: dict[str, ModelConnector] = {
@@ -269,12 +159,12 @@ async def connector_models(
     picker. Any failure (missing key, unreachable endpoint) yields an empty
     list; callers fall back to the current model.
     """
-    base, key, session_header = _upstream(settings)
+    base, key, session_header = upstream(settings)
     headers: dict[str, str] = {}
     if key:
         headers["Authorization"] = f"Bearer {key}"
     if session_header:
-        headers[_SESSION_HEADER] = _SESSION_ID
+        headers[SESSION_HEADER] = SESSION_ID
     try:
         async with httpx.AsyncClient(
             base_url=base.rstrip("/"),
@@ -294,13 +184,7 @@ async def connector_models(
     items = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(items, list):
         return []
-    return sorted(
-        {
-            str(item["id"])
-            for item in items
-            if isinstance(item, dict) and item.get("id")
-        }
-    )
+    return sorted({str(item["id"]) for item in items if isinstance(item, dict) and item.get("id")})
 
 
 def _response_detail(response: httpx.Response) -> str:
@@ -335,12 +219,12 @@ async def validate_model_key(
     concrete model can serve a run stays the model picker's preflight
     (`preflight_model`), which reports the provider's own billing message.
     """
-    base, key, session_header = _upstream(settings)
+    base, key, session_header = upstream(settings)
     headers: dict[str, str] = {}
     if key:
         headers["Authorization"] = f"Bearer {key}"
     if session_header:
-        headers[_SESSION_HEADER] = _SESSION_ID
+        headers[SESSION_HEADER] = SESSION_ID
     try:
         async with httpx.AsyncClient(
             base_url=base.rstrip("/"),
@@ -368,12 +252,9 @@ async def validate_model_key(
             model=settings.model_connector,
             ok=False,
             reason="error",
-            message=_response_detail(response)
-            or f"the provider returned {response.status_code}",
+            message=_response_detail(response) or f"the provider returned {response.status_code}",
         )
-    return ModelPreflight(
-        model=settings.model_connector, ok=True, reason="ok", message="ok"
-    )
+    return ModelPreflight(model=settings.model_connector, ok=True, reason="ok", message="ok")
 
 
 async def preflight_model(
@@ -391,12 +272,12 @@ async def preflight_model(
     (an exhausted free allowance), so a switch cannot be saved when its first
     run would fail.
     """
-    base, key, session_header = _upstream(settings)
+    base, key, session_header = upstream(settings)
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
     if session_header:
-        headers[_SESSION_HEADER] = _SESSION_ID
+        headers[SESSION_HEADER] = SESSION_ID
 
     try:
         async with httpx.AsyncClient(
@@ -453,9 +334,7 @@ async def preflight_model(
             message=detail,
         )
     if response.status_code == 400 and (
-        "isn't included" in lowered
-        or "not included" in lowered
-        or "not available" in lowered
+        "isn't included" in lowered or "not included" in lowered or "not available" in lowered
     ):
         return ModelPreflight(
             model=model,
@@ -469,8 +348,3 @@ async def preflight_model(
         reason="error",
         message=f"{response.status_code}: {detail}",
     )
-
-
-def render_litellm_config(settings: Settings) -> str:
-    connector = get_model_connector(settings.model_connector)
-    return yaml.safe_dump(connector.litellm_config(settings), sort_keys=False)

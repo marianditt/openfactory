@@ -674,6 +674,63 @@ class Store:
             )
             await conn.commit()
 
+    # ── gateway tokens ─────────────────────────────────────────────────────
+    #
+    # The backend's forwarding proxy is the only reader: a sandbox presents a
+    # per-run bearer token, and only the SHA-256 hash is persisted. The proxy
+    # resolves the row, checks the expiry, and swaps in the real upstream
+    # credential, so the token itself is the only secret the sandbox ever sees.
+
+    async def add_gateway_token(
+        self,
+        token_hash: str,
+        *,
+        run_id: str,
+        phase: str,
+        models: list[str],
+        expires_at: datetime | None,
+    ) -> None:
+        now = _iso(utcnow())
+        async with self._write_lock, connect(self.db_path) as conn:
+            await conn.execute(
+                "INSERT OR REPLACE INTO gateway_tokens "
+                "(token_hash, run_id, phase, models, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (token_hash, run_id, phase, json.dumps(models), now, _iso(expires_at)),
+            )
+            await conn.commit()
+
+    async def get_gateway_token(self, token_hash: str) -> dict[str, Any] | None:
+        row = await self._read_one(
+            "SELECT token_hash, run_id, phase, models, expires_at "
+            "FROM gateway_tokens WHERE token_hash = ?",
+            (token_hash,),
+        )
+        if row is None:
+            return None
+        return {
+            "run_id": row["run_id"],
+            "phase": row["phase"],
+            "models": json.loads(row["models"] or "[]"),
+            "expires_at": _dt(row["expires_at"]),
+        }
+
+    async def delete_gateway_token(self, token_hash: str) -> None:
+        async with self._write_lock, connect(self.db_path) as conn:
+            await conn.execute("DELETE FROM gateway_tokens WHERE token_hash = ?", (token_hash,))
+            await conn.commit()
+
+    async def prune_gateway_tokens(self) -> int:
+        """Drop expired token rows; return how many were removed."""
+        now = _iso(utcnow())
+        async with self._write_lock, connect(self.db_path) as conn:
+            cursor = await conn.execute(
+                "DELETE FROM gateway_tokens WHERE expires_at IS NOT NULL AND expires_at < ?",
+                (now,),
+            )
+            await conn.commit()
+            return cursor.rowcount or 0
+
     # ── repo static checks ───────────────────────────────────────────────
     # Static checks belong to a repository. Stored explicitly (manual or
     # discovered-then-saved) so the gate runs exactly what the user configured.

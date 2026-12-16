@@ -17,7 +17,7 @@ from .models import (
     available_model_connectors,
     connector_requires_key,
     get_model_connector,
-    render_litellm_config,
+    upstream,
 )
 from .repos import (
     DirectoryRepoProvider,
@@ -47,5 +47,5 @@ __all__ = [
     "get_model_connector",
     "get_repo_provider",
     "register_issue_tracker",
-    "render_litellm_config",
+    "upstream",
 ]

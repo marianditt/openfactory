@@ -1,9 +1,9 @@
 """Project state written by `openfactory up`.
 
 Everything OpenFactory generates lives under the state directory: the
-manifest, the `.env` file, the Compose stack, the gateway config, runtime
-data, and connector plugin scaffolds. That keeps the host clean and makes a
-full reset a single directory delete.
+manifest, the `.env` file, the Compose stack, runtime data, and connector
+plugin scaffolds. That keeps the host clean and makes a full reset a single
+directory delete.
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ from .paths import (  # noqa: F401 - re-exported for callers of this module
     DATA_PATH,
     ENV_NAME,
     ENV_PATH,
-    GATEWAY_PATH,
     MANIFEST_NAME,
     MANIFEST_PATH,
     PLUGINS_PATH,

@@ -33,7 +33,7 @@ func TestEnsureStateSeedsDefaultsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !first.CreatedManifest || !first.CreatedEnv || !first.CreatedGateway {
+	if !first.CreatedManifest || !first.CreatedEnv {
 		t.Fatalf("first seed should create everything: %+v", first)
 	}
 
@@ -48,15 +48,12 @@ func TestEnsureStateSeedsDefaultsOnce(t *testing.T) {
 	if !strings.Contains(env, product.SandboxImage("v9.9.9")) {
 		t.Fatal("prod env should pin the release sandbox image")
 	}
-	if !strings.Contains(env, "LITELLM_MASTER_KEY=sk-") {
-		t.Fatal("gateway master key should be random")
-	}
 
 	second, err := EnsureState(resolved, "v9.9.9")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.CreatedManifest || second.CreatedEnv || second.CreatedGateway {
+	if second.CreatedManifest || second.CreatedEnv {
 		t.Fatalf("second seed must not rewrite cockpit-owned files: %+v", second)
 	}
 

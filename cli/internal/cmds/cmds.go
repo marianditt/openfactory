@@ -73,15 +73,12 @@ func Confirm(question string) bool {
 }
 
 // printSeeded reports what up generated on first contact.
-func printSeeded(manifest, env, gateway bool) {
+func printSeeded(manifest, env bool) {
 	if manifest {
 		ui.Step("created openfactory.yaml (factory manifest)")
 	}
 	if env {
-		ui.Step("created .env (random gateway secrets, empty connector secrets)")
-	}
-	if gateway {
-		ui.Step("created docker/litellm/config.yaml (default model gateway)")
+		ui.Step("created .env (empty connector secrets)")
 	}
 }
 

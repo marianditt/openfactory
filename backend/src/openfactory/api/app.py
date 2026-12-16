@@ -7,6 +7,7 @@ import os
 import uuid
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -19,6 +20,7 @@ from ..connectors.plugins import load_plugins
 from ..diagnostics import record
 from ..events import EventBus, EventRecorder
 from ..opencode.bundle import ensure_default_skill_files
+from ..proxy import router as gateway_proxy_router
 from ..readiness import RuntimeReadiness
 from ..setup import hydrate_factory_settings
 from ..store import Store
@@ -88,10 +90,22 @@ async def lifespan(app: FastAPI):
     agent = get_agent_runner(settings, store=store)
     planner = get_agent_runner(settings, store=store, agent="planner")
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings, store, recorder, agent, checkpointer, planner=planner
+    # Drop gateway tokens whose runs are long gone, then hand every live
+    # component the same async client.
+    pruned = await store.prune_gateway_tokens()
+    if pruned:
+        await record(
+            store,
+            "gateway.tokens_pruned",
+            source="lifespan",
+            message=f"pruned {pruned} expired gateway token(s)",
+            data={"boot_id": boot_id, "count": pruned},
         )
+    http_client = httpx.AsyncClient(timeout=None)
+    app.state.http = http_client
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(settings, store, recorder, agent, checkpointer, planner=planner)
         worker = Worker(store, recorder, runner, RuntimeReadiness(settings))
 
         app.state.settings = settings
@@ -120,6 +134,7 @@ async def lifespan(app: FastAPI):
                 data={"boot_id": boot_id},
             )
             await worker.stop()
+            await http_client.aclose()
             await record(
                 store,
                 "backend.stopped",
@@ -144,6 +159,8 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     app.include_router(router)
+    # The sandbox-facing model gateway: per-run tokens in, provider keys out.
+    app.include_router(gateway_proxy_router)
 
     @app.get("/")
     async def root() -> dict[str, str]:

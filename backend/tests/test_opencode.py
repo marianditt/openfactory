@@ -25,9 +25,9 @@ from openfactory.opencode.bundle import (
     parse_result,
     write_bundle,
 )
-from openfactory.opencode.gateway import GatewayKey
 from openfactory.sandbox.docker import SandboxResult
 from openfactory.testing import FakeAgent, FakePlannerAgent
+from openfactory.tokens import GatewayKey
 
 
 def test_extracts_ndjson_error_message() -> None:
@@ -210,7 +210,9 @@ def test_planner_skill_sets_the_planning_policy() -> None:
 
 def test_agent_skill_prefers_the_operator_file(tmp_path: Path) -> None:
     settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
-    assert agent_skill(settings, "implementer", DEFAULT_IMPLEMENTER_SKILL) == DEFAULT_IMPLEMENTER_SKILL
+    assert (
+        agent_skill(settings, "implementer", DEFAULT_IMPLEMENTER_SKILL) == DEFAULT_IMPLEMENTER_SKILL
+    )
 
     custom = tmp_path / "skills" / "implementer" / "SKILL.md"
     custom.parent.mkdir(parents=True)
@@ -221,7 +223,9 @@ def test_agent_skill_prefers_the_operator_file(tmp_path: Path) -> None:
 
     # An empty file falls back to the default rather than blanking the skill.
     custom.write_text("   \n", encoding="utf-8")
-    assert agent_skill(settings, "implementer", DEFAULT_IMPLEMENTER_SKILL) == DEFAULT_IMPLEMENTER_SKILL
+    assert (
+        agent_skill(settings, "implementer", DEFAULT_IMPLEMENTER_SKILL) == DEFAULT_IMPLEMENTER_SKILL
+    )
 
 
 def test_write_bundle_injects_the_resolved_skill(tmp_path: Path) -> None:
@@ -468,9 +472,7 @@ async def test_agent_send_planner_binds_the_operators_choice(tmp_path: Path) -> 
         emit=_quiet,
     )
     assert result.status == "done"
-    assert result.issues == [
-        {"title": "Add a report", "cluster": "reporting", "body": "Goal"}
-    ]
+    assert result.issues == [{"title": "Add a report", "cluster": "reporting", "body": "Goal"}]
 
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
     models = config["providers"]["factory"]["models"]
@@ -608,9 +610,7 @@ async def test_send_mounts_the_session_and_labels_the_container(tmp_path: Path) 
         "openfactory.instance": "run_1",
         "openfactory.role": "agent",
     }
-    assert call["volumes"] == [
-        (str(runtime.session_dir("run_1").resolve()), SESSION_MOUNT)
-    ]
+    assert call["volumes"] == [(str(runtime.session_dir("run_1").resolve()), SESSION_MOUNT)]
     # OpenCode finds its session store through XDG_DATA_HOME; the mount is at
     # a top-level path so ~/.local stays creatable by the sandbox user.
     assert call["extra_env"] == {"XDG_DATA_HOME": SESSION_MOUNT}
@@ -625,9 +625,7 @@ async def test_send_remints_an_expiring_key(tmp_path: Path) -> None:
     # Simulate a run paused on a human interrupt past the key's TTL.
     meta_path = runtime.instance_dir("run_1") / "meta.json"
     payload = json.loads(meta_path.read_text(encoding="utf-8"))
-    payload["key_expires_at"] = (
-        datetime.now(UTC) - timedelta(hours=1)
-    ).isoformat()
+    payload["key_expires_at"] = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
     meta_path.write_text(json.dumps(payload), encoding="utf-8")
 
     sandbox = _StubSandbox(_settings(tmp_path), [_ok_result()])
@@ -871,8 +869,7 @@ async def test_agent_send_conflict_round_reuses_the_session_handle(
     keys = _StubKeys()
     implemented = 'OPENFACTORY_RESULT: {"status":"done","summary":"implemented"}'
     resolved = (
-        'OPENFACTORY_RESULT: {"status":"done","summary":"resolved",'
-        '"changed_files":["app.py"]}'
+        'OPENFACTORY_RESULT: {"status":"done","summary":"resolved","changed_files":["app.py"]}'
     )
     sandbox = _StubSandbox(
         _settings(tmp_path),
@@ -915,10 +912,7 @@ async def test_agent_send_conflict_round_reuses_the_session_handle(
     )
 
     assert len(sandbox.calls) == 2
-    sessions = [
-        call["command"][call["command"].index("--session") + 1]
-        for call in sandbox.calls
-    ]
+    sessions = [call["command"][call["command"].index("--session") + 1] for call in sandbox.calls]
     assert sessions == [first.session_id, first.session_id]
     # Both sends mount the same session directory.
     assert sandbox.calls[0]["volumes"] == sandbox.calls[1]["volumes"]

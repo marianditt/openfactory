@@ -94,7 +94,7 @@ workflows.
       "env": ["OPENFACTORY_LLM_KEY"],
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
-        "baseURL": "http://litellm:4000/v1",
+        "baseURL": "http://backend:8000/gateway/v1",
         "apiKey": "{env:OPENFACTORY_LLM_KEY}"
       },
       "models": {
@@ -107,8 +107,9 @@ workflows.
 ```
 
 Notes:
-- We use a **custom OpenAI-compatible provider** rather than OpenCode's experimental native
-  LiteLLM provider. It is stable, explicit, and still routes all traffic through LiteLLM.
+- We use a **custom OpenAI-compatible provider** pointing at the backend's gateway
+  proxy. It is stable, explicit, and routes all traffic through the backend, which
+  is the only place the provider credential exists.
 - `permissions` is ordered; the **last matching rule wins**, so broad `allow` comes first and
   specific `deny` rules follow.
 - Default OpenCode policy allows `external_directory` access; we must deny it explicitly.
@@ -186,8 +187,8 @@ Each run owns **one OpenCode session that lives on disk, not in memory**. The gr
 only a small handle — `{instance_id, session_id, attempts}` — so restarts, interrupts, and idle
 waits are harmless:
 
-- **open** — the backend creates `data/agents/<run>/`, mints a per-instance LiteLLM key
-  (`OPENFACTORY_AGENT_KEY_TTL`, default `24h`), and returns the handle. When the directory
+- **open** — the backend creates `data/agents/<run>/`, mints a per-instance gateway
+  token (`OPENFACTORY_AGENT_KEY_TTL`, default `24h`), and returns the handle. When the directory
   already exists (backend restart, resumed run) it **reattaches** instead.
 - **send** — every message (initial task, clarification answer, or check report) runs a fresh
   `docker run --rm` container that continues the same session:
@@ -204,7 +205,7 @@ waits are harmless:
   Docker pre-creates bind-mount targets as root, which would leave `~/.local` root-owned
   inside the container and break OpenCode's own `~/.local/state` writes with `EACCES`.
   Nothing else about the container survives.
-- **close** — revokes the key and deletes the instance directory. The graph's final node closes
+- **close** — revokes the token and deletes the instance directory. The graph's final node closes
   on success; the runner closes on failure or cancellation; a **startup reconciler** closes
   anything left behind (keeping sessions of runs that can still resume) and force-removes stray
   containers by their `openfactory.managed` label.
@@ -251,7 +252,8 @@ docker run --rm --init \
   --label openfactory.managed=true \
   --label openfactory.run=<run> \
   --label openfactory.role=agent \
-  --network openfactory-sandbox \        # internal network; only LiteLLM is reachable
+  --network openfactory-sandbox \        # egress-enabled network; the backend's gateway is reachable
+  --add-host host.docker.internal:host-gateway \  # lets a host-run backend serve the sandbox
   --read-only \
   --tmpfs /tmp:rw,noexec,nosuid,size=256m \
   --tmpfs /run:rw,noexec,nosuid,size=64m \
@@ -267,7 +269,7 @@ docker run --rm --init \
   --ulimit nofile=1024:2048 \
   --env HOME=/home/agent \
   --env XDG_DATA_HOME=/opencode-session \  # where OpenCode keeps the session store
-  --env OPENFACTORY_LLM_KEY \           # forwards the backend's per-instance key, value not in argv
+  --env OPENFACTORY_LLM_KEY \           # forwards the backend's per-instance token, value not in argv
   openfactory-sandbox:dev \
   opencode run --standalone --archived --auto --format json \
     --session <session-id> \
@@ -277,10 +279,12 @@ docker run --rm --init \
 Gate containers use the same shape with `--label openfactory.role=gate`, no key, and
 `bash -lc <check-command>` instead of OpenCode.
 
-The backend issues a per-instance LiteLLM virtual key scoped to `coder`, `planner`, and
+The backend issues a per-instance gateway token scoped to `coder`, `planner`, and
 `switch/*` when the session opens
-and revokes it on close. The sandbox never sees the LiteLLM master key (unless virtual keys are
-explicitly disabled for local development).
+and revokes it on close. The sandbox never sees the provider credential — the token is
+only useful against the backend's own proxy, which swaps in the real key server-side
+(unless per-run tokens are explicitly disabled, in which case one shared token serves
+the same boundary).
 
 The workspace bind source must be the **host** path; when the backend itself runs in a container,
 `OPENFACTORY_HOST_WORKSPACES_DIR` bridges container path → host path, and
