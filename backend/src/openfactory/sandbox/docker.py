@@ -538,6 +538,10 @@ class DindSidecar:
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=120)
         if process.returncode != 0:
             detail = (stderr or stdout).decode(errors="replace").strip()
+            if "not found" in detail and "network" in detail:
+                # Compose never creates the gate network (no service joins
+                # it by design); `openfactory up` owns its lifecycle.
+                detail += " — run `openfactory up` to create it"
             raise SandboxError(f"could not start the docker-in-docker sidecar: {detail[-500:]}")
         self._started = True
         # dockerd needs a moment to come up; poll it through the sidecar's

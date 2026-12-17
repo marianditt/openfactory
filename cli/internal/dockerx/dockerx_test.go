@@ -79,3 +79,32 @@ func TestRemoveTreeRemovesRootOwnedLeftovers(t *testing.T) {
 		t.Fatal("the state directory should be gone")
 	}
 }
+
+// TestEnsureManagedNetworkCreatesAndIsIdempotent proves the up-command's
+// contract for the gate network: Compose never creates it (no service
+// references it), so the CLI must — exactly once, and labeled for the
+// reset sweeps.
+func TestEnsureManagedNetworkCreatesAndIsIdempotent(t *testing.T) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker is not available")
+	}
+	if err := Available(); err != nil {
+		t.Skipf("docker daemon is unreachable: %v", err)
+	}
+
+	name := "openfactory-test-gate-network"
+	t.Cleanup(func() { _ = RemoveNetwork(name) })
+	_ = RemoveNetwork(name) // a leftover from an interrupted earlier run
+
+	created, err := EnsureManagedNetwork(name)
+	if err != nil || !created {
+		t.Fatalf("first ensure should create the network: created=%v err=%v", created, err)
+	}
+	if !NetworkExists(name) {
+		t.Fatal("the network should exist after creation")
+	}
+	created, err = EnsureManagedNetwork(name)
+	if err != nil || created {
+		t.Fatalf("second ensure must be a no-op: created=%v err=%v", created, err)
+	}
+}

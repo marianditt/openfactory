@@ -86,6 +86,17 @@ func Up(flags Flags, foreground bool) error {
 			ui.Step("removed the retired sandbox network %s", legacy)
 		}
 	}
+	// The gate network has no Compose service member (the gate never gets a
+	// model token, so nothing of OpenFactory joins it), and Compose only
+	// materializes networks that services reference — so up owns its
+	// lifecycle and creates it here.
+	if checksNetwork != "" {
+		if created, err := dockerx.EnsureManagedNetwork(checksNetwork); err != nil {
+			ui.Warn("could not create the checks network %s: %v", checksNetwork, err)
+		} else if created {
+			ui.Step("created checks network %s (egress enabled)", checksNetwork)
+		}
+	}
 
 	if err := dockerx.PreflightRegistry(dockerx.ImageRefsFromCompose(resolved.ComposeFile())); err != nil {
 		return err

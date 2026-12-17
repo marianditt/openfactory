@@ -140,6 +140,27 @@ func NetworkNeedsRecreate(name string, wantInternal bool) bool {
 	return internal != wantInternal
 }
 
+// NetworkExists reports whether the named Docker network is present.
+func NetworkExists(name string) bool {
+	_, err := run("network", "inspect", name)
+	return err == nil
+}
+
+// EnsureManagedNetwork creates the network when missing, labeled so reset's
+// sweeps remove it with the rest of the factory's Docker artifacts.
+//
+// The gate network has no Compose service member — the gate never gets a
+// model token, so nothing of OpenFactory joins it — and Compose only
+// materializes networks that services reference. `up` therefore creates it
+// here; sandbox containers attach by name. Returns whether it created.
+func EnsureManagedNetwork(name string) (bool, error) {
+	if NetworkExists(name) {
+		return false, nil
+	}
+	_, err := run("network", "create", "--label", ManagedLabel+"=true", name)
+	return err == nil, err
+}
+
 // RemoveNetwork removes a network, best effort.
 func RemoveNetwork(name string) error {
 	_, err := run("network", "rm", name)
