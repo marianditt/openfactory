@@ -25,9 +25,9 @@ class RunState(TypedDict, total=False):
     # recorded diff metadata never points at commits that no longer exist.
     changed_files: list[str]
     branch: str | None
-    # The run's head commit. A gate rebase after `commit` replaces it with the
-    # rewritten sha, so a prepush move can never leave a stale commit SHA in
-    # the run's record.
+    # The run's head commit. The post-commit rebase replaces it with the
+    # rewritten sha, so a moved run never leaves a stale commit SHA in the
+    # run's record.
     commit_sha: str | None
     pr_url: str | None
     pr_number: int | None
@@ -35,19 +35,21 @@ class RunState(TypedDict, total=False):
     merged_sha: str | None
     review_decision: str | None
     error: str | None
-    # Persistent agent session: a small handle (instance id, session id, fix
-    # attempts) that survives restarts because the session itself lives on
-    # disk. The same session takes the initial task, clarification answers,
-    # failing-check fix rounds, and rebase-conflict resolution rounds — the
-    # latter bounded separately, per rebase, by `checks_attempts`. Never put
+    # Persistent agent session: a small handle (instance id, session id,
+    # conflict attempts) that survives restarts because the session itself
+    # lives on disk. The same session takes the initial task, clarification
+    # answers, failing-gate fix rounds, and rebase-conflict resolution rounds
+    # — the latter bounded separately, per rebase, by `checks_attempts`. Never put
     # secrets here — the checkpointer stores this state.
     agent_handle: dict | None
     # A failing gate report waiting to be sent back into the session, and
-    # which stage ("checks" | "test") produced it.
+    # which stage ("precommit" | "prepush") produced it.
     check_report: str | None
     check_stage: str | None
-    # Which gate the next explicit rebase/checks round belongs to.
-    gate_stage: str | None
+    # Failed checks/tests rounds since the run began or the human last chose
+    # Continue. Reaching escalation_threshold asks the human; rebase conflicts
+    # never touch this count.
+    gate_failures: int
     # Plan workflow: the drafts the planner proposed (title, body, cluster)
     # and the links the issue tracker returned after filing them.
     issue_drafts: list[dict] | None

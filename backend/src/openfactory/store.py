@@ -346,8 +346,8 @@ class Store:
     async def request_cancel(self, run_id: str) -> Run | None:
         """Ask a run to stop. Queued and paused runs stop immediately.
 
-        A running run is only flagged: the guard nodes honor the flag between
-        phases and the runner's watcher interrupts the graph mid-node. A
+        A running run is only flagged: each node honors the flag on entry and
+        the runner's watcher interrupts the graph mid-node. A
         terminal run is returned unchanged — there is nothing left to stop,
         and setting the flag would make a finished run read as "cancelling".
         """

@@ -234,6 +234,7 @@ async def config(request: Request) -> PublicConfig:
         virtual_keys=settings.sandbox_virtual_keys,
         static_check_command=settings.static_check_command,
         checks_auto=settings.checks_auto,
+        escalation_threshold=settings.escalation_threshold,
         checks_attempts=settings.checks_attempts,
         ready=readiness.ready,
         missing=readiness.missing,

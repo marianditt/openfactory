@@ -144,7 +144,7 @@ async def test_plan_run_interviews_then_files_issues(settings: Settings) -> None
         assert "run.issues" in types
         assert "artifact.updated" not in types
         phases = {event.data.get("phase") for event in events if event.type == "phase.started"}
-        assert {"intake", "interview", "clarify", "confirm", "file", "done"} <= phases
+        assert {"prepare", "interview", "clarify", "confirm", "file", "done"} <= phases
 
 
 async def test_plan_run_revision_loop_closes_only_on_confirmation(

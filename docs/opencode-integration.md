@@ -227,21 +227,23 @@ sends (`429`) surface as a structured result and are retried with backoff
 
 ## The checks gate
 
-Before committing, and again before pushing, the graph runs the configured **static checks** in a
-gate container — the toolchain image (`openfactory-gate`) with the workspace mounted, but no model
-key and no session mount. Commands run with `bash -lc`; the image must contain the toolchain (it
-ships `ruff`-ready Python, `pytest`, `uv`, `git`, `ripgrep`, Node/`pnpm`, Go, and the Docker CLI
-with the compose plugin). Every gate round also gets a throwaway privileged
+After the run's single commit is rebased onto the latest base, the graph runs the configured
+**static checks** in a gate container — the toolchain image (`openfactory-gate`) with the workspace
+mounted, but no model key and no session mount. Commands run with `bash -lc`; the image must contain
+the toolchain (it ships `ruff`-ready Python, `pytest`, `uv`, `git`, `ripgrep`, Node/`pnpm`, Go, and
+the Docker CLI with the compose plugin). Every gate round also gets a throwaway privileged
 `docker:dind` sidecar, so e2e suites can build images and run containers via
 `DOCKER_HOST` without the gate ever touching the host daemon.
 
-- **precommit** (`checks` phase) runs after every coding round — lint, format, typecheck.
-- **prepush** (`verify` phase) runs once before the push/PR — heavyweight suites that should not
-  slow every fix round. A fix after `verify` becomes a new commit.
+- **precommit** (`checks` phase) runs on the rebased commit — lint, format, typecheck.
+- **prepush** (`tests` phase) runs after `checks` on the same commit — heavyweight suites.
 
-Every check runs (no early exit); failures are aggregated into a short report that is sent back
-into the persistent session with fix instructions. After `OPENFACTORY_CHECKS_ATTEMPTS` failed fix
-rounds the run pauses on a `graph_decision` interrupt: **Keep fixing** or **Fail the run**.
+A fix round amends the single run commit, re-rebases and re-runs both gates. Every check runs
+(no early exit); failures are aggregated into a short report that is sent back into the persistent
+session with fix instructions. After `OPENFACTORY_ESCALATION_THRESHOLD` failed gate rounds
+(default 1) the `escalation` node pauses on a `graph_decision` interrupt: **Continue** (resetting
+the count) or **Cancel** (which ends the run as `cancelled`). Rebase conflicts go straight back
+to the agent and never count toward escalation.
 
 Where the checks come from (merged by name, human input first):
 

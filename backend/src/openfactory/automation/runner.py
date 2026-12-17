@@ -88,9 +88,9 @@ class GraphRunner:
     async def _watch_cancel(self, run_id: str) -> bool:
         """Poll for a cancellation request while the graph is mid-node.
 
-        The guard nodes only run between phases, so a run stuck inside one
-        long node — an agent in an endless loop, a hung gate — would never
-        observe the request. The watcher closes that gap: it completes as
+        Nodes check cancellation on entry, not mid-execution, so a run stuck
+        inside one long node — an agent in an endless loop, a hung gate —
+        would never observe the request. The watcher closes that gap: it completes as
         soon as the flag is seen and `execute` interrupts the graph where it
         stands. It never raises; a failed poll or log is retried or skipped,
         never allowed to hide the request.
@@ -149,12 +149,13 @@ class GraphRunner:
             await asyncio.gather(watcher, return_exceptions=True)
 
         if graph_task in done:
-            # May raise `RunCancelled` (a guard saw the request) or a node
-            # error; both are handled by the caller.
+            # May raise `RunCancelled` (a node entry saw the request, or the
+            # human cancelled at escalation) or a node error; both are handled
+            # by the caller.
             return graph_task.result()
 
         # The watcher won the race: interrupt the in-flight graph. This is
-        # the endless-loop case — no guard node is coming, so the run is
+        # the endless-loop case — no node boundary is coming, so the run is
         # stopped where it stands and its sandbox is torn down with it.
         graph_task.cancel()
         try:

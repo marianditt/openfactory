@@ -97,8 +97,8 @@ class Run(BaseModel):
     pr_state: str | None = None
     merged_sha: str | None = None
     awaiting_interrupt_id: str | None = None
-    # True while a running run has been asked to stop: the guard nodes honor
-    # it between phases and the runner's watcher interrupts mid-node.
+    # True while a running run has been asked to stop: nodes honor it on entry
+    # and the runner's watcher interrupts mid-node.
     cancel_requested: bool = False
     created_at: datetime
     updated_at: datetime
@@ -336,7 +336,8 @@ class PublicConfig(BaseModel):
     virtual_keys: bool = False
     static_check_command: str = ""
     checks_auto: bool = False
-    checks_attempts: int = 3
+    escalation_threshold: int = 1
+    checks_attempts: int = 1
     ready: bool = False
     missing: list[str] = Field(default_factory=list)
     runtime_connected: bool = False

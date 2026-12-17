@@ -122,8 +122,13 @@ class Settings(BaseSettings):
     # Best-effort per-repository check discovery (ruff, make targets, npm
     # scripts, pytest). Explicitly configured checks always win by name.
     checks_auto: bool = False
-    # Fix rounds the agent gets before the human is asked to continue or fail.
-    checks_attempts: int = Field(default=3, ge=1)
+    # Failed checks/tests rounds before the human is asked to continue or
+    # cancel. Rebase conflicts are bounded separately and never escalate.
+    escalation_threshold: int = Field(default=1, ge=1)
+    # Retry bound for autonomous rebase-conflict resolution sends. A conflict
+    # goes straight back to the same agent; it never counts as a gate failure
+    # and never triggers escalation.
+    checks_attempts: int = Field(default=1, ge=1)
     # Pre-commit safety limits. The gate runs on a throwaway workspace copy,
     # so these catch what the implementing agent itself leaves behind: a
     # commit that would sweep an unreasonable number of files or an
@@ -324,7 +329,7 @@ class Settings(BaseSettings):
     agent_rate_limit_retries: int = 2
     agent_rate_limit_backoff: int = 60
     # How often a run being executed checks for a cancellation request while it
-    # is inside a node. The guard nodes only run between phases; without this
+    # is inside a node. Nodes check on entry, not mid-execution; without this
     # poll a run stuck in one long node (an agent in an endless loop, a hung
     # gate) could never be stopped.
     cancel_poll_seconds: float = 2.0

@@ -235,13 +235,17 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         assert "interrupt.created" in types
         assert "artifact.updated" in types
         phases = {event.data.get("phase") for event in events if event.type == "phase.started"}
-        assert {"intake", "clarify", "code", "rebase", "checks", "commit", "test", "done"} <= phases
+        assert {
+            "prepare", "clarify", "code", "commit", "rebase", "checks", "tests",
+            "done",
+        } <= phases
 
 
 async def test_checks_failure_feeds_report_back_into_the_session(
     settings: Settings,
 ) -> None:
     settings.static_check_command = "make lint"
+    settings.escalation_threshold = 2  # authorize one fix round before escalating
     settings.ensure_dirs()
     store = Store(settings.db_path)
     await store.init()
@@ -283,8 +287,40 @@ async def test_checks_failure_feeds_report_back_into_the_session(
         assert failed[0].data["failed"] == ["static"]
 
 
+async def test_fix_rounds_amend_the_single_run_commit(settings: Settings) -> None:
+    """A fix round amends the run commit instead of stacking another one."""
+    settings.static_check_command = "make lint"
+    settings.escalation_threshold = 2
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    agent = FakeAgent(settings, ask=False)
+    gate = FakeGate(settings, fail_times=1)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(settings, store, recorder, agent, checkpointer, gate=gate)
+        run = await store.create_run(RunCreate(task="Amend, don't stack"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+    finished = await store.get_run(run.id)
+    assert finished is not None
+    assert finished.status is RunStatus.SUCCEEDED
+    workspace = settings.workspaces_dir / run.id
+    assert _git("rev-list", "--count", f"{finished.base_sha}..HEAD", cwd=workspace) == "1"
+    commits = [
+        event
+        for event in await store.list_events(run.id)
+        if event.type == "phase.finished" and event.data.get("phase") == "commit"
+    ]
+    assert [event.data["amend"] for event in commits] == [False, True]
+
+
 async def test_checks_test_stage_fixes_before_push(settings: Settings) -> None:
     settings.checks = [CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")]
+    settings.escalation_threshold = 2  # authorize one fix round before escalating
     settings.ensure_dirs()
     store = Store(settings.db_path)
     await store.init()
@@ -306,15 +342,15 @@ async def test_checks_test_stage_fixes_before_push(settings: Settings) -> None:
         assert finished.status is RunStatus.SUCCEEDED
 
         # One failed test round, one fix, then a passing test before done.
-        assert len(_gate_events(await store.list_events(run.id), "test")) == 2
+        assert len(_gate_events(await store.list_events(run.id), "tests")) == 2
         reports = [report for report in agent.sent_reports if report]
         assert len(reports) == 1
         assert "fake failure #1" in reports[0]
 
 
-async def test_checks_exhaustion_asks_the_human_then_fails(settings: Settings) -> None:
+async def test_checks_exhaustion_escalates_then_cancel_cancels(settings: Settings) -> None:
     settings.static_check_command = "make lint"
-    settings.checks_attempts = 1
+    settings.escalation_threshold = 1
     settings.ensure_dirs()
     store = Store(settings.db_path)
     await store.init()
@@ -330,52 +366,88 @@ async def test_checks_exhaustion_asks_the_human_then_fails(settings: Settings) -
         claimed = await store.claim_next()
         assert claimed is not None
 
-        # Initial failure + one authorized fix round (checks_attempts=1),
-        # then the graph pauses for a human decision.
+        # One failed gate round (the default threshold) pauses for a decision.
         await runner.execute(claimed)
         paused = await store.get_run(run.id)
         assert paused is not None
         assert paused.status is RunStatus.NEEDS_INPUT
         pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
         assert [item.kind.value for item in pending] == ["graph_decision"]
-        assert "Keep fixing" in pending[0].payload["choices"]
-        assert "Fail the run" in pending[0].payload["choices"]
+        assert pending[0].payload["choices"] == ["Continue", "Cancel"]
         # The destructive choice is marked in the payload; the cockpit styles
         # exactly these as danger buttons instead of guessing from the label.
-        assert pending[0].payload["destructive"] == ["Fail the run"]
+        assert pending[0].payload["destructive"] == ["Cancel"]
         assert "fake failure" in (pending[0].body or "")
+        assert "checks" in (pending[0].body or "")
 
-        # The human gives the agent another batch of attempts.
-        await store.answer_interrupt(run.id, pending[0].id, "Keep fixing")
+        # Continue gives the same agent another authorized round.
+        await store.answer_interrupt(run.id, pending[0].id, "Continue")
         resumed = await store.claim_next()
         assert resumed is not None
         await runner.execute(resumed)
 
-        # Still failing after the fresh batch: ask again, then give up.
+        # Still failing after the fresh round: ask again, then cancel.
         pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
         assert [item.kind.value for item in pending] == ["graph_decision"]
-        await store.answer_interrupt(run.id, pending[0].id, "Fail the run")
+        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
         resumed = await store.claim_next()
         assert resumed is not None
         await runner.execute(resumed)
 
-        failed_run = await store.get_run(run.id)
-        assert failed_run is not None
-        assert failed_run.status is RunStatus.FAILED
-        assert "checks did not pass" in (failed_run.error or "")
-        # The session is closed on the failure path, not left on disk.
+        cancelled_run = await store.get_run(run.id)
+        assert cancelled_run is not None
+        assert cancelled_run.status is RunStatus.CANCELLED
+        assert cancelled_run.error == "cancelled by user"
+        # The cancel path closes the session and leaves no pending decision.
         assert agent.closed == [run.id]
+        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
 
 
-async def test_gate_pause_free_text_is_not_an_action(settings: Settings) -> None:
-    """Only the defined 'Fail the run' choice fails a run — never prose.
+async def test_continue_resets_the_gate_failure_count(settings: Settings) -> None:
+    """Continue grants a fresh batch of failed rounds before asking again."""
+    settings.static_check_command = "make lint"
+    settings.escalation_threshold = 2
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    agent = FakeAgent(settings, ask=False)
+    gate = FakeGate(settings, fail_times=3)
 
-    The old behavior matched 'abort'-style prefixes in free text to fail the
-    run; free text is now reserved for agents, so an unrecognized answer takes
-    the non-destructive branch and the human is asked again.
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(settings, store, recorder, agent, checkpointer, gate=gate)
+        run = await store.create_run(RunCreate(task="Retry after a decision"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+
+        # Two failures reach the threshold and pause for the human.
+        await runner.execute(claimed)
+        paused = await store.get_run(run.id)
+        assert paused is not None
+        assert paused.status is RunStatus.NEEDS_INPUT
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["graph_decision"]
+
+        await store.answer_interrupt(run.id, pending[0].id, "Continue")
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+
+        # The third failure is the first of a fresh batch: no second pause.
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
+
+
+async def test_escalation_free_text_is_not_an_action(settings: Settings) -> None:
+    """Only the defined 'Cancel' choice cancels a run — never prose.
+
+    Free text is reserved for agents, so an unrecognized answer takes the
+    non-destructive branch (continue) and the human is asked again.
     """
     settings.static_check_command = "make lint"
-    settings.checks_attempts = 1
+    settings.escalation_threshold = 1
     settings.ensure_dirs()
     store = Store(settings.db_path)
     await store.init()
@@ -410,16 +482,15 @@ async def test_gate_pause_free_text_is_not_an_action(settings: Settings) -> None
         pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
         assert [item.kind.value for item in pending] == ["graph_decision"]
 
-        # The exact choice is the only way to fail the run.
-        await store.answer_interrupt(run.id, pending[0].id, "Fail the run")
+        # The exact choice is the only way to cancel the run.
+        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
         resumed = await store.claim_next()
         assert resumed is not None
         await runner.execute(resumed)
 
-        failed_run = await store.get_run(run.id)
-        assert failed_run is not None
-        assert failed_run.status is RunStatus.FAILED
-        assert "checks did not pass" in (failed_run.error or "")
+        cancelled_run = await store.get_run(run.id)
+        assert cancelled_run is not None
+        assert cancelled_run.status is RunStatus.CANCELLED
 
 
 async def test_failed_run_closes_the_session(settings: Settings) -> None:
@@ -448,7 +519,7 @@ async def test_failed_run_closes_the_session(settings: Settings) -> None:
         assert agent.closed == [run.id]
 
 
-async def test_cancel_requested_before_execution_stops_at_the_guard(
+async def test_cancel_requested_before_execution_stops_before_prepare(
     settings: Settings,
 ) -> None:
     """A run claimed with a pending cancel never reaches the agent."""
@@ -475,7 +546,7 @@ async def test_cancel_requested_before_execution_stops_at_the_guard(
         assert cancelled.status is RunStatus.CANCELLED
         assert cancelled.error == "cancelled by user"
         assert cancelled.cancel_requested is False
-        # The guard stopped the run before any send, and the session was
+        # The entry check stopped the run before any send, and the session was
         # still closed on the cancel path.
         assert agent.sent_reports == []
         assert agent.closed == [run.id]
@@ -484,7 +555,7 @@ async def test_cancel_requested_before_execution_stops_at_the_guard(
 async def test_cancel_interrupts_a_run_stuck_inside_a_node(settings: Settings) -> None:
     """The endless-loop case: a node that never returns must still be stoppable.
 
-    The guard nodes only run between phases, so the runner races the graph
+    Nodes check cancellation only on entry, so the runner races the graph
     against a cancellation watcher and interrupts it mid-node.
     """
     settings.cancel_poll_seconds = 0.05
@@ -593,19 +664,18 @@ async def test_empty_gate_stage_skips_rebase_and_checks(settings: Settings) -> N
     assert provider.order == []
 
 
-async def test_gate_completes_a_rebase_before_every_check_round(
+async def test_rebase_runs_before_both_gates_on_every_round(
     settings: Settings,
 ) -> None:
-    """Fetch/rebase first, checks second — every round, both stages.
+    """Fetch/rebase once per round, then run checks and tests in order.
 
-    The gate refreshes the base before `GateRunner.run` on every non-empty
-    entry: the first precommit round, its fix round, the first prepush
-    round, and — because a fix after `test` re-enters through `checks` —
-    that fix's precommit round and the prepush retry. No check ever runs
-    while a move is unfinished.
+    The single post-commit move lands before `GateRunner.run` on every round,
+    including fix rounds: both gates judge the same rebased commit, and no
+    check ever runs while a move is unfinished.
     """
     settings.static_check_command = "make lint"
     settings.checks = [CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")]
+    settings.escalation_threshold = 3  # authorize both failed gate rounds
     settings.ensure_dirs()
     store = Store(settings.db_path)
     await store.init()
@@ -621,18 +691,16 @@ async def test_gate_completes_a_rebase_before_every_check_round(
     assert finished is not None
     assert finished.status is RunStatus.SUCCEEDED
     # The fixture provider has no upstream, so every move is a no-op — but the
-    # ordering is the contract: a rebase precedes every gate round, fix rounds
-    # included, at both stages.
+    # ordering is the contract: one rebase per round precedes both gates, fix
+    # rounds included.
     assert provider.order == [
         "rebase",
         "gate:precommit",  # fails; the report goes back into the session
         "rebase",
         "gate:precommit",  # the fix round, moved onto the fresh tip first
+        "gate:prepush",  # fails; the fix re-amends and re-rebases
         "rebase",
-        "gate:prepush",  # fails; the fix after test re-enters via checks
-        "rebase",
-        "gate:precommit",  # the post-test fix round moves first too
-        "rebase",
+        "gate:precommit",  # a fix after tests re-runs the earlier gate too
         "gate:prepush",  # the retry judges the rewritten commit
     ]
     # No conflict round happened: nothing was sent as a conflict report.
@@ -651,6 +719,7 @@ async def test_rebase_conflict_in_a_fix_round_resolves_before_checks(
     """
     settings.static_check_command = "make lint"
     settings.checks = [CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")]
+    settings.escalation_threshold = 2  # authorize the fix round before escalating
     settings.ensure_dirs()
     store = Store(settings.db_path)
     await store.init()
@@ -677,7 +746,6 @@ async def test_rebase_conflict_in_a_fix_round_resolves_before_checks(
         "rebase",
         "continue",
         "gate:precommit",
-        "rebase",
         "gate:prepush",
     ]
     # The conflict went through the same persistent session, exactly once.
@@ -703,13 +771,13 @@ async def test_rebase_conflict_in_a_fix_round_resolves_before_checks(
 async def test_test_stage_rebase_conflict_resolves_before_push(
     settings: Settings,
 ) -> None:
-    """The prepush gate resolves its own conflicts before the final checks."""
+    """A conflict at the single post-commit move resolves before the tests."""
     settings.checks = [CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")]
     settings.ensure_dirs()
     store = Store(settings.db_path)
     await store.init()
     provider = _scripted(settings)
-    # The precommit gate is empty, so the run's first move happens at test.
+    # Only the test stage has checks, so it is the gate that actually runs.
     provider.rebases = [_conflict_step]
     provider.continues = [RebaseResult(status="complete", base_branch="main")]
     agent = FakeAgent(settings, ask=False)
@@ -724,6 +792,30 @@ async def test_test_stage_rebase_conflict_resolves_before_push(
     conflicts = [report for report in agent.sent_conflicts if report]
     assert len(conflicts) == 1
     assert conflicts[0].conflicts == ["README.md"]
+    assert await store.list_interrupts(run_id, InterruptStatus.PENDING) == []
+
+
+async def test_rebase_conflict_does_not_count_as_a_gate_failure(
+    settings: Settings,
+) -> None:
+    """A resolved conflict is not a failed gate round and never escalates."""
+    settings.static_check_command = "make lint"
+    settings.escalation_threshold = 2  # one gate failure must not be enough
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    provider = _scripted(settings)
+    provider.rebases = [_conflict_step]
+    provider.continues = [RebaseResult(status="complete", base_branch="main")]
+    agent = FakeAgent(settings, ask=False)
+    gate = FakeGate(settings, fail_times=1)
+
+    run_id = await _drive(settings, store, agent, gate)
+
+    finished = await store.get_run(run_id)
+    assert finished is not None
+    assert finished.status is RunStatus.SUCCEEDED
+    assert [report for report in agent.sent_conflicts if report] != []
     assert await store.list_interrupts(run_id, InterruptStatus.PENDING) == []
 
 
@@ -829,20 +921,25 @@ async def test_rebase_failure_fails_the_run(settings: Settings) -> None:
 async def test_checks_stage_rebase_move_is_reflected_in_the_diff(
     settings: Settings,
 ) -> None:
-    """A base that moves between rounds shows up in the stored/API diff.
+    """A base that moves before the gates shows up in the stored/API diff.
 
-    The upstream lands before the precommit checks judge the work; the
-    rebased run diffs from the moved base, so the upstream file is part of
-    the base — not part of the run's change.
+    The upstream lands and the run commit is replayed onto it; the rebased
+    run diffs from the moved base, so the upstream file is part of the base —
+    not part of the run's change.
     """
 
     def _upstream_lands(workspace: Path) -> RebaseResult:
+        base = _git("rev-parse", "HEAD~1", cwd=workspace)
+        _git("checkout", "--quiet", "-b", "of-upstream", base, cwd=workspace)
         (workspace / "upstream.txt").write_text("upstream change\n", encoding="utf-8")
         _git("add", "upstream.txt", cwd=workspace)
         _git("commit", "--quiet", "-m", "Upstream change", cwd=workspace)
         tip = _git("rev-parse", "HEAD", cwd=workspace)
+        _git("checkout", "--quiet", "main", cwd=workspace)
+        _git("rebase", "--quiet", "--onto", "of-upstream", base, cwd=workspace)
+        head = _git("rev-parse", "HEAD", cwd=workspace)
         return RebaseResult(
-            status="complete", base_branch="main", base_sha=tip, head_sha=tip
+            status="complete", base_branch="main", base_sha=tip, head_sha=head
         )
 
     settings.static_check_command = "make lint"
@@ -862,12 +959,12 @@ async def test_checks_stage_rebase_move_is_reflected_in_the_diff(
     assert finished.base_sha is not None
 
     events = await store.list_events(run_id)
-    intake = [
+    prepare = [
         event
         for event in events
-        if event.type == "phase.finished" and event.data.get("phase") == "intake"
+        if event.type == "phase.finished" and event.data.get("phase") == "prepare"
     ][0]
-    old_base = intake.data["base_sha"]
+    old_base = prepare.data["base_sha"]
     assert finished.base_sha != old_base
     messages = [event.message or "" for event in events]
     assert any("The base moved to" in message for message in messages)

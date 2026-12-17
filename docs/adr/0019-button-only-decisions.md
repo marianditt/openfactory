@@ -21,8 +21,8 @@ action.
 
 - **Decisions are answered with their defined choices, exactly.** `pr_review` and
   `graph_decision` interrupts carry a `choices` list produced from the same constants the graph
-  acts on (`Approve and merge` / `Reject and close` / `Leave open`; `Keep fixing` /
-  `Fail the run`). The graph compares answers by equality only — prefix matching is deleted.
+  acts on (`Approve and merge` / `Reject and close` / `Leave open`; `Continue` /
+  `Cancel`). The graph compares answers by equality only — prefix matching is deleted.
 - **The API is the boundary.** `POST …/respond` refuses any answer that is not one of the
   listed choices for decision interrupts with `409`, leaving the interrupt pending. Only
   `agent_question` accepts free text.
@@ -31,7 +31,7 @@ action.
   danger-styled, so the UI never guesses from label text either.
 - **Unrecognized values degrade safely.** If a decision value ever reaches the graph anyway
   (legacy or tampered state), it takes the non-destructive branch: the PR is left open, the
-  gate keeps fixing and asks again. Prose can never merge, close, or fail.
+  gate continues and asks again. Prose can never merge, close, or cancel.
 
 ## Consequences
 

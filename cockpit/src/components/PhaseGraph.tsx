@@ -16,11 +16,11 @@ import {
   FilePlus2,
   Flag,
   FlaskConical,
+  GitBranch,
   GitCommitHorizontal,
   GitMerge,
   GitPullRequestArrow,
   ListTodo,
-  Map,
   MessageSquareDot,
   ShieldCheck,
   type LucideIcon,
@@ -66,20 +66,28 @@ export function derivePhases(
         states[waiting] = "active";
       }
     } else if (run.pr_number && states.review !== "done") states.review = "active";
-    else if (states.clarify !== "done") states.clarify = "active";
+    // An escalation emits under the failing gate's phase, already active;
+    // don't mislabel that pause as a clarification question.
+    else if (
+      states.checks !== "active" &&
+      states.tests !== "active" &&
+      states.clarify !== "done"
+    ) {
+      states.clarify = "active";
+    }
   }
 
   return states;
 }
 
 const ICONS: Record<string, LucideIcon> = {
-  intake: ClipboardList,
-  plan: Map,
+  prepare: ClipboardList,
   clarify: MessageSquareDot,
   code: Code2,
-  checks: ShieldCheck,
   commit: GitCommitHorizontal,
-  verify: FlaskConical,
+  rebase: GitBranch,
+  checks: ShieldCheck,
+  tests: FlaskConical,
   publish: GitPullRequestArrow,
   review: Eye,
   merge: GitMerge,

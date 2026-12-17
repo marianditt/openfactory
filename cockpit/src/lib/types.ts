@@ -147,6 +147,7 @@ export interface PublicConfig {
   virtual_keys: boolean;
   static_check_command: string;
   checks_auto: boolean;
+  escalation_threshold: number;
   checks_attempts: number;
   ready: boolean;
   missing: string[];
@@ -156,15 +157,16 @@ export interface PublicConfig {
   model_connectors: ConnectorOption[];
 }
 
-// The coding pipeline (the `implement` workflow).
+// The coding pipeline (the `implement` workflow). `rebase` runs once after
+// commit, before both gates; a failing gate escalates under that gate's phase.
 export const PHASES = [
-  { id: "intake", label: "Intake" },
-  { id: "plan", label: "Plan" },
+  { id: "prepare", label: "Prepare" },
   { id: "clarify", label: "Clarify" },
   { id: "code", label: "Code" },
-  { id: "checks", label: "Checks" },
   { id: "commit", label: "Commit" },
-  { id: "verify", label: "Verify" },
+  { id: "rebase", label: "Rebase" },
+  { id: "checks", label: "Checks" },
+  { id: "tests", label: "Tests" },
   { id: "publish", label: "Publish" },
   { id: "review", label: "Review" },
   { id: "merge", label: "Merge" },
@@ -173,7 +175,7 @@ export const PHASES = [
 
 // The interview-and-file-issues pipeline (the `plan` workflow).
 export const PLAN_PHASES = [
-  { id: "intake", label: "Intake" },
+  { id: "prepare", label: "Prepare" },
   { id: "interview", label: "Interview" },
   { id: "clarify", label: "Clarify" },
   { id: "confirm", label: "Confirm" },

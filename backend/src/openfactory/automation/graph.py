@@ -1,19 +1,19 @@
 """The run graph.
 
-    intake → guard → code → rebase → checks → commit → rebase → test → publish → review → merge → done
+    prepare → code → commit → rebase → checks → tests → publish → review → merge → done
 
-`code` may pause through `clarify` when the agent asks a question. `rebase`
-is an explicit phase that moves the workspace onto the latest selected base
-before each gate (a conflict is resolved autonomously by the same persistent
-session, bounded by the configured attempts, and never pauses the run), so
-the checks always judge the work as it would land on the fresh tip. `checks`
-(pre-commit) and `test` (pre-push) run the static-checks gate. Failures go
-back into the same session as a report to fix, and once the configured fix
-attempts are exhausted a `gate_pause` interrupt lets the human decide between
-continuing or failing the run. Everything with side effects happens before
-its interrupt, so resuming never repeats a commit or a push; a fix after
-`test` produces a *new* commit. Providers that do not support pull requests
-stop after `test`.
+`code` may pause through `clarify` when the agent asks a question; that path
+goes straight back to code. The single run commit is rebased onto the latest
+selected base before both QA gates, so they judge the exact commit that will
+be published. A failing gate sends its report back into the same session and
+counts as a gate failure; once `escalation_threshold` failures are reached an
+`escalation` interrupt lets the human continue (resetting the count) or
+cancel. Rebase conflicts are resolved autonomously by the same session, are
+bounded by `checks_attempts`, and never escalate. Every node checks for
+cancellation on entry, so no separate guard phase is needed; side effects
+happen before their interrupt, so resuming never repeats a commit or a push;
+fix rounds amend the one run commit. Providers that do not support pull
+requests stop after `tests`.
 
 The agent session itself lives on disk (see `agents.runtime`); the graph
 state carries only a small handle, so restarts, interrupts, and idle waits
@@ -48,22 +48,26 @@ PR_REVIEW_REJECT = "Reject and close"
 PR_REVIEW_LEAVE_OPEN = "Leave open"
 PR_REVIEW_CHOICES = [PR_REVIEW_APPROVE, PR_REVIEW_REJECT, PR_REVIEW_LEAVE_OPEN]
 
-# Choices offered by the `gate_pause` interrupt when the agent cannot make the
-# static checks pass within the configured fix attempts.
-GATE_CONTINUE = "Keep fixing"
-GATE_FAIL = "Fail the run"
-GATE_CHOICES = [GATE_CONTINUE, GATE_FAIL]
+# Choices offered by the `escalation` interrupt when the agent cannot make a
+# QA gate pass within the configured number of failed rounds. Like PR review,
+# these are deterministic actions: the human answers with one of these exact
+# strings, the cockpit renders them as buttons, and the respond API refuses
+# anything else. The graph compares them by equality; free text is never
+# parsed into an action.
+GATE_CONTINUE = "Continue"
+GATE_CANCEL = "Cancel"
+GATE_CHOICES = [GATE_CONTINUE, GATE_CANCEL]
 
 # Which listed choices perform a destructive action. The cockpit styles
 # exactly these as danger buttons — it never guesses from the label text.
 PR_REVIEW_DESTRUCTIVE = [PR_REVIEW_REJECT]
-GATE_DESTRUCTIVE = [GATE_FAIL]
+GATE_DESTRUCTIVE = [GATE_CANCEL]
 
 _REPORT_IN_EVENT = 2000
 
 
 class RunCancelled(Exception):
-    """Raised by a guard node when the user asks to cancel a running job."""
+    """Raised on node entry (or at escalation) when the user cancels a run."""
 
 
 @dataclass
@@ -150,9 +154,24 @@ def build_graph(deps: GraphDeps, checkpointer):
             instance_id=state["run_id"], session_id=""
         )
 
-    async def intake(state: RunState) -> RunState:
+    def guarded(name: str, fn):
+        """Check cancellation on entry to every node, without a guard phase.
+
+        The runner's watcher still covers a request arriving mid-node; this
+        wrapper covers every phase boundary, including the first one, so a
+        claimed run with a pending cancel never touches the workspace.
+        """
+        async def node(state: RunState) -> RunState:
+            if await store.is_cancel_requested(state["run_id"]):
+                raise RunCancelled(f"cancelled by user before {name}")
+            return await fn(state)
+
+        node.__name__ = name
+        return node
+
+    async def prepare(state: RunState) -> RunState:
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Preparing workspace", {"phase": "intake"})
+        await emit(run_id, "phase.started", "Preparing workspace", {"phase": "prepare"})
         workspace = (settings.workspaces_dir / run_id).resolve()
         provider = provider_for(state)
         base_sha = await provider.prepare(workspace, state.get("repo"))
@@ -165,7 +184,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             run_id,
             "phase.finished",
             "Workspace ready",
-            {"phase": "intake", "base_sha": base_sha, "provider": provider.name},
+            {"phase": "prepare", "base_sha": base_sha, "provider": provider.name},
         )
         return {
             "workspace": str(workspace),
@@ -189,11 +208,6 @@ def build_graph(deps: GraphDeps, checkpointer):
         await emit(run_id, "phase.finished", "Clarified", {"phase": "clarify"})
         return {"answer": str(answer)}
 
-    async def guard(state: RunState) -> RunState:
-        if await store.is_cancel_requested(state["run_id"]):
-            raise RunCancelled("cancelled by user")
-        return {}
-
     async def code(state: RunState) -> RunState:
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Implementing", {"phase": "code"})
@@ -201,8 +215,8 @@ def build_graph(deps: GraphDeps, checkpointer):
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
 
-        # Open (or reattach to) the run's persistent session; the fix-attempt
-        # counter is graph state, so it survives restarts with the handle.
+        # Open (or reattach to) the run's persistent session; the per-rebase
+        # conflict counter rides with the handle across restarts.
         previous = handle_of(state)
         handle = await agent.open(run_id, emit=agent_emit)
         handle.attempts = previous.attempts
@@ -247,16 +261,14 @@ def build_graph(deps: GraphDeps, checkpointer):
             else "Waiting for clarification",
             {"phase": "code", "status": result.status},
         )
-        # A fresh implementation round starts at pre-commit checks.
-        # A fix round re-enters from pre-commit too (a fix after test may
-        # invalidate earlier checks), matching the original gate flow.
+        # A fresh round commits and then runs both gates; a fix round does the
+        # same, since changing code after tests may invalidate earlier checks.
         return {
             "agent_handle": handle.to_dict(),
             # The report was consumed by this send; the session keeps the
             # context even if the agent asks a question instead of fixing.
             "check_report": None,
             "check_stage": None,
-            "gate_stage": PRECOMMIT,
             "summary": result.summary or result.text or "Change implemented",
             "question": result.question if result.status == "question" else None,
         }
@@ -267,13 +279,14 @@ def build_graph(deps: GraphDeps, checkpointer):
         """Complete the move onto the latest selected base, without the human.
 
         The provider refreshes its mirror and replays the run branch onto the
-        base here — inside the gate, before any check runs — so the checks only
-        ever judge the work as it would land on the fresh tip, never a
-        half-moved workspace. A conflict is resolved through the persistent
+        base here — once after commit, before either gate runs — so both gates
+        judge the exact work that will be published, never a half-moved
+        workspace. A conflict is resolved through the persistent
         implementer session: the stopped rebase is reported to it as the
         round's input, its file edits are staged, and the rebase is continued
         — repeating while the move reports new conflicts, bounded by
-        `checks_attempts` sends per rebase. A question, an agent error, or an
+        `checks_attempts` sends per rebase. Conflicts never count as gate
+        failures and never escalate. A question, an agent error, or an
         exhausted bound fails the run with the latest report; the cockpit is
         never interrupted mid-move, and no check runs before the move lands.
 
@@ -309,7 +322,7 @@ def build_graph(deps: GraphDeps, checkpointer):
                 },
             )
             # Reattach the persistent implementer. The conflict bound is its
-            # own, per rebase; the gate's fix-attempt budget rides untouched.
+            # own, per rebase; the failed-gate count is untouched.
             handle = await agent.open(run_id, emit=agent_emit)
             handle.attempts = previous.attempts
             report = ConflictReport(
@@ -392,10 +405,11 @@ def build_graph(deps: GraphDeps, checkpointer):
         A landed rebase reports the base it moved onto and where the run
         branch now sits. The refreshed `base_sha` is what every later diff —
         the commit's, the API's — is computed from, so it is persisted to the
-        store right away. When the move rewrote an existing run commit (the
-        prepush case), the stale `commit_sha` is replaced and the committed
-        diff metadata is recomputed against the moved base, so nothing recorded
-        about the run points at commits that no longer exist.
+        store right away. Since the rebase runs after `commit`, it always
+        rewrites the run commit: the stale `commit_sha` is replaced and the
+        committed diff metadata is recomputed against the moved base, so
+        nothing recorded about the run points at a commit that no longer
+        exists.
         """
         run_id = state["run_id"]
         workspace = Path(state["workspace"])
@@ -439,14 +453,12 @@ def build_graph(deps: GraphDeps, checkpointer):
         return updates
 
     async def _gate(state: RunState, phase: str, stage: str) -> RunState:
-        """Run one gate stage; on failure authorize a fix round or pause.
+        """Run one QA gate; on failure count it and authorize a fix round.
 
-        Every non-empty gate — first rounds and fix rounds alike — first
-        completes the workspace's rebase onto the latest selected base (see
-        `_settle_base`), so checks never run against a half-moved workspace,
-        and a landed move refreshes the recorded base (and the run commit when
-        it was rewritten) before the checks run. Stages with no checks stay
-        skipped, move and all.
+        Both gates run after the single post-commit rebase, so the work has
+        already moved onto the latest base before any check executes. Stages
+        with no checks stay skipped. A failed round increments the count; only
+        the human's Continue resets it.
         """
         run_id = state["run_id"]
         workspace = Path(state["workspace"])
@@ -465,11 +477,10 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "No checks configured",
                 {"phase": phase, "skipped": True},
             )
-            handle = handle_of(state)
             return {
                 "check_report": None,
                 "check_stage": None,
-                "agent_handle": {**handle.to_dict(), "attempts": 0},
+                "agent_handle": handle_of(state).to_dict(),
             }
 
         async def agent_emit(*args, **kwargs):
@@ -502,10 +513,10 @@ def build_graph(deps: GraphDeps, checkpointer):
                 **updates,
                 "check_report": None,
                 "check_stage": None,
-                "agent_handle": {**handle.to_dict(), "attempts": 0},
+                "agent_handle": handle.to_dict(),
             }
 
-        label = "static" if stage == PRECOMMIT else "test"
+        label = "checks" if stage == PRECOMMIT else "tests"
         await emit(
             run_id,
             "phase.started",
@@ -531,74 +542,70 @@ def build_graph(deps: GraphDeps, checkpointer):
                 **updates,
                 "check_report": None,
                 "check_stage": None,
-                "agent_handle": {**handle.to_dict(), "attempts": 0},
+                "agent_handle": handle.to_dict(),
             }
 
         report = outcome.report
         failed = [result.name for result in outcome.failures]
-        exhausted = handle.attempts >= settings.checks_attempts
-        if not exhausted:
-            handle.attempts += 1
+        failures = (state.get("gate_failures") or 0) + 1
         await emit(
             run_id,
             "phase.finished",
-            "Checks failed"
-            if not exhausted
-            else f"Checks failed after {handle.attempts} fix attempts",
+            "Checks failed",
             {
                 "phase": phase,
                 "passed": False,
                 "failed": failed,
-                "attempts": handle.attempts,
+                "gate_failures": failures,
                 "report": report[:_REPORT_IN_EVENT],
             },
         )
         return {
             **updates,
             "check_report": report,
-            "check_stage": phase,
+            # The stage, not the phase name: escalation uses it to show the
+            # failing gate's label in its question and in the event stream.
+            "check_stage": stage,
+            "gate_failures": failures,
             "agent_handle": handle.to_dict(),
         }
 
     async def checks(state: RunState) -> RunState:
         return await _gate(state, "checks", PRECOMMIT)
 
-    async def test(state: RunState) -> RunState:
-        return await _gate(state, "test", PREPUSH)
-
+    async def tests(state: RunState) -> RunState:
+        return await _gate(state, "tests", PREPUSH)
 
     async def rebase(state: RunState) -> RunState:
-        """Explicit rebase phase: move the workspace onto the latest base.
+        """Move the one run commit onto the latest base before both gates.
 
-        Runs before each non-empty gate (checks/test) so checks always judge
-        the work as it would land on the fresh tip. If no checks are configured
-        for the current gate stage, the rebase is skipped.
+        Runs immediately after `commit`. With no checks configured at either
+        stage there is nothing to judge, so the move is skipped entirely.
         """
         run_id = state["run_id"]
         workspace = Path(state["workspace"])
-        stage = state.get("gate_stage") or PRECOMMIT
         phase = "rebase"
 
         repo_checks, _ = await _load_repo_checks(store, state.get("repo"))
-        specs = resolve_checks(settings, workspace, stage, repo_checks=repo_checks)
-        if not specs:
+        precommit_specs = resolve_checks(settings, workspace, PRECOMMIT, repo_checks=repo_checks)
+        prepush_specs = resolve_checks(settings, workspace, PREPUSH, repo_checks=repo_checks)
+        if not precommit_specs and not prepush_specs:
             await emit(
-                run_id, "phase.started", "Rebase skipped", {"phase": phase, "skipped": True, "stage": stage}
+                run_id, "phase.started", "Rebase skipped", {"phase": phase, "skipped": True}
             )
             await emit(
                 run_id,
                 "phase.finished",
                 "No checks configured",
-                {"phase": phase, "skipped": True, "stage": stage},
+                {"phase": phase, "skipped": True},
             )
-            handle = handle_of(state)
-            return {"agent_handle": handle.to_dict()}
+            return {"agent_handle": handle_of(state).to_dict()}
 
         await emit(
             run_id,
             "phase.started",
             "Rebasing onto latest base",
-            {"phase": phase, "stage": stage},
+            {"phase": phase},
         )
         provider = provider_for(state)
         settled, handle = await _settle_base(state, provider, phase)
@@ -616,7 +623,6 @@ def build_graph(deps: GraphDeps, checkpointer):
             message,
             {
                 "phase": phase,
-                "stage": stage,
                 "status": settled.status,
                 "base_sha": (updates.get("base_sha") or state.get("base_sha")),
                 "head_sha": settled.head_sha,
@@ -624,8 +630,9 @@ def build_graph(deps: GraphDeps, checkpointer):
         )
         updates["agent_handle"] = handle.to_dict()
         return updates
-    async def gate_pause(state: RunState) -> RunState:
-        """The agent cannot make the checks pass: the human decides.
+
+    async def escalation(state: RunState) -> RunState:
+        """A QA gate failed too many times: the human decides.
 
         The answer is one of the listed choices (buttons in the cockpit; the
         respond API refuses anything else). An unrecognized value — only
@@ -633,62 +640,70 @@ def build_graph(deps: GraphDeps, checkpointer):
         non-destructive branch and the human is asked again.
         """
         run_id = state["run_id"]
-        phase = state.get("check_stage") or "checks"
+        stage = state.get("check_stage") or PRECOMMIT
+        phase = "checks" if stage == PRECOMMIT else "tests"
         report = state.get("check_report") or ""
-        handle = handle_of(state)
+        failures = state.get("gate_failures") or 0
         await emit(
             run_id,
             "phase.started",
-            "Waiting for a checks decision",
-            {"phase": phase},
+            "Waiting for a decision",
+            {"phase": phase, "stage": stage},
         )
         answer = interrupt(
             {
                 "kind": "graph_decision",
-                "title": "Static checks keep failing",
+                "title": "QA gate keeps failing",
                 "question": (
-                    f"The agent could not make the {phase} checks pass after "
-                    f"{settings.checks_attempts} fix attempts. Keep trying, or "
-                    f"fail the run?\n\n{report.strip()[:_REPORT_IN_EVENT]}"
+                    f"The agent did not make the {phase} gate pass "
+                    f"{settings.escalation_threshold} time(s). Continue with "
+                    f"the same agent, or cancel the run?\n\n"
+                    f"{report.strip()[:_REPORT_IN_EVENT]}"
                 ),
-                "stage": phase,
+                "stage": stage,
                 "choices": list(GATE_CHOICES),
                 "destructive": list(GATE_DESTRUCTIVE),
             }
         )
-        if str(answer) == GATE_FAIL:
-            raise RuntimeError(
-                f"the human failed the run: {phase} checks did not pass after "
-                f"{handle.attempts} fix attempts:\n{report.strip()[:_REPORT_IN_EVENT]}"
+        if str(answer) == GATE_CANCEL:
+            raise RunCancelled(
+                f"cancelled by user at the {phase} escalation: the gate failed "
+                f"{failures} time(s):\n{report.strip()[:_REPORT_IN_EVENT]}"
             )
         await emit(
             run_id,
             "phase.finished",
-            f"Continuing after {phase} failures",
+            "Continuing after repeated gate failures",
             {"phase": phase, "decision": GATE_CONTINUE},
         )
         # The report stays in state so the next code round sends it back into
-        # the session; a fresh batch of fix attempts is authorized.
-        return {
-            "agent_handle": {**handle.to_dict(), "attempts": 0},
-            "gate_stage": phase if phase in {"checks", "test"} else state.get("gate_stage"),
-        }
+        # the session. Continue grants another full batch of failed rounds.
+        return {"gate_failures": 0}
 
     async def commit(state: RunState) -> RunState:
         run_id = state["run_id"]
-        if await store.is_cancel_requested(run_id):
-            raise RunCancelled("cancelled by user")
-        await emit(run_id, "phase.started", "Committing", {"phase": "commit"})
+        # The run owns a single commit. The first round creates it; every fix
+        # round amends it, so the published branch always shows one commit.
+        amend = bool(state.get("commit_sha"))
+        await emit(
+            run_id,
+            "phase.started",
+            "Amending" if amend else "Committing",
+            {"phase": "commit", "amend": amend},
+        )
         workspace = Path(state["workspace"])
         provider = provider_for(state)
-        branch, sha = await provider.commit(workspace, f"OpenFactory: {state['task'][:60]}")
+        branch, sha = await provider.commit(
+            workspace, f"OpenFactory: {state['task'][:60]}", amend=amend
+        )
         diff, files = await provider.diff(workspace, state.get("base_sha"))
         await emit(
             run_id,
             "phase.finished",
-            "Committed",
+            "Amended" if amend else "Committed",
             {
                 "phase": "commit",
+                "amend": amend,
                 "branch": branch,
                 "commit_sha": sha,
                 "files": files,
@@ -699,7 +714,6 @@ def build_graph(deps: GraphDeps, checkpointer):
             "branch": branch,
             "commit_sha": sha,
             "changed_files": files,
-            "gate_stage": PREPUSH,
         }
 
     async def publish(state: RunState) -> RunState:
@@ -845,74 +859,73 @@ def build_graph(deps: GraphDeps, checkpointer):
     def after_code(state: RunState) -> str:
         if state.get("question"):
             return "clarify"
-        return "rebase"
+        return "commit"
 
-    def after_gate(state: RunState, phase: str, next_ok: str) -> str:
+    def after_gate(state: RunState, next_ok: str) -> str:
         if state.get("check_report"):
-            handle = AgentHandle.from_dict(state.get("agent_handle"))
-            attempts = handle.attempts if handle else 0
-            if attempts >= settings.checks_attempts:
-                return "gate_pause"
-            return "guard"
+            failures = state.get("gate_failures") or 0
+            if failures >= settings.escalation_threshold:
+                return "escalation"
+            return "code"
         return next_ok
 
     def after_checks(state: RunState) -> str:
-        return after_gate(state, "checks", "commit")
+        return after_gate(state, "tests")
 
-    def after_test(state: RunState) -> str:
+    def after_tests(state: RunState) -> str:
         provider = provider_for(state)
         if provider.supports_pull_requests and state.get("repo"):
-            return after_gate(state, "test", "publish")
-        return after_gate(state, "test", "done")
-
-    def after_rebase(state: RunState) -> str:
-        stage = state.get("gate_stage") or PRECOMMIT
-        return "checks" if stage == PRECOMMIT else "test"
+            return after_gate(state, "publish")
+        return after_gate(state, "done")
 
     def after_review(state: RunState) -> str:
         return "merge" if state.get("pr_number") else "done"
 
     graph = StateGraph(RunState)
-    graph.add_node("intake", intake)
-    graph.add_node("clarify", clarify)
-    graph.add_node("guard", guard)
-    graph.add_node("code", code)
-    graph.add_node("rebase", rebase)
-    graph.add_node("checks", checks)
-    graph.add_node("commit", commit)
-    graph.add_node("test", test)
-    graph.add_node("gate_pause", gate_pause)
-    graph.add_node("publish", publish)
-    graph.add_node("review", review)
-    graph.add_node("merge", merge)
-    graph.add_node("done", done)
+    # Every node checks cancellation on entry; there is no guard phase.
+    for name, node in (
+        ("prepare", prepare),
+        ("clarify", clarify),
+        ("code", code),
+        ("commit", commit),
+        ("rebase", rebase),
+        ("checks", checks),
+        ("tests", tests),
+        ("escalation", escalation),
+        ("publish", publish),
+        ("review", review),
+        ("merge", merge),
+        ("done", done),
+    ):
+        graph.add_node(name, guarded(name, node))
 
-    graph.add_edge(START, "intake")
-    graph.add_edge("intake", "guard")
-    graph.add_edge("guard", "code")
+    graph.add_edge(START, "prepare")
+    graph.add_edge("prepare", "code")
     graph.add_conditional_edges(
-        "code", after_code, {"clarify": "clarify", "rebase": "rebase"}
+        "code", after_code, {"clarify": "clarify", "commit": "commit"}
     )
-    # A clarified answer re-enters guard so cancellation is re-checked first.
-    graph.add_edge("clarify", "guard")
-    # Rebase is explicit: it runs before each gate stage.
-    graph.add_conditional_edges(
-        "rebase", after_rebase, {"checks": "checks", "test": "test"}
-    )
+    # A clarification answer is context, not a failed gate: it never escalates.
+    graph.add_edge("clarify", "code")
+    graph.add_edge("commit", "rebase")
+    graph.add_edge("rebase", "checks")
     graph.add_conditional_edges(
         "checks",
         after_checks,
-        {"guard": "guard", "gate_pause": "gate_pause", "commit": "commit"},
+        {"code": "code", "escalation": "escalation", "tests": "tests"},
     )
-    graph.add_edge("commit", "rebase")
     graph.add_conditional_edges(
-        "test",
-        after_test,
-        {"guard": "guard", "gate_pause": "gate_pause", "publish": "publish", "done": "done"},
+        "tests",
+        after_tests,
+        {
+            "code": "code",
+            "escalation": "escalation",
+            "publish": "publish",
+            "done": "done",
+        },
     )
-    # The human chose to keep fixing; the report is still in state and the
-    # next code round sends it back into the same session.
-    graph.add_edge("gate_pause", "guard")
+    # Continue resets the failure count; the report still goes back into the
+    # same session on the next code round. Cancel ends the run in the node.
+    graph.add_edge("escalation", "code")
     graph.add_edge("publish", "review")
     graph.add_conditional_edges("review", after_review, {"merge": "merge", "done": "done"})
     graph.add_edge("merge", "done")

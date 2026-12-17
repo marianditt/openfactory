@@ -37,15 +37,16 @@ LiteLLM key. The LangGraph state holds only a small handle
   The reconciler also force-removes stray containers, which are findable because every launched
   container now carries `openfactory.managed` labels.
 
-**Static checks run in the graph, in a gate container.** Two new phases bracket `commit`:
+**Static checks run in the graph, in a gate container.** Two gates follow the single commit and
+its rebase:
 
-- `checks` (precommit) runs after every coding round — lint, format, typecheck.
-- `verify` (prepush) runs once before the push/PR — heavyweight suites that should not slow
-  every fix round.
+- `checks` (precommit) runs on the rebased commit — lint, format, typecheck.
+- `tests` (prepush) runs after `checks` on the same commit — heavyweight suites.
 
 A failing report is sent back into the same session with fix instructions — this is what session
-persistence is *for*. After `OPENFACTORY_CHECKS_ATTEMPTS` failed fix rounds the run pauses on a
-`graph_decision` interrupt and the human decides: **keep fixing** or **fail the run**. Gate
+persistence is *for*. After `OPENFACTORY_ESCALATION_THRESHOLD` failed gate rounds (default 1) an
+`escalation` node pauses on a `graph_decision` interrupt and the human decides: **continue** or
+**cancel** (cancelling ends the run as `cancelled`). Gate
 containers use the same hardened sandbox image (workspace mounted, no key, no egress), so the
 toolchain must be baked into the image.
 
@@ -64,9 +65,11 @@ toolchain must be baked into the image.
 > the implementer edits the conflicted files, the backend stages and continues the rebase,
 > autonomously and bounded by `OPENFACTORY_CHECKS_ATTEMPTS` conflict rounds per rebase — never by
 > pausing the run, which instead fails with the stopped rebase preserved in the workspace. A
-> landed move refreshes the recorded base, and a prepush move that rewrote the run commit replaces
-> the stale head. The full contract — WIP preservation, crash-resumable half-moves, base/head
-> metadata — is [ADR 0021](0021-pre-gate-rebase-and-conflict-ownership.md).
+> landed move refreshes the recorded base, and the move that rewrote the run commit replaces
+> the stale head. **Update:** the move now happens once after `commit` on a clean tree, before
+> both gates, so the normal path no longer exercises the WIP snapshot; conflict resolution and
+> crash-resumable half-moves are retained for the move itself. The full contract is
+> [ADR 0021](0021-pre-gate-rebase-and-conflict-ownership.md).
 
 Checks are configured by name, human input first: the simple
 `OPENFACTORY_STATIC_CHECK_COMMAND`, the manifest's `checks:` list (multi-language, staged), and
@@ -88,8 +91,8 @@ the default — executes nothing, so the gate never surprises a deployment.
   now *provides* egress (dependency installs, dind pulls), the gate image
   ships the full toolchain, and `bash -lc`'s PATH reset is asserted at image
   build time.
-- The graph re-runs `commit` when a verify failure is fixed, producing a new commit — a
-  deliberate exception to "never repeat side effects on resume", since each re-entry is a new
-  commit rather than a repeated one.
-- Every non-empty gate now costs a mirror refresh and a fetch before its checks run; a stage
-  with nothing configured skips the move entirely, so the default deployment pays nothing.
+- The graph re-runs `commit` when a gate failure is fixed, amending the run's single commit —
+  a deliberate exception to "never repeat side effects on resume", since each re-entry is a new
+  amend of the same commit rather than a repeated one.
+- A run with configured checks pays one mirror refresh and fetch after commit, before both gates;
+  with nothing configured the move and the gates are skipped entirely.

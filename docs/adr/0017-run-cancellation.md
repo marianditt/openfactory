@@ -52,3 +52,9 @@ The requirement: cancelling a run must actually stop it, quickly, from wherever 
 - The flag is per-run and single-worker, so polling one row per executing run is
   negligible; a future multi-worker split can trade the poll for a signal without
   changing the API or the store.
+
+> **Update:** the `guard` nodes are gone. Every node now checks `cancel_requested`
+> on entry via a wrapper, so cancellation is observed at every phase boundary
+> without an extra state; the watcher still covers mid-node requests. The gate
+> escalation's **Cancel** choice raises the same `RunCancelled` path rather than
+> failing the run.

@@ -79,7 +79,7 @@ task · issue · branch · sha
 [ pull request card ]                   ← implement runs: number, state, branch, merged sha, Open, Reject, Sync
 [ filed issues card ]                   ← plan runs: #number, title, cluster chip, Open link
 [ attention card + answer form ]        ← only while pending, else omitted
-pipeline (implement: intake → … → merge → done; plan: intake → interview → clarify → confirm → file → done)
+pipeline (implement: prepare → … → merge → done; plan: prepare → interview → clarify → confirm → file → done)
 [ Stream | Changes ]                    ← segmented tabs
   stream: live SSE event log (filterable)
   changes: unified diff with per-file stats
@@ -142,9 +142,9 @@ Rules:
 - `RunList` — status dots, filters, a `needs you` chip, a `plan` chip for plan runs,
   relative timestamps.
 - `PhaseGraph` — React Flow pipeline per workflow: implement runs walk
-  intake → clarify → code → commit → publish → review → merge → done (providers without
-  pull requests stop at commit); plan runs walk
-  intake → interview → clarify → confirm → file → done.
+  prepare → clarify → code → rebase → precommit hook → commit → prepush hook → publish →
+  review → merge → done (providers without pull requests stop after prepush hook);
+  plan runs walk prepare → interview → clarify → confirm → file → done.
 - `PullRequestCard` — PR number/state/branch/merged sha, an external link, a destructive
   reject action (close without merging), and a state sync action. Implement runs only.
 - `IssuesCard` — the issues a plan run filed: tracker number, title, cluster chip, and an

@@ -1,6 +1,6 @@
 """The plan workflow graph: an interview that ends in filed issues.
 
-    intake → interview → (ask | confirm) → (revise | file) → done
+    prepare → interview → (ask | confirm) → (revise | file) → done
 
 The planner agent interviews the human — one question per round — about
 anything unclear, conflicting, or blocking, until it has nothing material
@@ -128,9 +128,19 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
             instance_id=state["run_id"], session_id=""
         )
 
-    async def intake(state: RunState) -> RunState:
+    def guarded(name: str, fn):
+        """Check cancellation on entry to every node, without a guard phase."""
+        async def node(state: RunState) -> RunState:
+            if await store.is_cancel_requested(state["run_id"]):
+                raise RunCancelled(f"cancelled by user before {name}")
+            return await fn(state)
+
+        node.__name__ = name
+        return node
+
+    async def prepare(state: RunState) -> RunState:
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Preparing workspace", {"phase": "intake"})
+        await emit(run_id, "phase.started", "Preparing workspace", {"phase": "prepare"})
         workspace = (settings.workspaces_dir / run_id).resolve()
         provider = get_repo_provider(settings, state.get("repo"))
         base_sha = await provider.prepare(workspace, state.get("repo"))
@@ -143,18 +153,13 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
             run_id,
             "phase.finished",
             "Workspace ready",
-            {"phase": "intake", "base_sha": base_sha, "provider": provider.name},
+            {"phase": "prepare", "base_sha": base_sha, "provider": provider.name},
         )
         return {
             "workspace": str(workspace),
             "base_sha": base_sha,
             "repo_context": context,
         }
-
-    async def guard(state: RunState) -> RunState:
-        if await store.is_cancel_requested(state["run_id"]):
-            raise RunCancelled("cancelled by user")
-        return {}
 
     async def interview(state: RunState) -> RunState:
         """One interview round: a question, or the issue breakdown."""
@@ -302,8 +307,6 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
     async def file(state: RunState) -> RunState:
         """File the confirmed drafts on the work tracker, once."""
         run_id = state["run_id"]
-        if await store.is_cancel_requested(run_id):
-            raise RunCancelled("cancelled by user")
         drafts = state.get("issue_drafts") or []
         await emit(
             run_id,
@@ -392,32 +395,33 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
         return "file" if decision == PLAN_FILE else "revise"
 
     graph = StateGraph(RunState)
-    graph.add_node("intake", intake)
-    graph.add_node("guard", guard)
-    graph.add_node("interview", interview)
-    graph.add_node("ask", ask)
-    graph.add_node("confirm", confirm)
-    graph.add_node("revise", revise)
-    graph.add_node("file", file)
-    graph.add_node("done", done)
+    # Every node checks cancellation on entry; there is no guard phase.
+    for name, node in (
+        ("prepare", prepare),
+        ("interview", interview),
+        ("ask", ask),
+        ("confirm", confirm),
+        ("revise", revise),
+        ("file", file),
+        ("done", done),
+    ):
+        graph.add_node(name, guarded(name, node))
 
-    graph.add_edge(START, "intake")
-    graph.add_edge("intake", "guard")
-    graph.add_edge("guard", "interview")
+    graph.add_edge(START, "prepare")
+    graph.add_edge("prepare", "interview")
     graph.add_conditional_edges(
         "interview",
         after_interview,
         {"ask": "ask", "confirm": "confirm"},
     )
-    # An answered question re-enters guard so cancellation is re-checked first.
-    graph.add_edge("ask", "guard")
+    graph.add_edge("ask", "interview")
     graph.add_conditional_edges(
         "confirm",
         after_confirm,
         {"revise": "revise", "file": "file"},
     )
     # The revision feedback goes back into the same planner session.
-    graph.add_edge("revise", "guard")
+    graph.add_edge("revise", "interview")
     graph.add_edge("file", "done")
     graph.add_edge("done", END)
 

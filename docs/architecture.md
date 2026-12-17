@@ -123,40 +123,43 @@ tokens, and component inventory: [`cockpit.md`](cockpit.md).
 2. Backend inserts a `queued` run and emits `run.created`.
 3. Worker claims it (atomically `queued → running`) and emits `run.status` + `phase.started`.
 4. LangGraph runs the implement graph
-   `intake → guard → code → checks → commit → verify → publish → review → merge → done`;
-   the `guard` nodes re-check cancellation, and every loop below re-enters
-   through them. The `code` node opens the run's **persistent agent session**
-   on disk and sends the task; the implementer may return a clarifying
-   question.
+   `prepare → code → commit → rebase → checks → tests → publish → review → merge → done`.
+   Every node checks cancellation on entry, so there is no separate guard phase.
+   The `code` node opens the run's **persistent agent session** on disk and sends
+   the task; a clarifying question goes straight back to code without escalating.
 5. If a question exists, the `clarify` node calls LangGraph `interrupt()`; the run becomes
    `needs_input` and an `agent_question` interrupt is stored/emitted. The worker stops.
 6. Cockpit shows the card; user answers → `POST /api/runs/{id}/interrupts/{iid}/respond`.
 7. Backend marks the interrupt answered, re-queues the run for resume. The worker calls the graph
    with `Command(resume=answer)`; `clarify` returns and the graph continues — with the *same*
    agent session, so the answer arrives with the full conversation in context.
-8. `checks` (precommit) and `verify` (prepush) are static-check gates. For each gate:
-   - **Rebase first.** The workspace is rebased onto the latest selected base. If conflicts occur,
-     the stopped rebase is left in place and the same implementer session resolves conflicted files
-     (no git commands/questions); automation stages/continues the rebase. This repeats until clean
-     or the attempt budget is exhausted (then the run fails).
-   - **Repo-touched (static, no agent).** The gate checks for committed diff against `base_sha`
-     (and uncommitted workspace changes). If no files are touched, checks are skipped.
-   - **Run configured checks.** Static checks are defined per repository (manual or discovered by
-     static strategies such as `npm run test/lint/typecheck`, `pytest`, `ruff`, `make lint/test`).
-     The repo's saved checks for the stage run in the gate container. Failures are reported back
-     into the agent session as a fix prompt; after the configured attempts
-     (`OPENFACTORY_CHECKS_ATTEMPTS`) a `graph_decision` interrupt asks the human to keep fixing or
-     fail the run. A fix routes back through `code` and then re-enters the gate (rebase → touched →
-     checks).
-9. `commit` records branch/sha and diff. `verify` runs the heavier pre-push checks the same way
-   (after rebase/touched gating); a fix after `verify` produces a new commit.
-10. For pull-request providers, `publish` pushes the branch and opens a PR. The backend owns the
+8. `commit` records branch/sha and diff. The first round creates the run's single
+   commit; every fix round amends it, so the published branch shows one commit.
+9. `rebase` moves that commit onto the latest selected base before either gate.
+   If conflicts occur, the stopped rebase is left in place and the same implementer session resolves
+   conflicted files (no git commands/questions); automation stages/continues the rebase. This repeats
+   until clean or the `OPENFACTORY_CHECKS_ATTEMPTS` budget is exhausted (then the run fails).
+   Conflicts are passed straight back to the agent — they never count as gate failures or escalate.
+10. `checks` (precommit) and `tests` (prepush) are static-check gates over the rebased commit.
+    - **Repo-touched (static, no agent).** The gate checks for committed diff against `base_sha`
+      (and uncommitted workspace changes). If no files are touched, checks are skipped.
+    - **Run configured checks.** Static checks are defined per repository (manual or discovered by
+      static strategies such as `npm run test/lint/typecheck`, `pytest`, `ruff`, `make lint/test`).
+      The repo's saved checks for the stage run in the gate container. Failures are reported back
+      into the agent session as a fix prompt and increment a failed-gate counter (since the run
+      began or the human last chose Continue). When the counter
+      reaches `OPENFACTORY_ESCALATION_THRESHOLD` (default 1), an `escalation` node raises a
+      `graph_decision` interrupt offering **Continue** or **Cancel**. Continue resets the count and
+      routes back through `code`; cancelling ends the run as `cancelled`, not `failed`.
+    - A fix always re-commits (amends), re-rebases and re-runs both gates, so `tests` failures are
+      fixed from the same fresh state as `checks` failures.
+11. For pull-request providers, `publish` pushes the branch and opens a PR. The backend owns the
     token; the job workspace was cloned from a local mirror and never had credentials.
-11. When `OPENFACTORY_PR_REVIEW=1`, `review` raises a `pr_review` interrupt. Approving resumes the
+12. When `OPENFACTORY_PR_REVIEW=1`, `review` raises a `pr_review` interrupt. Approving resumes the
     graph and merges; rejecting closes the PR on the provider; leaving it open ends the run
     with the PR still open. The cockpit can re-sync PR state from GitHub at any time, and can
     reject an open PR later from the run's PR card (`POST /pull-request/close`).
-12. The `done` node closes the agent session (key revoked, directory deleted).
+13. The `done` node closes the agent session (key revoked, directory deleted).
     Run becomes `succeeded` (or `failed` with an error event — the runner
     closes the session on that path too). Cockpit shows the diff and PR.
 
@@ -166,9 +169,10 @@ immediately. A running run is *interrupted where it stands* — the runner races
 the graph against a cancellation watcher (`OPENFACTORY_CANCEL_POLL_SECONDS`,
 default 2s), so even a run stuck inside one long node (an agent in an endless
 loop, a hung gate) is stopped, its sandbox containers are force-removed, its
-session is closed, and the run lands in `cancelled`. The guard nodes also honor
-the request between phases; if the graph reaches a pause instead, the run is
-cancelled rather than parked in `needs_input`.
+session is closed, and the run lands in `cancelled`. Each node also honors the
+request on entry; if the graph reaches a pause instead, the run is cancelled
+rather than parked in `needs_input`. The escalation decision offers **Cancel**
+for exactly this case.
 
 ### The plan workflow (`workflow: "plan"`)
 
@@ -197,7 +201,7 @@ graph and a different agent. The task is a feature idea, not a coding assignment
 The planner never writes code: it reads the repository for context and changes nothing.
 
 Providers without pull requests (a custom directory provider, or the test fixture) stop after
-`verify`.
+`tests`.
 
 ## 4. State machine
 
@@ -235,7 +239,7 @@ interrupts(id, run_id, kind, title, body, payload, status, response, created_at,
 - `workflow` selects the graph (`implement` default, `plan`); `issue_links` is the JSON array
   of issues a plan run filed, in order. Both decode tolerantly: a garbage or legacy value
   degrades to the coding pipeline / "nothing filed yet", never a crash.
-- `base_sha` and `commit_sha` are live metadata, not just intake records: a gate rebase that
+- `base_sha` and `commit_sha` are live metadata, not just preparation records: a gate rebase that
   moves the run onto a newer tip refreshes them (a prepush move that rewrites the run commit
   replaces the stale sha), so every later diff is computed against the latest base and nothing
   recorded about the run points at commits that no longer exist.
@@ -260,7 +264,7 @@ All human input is an interrupt with a `kind`:
 Deterministic actions are answered **only** with the interrupt's defined `choices` — rendered as
 buttons in the cockpit and enforced by the respond API, which refuses any other answer. The graph
 compares choices by equality; an unrecognized value takes the non-destructive branch (leave the
-PR open, keep fixing) rather than parsing prose into a merge, close, or fail. Free text is
+PR open, continue at escalation) rather than parsing prose into a merge, close, or cancel. Free text is
 reserved for `agent_question`, where the answer is consumed by the agent and never matched into
 an action.
 
@@ -326,8 +330,8 @@ backend mirror (has PAT)
       │  clone file:///… (no credentials)                     prepare
       ▼
 job workspace (sandbox, no remote creds, no .git)
-      │  agent edits files; backend snapshots WIP, fetches
-      │  the mirror, rebases before every gate, commits    (no credentials)
+      │  agent edits files, backend commits once, fetches
+      │  the mirror, rebases before both gates            (no credentials)
       ▼
 backend  git push <github-url>   (PAT passed per command, backend only)
       │  REST API
@@ -383,24 +387,24 @@ Details, exact config, and the result protocol:
 
 ### Static checks gate
 
-Each gate — `checks` (**precommit**, after every coding round) and `verify`
-(**prepush**, once before the push/PR) — opens by completing the workspace's
-rebase onto the latest selected base: the provider refreshes its backend-owned
-mirror, the run's git dir fetches from it, committed work is replayed, and
-staged, unstaged, and untracked work rides through in a snapshot that is
-restored exactly when the move lands. Only then do the configured checks run,
-in a short-lived gate container (the toolchain image, workspace mounted, no
-model access, egress-enabled), judging the work as it would land on the
-fresh tip. E2e suites get a real Docker: every gate round starts a throwaway
-privileged docker-in-docker sidecar on the gate network, and the round's
-containers talk to it via `DOCKER_HOST` — the host daemon is never exposed
-to the gate, because the gate executes agent-written repo code. A rebase conflict is reported into the same agent session and
+After `commit`, one `rebase` moves the workspace onto the latest selected base:
+the provider refreshes its backend-owned mirror, the run's git dir fetches from
+it, and the single run commit is replayed. Then both gates — `checks` (**precommit**)
+and `tests` (**prepush**) — run against that same clean, rebased commit in a
+short-lived gate container (the toolchain image, workspace mounted, no
+model access, egress-enabled). E2e suites get a real Docker: every gate round
+starts a throwaway privileged docker-in-docker sidecar on the gate network, and
+the round's containers talk to it via `DOCKER_HOST` — the host daemon is never
+exposed to the gate, because the gate executes agent-written repo code. A rebase
+conflict is reported into the same agent session and
 resolved by editing files; the backend validates the resolutions, stages them,
 and continues the rebase — autonomously, bounded by `OPENFACTORY_CHECKS_ATTEMPTS`
-conflict rounds per rebase, and never by pausing the run (ADR 0021). A failing
-check report is sent back into the same agent session with instructions to
-fix; when the configured fix attempts are exhausted, a `graph_decision`
-interrupt lets the human continue or fail the run. Checks come from settings,
+conflict rounds per rebase, and never by pausing the run (ADR 0021). Conflicts
+do not count as gate failures. A failing check report is sent back into the same
+agent session with instructions to fix; after `OPENFACTORY_ESCALATION_THRESHOLD`
+failed gate rounds (default 1), an `escalation` node raises a `graph_decision`
+interrupt letting the human continue or cancel the run.
+Checks come from settings,
 the manifest, or opt-in per-repo discovery (ruff, make targets, npm scripts,
 pytest); nothing configured means nothing runs — no move and no checks.
 Commands execute with `bash -lc`. The gate image ships the toolchain (`uv`,

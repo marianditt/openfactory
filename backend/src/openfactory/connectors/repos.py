@@ -283,8 +283,10 @@ class RepoProvider(Protocol):
         and rewritten head.
         """
 
-    async def commit(self, workspace: Path, message: str) -> tuple[str, str]:
-        """Stage and commit everything; return `(branch, sha)`."""
+    async def commit(
+        self, workspace: Path, message: str, *, amend: bool = False
+    ) -> tuple[str, str]:
+        """Stage everything and commit (or amend HEAD); return `(branch, sha)`."""
 
     async def diff(self, workspace: Path, base_sha: str | None = None) -> tuple[str, list[str]]:
         """Return `(unified diff, changed file paths)` for the whole run."""
@@ -417,16 +419,20 @@ class DirectoryRepoProvider:
             "the directory provider never stops a rebase; there is nothing to continue",
         )
 
-    async def commit(self, workspace: Path, message: str) -> tuple[str, str]:
+    async def commit(
+        self, workspace: Path, message: str, *, amend: bool = False
+    ) -> tuple[str, str]:
         home = self.settings.workspaces_dir / ".git-home"
         await _git(workspace, "add", "-A", home=home)
         staged = _split_nul(
             await _git(workspace, "diff", "--cached", "--name-only", "-z", home=home)
         )
         guard_staged_commit(workspace, staged, self.settings)
-        await _git(
-            workspace, "commit", "--quiet", "--allow-empty", "-m", message, home=home
-        )
+        args = ["commit", "--quiet"]
+        if amend:
+            args.append("--amend")
+        args.extend(["--allow-empty", "-m", message])
+        await _git(workspace, *args, home=home)
         branch = await _git(workspace, "rev-parse", "--abbrev-ref", "HEAD", home=home)
         sha = await _git(workspace, "rev-parse", "HEAD", home=home)
         return branch, sha
@@ -1036,20 +1042,19 @@ class GitHubRepoProvider:
             "metadata, so no work is lost"
         ) from exc
 
-    async def commit(self, workspace: Path, message: str) -> tuple[str, str]:
+    async def commit(
+        self, workspace: Path, message: str, *, amend: bool = False
+    ) -> tuple[str, str]:
         await self._wgit(workspace, "add", "-A")
         staged = _split_nul(
             await self._wgit(workspace, "diff", "--cached", "--name-only", "-z")
         )
         guard_staged_commit(workspace, staged, self.settings)
-        await self._wgit(
-            workspace,
-            "commit",
-            "--quiet",
-            "--allow-empty",
-            "-m",
-            message,
-        )
+        args = ["commit", "--quiet"]
+        if amend:
+            args.append("--amend")
+        args.extend(["--allow-empty", "-m", message])
+        await self._wgit(workspace, *args)
         branch = await self._branch(workspace)
         sha = await self._wgit(workspace, "rev-parse", "HEAD")
         return branch, sha

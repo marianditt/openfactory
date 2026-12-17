@@ -9,7 +9,7 @@ Milestones are vertical slices. Each one ends in something demonstrable, not jus
 Scope:
 - Monorepo scaffold, Compose (LiteLLM + backend + cockpit), sandbox image.
 - SQLite state/event/queue schema; single-worker execution; SSE stream with replay.
-- LangGraph graph: `intake → code (clarify interrupt) → commit → done`, SQLite
+- LangGraph graph: `prepare → code (clarify interrupt) → commit → done`, SQLite
   checkpointer, resume via `Command(resume=…)`.
 - Deterministic test agent (no key/Docker, test factory only) **and** a real OpenCode runner
   wired to the sandbox.
@@ -65,7 +65,7 @@ ADRs 0009–0013.
 - Multi-repo runs and, later, concurrency.
 
 Delivered early (see ADR 0014): persistent agent sessions per run and the static-checks gate
-with a fix loop and human escalation (`checks`/`verify` phases).
+with a fix loop and human escalation (`checks`/`tests` phases).
 
 ## Milestone 3 — Planning as a first-class workflow *(implemented; release verification pending)*
 
@@ -73,7 +73,7 @@ with a fix loop and human escalation (`checks`/`verify` phases).
 confirmed by a human, filed on the work tracker.
 
 - A second workflow on the same runner: `RunCreate(workflow="plan")` executes the plan
-  graph (`intake → interview → clarify → confirm → file → done`) while `implement` runs
+  graph (`prepare → interview → clarify → confirm → file → done`) while `implement` runs
   the coding pipeline unchanged.
 - The planner agent: its own skill, its own `factory/planner` alias behind a
   cheap-but-effective default model, the same per-agent model override, interview prompts,
