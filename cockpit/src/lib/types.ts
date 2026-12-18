@@ -157,40 +157,9 @@ export interface PublicConfig {
   model_connectors: ConnectorOption[];
 }
 
-// The coding pipeline (the `implement` workflow). `rebase` runs once after
-// commit, before both gates; a failing gate escalates under that gate's phase.
-export const PHASES = [
-  { id: "prepare", label: "Prepare" },
-  { id: "clarify", label: "Clarify" },
-  { id: "code", label: "Code" },
-  { id: "commit", label: "Commit" },
-  { id: "rebase", label: "Rebase" },
-  { id: "checks", label: "Checks" },
-  { id: "tests", label: "Tests" },
-  { id: "publish", label: "Publish" },
-  { id: "review", label: "Review" },
-  { id: "merge", label: "Merge" },
-  { id: "done", label: "Done" },
-] as const;
-
-// The interview-and-file-issues pipeline (the `plan` workflow).
-export const PLAN_PHASES = [
-  { id: "prepare", label: "Prepare" },
-  { id: "interview", label: "Interview" },
-  { id: "clarify", label: "Clarify" },
-  { id: "confirm", label: "Confirm" },
-  { id: "file", label: "File" },
-  { id: "done", label: "Done" },
-] as const;
-
-export interface PhaseSpec {
-  id: string;
-  label: string;
-}
-
-export function phasesFor(workflow: RunWorkflow | undefined): readonly PhaseSpec[] {
-  return workflow === "plan" ? PLAN_PHASES : PHASES;
-}
+// The pipeline the cockpit renders for each workflow — its nodes, side
+// pauses, and every transition with its condition — lives in `lib/pipeline`
+// (`pipelineFor`). It mirrors the backend graphs node for node.
 
 export const EVENT_TYPES = [
   "run.created",

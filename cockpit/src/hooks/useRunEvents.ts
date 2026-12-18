@@ -16,21 +16,29 @@ const INVALIDATING = new Set([
   "issue.created",
 ]);
 
+// When the browser gives up on an EventSource (a backend restart, a long
+// network drop), it stays dead forever. Recreate it from the last seen event
+// id — the server replays the gap, so the stream never silently stops and
+// the pipeline keeps updating in real time.
+const RESUME_DELAY = 2_000;
+
 export function useRunEvents(runId: string | null) {
   const queryClient = useQueryClient();
   const [events, setEvents] = useState<RunEvent[]>([]);
   const [connection, setConnection] = useState<ConnectionState>("idle");
-  const sourceRef = useRef<EventSource | null>(null);
+  const lastIdRef = useRef(0);
 
   useEffect(() => {
     setEvents([]);
+    lastIdRef.current = 0;
     if (!runId) {
       setConnection("idle");
       return;
     }
 
-    const source = new EventSource(runEventUrl(runId, 0));
-    sourceRef.current = source;
+    let source: EventSource | null = null;
+    let resumeTimer: number | undefined;
+    let disposed = false;
 
     const handler = (message: MessageEvent<string>) => {
       let event: RunEvent;
@@ -39,6 +47,8 @@ export function useRunEvents(runId: string | null) {
       } catch {
         return;
       }
+      if (!Number.isFinite(event.id)) return;
+      lastIdRef.current = Math.max(lastIdRef.current, event.id);
       setEvents((previous) =>
         previous.some((item) => item.id === event.id)
           ? previous
@@ -58,18 +68,33 @@ export function useRunEvents(runId: string | null) {
       }
     };
 
-    for (const type of EVENT_TYPES) {
-      source.addEventListener(type, handler as EventListener);
-    }
-    source.onopen = () => setConnection("live");
-    source.onerror = () => setConnection(source.readyState === EventSource.CLOSED ? "idle" : "reconnecting");
+    const connect = () => {
+      if (disposed) return;
+      source = new EventSource(runEventUrl(runId, lastIdRef.current));
+      for (const type of EVENT_TYPES) {
+        source.addEventListener(type, handler as EventListener);
+      }
+      source.onopen = () => setConnection("live");
+      source.onerror = () => {
+        if (disposed) return;
+        if (source?.readyState === EventSource.CLOSED) {
+          // The browser's own retry (with Last-Event-ID) is exhausted;
+          // take over and recreate the stream ourselves.
+          setConnection("reconnecting");
+          resumeTimer = window.setTimeout(connect, RESUME_DELAY);
+        } else {
+          // A brief drop: the browser reconnects on its own.
+          setConnection("reconnecting");
+        }
+      };
+    };
+
+    connect();
 
     return () => {
-      for (const type of EVENT_TYPES) {
-        source.removeEventListener(type, handler as EventListener);
-      }
-      source.close();
-      sourceRef.current = null;
+      disposed = true;
+      window.clearTimeout(resumeTimer);
+      source?.close();
       setConnection("idle");
     };
   }, [runId, queryClient]);

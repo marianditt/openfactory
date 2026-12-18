@@ -233,14 +233,29 @@ function RunView({ runId }: { runId: string }) {
         </div>
       )}
 
-      <div className="surface shrink-0 px-2.5 py-2.5">
-        <div className="mb-1.5 flex items-center gap-2 px-1">
+      <div className="surface shrink-0 px-3 py-3">
+        <div className="mb-2 flex items-center gap-2 px-1">
           <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
             Pipeline
           </span>
-          <span className="text-[10px] text-ink-faint/70">langgraph phases</span>
+          <span
+            aria-hidden
+            className={cn(
+              "h-1.5 w-1.5 rounded-full",
+              connection === "live"
+                ? "animate-pulse bg-emerald-400 shadow-[0_0_6px_1px_rgba(52,211,153,0.6)]"
+                : "bg-amber-400",
+            )}
+          />
+          <span className="text-[10px] text-ink-faint/70">
+            {connection === "live"
+              ? "live — tracks the run as it moves"
+              : connection === "reconnecting"
+                ? "reconnecting…"
+                : "connecting…"}
+          </span>
         </div>
-        <PhaseGraph events={events} run={run} compact />
+        <PhaseGraph events={events} run={run} />
       </div>
 
       <div className="flex items-center gap-1 rounded-xl border border-midnight-700/60 bg-midnight-950/50 p-1">
