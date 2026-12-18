@@ -66,7 +66,13 @@ func TestRemoveTreeRemovesRootOwnedLeftovers(t *testing.T) {
 	// directory exists before the removal.
 	owned := filepath.Join(dir, "root", "tree", "file")
 	if _, err := os.Stat(owned); err != nil {
-		t.Fatal(err)
+		// The container ran but the fixture is not here: the daemon
+		// resolved the bind mount against a filesystem of its own.
+		// That is docker-outside-of-docker — a remote daemon, or the
+		// host's socket mounted into a container, as CI sandboxes
+		// often provide Docker — and this test's premise (the
+		// root-owned tree is visible to this process) is void there.
+		t.Skipf("the Docker daemon does not share this filesystem: %v", err)
 	}
 	if os.RemoveAll(dir) == nil {
 		t.Fatal("a root-owned tree should not be deletable by the invoking user")

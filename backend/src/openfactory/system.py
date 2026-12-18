@@ -145,6 +145,45 @@ def _compose_paths(settings: Settings) -> tuple[str, str, str]:
     return state, compose, env_file
 
 
+def _writable_compose_path(compose_file: str, state: str, settings: Settings) -> Path:
+    """The path this process can write the stack definition through.
+
+    Compose mounts the state directory twice in the backend container:
+    read-only at its host path — the layout the upgrade helper and the
+    Docker daemon address — and read-write at ``OPENFACTORY_STATE_DIR``
+    (``settings.state_dir``). The host-path view rejects writes, so the
+    downloaded release Compose file is staged through the read-write
+    mount, which is the same directory and lands at the host path the
+    helper reads. A file outside the state directory is written directly:
+    a backend running on the host sees a single path, and a custom
+    location is this process's own to manage.
+    """
+    try:
+        relative = Path(compose_file).relative_to(state)
+    except ValueError:
+        return Path(compose_file)
+    return settings.state_dir / relative
+
+
+def _stage_compose(path: Path, content: str) -> None:
+    """Put a downloaded stack definition in place, backing up the old one.
+
+    Writing through a temp file keeps a failed download from leaving a
+    truncated Compose file behind.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file():
+        # A failed upgrade should be reversible from the state directory alone.
+        backup = path.with_name(path.name + ".bak")
+        try:
+            backup.write_bytes(path.read_bytes())
+        except OSError:
+            logger.warning("could not back up the previous Compose file", exc_info=True)
+    temp = path.with_suffix(".yaml.new")
+    temp.write_text(content, encoding="utf-8")
+    os.replace(temp, path)
+
+
 async def _download_compose(url: str) -> str:
     try:
         async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
@@ -249,21 +288,15 @@ async def start_upgrade(settings: Settings, *, force: bool = False) -> SystemUpg
         raise UpgradeError(f"release {target} has no {ASSET_COMPOSE} asset.")
 
     # The new stack definition goes in place first; the helper pulls and
-    # recreates against it. Writing through a temp file keeps a failed
-    # download from leaving a truncated Compose file behind.
+    # recreates against it. The write must go through the read-write view
+    # of the state directory: the backend container mounts it read-only at
+    # the host path the helper uses, and a write there dies with EROFS.
     content = await _download_compose(asset)
-    compose_path = Path(compose_file)
-    compose_path.parent.mkdir(parents=True, exist_ok=True)
-    if compose_path.is_file():
-        # A failed upgrade should be reversible from the state directory alone.
-        backup = compose_path.with_name(compose_path.name + ".bak")
-        try:
-            backup.write_bytes(compose_path.read_bytes())
-        except OSError:
-            logger.warning("could not back up the previous Compose file", exc_info=True)
-    temp = compose_path.with_suffix(".yaml.new")
-    temp.write_text(content, encoding="utf-8")
-    os.replace(temp, compose_path)
+    compose_path = _writable_compose_path(compose_file, state, settings)
+    try:
+        _stage_compose(compose_path, content)
+    except OSError as exc:
+        raise UpgradeError(f"could not write the release Compose file: {exc}") from exc
 
     compose = compose_command() or ["docker", "compose"]
     base = shlex.join(

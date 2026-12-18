@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 from pathlib import Path
@@ -16,6 +17,7 @@ from openfactory.system import (
     _download_compose,
     _parse_version,
     _upgrade_helper_command,
+    _writable_compose_path,
     is_newer,
     start_upgrade,
     version_status,
@@ -142,6 +144,130 @@ def test_upgrade_helper_carries_the_host_paths(monkeypatch, tmp_path: Path) -> N
     assert flags["OPENFACTORY_ENV_FILE"] == str(tmp_path / ".env")
     assert command[-1] == "compose up -d --wait"
     assert f"{tmp_path}:{tmp_path}" in command  # the state directory bind mount
+
+
+def test_writable_compose_path_maps_the_host_view(tmp_path: Path) -> None:
+    """The backend container sees the state directory twice: read-only at
+    its host path (what the helper and the daemon address) and read-write
+    at OPENFACTORY_STATE_DIR. A stack file inside it maps between the
+    views; one outside is written where it stands."""
+    host = tmp_path / "host-state"
+    container = tmp_path / "state"
+    settings = Settings(state_dir=container)
+    mapped = _writable_compose_path(str(host / "compose.yaml"), str(host), settings)
+    assert mapped == container / "compose.yaml"
+    elsewhere = tmp_path / "elsewhere" / "compose.yaml"
+    assert _writable_compose_path(str(elsewhere), str(host), settings) == elsewhere
+
+
+def _release_env(monkeypatch: pytest.MonkeyPatch, host: Path) -> None:
+    """The release stack's view of the backend container's environment."""
+    monkeypatch.setenv("OPENFACTORY_SELF_IMAGE", "ghcr.io/marianditt/openfactory-backend:v9.9.9")
+    monkeypatch.setenv("OPENFACTORY_PROJECT_DIR", str(host))
+    monkeypatch.setenv("OPENFACTORY_COMPOSE_FILE", str(host / "compose.yaml"))
+    monkeypatch.setenv("OPENFACTORY_ENV_FILE", str(host / ".env"))
+
+
+def _fake_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A latest release with a Compose asset, downloadable without network."""
+
+    async def newer(*args, **kwargs):
+        return {
+            "tag_name": "v9.9.10",
+            "html_url": "https://example.com/release",
+            "assets": [
+                {"name": "compose.yaml", "browser_download_url": "https://example.com/compose.yaml"}
+            ],
+        }
+
+    async def download(url: str) -> str:
+        return "services:\n  openfactory-backend: {image: v9.9.10}\n"
+
+    async def no_wait(compose: list[str]) -> bool:
+        return False
+
+    monkeypatch.setattr("openfactory.system.latest_release", newer)
+    monkeypatch.setattr("openfactory.system._download_compose", download)
+    monkeypatch.setattr("openfactory.system._compose_supports_wait", no_wait)
+    monkeypatch.setattr(
+        "openfactory.system.shutil.which",
+        lambda name: "/usr/bin/docker" if name == "docker" else None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_upgrade_stages_the_stack_through_the_writable_mount(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A cockpit upgrade must not write through the host-path view.
+
+    The release stack mounts the state directory read-only at its host
+    path inside the backend container, so writing the downloaded Compose
+    file there failed with EROFS — the cockpit saw an internal server
+    error and nothing upgraded. The file is staged through the read-write
+    mount instead (the same directory), and the helper still orchestrates
+    Compose against the host paths the daemon resolves.
+    """
+    host = tmp_path / "host-state"
+    container = tmp_path / "state"
+    host.mkdir()
+    container.mkdir()
+    (host / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    previous = "services:\n  openfactory-backend: {image: v9.9.9}\n"
+    (container / "compose.yaml").write_text(previous, encoding="utf-8")
+
+    _release_env(monkeypatch, host)
+    _fake_release(monkeypatch)
+
+    launched: list[list[str]] = []
+
+    class _Started:
+        returncode = 0
+
+        async def communicate(self):
+            return b"abcdef123456", b""
+
+    async def fake_exec(*argv: str, **_kwargs: object) -> _Started:
+        launched.append(list(argv))
+        return _Started()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    settings = Settings(state_dir=container)
+    result = await start_upgrade(settings, force=True)
+
+    assert result.status == "upgrading"
+    assert result.target == "v9.9.10"
+    # Staged through the read-write view of the state directory...
+    staged = (container / "compose.yaml").read_text(encoding="utf-8")
+    assert "openfactory-backend: {image: v9.9.10}" in staged
+    # ...with the previous definition kept for a reversible rollback.
+    assert (container / "compose.yaml.bak").read_text(encoding="utf-8") == previous
+    # The helper is still launched against the host paths.
+    helper = launched[0]
+    assert helper[0] == "/usr/bin/docker"
+    assert f"OPENFACTORY_COMPOSE_FILE={host / 'compose.yaml'}" in helper
+    assert f"OPENFACTORY_PROJECT_DIR={host}" in helper
+    assert f"{host}:{host}" in helper  # the state directory bind mount
+
+
+@pytest.mark.asyncio
+async def test_start_upgrade_reports_a_failed_stage_as_guidance(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Whatever keeps the Compose file from being written must reach the
+    cockpit as an UpgradeError (a 409 with guidance), never a 500."""
+    host = tmp_path / "host-state"
+    host.mkdir()
+    blocked = tmp_path / "blocked"  # occupies the state dir's own path
+    blocked.write_text("occupied", encoding="utf-8")
+
+    _release_env(monkeypatch, host)
+    _fake_release(monkeypatch)
+
+    settings = Settings(state_dir=blocked)
+    with pytest.raises(UpgradeError, match="could not write the release Compose file"):
+        await start_upgrade(settings, force=True)
 
 
 def test_version_from_build_env(monkeypatch) -> None:
