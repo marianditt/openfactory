@@ -32,6 +32,9 @@ packages = ["src/openfactory"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# The async fixtures in tests/conftest.py are function-scoped; pin the loop
+# scope so pytest-asyncio's future default cannot change their behavior.
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
 [tool.ruff]

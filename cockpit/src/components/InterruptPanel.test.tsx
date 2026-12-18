@@ -1,0 +1,194 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { Interrupt } from "../lib/types";
+import { InterruptPanel } from "./InterruptPanel";
+
+// The panel's only network surface is the respond call; every test answers
+// through it, so the module is replaced at this single seam. The seam is a
+// vi.fn so tests can clear it, script refusals, and assert its calls.
+vi.mock("../lib/api", () => ({
+  api: {
+    respond: vi.fn(async () => ({}) as unknown as Interrupt),
+  },
+}));
+
+import { api } from "../lib/api";
+
+const respond = vi.mocked(api.respond);
+
+/** A pending interrupt with everything the panel renders, ready for overrides. */
+function anInterrupt(overrides: Partial<Interrupt> = {}): Interrupt {
+  return {
+    id: "int_1",
+    run_id: "run_1",
+    kind: "agent_question",
+    title: "Should the report write to stdout?",
+    body: "The agent needs a clarification.",
+    payload: {},
+    status: "pending",
+    response: null,
+    created_at: new Date().toISOString(),
+    answered_at: null,
+    ...overrides,
+  };
+}
+
+/** A PR review holding choice buttons, a destructive marking, and a link. */
+function aPrReview(overrides: Partial<Interrupt> = {}): Interrupt {
+  return anInterrupt({
+    id: "int_review",
+    kind: "pr_review",
+    title: "Review pull request #9",
+    body: "Approve, reject, or leave open.",
+    payload: {
+      choices: ["Approve and merge", "Reject and close", "Leave open"],
+      destructive: ["Reject and close"],
+      pr_url: "https://example.test/pull/9",
+      pr_number: 9,
+    },
+    ...overrides,
+  });
+}
+
+function renderPanel(interrupts: Interrupt[], scope: "run" | "inbox" = "run") {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter>
+        <InterruptPanel interrupts={interrupts} scope={scope} />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+describe("InterruptPanel", () => {
+  beforeEach(() => {
+    respond.mockClear();
+  });
+
+  it("renders only pending interrupts and counts them", () => {
+    // given one pending and one already answered interrupt
+    renderPanel([
+      anInterrupt({ title: "Should we shard the store?" }),
+      anInterrupt({ id: "int_done", status: "answered", title: "Already answered" }),
+    ]);
+
+    // then only the pending one is shown, with its count
+    expect(screen.getByText("Should we shard the store?")).toBeTruthy();
+    expect(screen.queryByText("Already answered")).toBeNull();
+    expect(screen.getByText("1 pending")).toBeTruthy();
+  });
+
+  it("shows an empty state when nothing needs input", () => {
+    // given a run with no pending interrupts
+    renderPanel([]);
+
+    // then the panel says so
+    expect(screen.getByText("Nothing needs your input.")).toBeTruthy();
+    expect(screen.getByText("0 pending")).toBeTruthy();
+  });
+
+  it("answers an agent question with free text", async () => {
+    // given a pending agent question
+    renderPanel([anInterrupt()]);
+    const answer = screen.getByPlaceholderText("Answer the agent…");
+    const send = screen.getByRole("button", { name: "Send answer" });
+
+    // then sending is disabled until the user writes something
+    expect(send.hasAttribute("disabled")).toBe(true);
+
+    // when the user types an answer and sends it
+    fireEvent.change(answer, { target: { value: "Yes — write it to stdout." } });
+    fireEvent.click(send);
+
+    // then the answer is posted to the run's interrupt
+    await waitFor(() =>
+      expect(respond).toHaveBeenCalledWith("run_1", "int_1", "Yes — write it to stdout."),
+    );
+  });
+
+  it("answers a PR review only through its defined choices", async () => {
+    // given a pending PR review
+    renderPanel([aPrReview()]);
+
+    // then every offered choice is a button, and no free text is offered
+    expect(screen.getByRole("button", { name: "Approve and merge" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reject and close" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Leave open" })).toBeTruthy();
+    expect(screen.queryByPlaceholderText("Answer the agent…")).toBeNull();
+
+    // and the backend's destructive marking is what styles the danger button
+    const reject = screen.getByRole("button", { name: "Reject and close" });
+    const approve = screen.getByRole("button", { name: "Approve and merge" });
+    expect(reject.className).toContain("border-rose-500/35");
+    expect(approve.className).not.toContain("border-rose-500/35");
+
+    // when the reviewer approves
+    fireEvent.click(approve);
+
+    // then the exact choice is posted, never free text
+    await waitFor(() =>
+      expect(respond).toHaveBeenCalledWith("run_1", "int_review", "Approve and merge"),
+    );
+  });
+
+  it("links to the pull request under review", () => {
+    // given a pending PR review with its pull request
+    renderPanel([aPrReview()]);
+
+    // then the review links out to the PR
+    expect(screen.getByRole("link", { name: /PR #9/ }).getAttribute("href")).toBe(
+      "https://example.test/pull/9",
+    );
+  });
+
+  it("reveals the proposed plan behind a toggle", () => {
+    // given a PR review carrying a multi-line plan
+    const plan = "1. Add pagination\n2. Cover it with tests";
+    renderPanel([aPrReview({ payload: { plan } })]);
+    // Plans are free-form text with their own line breaks, so match them as
+    // written: testing-library's default normalization collapses whitespace,
+    // which makes the exact multi-line string unfindable.
+    const asWritten = { normalizer: (text: string) => text };
+
+    // then the plan is hidden until asked for
+    expect(screen.queryByText(plan, asWritten)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /proposed plan/ }));
+    expect(screen.getByText(plan, asWritten)).toBeTruthy();
+  });
+
+  it("links back to the run from the inbox scope", () => {
+    // given the inbox view of a pending interrupt
+    renderPanel([anInterrupt()], "inbox");
+
+    // then the card links to its run
+    const link = screen.getByRole("link", { name: /run 1/ });
+    expect(link.getAttribute("href")).toBe("/runs/run_1");
+  });
+
+  it("shows the empty inbox state across runs", () => {
+    renderPanel([], "inbox");
+
+    expect(screen.getByText("No pending questions across runs.")).toBeTruthy();
+  });
+
+  it("surfaces a refused response to the user", async () => {
+    // given a PR review whose response the backend refuses
+    respond.mockImplementationOnce(async () => {
+      throw new Error("Respond with one of the defined choices.");
+    });
+    renderPanel([aPrReview()]);
+
+    // when the reviewer picks a choice anyway
+    fireEvent.click(screen.getByRole("button", { name: "Leave open" }));
+
+    // then the refusal reaches the user instead of failing silently
+    await waitFor(() =>
+      expect(screen.getByText("Respond with one of the defined choices.")).toBeTruthy(),
+    );
+  });
+});

@@ -4,7 +4,7 @@ STATE_DIR ?= .openfactory
 COMPOSE ?= docker compose -f $(if $(wildcard $(STATE_DIR)/compose.yaml),$(STATE_DIR)/compose.yaml,compose.yaml) --project-directory .
 CLI ?= ./bin/openfactory
 
-.PHONY: help install cli dev-backend dev-cockpit agent-image gate-image sandbox-images up down logs test test-cli lint demo smoke sandbox-check reset status doctor
+.PHONY: help install cli dev-backend dev-cockpit agent-image gate-image sandbox-images up down logs test test-cli test-cockpit lint demo smoke sandbox-check reset status doctor
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -39,12 +39,16 @@ down: ## Stop the stack
 logs: ## Tail stack logs
 	$(COMPOSE) logs -f
 
-test: ## Run backend and CLI tests
+test: ## Run every suite: backend pytest, cockpit UI tests, and the Go CLI
 	$(UV) run pytest backend/tests
+	$(MAKE) test-cockpit
 	$(MAKE) test-cli
 
 test-cli: ## Run the Go CLI tests
 	cd cli && go test ./...
+
+test-cockpit: ## Run the cockpit UI tests (vitest + jsdom)
+	cd cockpit && pnpm test
 
 lint: ## Lint backend, vet the CLI, and typecheck the cockpit
 	$(UV) run ruff check backend

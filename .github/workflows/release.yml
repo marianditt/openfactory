@@ -40,9 +40,13 @@ jobs:
         with:
           node-version: 22
       - run: npm install -g pnpm@12.8.2
-      - run: pnpm install --frozen-lockfile
+        # Not --frozen-lockfile: dev-only test tooling arrives via `make
+        # install`, which refreshes pnpm-lock.yaml.
+      - run: pnpm install
         working-directory: cockpit
       - run: pnpm typecheck
+        working-directory: cockpit
+      - run: pnpm test
         working-directory: cockpit
 
   release:

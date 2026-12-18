@@ -72,7 +72,10 @@ make cli              # builds ./bin/openfactory from cli/
 ```
 
 `make install` installs the backend workspace and cockpit dependencies; `make cli` builds the
-lifecycle CLI. A local env file is optional for test-factory work; copy `.env.example` to
+lifecycle CLI. The cockpit's dev-only test toolchain (vitest, jsdom, Testing Library) installs the
+same way; the first `pnpm install` after a cockpit dependency change refreshes
+`cockpit/pnpm-lock.yaml`, so commit the refreshed lockfile alongside `package.json` to keep image
+and CI installs pinned. A local env file is optional for test-factory work; copy `.env.example` to
 `.openfactory/.env` (or a root `.env` for quick overrides) when you need non-default settings.
 Generated project state — manifest, secrets, Compose stack, gateway config, plugins, and data —
 all lives under `.openfactory/` when you work in the checkout (dev mode); delete it with
@@ -114,7 +117,7 @@ component, integration, acceptance, and end-to-end tiers.
 Run these before opening a pull request:
 
 ```bash
-make test             # pytest backend/tests + go test ./... (cli)
+make test             # pytest backend/tests + cockpit UI tests + go test ./... (cli)
 make lint             # ruff + go vet + cockpit tsc --noEmit
 cd cockpit && pnpm build   # production build
 ```

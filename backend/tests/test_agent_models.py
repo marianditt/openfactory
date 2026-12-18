@@ -1,0 +1,96 @@
+"""Per-agent model selection: the store's persistence contract, and the API's
+preflight before anything is saved.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from openfactory.models import ModelPreflight
+from openfactory.store import Store
+
+
+@pytest.fixture
+async def store(tmp_path: Path) -> Store:
+    store = Store(tmp_path / "openfactory.db")
+    await store.init()
+    return store
+
+
+async def test_an_agent_model_is_saved_as_an_upsert(store: Store) -> None:
+    # given a store with no model chosen for the implementer
+    assert await store.get_agent_model("implementer") is None
+
+    # when a model is chosen, then replaced
+    await store.set_agent_model("implementer", "kimi-k3")
+    await store.set_agent_model("implementer", "glm-5.3")
+
+    # then the latest choice is the only one recorded, and only for that agent
+    assert await store.get_agent_model("implementer") == "glm-5.3"
+    assert await store.get_agent_model("reviewer") is None
+
+
+async def test_an_agent_model_survives_a_reopen(tmp_path: Path, store: Store) -> None:
+    # given a store with the implementer's model chosen
+    await store.set_agent_model("implementer", "kimi-k3")
+
+    # when a "backend restart" reconnects to the same database file
+    reopened = Store(tmp_path / "openfactory.db")
+    await reopened.init()
+
+    # then the choice is still there
+    assert await reopened.get_agent_model("implementer") == "kimi-k3"
+
+
+async def test_a_model_is_preflighted_before_it_is_saved(
+    api_stack, api_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = api_stack.store
+    checked: list[str] = []
+
+    # given a catalog with two models, and a preflight that rejects one
+    async def catalog(*args: object, **kwargs: object) -> list[str]:
+        return ["glm-5.3", "kimi-k3"]
+
+    async def reject(settings_: object, model: str, **kwargs: object) -> ModelPreflight:
+        checked.append(model)
+        return ModelPreflight(
+            model=model,
+            ok=False,
+            reason="not_included",
+            message="Model big-pickle isn't included in OpenCode Go.",
+        )
+
+    monkeypatch.setattr("openfactory.api.routes.connector_models", catalog)
+    monkeypatch.setattr("openfactory.api.routes.preflight_model", reject)
+
+    # when the cockpit sets a model the connector refuses
+    rejected = await api_client.put(
+        "/api/agents/implementer/model", json={"model": "big-pickle"}
+    )
+
+    # then the choice is refused with the provider's own reason, and nothing
+    # is saved
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"] == "Model big-pickle isn't included in OpenCode Go."
+    assert checked == ["big-pickle"]
+    assert await store.get_agent_model("implementer") is None
+
+    # given a preflight that accepts the model
+    async def accept(settings_: object, model: str, **kwargs: object) -> ModelPreflight:
+        checked.append(model)
+        return ModelPreflight(model=model, ok=True, reason="ok", message="ok")
+
+    monkeypatch.setattr("openfactory.api.routes.preflight_model", accept)
+
+    # when the cockpit sets it again
+    accepted = await api_client.put(
+        "/api/agents/implementer/model", json={"model": "glm-5.3"}
+    )
+
+    # then the choice is saved
+    assert accepted.status_code == 200
+    assert checked == ["big-pickle", "glm-5.3"]
+    assert await store.get_agent_model("implementer") == "glm-5.3"

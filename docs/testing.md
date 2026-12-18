@@ -17,26 +17,32 @@ experience.
 
 ## Test tiers
 
-The suite is organized by what a test proves, even when a few tests live in the same file today.
+The suite is organized by what a test proves; each feature owns its own module.
 
 | Tier | What it proves | Where |
 | --- | --- | --- |
-| **Unit** | Pure helpers and parsers: setup/readiness, connection checks, OpenCode event parsing, manifest rendering, connector config, checks discovery/resolution. | `backend/tests/test_setup.py`, `test_opencode.py`, `test_checks.py`, `test_m1.py` |
-| **Component** | One collaborator in isolation: SQLite store/queue, virtual-key gateway, Docker sandbox command construction, the persistent-session runtime (`open`/`send`/`close`), the containerized gate, GitHub client auth/ref parsing. | `backend/tests/test_store.py`, `test_github.py`, `test_opencode.py`, `test_checks.py`, `test_m1.py` |
-| **Integration** | Collaborators wired together: GitHub provider against a local bare remote + mocked API, plugin registry loading, the full LangGraph with the test agent, test gate, and fixture repository — including the check-fix loop, the human escalation interrupt, and cancellation (on node entry, mid-node, and over a pending question); the plan graph with the fake planner and fake issue tracker — the interview, the confirm decision, the revise loop, and filing. | `backend/tests/test_github.py`, `test_graph.py`, `test_plan.py`, `test_m1.py` |
-| **Acceptance** | User-visible flows: `openfactory up` seeds a valid state directory (manifest, `.env`, gateway config, Compose stack); the cockpit connects a repository and runtime to activate the factory; `reset` removes generated state; a run reaches PR review and merge. | `cli/internal/...` Go tests, `backend/tests/test_setup.py`, `test_m1.py`, `test_system.py` |
+| **Unit** | Pure helpers and parsers: setup/readiness, connection checks, OpenCode event parsing, manifest rendering, settings resolution, connector config, checks discovery/resolution, and the cockpit's diff parsing and formatting. | `backend/tests/test_setup.py`, `test_opencode.py`, `test_checks.py`, `test_config.py`, `test_manifest.py`, `test_model_connectors.py`, `cockpit/src/lib/*.test.ts` |
+| **Component** | One collaborator in isolation: SQLite store/queue, virtual-key broker, Docker sandbox command construction, the persistent-session runtime (`open`/`send`/`close`), the containerized gate, GitHub client auth/ref parsing, per-agent model persistence, and the cockpit's status badges, run list filters, and choice-only interrupt panel. | `backend/tests/test_store.py`, `test_github.py`, `test_opencode.py`, `test_checks.py`, `test_sandbox.py`, `test_tokens.py`, `test_agent_models.py`, `cockpit/src/components/*.test.tsx` |
+| **Integration** | Collaborators wired together: GitHub provider against a local bare remote + mocked API, plugin registry loading, the full LangGraph with the test agent, test gate, and fixture repository — including the check-fix loop, the human escalation interrupt, and cancellation (on node entry, mid-node, and over a pending question); the plan graph with the fake planner and fake issue tracker — the interview, the confirm decision, the revise loop, and filing; and the respond, retry, resume-verification, and diagnostics routes over a wired app. | `backend/tests/test_github.py`, `test_graph.py`, `test_plan.py`, `test_plugins.py`, `test_interrupts_api.py`, `test_runs_api.py`, `test_diagnostics_api.py` |
+| **Acceptance** | User-visible flows: `openfactory up` seeds a valid state directory (manifest, `.env`, gateway config, Compose stack); the cockpit connects a repository and runtime to activate the factory; the committed stack honors the split-network and secret-handling contracts; a run reaches PR review and merge; `reset` removes generated state. | `cli/internal/...` Go tests, `backend/tests/test_setup.py`, `test_stack.py`, `test_pr_review.py`, `test_system.py` |
 | **End-to-end** | A real process boundary: smoke run against a running backend, the split-network boundary check (agent network internal, gate network egress-enabled), and live `doctor` connectivity checks. | `scripts/smoke_backend.py`, `scripts/verify_sandbox.sh`, `openfactory doctor` |
 
 ## Running the suite
 
 ```bash
-make test             # backend pytest suite
-make lint             # ruff + cockpit typecheck
+make install         # backend (uv sync) + cockpit (pnpm) dependencies
+make test            # backend pytest + cockpit UI tests + Go CLI tests
+make lint            # ruff + go vet + cockpit typecheck
 cd cockpit && pnpm build
 ```
 
-The default suite needs no model key, no GitHub token, and no Docker. Tests that need the test
-factory opt in explicitly:
+The default suite needs no model key, no GitHub token, and no Docker. It does include the tests
+that exercise the Docker CLI — the backend's upgrade path and the CLI's no-sudo wipe and
+gate-network idempotence — which skip honestly (rather than fake the daemon) on a host without it.
+The cockpit's dev-only test toolchain (vitest, jsdom, Testing Library) installs via `make install`;
+the first `pnpm install` after a cockpit dependency change refreshes
+`cockpit/pnpm-lock.yaml`, so commit the refreshed lockfile alongside `package.json`. Tests that
+need the test factory opt in explicitly:
 
 ```python
 Settings(_env_file=None, testing=True, repo_connector="fixture", issue_tracker="fake")
@@ -44,7 +50,8 @@ Settings(_env_file=None, testing=True, repo_connector="fixture", issue_tracker="
 
 Network-facing checks accept injected HTTP clients or are mocked, so the default run stays
 offline. The only mandatory guard is that production modules never import `openfactory.testing`;
-`test_production_agent_is_opencode` and `test_test_factory_requires_explicit_testing` enforce it.
+`test_production_agent_is_opencode` and `test_test_factory_requires_explicit_testing` (in
+`backend/tests/test_testing_mode.py`) enforce it.
 
 ## End-to-end checks
 
