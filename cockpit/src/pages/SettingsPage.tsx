@@ -5,13 +5,11 @@ import {
   ArrowUpCircle,
   Bot,
   CheckCircle2,
-  GitBranch,
   Loader2,
   PlugZap,
   RefreshCw,
   Settings2,
   ShieldCheck,
-  Workflow,
 } from "lucide-react";
 import { api } from "../lib/api";
 import { useConfig } from "../hooks/useRuns";
@@ -221,42 +219,6 @@ export default function SettingsPage() {
       </div>
 
       <SystemCard />
-
-      <section className="surface p-4">
-        <h2 className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
-          How it runs
-        </h2>
-        <ul className="mt-2 space-y-2 text-[11.5px] leading-relaxed text-ink-muted">
-          <li className="flex gap-2">
-            <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-glow/70" />
-            <span className="min-w-0 flex-1">
-              Model is chosen per agent (implementer/planner), not globally.
-            </span>
-          </li>
-          <li className="flex gap-2">
-            <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-glow/70" />
-            <span className="min-w-0 flex-1">
-              Each run rebases onto the latest base before static checks. Checks run only when the repo diff against base is non-empty.
-            </span>
-          </li>
-          <li className="flex gap-2">
-            <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-glow/70" />
-            <span className="min-w-0 flex-1">
-              Static checks are configured per repository: discover common commands or edit them manually.
-            </span>
-          </li>
-          <li className="flex gap-2">
-            <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400/80" />
-            <span className="min-w-0 flex-1">
-              The factory pauses on interrupts; the Inbox is where you answer them.
-            </span>
-          </li>
-        </ul>
-        <div className="mt-3 flex flex-wrap gap-2 text-[10px] text-ink-faint">
-          <span className="inline-flex items-center gap-1"><GitBranch className="h-3 w-3" /> repo: {data?.repo_default ?? "not connected"}</span>
-          <span className="inline-flex items-center gap-1"><Workflow className="h-3 w-3" /> workflows: implement, plan</span>
-        </div>
-      </section>
     </div>
   );
 }
