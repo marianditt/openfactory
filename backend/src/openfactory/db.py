@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS runs (
     resume                INTEGER NOT NULL DEFAULT 0,
     resume_interrupt_id   TEXT,
     cancel_requested      INTEGER NOT NULL DEFAULT 0,
+    resume_verify         INTEGER NOT NULL DEFAULT 0,
     created_at            TEXT NOT NULL,
     updated_at            TEXT NOT NULL,
     started_at            TEXT,
@@ -170,6 +171,9 @@ async def _migrate(conn: aiosqlite.Connection) -> None:
         "workflow": "TEXT NOT NULL DEFAULT 'implement'",
         # JSON array of issues the plan workflow filed on the work tracker.
         "issue_links": "TEXT",
+        # Worker bookkeeping for resuming a cancelled escalation as
+        # verification only (rebase + gates, never another agent round).
+        "resume_verify": "INTEGER NOT NULL DEFAULT 0",
     }
     for column, sql_type in additions.items():
         if column not in existing:

@@ -318,6 +318,27 @@ Stop a run. `202` + `Run`.
 
 `404` unknown run.
 
+### `GET /api/runs/{run_id}/resume-verification`
+Whether the run can be resumed for verification: a `cancelled` implement run whose
+escalation decision was answered **Cancel**. Response: `{"eligible": true|false}`.
+`404` unknown run.
+
+### `POST /api/runs/{run_id}/resume-verification`
+Resume a run cancelled at escalation by re-running its gates — a manual action for the
+case where the checks or their infrastructure, not the change, were broken. The run
+rebases onto the latest base (picking up any fix) and runs checks and tests again,
+*without* returning to the agent and *without* resetting the failure count: a failing
+gate escalates again immediately; a passing one publishes as usual. `202` + `Run`
+(requeued, status `queued`).
+
+`404` unknown run; `409` the run is not eligible (not cancelled, not an implement run,
+or not cancelled at the escalation decision). The cockpit shows the
+**Resume checks** button for exactly the eligible runs — where the Cancel button
+appears while a run is active. `409` also covers an activated-factory prerequisite
+failure, like other run-creating actions.
+
+## Interrupts
+
 ### `GET /api/interrupts?status=pending`
 Global interrupt inbox (across runs), for the cockpit inbox.
 

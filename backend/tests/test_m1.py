@@ -1188,6 +1188,103 @@ async def test_retry_run_creates_a_fresh_run_from_a_failed_one(tmp_path: Path) -
     }
 
 
+async def test_resume_verification_endpoints(tmp_path: Path) -> None:
+    """Resume-verification is offered exactly for escalation-cancelled runs.
+
+    The GET reports eligibility; the POST requeues a cancelled run for a
+    gates-only resume. Anything else — an active run, a cancelled run the
+    user stopped some other way, an unknown id — is refused.
+    """
+    from fastapi import FastAPI
+
+    from openfactory.api.routes import router
+    from openfactory.models import InterruptKind, RunWorkflow
+
+    settings = Settings(
+        _env_file=None,
+        db_path=tmp_path / "openfactory.db",
+        testing=True,
+    )
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+
+    class _IdleWorker:
+        def __init__(self) -> None:
+            self.woke = False
+
+        def wake(self) -> None:
+            self.woke = True
+
+    worker = _IdleWorker()
+    app = FastAPI()
+    app.include_router(router)
+    app.state.settings = settings
+    app.state.store = store
+    app.state.recorder = recorder
+    app.state.worker = worker
+
+    # A run the user cancelled at the escalation decision: the gate decision
+    # was answered with Cancel, the worker carried that into the graph, and
+    # the runner marked the run cancelled.
+    escalation = await store.create_run(
+        RunCreate(task="Fix the lint", repo="owner/repo", workflow=RunWorkflow.IMPLEMENT)
+    )
+    interrupt = await store.create_interrupt(
+        escalation.id,
+        InterruptKind.GRAPH_DECISION,
+        "QA gate keeps failing",
+        body="The agent did not make the checks gate pass 1 time(s).",
+        payload={"kind": "graph_decision", "choices": ["Continue", "Cancel"]},
+    )
+    await store.answer_interrupt(escalation.id, interrupt.id, "Cancel")
+    claimed = await store.claim_next()
+    assert claimed is not None and claimed.id == escalation.id
+    await store.finish_run(
+        escalation.id, RunStatus.CANCELLED, error="cancelled by user"
+    )
+
+    # A run the user cancelled without ever reaching escalation.
+    elsewhere = await store.create_run(RunCreate(task="Something else"))
+    await store.update_run(elsewhere.id, status=RunStatus.RUNNING)
+    await store.finish_run(elsewhere.id, RunStatus.CANCELLED, error="cancelled by user")
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        eligible = await client.get(f"/api/runs/{escalation.id}/resume-verification")
+        assert eligible.status_code == 200
+        assert eligible.json() == {"eligible": True}
+
+        refused_before = await client.get(f"/api/runs/{elsewhere.id}/resume-verification")
+        assert refused_before.status_code == 200
+        assert refused_before.json() == {"eligible": False}
+
+        response = await client.post(f"/api/runs/{escalation.id}/resume-verification")
+        assert response.status_code == 202
+        resumed = response.json()
+        assert resumed["id"] == escalation.id
+        assert resumed["status"] == RunStatus.QUEUED.value
+
+        # The requeued run is active again, so resuming twice is refused.
+        again = await client.post(f"/api/runs/{escalation.id}/resume-verification")
+        assert again.status_code == 409
+        ineligible = await client.post(f"/api/runs/{elsewhere.id}/resume-verification")
+        assert ineligible.status_code == 409
+        missing = await client.post("/api/runs/run_unknown/resume-verification")
+        assert missing.status_code == 404
+        missing_get = await client.get("/api/runs/run_unknown/resume-verification")
+        assert missing_get.status_code == 404
+
+    assert worker.woke is True
+    row = await store.get_run(escalation.id)
+    assert row is not None
+    assert row.status is RunStatus.QUEUED
+    assert row.resume_verify is True
+    # The eligibility the cockpit sees follows the new status.
+    assert await store.escalation_cancel_eligible(escalation.id) is True
+
+
 async def test_system_diagnostics_endpoint(tmp_path: Path) -> None:
     from fastapi import FastAPI
 

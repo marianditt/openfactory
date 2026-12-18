@@ -8,8 +8,13 @@ selected base before both QA gates, so they judge the exact commit that will
 be published. A failing gate sends its report back into the same session and
 counts as a gate failure; once `escalation_threshold` failures are reached an
 `escalation` interrupt lets the human continue (resetting the count) or
-cancel. Rebase conflicts are resolved autonomously by the same session, are
-bounded by `checks_attempts`, and never escalate. Every node checks for
+cancel. A run cancelled at that decision can later be resumed for
+verification only: the runner re-enters the checkpointed thread at `rebase`
+(as if `commit` had just finished) with the failure count kept, so the gates
+re-run against a possibly-fixed base and either publish or escalate again —
+never with another agent fix round. Rebase conflicts are resolved
+autonomously by the same session, are bounded by `checks_attempts`, and
+never escalate. Every node checks for
 cancellation on entry, so no separate guard phase is needed; side effects
 happen before their interrupt, so resuming never repeats a commit or a push;
 fix rounds amend the one run commit. Providers that do not support pull
@@ -35,7 +40,18 @@ from ..checks import PRECOMMIT, PREPUSH, GateRunner, resolve_checks
 from ..config import Settings
 from ..connectors.repos import RebaseResult, RepoProvider, get_repo_provider
 from ..events import EventRecorder
-from ..models import CheckSpec
+
+# The escalation gate choices live in `models`: the store recognizes a run
+# cancelled at escalation by them, so they are domain constants, not graph
+# locals. PR review's choices stay here — only the graph and the API share
+# them.
+from ..models import (
+    GATE_CANCEL,
+    GATE_CHOICES,
+    GATE_CONTINUE,
+    GATE_DESTRUCTIVE,
+    CheckSpec,
+)
 from ..store import Store
 from .state import RunState
 
@@ -48,20 +64,9 @@ PR_REVIEW_REJECT = "Reject and close"
 PR_REVIEW_LEAVE_OPEN = "Leave open"
 PR_REVIEW_CHOICES = [PR_REVIEW_APPROVE, PR_REVIEW_REJECT, PR_REVIEW_LEAVE_OPEN]
 
-# Choices offered by the `escalation` interrupt when the agent cannot make a
-# QA gate pass within the configured number of failed rounds. Like PR review,
-# these are deterministic actions: the human answers with one of these exact
-# strings, the cockpit renders them as buttons, and the respond API refuses
-# anything else. The graph compares them by equality; free text is never
-# parsed into an action.
-GATE_CONTINUE = "Continue"
-GATE_CANCEL = "Cancel"
-GATE_CHOICES = [GATE_CONTINUE, GATE_CANCEL]
-
 # Which listed choices perform a destructive action. The cockpit styles
 # exactly these as danger buttons — it never guesses from the label text.
 PR_REVIEW_DESTRUCTIVE = [PR_REVIEW_REJECT]
-GATE_DESTRUCTIVE = [GATE_CANCEL]
 
 _REPORT_IN_EVENT = 2000
 

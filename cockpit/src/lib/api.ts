@@ -110,6 +110,10 @@ export const api = {
     }),
   cancel: (id: string) => request<Run>(`/runs/${id}/cancel`, { method: "POST" }),
   retry: (id: string) => request<Run>(`/runs/${id}/retry`, { method: "POST" }),
+  canResumeVerification: (id: string) =>
+    request<{ eligible: boolean }>(`/runs/${id}/resume-verification`),
+  resumeVerification: (id: string) =>
+    request<Run>(`/runs/${id}/resume-verification`, { method: "POST" }),
   diff: (id: string) => request<DiffResponse>(`/runs/${id}/diff`),
   syncPullRequest: (id: string) =>
     request<Run>(`/runs/${id}/pull-request/sync`, { method: "POST" }),

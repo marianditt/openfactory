@@ -151,6 +151,15 @@ tokens, and component inventory: [`cockpit.md`](cockpit.md).
       reaches `OPENFACTORY_ESCALATION_THRESHOLD` (default 1), an `escalation` node raises a
       `graph_decision` interrupt offering **Continue** or **Cancel**. Continue resets the count and
       routes back through `code`; cancelling ends the run as `cancelled`, not `failed`.
+    - A run cancelled at that decision can later be **resumed for verification only**
+      (`POST /api/runs/{id}/resume-verification`, the cockpit's **Resume checks** button): the
+      checkpointed thread re-enters at `rebase` *as if `commit` had just finished*, so the run
+      re-runs both gates against the (possibly fixed) latest base — no prompt goes back to the
+      agent, the commit is not amended, and the failure count is **not** reset, so the first
+      failing gate escalates again immediately. A passing gate publishes as usual. The action
+      is manual, offered for exactly the runs whose escalation decision was answered
+      **Cancel** — the operator's recourse when the checks, not the change, were broken
+      (ADR 0024).
     - A fix always re-commits (amends), re-rebases and re-runs both gates, so `tests` failures are
       fixed from the same fresh state as `checks` failures.
 11. For pull-request providers, `publish` pushes the branch and opens a PR. The backend owns the
@@ -172,7 +181,10 @@ loop, a hung gate) is stopped, its sandbox containers are force-removed, its
 session is closed, and the run lands in `cancelled`. Each node also honors the
 request on entry; if the graph reaches a pause instead, the run is cancelled
 rather than parked in `needs_input`. The escalation decision offers **Cancel**
-for exactly this case.
+for exactly this case. One cancelled run is not quite dead, though: a run the
+human cancelled *at escalation* can be resumed for verification only — the
+run rebases and re-runs its gates without another agent round, so a checks
+fix on the base branch can still publish the unchanged commit (ADR 0024).
 
 ### The plan workflow (`workflow: "plan"`)
 
@@ -403,7 +415,10 @@ conflict rounds per rebase, and never by pausing the run (ADR 0021). Conflicts
 do not count as gate failures. A failing check report is sent back into the same
 agent session with instructions to fix; after `OPENFACTORY_ESCALATION_THRESHOLD`
 failed gate rounds (default 1), an `escalation` node raises a `graph_decision`
-interrupt letting the human continue or cancel the run.
+interrupt letting the human continue or cancel the run. Cancelling there is
+not final: the run can be resumed for verification only — re-entering the
+checkpoint at `rebase` with the failure count kept, so the gates re-run without
+another fix round and escalate again on the first failure (ADR 0024).
 Checks come from settings,
 the manifest, or opt-in per-repo discovery (ruff, make targets, npm scripts,
 pytest); nothing configured means nothing runs — no move and no checks.

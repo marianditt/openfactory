@@ -49,6 +49,22 @@ class InterruptStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+# Choices offered by the impl workflow's `escalation` interrupt when the agent
+# cannot make a QA gate pass within the configured failed rounds. Like every
+# graph decision, the human answers with one of these exact strings — the
+# cockpit renders them as buttons and the respond API refuses anything else.
+# They live here — not in the graph module — because the store also reads
+# them: an answered escalation interrupt carrying these choices and the
+# `Cancel` answer is what makes a cancelled run eligible to resume as
+# verification (rebase and re-run the gates without another fix round).
+GATE_CONTINUE = "Continue"
+GATE_CANCEL = "Cancel"
+GATE_CHOICES = [GATE_CONTINUE, GATE_CANCEL]
+# Which listed choice performs a destructive action. The cockpit styles
+# exactly these as danger buttons — it never guesses from the label text.
+GATE_DESTRUCTIVE = [GATE_CANCEL]
+
+
 class RunCreate(BaseModel):
     task: str = Field(min_length=1, max_length=20_000)
     repo: str | None = None
@@ -108,6 +124,9 @@ class Run(BaseModel):
     # Internal worker bookkeeping; never serialized to clients.
     resume: bool = Field(default=False, exclude=True)
     resume_interrupt_id: str | None = Field(default=None, exclude=True)
+    # Resume a cancelled escalation as verification only: rebase + gates,
+    # without returning to code or resetting gate_failures.
+    resume_verify: bool = Field(default=False, exclude=True)
 
 
 class Event(BaseModel):

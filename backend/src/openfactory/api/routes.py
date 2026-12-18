@@ -12,7 +12,7 @@ from fastapi.responses import StreamingResponse
 
 from .. import __version__
 from ..agents.base import PLANNER
-from ..automation.graph import GATE_CHOICES, PR_REVIEW_CHOICES, PR_REVIEW_REJECT
+from ..automation.graph import PR_REVIEW_CHOICES, PR_REVIEW_REJECT
 from ..automation.plan import PLAN_CHOICES
 from ..connectors.models import (
     available_model_connectors,
@@ -23,6 +23,7 @@ from ..connectors.models import (
 from ..connectors.repos import GitError, get_repo_provider
 from ..diagnostics import record
 from ..models import (
+    GATE_CHOICES,
     TERMINAL_STATUSES,
     AgentModelInfo,
     AgentModelUpdate,
@@ -44,6 +45,7 @@ from ..models import (
     RunCreate,
     RunStatus,
     RuntimeOption,
+    RunWorkflow,
     SetupConnectorUpdate,
     SetupRepositoryUpdate,
     SetupRuntimeUpdate,
@@ -382,6 +384,76 @@ async def retry_run(run_id: str, request: Request) -> Run:
     )
     state.worker.wake()
     return retry
+
+
+async def _resume_verification_eligible(request: Request, run: Run) -> bool:
+    """A cancelled implement run the human ended at the escalation decision.
+
+    Always a human action, never automatic: eligibility only says the run
+    stopped at a gate escalation the user cancelled, so re-running the gates
+    (typically after the checks or their infrastructure were fixed) can still
+    publish the unchanged commit. No factory or repository state is checked —
+    a resume that no longer applies fails the run with a clear error instead.
+    """
+    if run.status is not RunStatus.CANCELLED:
+        return False
+    if run.workflow != RunWorkflow.IMPLEMENT:
+        return False
+    return await _state(request).store.escalation_cancel_eligible(run.id)
+
+
+@router.get("/runs/{run_id}/resume-verification", response_model=dict[str, bool])
+async def can_resume_verification(run_id: str, request: Request) -> dict[str, bool]:
+    """Whether the run can be resumed for verification (see POST below)."""
+    run = await _state(request).store.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    return {"eligible": await _resume_verification_eligible(request, run)}
+
+
+@router.post(
+    "/runs/{run_id}/resume-verification",
+    response_model=Run,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def resume_verification(run_id: str, request: Request) -> Run:
+    """Resume a run cancelled at escalation by re-running the gates only.
+
+    A manual action for the case where the checks or their infrastructure —
+    not the change itself — were broken: the run rebases onto the latest base
+    (picking up any fixes) and runs checks and tests again. It never returns
+    to the agent and never resets the failure count, so a failing gate
+    escalates again immediately; a passing one publishes as usual.
+    """
+    state = _state(request)
+    _require_activated(state.settings)
+    run = await state.store.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    if not await _resume_verification_eligible(request, run):
+        raise HTTPException(
+            status_code=409,
+            detail="run is not eligible for verification resume",
+        )
+    updated = await state.store.requeue_for_verification(run_id)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    await state.recorder.emit(
+        run_id,
+        "run.status",
+        message="queued for verification resume",
+        data={"status": updated.status.value, "resume_verify": True},
+    )
+    await record(
+        state.store,
+        "run.resume_verification",
+        source="api",
+        message="resumed cancelled escalation for verification",
+        run_id=run_id,
+        data={"run_id": run_id},
+    )
+    state.worker.wake()
+    return updated
 
 
 @router.get("/runs", response_model=list[Run])

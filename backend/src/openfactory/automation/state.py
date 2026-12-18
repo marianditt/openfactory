@@ -50,6 +50,11 @@ class RunState(TypedDict, total=False):
     # Continue. Reaching escalation_threshold asks the human; rebase conflicts
     # never touch this count.
     gate_failures: int
+    # Set by the runner (with a `commit` checkpoint) when a run cancelled at
+    # escalation is resumed for verification: the thread re-enters at `rebase`
+    # and `gate_failures` keeps its count, so a failing gate escalates again
+    # immediately instead of buying another fix round.
+    resume_verify: bool
     # Plan workflow: the drafts the planner proposed (title, body, cluster)
     # and the links the issue tracker returned after filing them.
     issue_drafts: list[dict] | None

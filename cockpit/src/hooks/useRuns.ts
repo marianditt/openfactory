@@ -189,6 +189,27 @@ export function useRetry(runId: string | null) {
   });
 }
 
+export function useResumeVerification(runId: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.resumeVerification(runId!),
+    onSuccess: (run) => {
+      queryClient.setQueryData(["run", run.id], run);
+      queryClient.invalidateQueries({ queryKey: ["run", runId] });
+      queryClient.invalidateQueries({ queryKey: ["runs"] });
+    },
+  });
+}
+
+export function useCanResumeVerification(runId: string | null, enabled: boolean) {
+  return useQuery({
+    queryKey: ["resume-verification", runId],
+    queryFn: () => api.canResumeVerification(runId!),
+    enabled: Boolean(runId) && enabled,
+    staleTime: 5_000,
+  });
+}
+
 export function useSyncPullRequest(runId: string | null) {
   const queryClient = useQueryClient();
   return useMutation({

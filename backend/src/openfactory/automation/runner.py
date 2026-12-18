@@ -167,7 +167,10 @@ class GraphRunner:
         return None
 
     async def execute(self, run: Run) -> None:
-        await self.store.update_run(run.id, resume=False, resume_interrupt_id=None)
+        resume_verify = run.resume_verify
+        await self.store.update_run(
+            run.id, resume=False, resume_interrupt_id=None, resume_verify=False
+        )
 
         if run.resume and run.resume_interrupt_id:
             interrupt = await self.store.get_interrupt(run.resume_interrupt_id)
@@ -176,6 +179,17 @@ class GraphRunner:
                 await self._fail(run, message)
                 return
             graph_input = Command(resume=interrupt.response)
+        elif resume_verify:
+            # Verification resume never prompts the agent again: the thread
+            # is re-entered at `rebase` below, and `gate_failures` keeps its
+            # count, so a failing gate escalates again immediately.
+            await self.recorder.emit(
+                run.id,
+                "run.resumed_verification",
+                message="Resuming cancelled escalation: rebasing and re-running checks/tests",
+                data={"mode": "verification"},
+            )
+            graph_input = None
         else:
             graph_input = {
                 "run_id": run.id,
@@ -185,7 +199,19 @@ class GraphRunner:
             }
 
         try:
-            result = await self._invoke(run, graph_input, self._graph_for(run))
+            graph = self._graph_for(run)
+            if resume_verify:
+                # Park the checkpointed thread as if `commit` had just
+                # finished: the next node is `rebase`, and the thread's
+                # state (workspace, commit, gate_failures, report) is
+                # exactly what the gates need. A missing or unreadable
+                # checkpoint fails the run through the error path below.
+                await graph.aupdate_state(
+                    {"configurable": {"thread_id": run.id}},
+                    {"resume_verify": True},
+                    as_node="commit",
+                )
+            result = await self._invoke(run, graph_input, graph)
         except RunCancelled:
             await self._cancelled(run)
             return

@@ -16,6 +16,7 @@ from openfactory.connectors.repos import (
 from openfactory.events import EventBus, EventRecorder
 from openfactory.models import (
     CheckSpec,
+    InterruptKind,
     InterruptStatus,
     RunCreate,
     RunStatus,
@@ -439,6 +440,106 @@ async def test_continue_resets_the_gate_failure_count(settings: Settings) -> Non
         assert finished.status is RunStatus.SUCCEEDED
         assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
 
+
+
+async def test_cancelled_escalation_can_resume_verification(settings: Settings) -> None:
+    """A run cancelled at escalation can be resumed to rebase+recheck only.
+
+    The human cancelled during escalation; later they resume verification.
+    The run must rebase and run checks/tests again, then pass and publish
+    without returning to code and without resetting the failure count.
+    """
+    settings.static_check_command = "make lint"
+    settings.escalation_threshold = 1
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    agent = FakeAgent(settings, ask=False)
+    gate = FakeGate(settings, fail_times=1)  # fail once -> escalate
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(settings, store, recorder, agent, checkpointer, gate=gate)
+        run = await store.create_run(RunCreate(task="Add cancel then resume"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        paused = await store.get_run(run.id)
+        assert paused is not None
+        assert paused.status is RunStatus.NEEDS_INPUT
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert len(pending) == 1
+        assert pending[0].kind is InterruptKind.GRAPH_DECISION
+
+        # User chooses Cancel at escalation.
+        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+
+        cancelled = await store.get_run(run.id)
+        assert cancelled is not None
+        assert cancelled.status is RunStatus.CANCELLED
+        assert await store.escalation_cancel_eligible(run.id) is True
+
+        # Manual resume verification: no code round, just rebase/checks/tests.
+        gate.fail_times = 0
+        opens_before = len(agent.opened)
+        await store.requeue_for_verification(run.id)
+        queued = await store.claim_next()
+        assert queued is not None
+        assert queued.resume_verify is True
+        await runner.execute(queued)
+
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+        # No new code/fix round was sent (no agent session opened for code).
+        assert len(agent.opened) == opens_before
+        events = await store.list_events(run.id)
+        types = [e.type for e in events]
+        assert "run.resumed_verification" in types
+
+
+async def test_resume_verification_failure_escalates_immediately(settings: Settings) -> None:
+    """A gate failure after verification resume escalates directly (no count reset)."""
+    settings.static_check_command = "make lint"
+    settings.escalation_threshold = 1
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    agent = FakeAgent(settings, ask=False)
+    gate = FakeGate(settings, fail_times=99)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(settings, store, recorder, agent, checkpointer, gate=gate)
+        run = await store.create_run(RunCreate(task="resume then fail"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+        assert (await store.get_run(run.id)).status is RunStatus.CANCELLED
+
+        opens_before = len(agent.opened)
+        await store.requeue_for_verification(run.id)
+        queued = await store.claim_next()
+        assert queued is not None
+        await runner.execute(queued)
+
+        paused = await store.get_run(run.id)
+        assert paused is not None
+        assert paused.status is RunStatus.NEEDS_INPUT
+        # No code prompt; escalated directly.
+        assert len(agent.opened) == opens_before
+        pending2 = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert len(pending2) == 1
+        assert pending2[0].kind is InterruptKind.GRAPH_DECISION
 
 async def test_escalation_free_text_is_not_an_action(settings: Settings) -> None:
     """Only the defined 'Cancel' choice cancels a run — never prose.

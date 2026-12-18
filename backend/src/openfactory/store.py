@@ -19,6 +19,8 @@ import aiosqlite
 
 from .db import connect, init_db
 from .models import (
+    GATE_CANCEL,
+    GATE_CHOICES,
     TERMINAL_STATUSES,
     Event,
     Interrupt,
@@ -109,6 +111,7 @@ def _run_from_row(row: aiosqlite.Row) -> Run:
         finished_at=_dt(row["finished_at"]),
         resume=bool(row["resume"]),
         resume_interrupt_id=row["resume_interrupt_id"],
+        resume_verify=bool(row["resume_verify"]) if "resume_verify" in row.keys() else False,
     )
 
 
@@ -261,6 +264,7 @@ class Store:
             "cancel_requested",
             "resume",
             "resume_interrupt_id",
+            "resume_verify",
             "started_at",
             "finished_at",
         }
@@ -293,7 +297,22 @@ class Store:
             status=RunStatus.QUEUED,
             resume=True,
             resume_interrupt_id=interrupt_id,
+            resume_verify=False,
             awaiting_interrupt_id=None,
+        )
+
+    async def requeue_for_verification(self, run_id: str) -> Run | None:
+        """Requeue a cancelled escalation run for rebase+gate verification only."""
+        return await self.update_run(
+            run_id,
+            status=RunStatus.QUEUED,
+            cancel_requested=False,
+            resume=False,
+            resume_interrupt_id=None,
+            resume_verify=True,
+            awaiting_interrupt_id=None,
+            error=None,
+            finished_at=None,
         )
 
     async def finish_run(
@@ -325,6 +344,7 @@ class Store:
             "cancel_requested": False,
             "resume": False,
             "resume_interrupt_id": None,
+            "resume_verify": False,
         }
         # Preserve pull-request metadata when a run fails or is cancelled after
         # publishing; only overwrite it when the caller has a new value.
@@ -615,6 +635,34 @@ class Store:
                 ),
             )
             await conn.commit()
+
+    async def escalation_cancel_eligible(self, run_id: str) -> bool:
+        """True when the human cancelled this run at a QA gate escalation.
+
+        The escalation decision is the only `graph_decision` whose choices are
+        exactly the gate's Continue/Cancel, and `Cancel` — its destructive
+        option — is the only answer that ends a run as cancelled at
+        escalation. Matching the choices keeps other graph decisions (the
+        plan workflow's confirm, for example) from ever qualifying.
+        """
+        rows = await self._read_all(
+            "SELECT payload FROM interrupts "
+            "WHERE run_id = ? AND kind = ? AND status = ? AND response = ?",
+            (
+                run_id,
+                InterruptKind.GRAPH_DECISION.value,
+                InterruptStatus.ANSWERED.value,
+                GATE_CANCEL,
+            ),
+        )
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"] or "{}")
+            except ValueError:
+                continue
+            if payload.get("choices") == list(GATE_CHOICES):
+                return True
+        return False
 
     # ── agent settings ──────────────────────────────────────────────────
     #

@@ -14,9 +14,18 @@ import {
   RotateCcw,
   ScrollText,
   Server,
+  ShieldCheck,
   Square,
 } from "lucide-react";
-import { useCancel, useDiff, useRetry, useRun, useRunInterrupts } from "../hooks/useRuns";
+import {
+  useCancel,
+  useCanResumeVerification,
+  useDiff,
+  useResumeVerification,
+  useRetry,
+  useRun,
+  useRunInterrupts,
+} from "../hooks/useRuns";
 import { useRunEvents } from "../hooks/useRunEvents";
 import { relativeTime, shortId, shortSha } from "../lib/format";
 import { cn } from "../lib/cn";
@@ -38,6 +47,7 @@ function RunView({ runId }: { runId: string }) {
   const diff = useDiff(runId);
   const cancel = useCancel(runId);
   const retry = useRetry(runId);
+  const resumeVerification = useResumeVerification(runId);
   const navigate = useNavigate();
   const { events, connection } = useRunEvents(runId);
 
@@ -49,6 +59,8 @@ function RunView({ runId }: { runId: string }) {
   const active = run ? ["queued", "running", "needs_input"].includes(run.status) : false;
   const retriable = run ? ["failed", "cancelled"].includes(run.status) : false;
   const cancelling = cancel.isPending || Boolean(run?.cancel_requested);
+  const canResume = useCanResumeVerification(runId, run?.status === "cancelled");
+  const resumable = Boolean(canResume.data?.eligible);
   const pending = (interrupts.data ?? []).filter((item) => item.status === "pending");
   const changedFiles = diff.data?.files.length ?? 0;
 
@@ -128,6 +140,22 @@ function RunView({ runId }: { runId: string }) {
                   <Square className="h-3 w-3" />
                 )}
                 {cancelling ? "Cancelling…" : "Cancel"}
+              </Button>
+            )}
+            {!active && resumable && (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={resumeVerification.isPending}
+                onClick={() => resumeVerification.mutate()}
+                title="Re-run this run's checks and tests: it rebases onto the latest base (picking up fixes) and never returns to the agent. A failing gate escalates immediately."
+              >
+                {resumeVerification.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <ShieldCheck className="h-3 w-3" />
+                )}
+                {resumeVerification.isPending ? "Resuming…" : "Resume checks"}
               </Button>
             )}
             {retriable && (
