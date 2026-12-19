@@ -152,10 +152,11 @@ already connected. Returns the updated readiness; failures return `409`.
 Disconnect the repository and clear its token and default. Returns the updated readiness.
 
 ### `GET /api/agents`
-Every agent the factory runs: its resolved skill and its model choice. `available` is the
-connector's live catalog (best effort, empty when the endpoint is unreachable); `current` is
-the effective model — the database choice if the operator switched one, else the connector
-default.
+Every agent the factory runs: its resolved skill and its model choice. `available` is every id
+the picker can offer — the connector's catalog (its live `/models` listing merged best-effort
+with OpenCode's published catalog, `https://models.opencode.ai`) plus the bindings in force, so
+a listing that lags or hides ids never narrows the choice. `current` is the effective model —
+the database choice if the operator switched one, else the connector default.
 ```json
 [
   {
@@ -184,9 +185,10 @@ effective default model.
 
 ### `PUT /api/agents/{name}/model`
 Switch one agent's model. The choice is persisted in the database and used from the next run
-on — no restart, no gateway re-render. The model id is validated against the connector's
-catalog when the catalog is reachable. Request: `{"model": "kimi-k3"}`. Returns the updated
-agent entry.
+on — no restart, no gateway re-render. Any id may be tried, including ones the catalog listings
+omit: the model is proven with a one-token completion against the connector's upstream before it
+is saved, and a rejected or unreachable model is not saved — the provider's message is returned
+instead. Request: `{"model": "kimi-k3"}`. Returns the updated agent entry.
 
 `GET /api/health` reports the implementer's *effective* model (the database choice if any).
 

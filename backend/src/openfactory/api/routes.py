@@ -133,18 +133,25 @@ async def system_upgrade(payload: SystemUpgradeRequest, request: Request) -> Sys
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-async def _agent_public(name: str, skill: str, settings, store) -> AgentPublic:
+async def _agent_public(
+    name: str, skill: str, settings, store, models: list[str]
+) -> AgentPublic:
     # Each agent rides its own gateway alias and default model; the operator's
     # database choice (if any) wins over the connector default.
     default = settings.planner_model_id if name == PLANNER else settings.coder_model_id
     chosen = await store.get_agent_model(name) if store is not None else None
+    current = chosen or default
     return AgentPublic(
         name=name,
         skill=skill,
         model=AgentModelInfo(
-            current=chosen or default,
+            current=current,
             default=default,
-            available=await connector_models(settings),
+            # Every id the picker can offer: the connector's catalog plus the
+            # bindings already in force, so the current choice stays
+            # selectable even when both catalog sources hide it. The
+            # preflight, not this list, decides what can be saved.
+            available=sorted({*models, current, default}),
         ),
     )
 
@@ -153,15 +160,21 @@ async def _agent_public(name: str, skill: str, settings, store) -> AgentPublic:
 async def list_agents(request: Request) -> list[AgentPublic]:
     """Every agent the factory runs: its skill and its model choice.
 
-    `available` is the connector's live catalog (best effort; empty when the
-    endpoint is unreachable). `model.current` reflects the database choice,
-    which the next run uses.
+    `available` is every id the picker can offer: the connector's catalog —
+    its live `/models` listing merged best-effort with OpenCode's published
+    catalog — plus the bindings in force. `model.current` reflects the
+    database choice, which the next run uses; the per-model preflight
+    decides whether a switch can be saved, so a model the listing omits
+    still gets its chance.
     """
     state = _state(request)
     settings = state.settings
     store = getattr(state, "store", None)
+    # One catalog fetch serves every agent: the connector's offer is not
+    # per-agent, and the upstream listing is too slow to ask for twice.
+    models = await connector_models(settings)
     return [
-        await _agent_public(name, skill, settings, store)
+        await _agent_public(name, skill, settings, store, models)
         for name, skill in resolved_agent_skills(settings).items()
     ]
 
@@ -172,7 +185,8 @@ async def set_agent_model(
 ) -> AgentPublic:
     """Switch one agent's model after a one-token preflight.
 
-    The preflight runs against the provider before the choice is persisted, so
+    Any id may be tried — including ones the catalog listings omit. The
+    preflight runs against the provider before the choice is persisted, so
     an excluded model, an exhausted free allowance, or a rejected key is
     reported here instead of failing the next run.
     """
@@ -196,7 +210,8 @@ async def set_agent_model(
     if not check.ok:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=check.message)
     await store.set_agent_model(name, model)
-    return await _agent_public(name, skills[name], settings, store)
+    models = await connector_models(settings)
+    return await _agent_public(name, skills[name], settings, store, models)
 
 
 def _runtime_options(settings) -> list[RuntimeOption]:

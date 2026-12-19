@@ -106,9 +106,12 @@ same way — no service restart is involved.
 - OpenCode's OpenAI-compatible surfaces are sufficient for the gateway proxy.
   Console serves chat completions under `/openai/v1`; the proxy appends
   `/chat/completions` to the configured base.
-- Model IDs evolve. Check `https://opencode.ai/inference/openai/v1/models` (Console) or
-  `https://opencode.ai/inference/go/openai/v1/models` (Go), then update
-  `OPENFACTORY_ZEN_CODER_MODEL` and re-render.
+- Model IDs evolve. The cockpit's picker merges the endpoint's live listing with OpenCode's
+  published models catalog (`https://models.opencode.ai` — the same database `opencode models`
+  pages through, matched by base URL), so new ids appear without a factory update. A manual or
+  scripted install still checks `https://opencode.ai/inference/openai/v1/models` (Console) or
+  `https://opencode.ai/inference/go/openai/v1/models` (Go) and updates
+  `OPENFACTORY_ZEN_CODER_MODEL` itself.
 - Keys are created in the [OpenCode Console](https://opencode.ai/console): sign in, add credits,
   then use the account menu (top right) → **Account → Personal API keys → Add API key**. Console
   personal keys look like `oc_sk_...`; older `sk-...` keys are not renewed by signing in again.
@@ -122,11 +125,15 @@ same way — no service restart is involved.
   `openai-compatible` connector. The OpenCode API key and the GitHub token are mandatory
   everywhere else.
 - In the cockpit, connecting the OpenCode agent runtime asks for the API key **before** the model
-  preset: the hosted endpoints answer `/models` only for an authenticated request, so what the
-  picker pages through on a first run is the endpoint's full catalog — on Console that includes
-  free models such as Big Pickle. Presets are shown when listings fail.
-- The model an agent runs on can be changed at any time in Settings; any id the endpoint offers,
-  paid or free (for example `big-pickle`), is accepted after the one-token check.
+  preset: the hosted endpoints answer `/models` only for an authenticated request. The model
+  picker offers that live listing **merged with OpenCode's published catalog**, so a listing that
+  lags or hides ids (contributor, free-tier, freshly added models) never narrows the choice —
+  `opencode models` and the picker page through the same database. The one-token **Check & use**
+  preflight then decides whether a chosen model works with the key, with the provider's own
+  message naming what failed; the bindings in force stay in the list even when both sources are
+  unreachable.
+- The model an agent runs on can be changed at any time in Settings; any id the connector offers —
+  paid or free (for example `big-pickle`) — is accepted after the one-token check.
 - OpenCode Go uses the same personal API key with the
   `https://opencode.ai/inference/go/openai/v1` endpoint and **requires** an `x-opencode-session`
   header on every chat request. The `opencode-go` connector adds it automatically; runtime

@@ -17,6 +17,7 @@ it to the raw model name before forwarding.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -48,6 +49,19 @@ def switch_model_id(model: str) -> str:
 # Virtual keys for agent sessions carry both stable aliases and the switch
 # namespace, so any model the operator picks for either agent stays reachable.
 KEY_MODELS = ["coder", "planner", SWITCH_MODEL]
+
+
+# OpenCode publishes the catalog its own CLI pages through (`opencode
+# models`): a provider-keyed database whose providers carry the same base
+# URLs the built-in connectors target. A provider's live `/models` listing
+# can be a subset of that catalog (contributor and free-tier ids, freshly
+# added models), so the picker merges both sources and leaves it to the
+# per-model preflight — not the listing — to say whether a choice answers
+# with the operator's key.
+OPENCODE_MODELS_URL = "https://models.opencode.ai"
+# The catalog is a public static file: a short timeout keeps an unreachable
+# CDN from stalling the picker behind the live listing's own timeout.
+OPENCODE_MODELS_TIMEOUT = 10.0
 
 
 class ModelConnector(Protocol):
@@ -148,18 +162,72 @@ def get_model_connector(name: str) -> ModelConnector:
         raise ValueError(f"unknown model connector {name!r} (choose from {choices})") from exc
 
 
-async def connector_models(
-    settings: Settings,
+def _same_upstream(left: str, right: str) -> bool:
+    """Whether two base URLs name the same upstream, slashes aside."""
+    return left.strip().rstrip("/") == right.strip().rstrip("/")
+
+
+def _provider_model_ids(provider: dict) -> list[str]:
+    """The model ids one catalog provider defines.
+
+    The catalog's exact shape drifts over time, so `models` is accepted as a
+    mapping keyed by id or a list of `{id: ...}` entries; anything else yields
+    nothing rather than an error — the live listing is the fallback, never the
+    loser.
+    """
+    models = provider.get("models")
+    ids: list[str] = []
+    if isinstance(models, dict):
+        for key, entry in models.items():
+            identified = entry.get("id") if isinstance(entry, dict) else None
+            if isinstance(identified, str) and identified:
+                ids.append(identified)
+            elif isinstance(key, str) and key:
+                ids.append(key)
+    elif isinstance(models, list):
+        for entry in models:
+            identified = entry.get("id") if isinstance(entry, dict) else None
+            if isinstance(identified, str) and identified:
+                ids.append(identified)
+    return ids
+
+
+def _catalog_model_ids(payload: object, base: str) -> list[str]:
+    """The catalog's model ids for the provider serving `base`.
+
+    Providers are matched by base URL — the one identity the connector and
+    the catalog share. A catalog without the provider (a custom endpoint, a
+    renamed upstream) contributes nothing; the live listing still stands.
+    """
+    providers: object = payload
+    if isinstance(payload, dict):
+        nested = payload.get("providers")
+        if isinstance(nested, dict | list):
+            providers = nested
+    if isinstance(providers, dict):
+        entries: list[object] = list(providers.values())
+    elif isinstance(providers, list):
+        entries = providers
+    else:
+        return []
+    ids: list[str] = []
+    for provider in entries:
+        if not isinstance(provider, dict):
+            continue
+        url = provider.get("baseURL") or provider.get("base_url")
+        if isinstance(url, str) and _same_upstream(url, base):
+            ids.extend(_provider_model_ids(provider))
+    return ids
+
+
+async def _listed_models(
+    base: str,
+    key: str | None,
+    session_header: bool,
     *,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> list[str]:
-    """The concrete model ids the active connector offers, best effort.
-
-    The same listing the cockpit setup pages through, served to the cockpit's model
-    picker. Any failure (missing key, unreachable endpoint) yields an empty
-    list; callers fall back to the current model.
-    """
-    base, key, session_header = upstream(settings)
+    """The connector's own `/models` listing, best effort."""
     headers: dict[str, str] = {}
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -185,6 +253,65 @@ async def connector_models(
     if not isinstance(items, list):
         return []
     return sorted({str(item["id"]) for item in items if isinstance(item, dict) and item.get("id")})
+
+
+async def _published_models(
+    base: str, *, transport: httpx.AsyncBaseTransport | None = None
+) -> list[str]:
+    """OpenCode's published catalog for the provider at `base`, best effort.
+
+    The catalog is public: no key, no session header. Any failure (missing
+    catalog, unreachable CDN, drifting shape) yields an empty list and leaves
+    the live listing in force.
+    """
+    try:
+        async with httpx.AsyncClient(
+            timeout=OPENCODE_MODELS_TIMEOUT, follow_redirects=True, transport=transport
+        ) as client:
+            response = await client.get(OPENCODE_MODELS_URL)
+    except httpx.HTTPError:
+        return []
+    if response.status_code != 200:
+        return []
+    try:
+        payload = response.json()
+    except ValueError:
+        return []
+    return _catalog_model_ids(payload, base)
+
+
+async def connector_models(
+    settings: Settings,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[str]:
+    """The concrete model ids the active connector offers, best effort.
+
+    The union of two sources, sorted and unique, served to the cockpit's
+    model picker:
+
+    - the connector's live `/models` listing — what the endpoint itself
+      advertises, and the only source for custom endpoints, whose upstreams
+      OpenCode's catalog does not describe; and
+    - OpenCode's published models catalog — the same database `opencode
+      models` pages through — restricted to the provider whose base URL
+      matches the connector's, because a provider's listing is often a
+      subset of its catalog.
+
+    The picker offers the union and lets the per-model preflight
+    (`preflight_model`) decide whether a choice actually works with the
+    operator's key. Any failure (missing key, unreachable endpoint or
+    catalog) yields whatever the other source managed; callers fall back to
+    the current model.
+    """
+    base, key, session_header = upstream(settings)
+    if not settings.uses_opencode_connector:
+        return await _listed_models(base, key, session_header, transport=transport)
+    listing, catalog = await asyncio.gather(
+        _listed_models(base, key, session_header, transport=transport),
+        _published_models(base, transport=transport),
+    )
+    return sorted({*listing, *catalog})
 
 
 def _response_detail(response: httpx.Response) -> str:

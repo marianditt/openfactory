@@ -84,6 +84,143 @@ async def test_a_failed_catalog_fetch_reports_no_models() -> None:
     assert await connector_models(settings, transport=httpx.MockTransport(handler)) == []
 
 
+def _go_settings() -> Settings:
+    return connector_settings(
+        model_connector="opencode-go",
+        zen_base_url="https://opencode.test/inference/go/openai/v1",
+        opencode_api_key="sk-test",
+    )
+
+
+async def test_the_catalog_merges_the_listing_with_opencodes_published_one() -> None:
+    """A provider's live listing can be a subset of its catalog: Go hides ids
+    OpenCode itself serves. The picker pages through the union, so every
+    catalog id is offered — and the preflight, not the listing, decides
+    whether one works with the key.
+    """
+    # given a Go listing with one id, and a published catalog whose Go
+    # provider offers two more (one entry keyed only by its map key) while
+    # another provider offers ids the connector does not target
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "models.opencode.ai" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "opencode-go": {
+                        "id": "opencode-go",
+                        "baseURL": "https://opencode.test/inference/go/openai/v1",
+                        "models": {
+                            "kimi-k3": {"id": "kimi-k3", "name": "Kimi K3"},
+                            "subq-savant-1.4-free": {"name": "Subq Savant 1.4 (free)"},
+                        },
+                    },
+                    "opencode": {
+                        "id": "opencode",
+                        "baseURL": "https://opencode.test/inference/openai/v1",
+                        "models": {"big-pickle": {"id": "big-pickle"}},
+                    },
+                },
+            )
+        return httpx.Response(200, json={"data": [{"id": "glm-5.3"}]})
+
+    # when the catalog is fetched
+    models = await connector_models(_go_settings(), transport=httpx.MockTransport(handler))
+
+    # then the listing and the matching provider's catalog merge, unique and
+    # sorted — and the other provider's ids stay out
+    assert models == ["glm-5.3", "kimi-k3", "subq-savant-1.4-free"]
+
+
+async def test_the_published_catalog_tolerates_a_list_of_providers() -> None:
+    # given a catalog wrapped in a `providers` list with list-shaped models
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "models.opencode.ai" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "providers": [
+                        {
+                            "id": "opencode-go",
+                            "baseURL": "https://opencode.test/inference/go/openai/v1/",
+                            "models": [{"id": "kimi-k3"}, {"id": "step-5"}],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"data": [{"id": "glm-5.3"}]})
+
+    # when the catalog is fetched
+    models = await connector_models(_go_settings(), transport=httpx.MockTransport(handler))
+
+    # then the union still holds, trailing slash and all
+    assert models == ["glm-5.3", "kimi-k3", "step-5"]
+
+
+async def test_an_unreachable_published_catalog_leaves_the_listing_in_force() -> None:
+    # given an upstream that lists models but refuses the catalog CDN
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "models.opencode.ai" in str(request.url):
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(200, json={"data": [{"id": "glm-5.3"}, {"id": "kimi-k3"}]})
+
+    # when the catalog is fetched
+    # then the listing alone reaches the picker
+    assert await connector_models(_go_settings(), transport=httpx.MockTransport(handler)) == [
+        "glm-5.3",
+        "kimi-k3",
+    ]
+
+
+async def test_a_catalog_without_the_matching_provider_adds_nothing() -> None:
+    # given a catalog that only describes a provider the connector does not
+    # target
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "models.opencode.ai" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "opencode": {
+                        "id": "opencode",
+                        "baseURL": "https://opencode.test/inference/openai/v1",
+                        "models": {"big-pickle": {"id": "big-pickle"}},
+                    }
+                },
+            )
+        return httpx.Response(200, json={"data": [{"id": "glm-5.3"}]})
+
+    # when the catalog is fetched
+    # then only the listing survives: another provider's ids would only ever
+    # fail the preflight
+    assert await connector_models(_go_settings(), transport=httpx.MockTransport(handler)) == [
+        "glm-5.3"
+    ]
+
+
+async def test_a_custom_endpoint_keeps_its_own_listing_without_the_catalog() -> None:
+    """OpenCode's catalog does not describe custom endpoints, so it is never
+    asked: a local OpenAI-compatible gateway keeps whatever it lists itself.
+    """
+    # given a local endpoint and a handler that records every request
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return httpx.Response(200, json={"data": [{"id": "qwen2.5-coder:7b"}]})
+
+    settings = connector_settings(
+        model_connector="openai-compatible",
+        openai_base_url="http://localhost:11434/v1",
+        openai_api_key=None,
+    )
+
+    # when the catalog is fetched
+    models = await connector_models(settings, transport=httpx.MockTransport(handler))
+
+    # then the local listing stands alone, with no catalog request made
+    assert models == ["qwen2.5-coder:7b"]
+    assert requested == ["http://localhost:11434/v1/models"]
+
+
 async def test_a_preflight_sends_one_tiny_completion() -> None:
     # given an upstream that accepts completions
     seen: dict[str, object] = {}
