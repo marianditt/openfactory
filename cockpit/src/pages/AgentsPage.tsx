@@ -29,10 +29,18 @@ const WORKFLOW_GROUPS: {
 
 function AgentModelPicker({ agent, ready }: { agent: AgentInfo; ready: boolean }) {
   const setModel = useSetAgentModel();
-  const options = agent.model.available.length > 0 ? agent.model.available : [agent.model.current];
-  const choice = options.includes(agent.model.current) ? agent.model.current : options[0];
-  const [selected, setSelected] = useState(choice);
-  const dirty = selected !== agent.model.current;
+  // Everything the picker can offer: the backend's catalog (the connector's
+  // live listing merged with OpenCode's published one) plus the bindings in
+  // force. The union here keeps the current choice selectable even when the
+  // backend's own catalog fetch came back short.
+  const options = Array.from(
+    new Set([agent.model.current, agent.model.default, ...agent.model.available]),
+  );
+  const [selected, setSelected] = useState(agent.model.current);
+  // A refetch can retire the selected id from the catalog; fall back to the
+  // current binding so the select never renders a value it cannot show.
+  const choice = options.includes(selected) ? selected : agent.model.current;
+  const dirty = choice !== agent.model.current;
 
   return (
     <div className="flex flex-wrap items-center gap-2 px-3 py-2">
@@ -44,7 +52,7 @@ function AgentModelPicker({ agent, ready }: { agent: AgentInfo; ready: boolean }
       </span>
       <div className="ml-auto flex items-center gap-2">
         <select
-          value={selected}
+          value={choice}
           onChange={(event) => setSelected(event.target.value)}
           disabled={setModel.isPending || !ready}
           className="max-w-[260px] rounded-lg border border-midnight-600/60 bg-midnight-950 px-2 py-1 font-mono text-[11px] text-ink-muted outline-none transition focus:border-glow/60 disabled:opacity-40"
@@ -53,13 +61,13 @@ function AgentModelPicker({ agent, ready }: { agent: AgentInfo; ready: boolean }
             <option key={model} value={model}>{model}</option>
           ))}
         </select>
-        <Button size="sm" variant={dirty ? "primary" : "outline"} disabled={!ready || !dirty || setModel.isPending} onClick={() => setModel.mutate({ name: agent.name, model: selected })}>
+        <Button size="sm" variant={dirty ? "primary" : "outline"} disabled={!ready || !dirty || setModel.isPending} onClick={() => setModel.mutate({ name: agent.name, model: choice })}>
           {setModel.isPending ? <><Loader2 className="h-3.5 w-3.5 animate-spin" /> Checking</> : "Check & use"}
         </Button>
       </div>
       {setModel.error && <p className="w-full text-[11px] text-rose-300">Not saved — {(setModel.error as Error).message}</p>}
       <p className="w-full text-[10px] text-ink-faint/70">
-        {!ready ? "Activate the factory in connectors before changing an agent model." : "Model is chosen per agent. The switch is preflighted before it is saved."}
+        {!ready ? "Activate the factory in connectors before changing an agent model." : "Every model the connector offers is listed. Check & use verifies the choice against the API key before it is saved."}
       </p>
     </div>
   );

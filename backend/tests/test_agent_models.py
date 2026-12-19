@@ -1,5 +1,5 @@
-"""Per-agent model selection: the store's persistence contract, and the API's
-preflight before anything is saved.
+"""Per-agent model selection: the store's persistence contract, what the
+picker offers, and the API's preflight before anything is saved.
 """
 
 from __future__ import annotations
@@ -94,3 +94,50 @@ async def test_a_model_is_preflighted_before_it_is_saved(
     assert accepted.status_code == 200
     assert checked == ["big-pickle", "glm-5.3"]
     assert await store.get_agent_model("implementer") == "glm-5.3"
+
+
+async def test_the_picker_offers_the_bindings_in_force(
+    api_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A catalog listing can lag or fail outright; the picker still offers
+    what is actually in force, so the operator is never locked out of the
+    current or default binding.
+    """
+    # given a catalog that hides both the current and the default model
+    async def catalog(*args: object, **kwargs: object) -> list[str]:
+        return ["glm-5.3"]
+
+    monkeypatch.setattr("openfactory.api.routes.connector_models", catalog)
+
+    # when the agents are listed
+    listed = await api_client.get("/api/agents")
+
+    # then every agent's picker carries its current and default binding
+    # alongside the catalog
+    assert listed.status_code == 200
+    for agent in listed.json():
+        model = agent["model"]
+        assert model["current"] in model["available"]
+        assert model["default"] in model["available"]
+        assert "glm-5.3" in model["available"]
+
+
+async def test_listing_the_agents_fetches_the_catalog_once(
+    api_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # given a catalog that counts its calls
+    calls: list[str] = []
+
+    async def catalog(*args: object, **kwargs: object) -> list[str]:
+        calls.append("fetch")
+        return ["glm-5.3"]
+
+    monkeypatch.setattr("openfactory.api.routes.connector_models", catalog)
+
+    # when both agents are listed in one request
+    listed = await api_client.get("/api/agents")
+
+    # then the connector's offer was fetched once and shared, not per agent
+    assert listed.status_code == 200
+    assert len(listed.json()) == 2
+    assert calls == ["fetch"]

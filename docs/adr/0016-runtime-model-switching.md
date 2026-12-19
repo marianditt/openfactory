@@ -30,9 +30,14 @@ the backend only ever reads env + database (never the manifest) at runtime.
   changes.
 - **Session keys are scoped to `["coder", "switch/*"]`**, so whatever the operator picks stays
   reachable under the per-instance key (ADR 0011's scoping principle is preserved).
-- **The catalog comes from the connector live**: `GET <base>/models` (the same listing the
-  cockpit setup pages through), served best-effort at `GET /api/agents`. When it is
-  unreachable, the picker falls back to the current model rather than blocking the operator.
+- **The catalog comes from the connector live**: `GET <base>/models`, served best-effort at
+  `GET /api/agents`. **Update (2026-12-19):** a provider's live listing can be a subset of what
+  OpenCode itself serves — `opencode models` pages through OpenCode's published models database,
+  which carries ids the endpoint listing hides. The catalog is therefore the union of the live
+  listing and that published catalog, matched by base URL, and the picker always adds the
+  bindings in force. The preflight, never the listing, decides whether a choice works with the
+  operator's key. When both sources are unreachable, the picker still offers the current and
+  default bindings rather than blocking the operator.
 
 ## Consequences
 
