@@ -57,6 +57,15 @@ export function useRuns() {
   });
 }
 
+export function useIssues(open: boolean) {
+  return useQuery({
+    queryKey: ["issues"],
+    queryFn: api.issues,
+    enabled: open,
+    staleTime: 15_000,
+  });
+}
+
 export function useRun(runId: string | null) {
   return useQuery({
     queryKey: ["run", runId],

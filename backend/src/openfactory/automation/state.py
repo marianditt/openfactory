@@ -12,6 +12,11 @@ class RunState(TypedDict, total=False):
     issue: str | None
     workspace: str
     repo_context: str | None
+    # The selected issue's full text, pulled by `prepare` with the
+    # backend-owned token. When set, it — not the short task label — is the
+    # agent prompt: selecting an issue is a dispatch entry point, and the
+    # agent never has the GitHub access that pulled it.
+    issue_text: str | None
     # The base the run's work is judged against: the commit `prepare` checked
     # out, refreshed by the gate whenever a rebase moves the run branch onto a
     # newer tip. Every later diff — the commit's, the API's — is computed from

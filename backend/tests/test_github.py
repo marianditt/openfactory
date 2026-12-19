@@ -172,6 +172,7 @@ class FakeGitHub:
         self.closed = False
         self.last_pull: dict = {}
         self.last_issue: dict = {}
+        self.last_issues_params: dict = {}
         self.next_issue_number = 41
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -179,6 +180,36 @@ class FakeGitHub:
         path = request.url.path
         if request.method == "GET" and path == "/repos/owner/name":
             return httpx.Response(200, json={"default_branch": "main"})
+        if request.method == "GET" and path == "/repos/owner/name/issues":
+            # The dispatch picker's listing: two real issues, newest first,
+            # and one pull request GitHub insists on mixing in.
+            self.last_issues_params = dict(request.url.params)
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "number": 12,
+                        "title": "Stream the report API",
+                        "body": "Chunked transfer for the report endpoint.",
+                        "html_url": "https://github.test/owner/name/issues/12",
+                        "labels": [{"name": "feature"}],
+                    },
+                    {
+                        "number": 7,
+                        "title": "A pull request is not an issue",
+                        "html_url": "https://github.test/owner/name/pull/7",
+                        "pull_request": {
+                            "url": "https://api.github.test/repos/owner/name/pulls/7"
+                        },
+                    },
+                    {
+                        "number": 3,
+                        "title": "Add pagination",
+                        "html_url": "https://github.test/owner/name/issues/3",
+                        "labels": [],
+                    },
+                ],
+            )
         if request.method == "GET" and path == "/repos/owner/name/issues/3":
             return httpx.Response(
                 200,
@@ -249,6 +280,52 @@ def test_git_auth_args_are_header_only() -> None:
     assert "secret" not in args[1]
 
 
+async def test_the_picker_listing_is_open_issues_only(settings: Settings) -> None:
+    """The dispatch picker sees open issues, never pull requests.
+
+    The listing is title-grade: numbers, titles, urls, labels. The issue's
+    content is deliberately absent — the workflow pulls it, with the
+    backend-owned token, when a selected issue actually runs.
+    """
+    settings.ensure_dirs()
+    fake = FakeGitHub()
+    client = GitHubClient(settings, transport=httpx.MockTransport(fake.handler))
+    provider = GitHubRepoProvider(settings, client=client)
+
+    issues = await provider.list_open_issues("owner/name")
+
+    # asked GitHub for the open issues, newest first
+    assert fake.last_issues_params["state"] == "open"
+    assert fake.last_issues_params["direction"] == "desc"
+    # pull requests are not issues to pick
+    assert [issue.number for issue in issues] == [12, 3]
+    assert issues[0].title == "Stream the report API"
+    assert issues[0].url == "https://github.test/owner/name/issues/12"
+    assert issues[0].labels == ["feature"]
+    assert issues[1].labels == []
+
+
+async def test_issue_content_is_the_prompt_not_best_effort(settings: Settings) -> None:
+    """A selected issue must load — its content is the run's whole prompt.
+
+    The old context lookup swallowed failures; the prompt-grade pull raises,
+    so a run dispatched from an issue never quietly degrades to the short
+    task label.
+    """
+    settings.ensure_dirs()
+    provider = _provider(settings)
+
+    content = await provider.issue_content("owner/name", "#3")
+    assert content.startswith("Issue #3: Add pagination")
+    assert "Page the report API." in content
+    assert "feature" in content
+
+    with pytest.raises(GitError):  # an unknown issue fails the run, not the prompt
+        await provider.issue_content("owner/name", "404")
+    with pytest.raises(GitError):  # a reference without a number cannot be selected
+        await provider.issue_content("owner/name", "not-a-number")
+
+
 async def test_github_provider_clone_commit_push_and_merge(
     settings: Settings, remote_root: Path
 ) -> None:
@@ -271,8 +348,9 @@ async def test_github_provider_clone_commit_push_and_merge(
     assert not (workspace / ".git").exists()
     assert (git_dir / "HEAD").is_file()
 
-    issue = await provider.issue_context("owner/name", "3")
-    assert "Add pagination" in issue
+    issue = await provider.issue_content("owner/name", "3")
+    assert issue.startswith("Issue #3: Add pagination")
+    assert "Page the report API." in issue
     assert "feature" in issue
 
     # Even a planted `.git` inside the agent-owned work tree cannot redirect

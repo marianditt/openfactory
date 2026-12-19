@@ -66,6 +66,14 @@ GATE_DESTRUCTIVE = [GATE_CANCEL]
 
 
 class RunCreate(BaseModel):
+    """One dispatch: a typed task, or a selected GitHub issue.
+
+    `task` is the run's short label either way. With `issue` set — the issue
+    entry point — the workflow pulls the issue's content and makes *that* the
+    agent prompt, so the issue, not the label, is what the run implements.
+    Issue selection is implement-only; the API refuses it for `plan`.
+    """
+
     task: str = Field(min_length=1, max_length=20_000)
     repo: str | None = None
     issue: str | None = None
@@ -91,6 +99,20 @@ class IssueLink(BaseModel):
     url: str = Field(min_length=1, max_length=2000)
     number: int | None = None
     cluster: str | None = Field(default=None, max_length=100)
+
+
+class IssuePublic(BaseModel):
+    """One open issue of the connected repository, as the picker shows it.
+
+    Title-grade by design: the issue's content is pulled by the workflow —
+    with the backend-owned token — when a selected issue's run starts, never
+    handed out for a list.
+    """
+
+    number: int
+    title: str = ""
+    url: str = ""
+    labels: list[str] = Field(default_factory=list)
 
 
 class Run(BaseModel):

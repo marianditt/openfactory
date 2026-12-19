@@ -47,7 +47,7 @@ Cockpit ──REST + SSE──▶ Backend ──SQLite──▶ runs / events / 
                           │                                  ├─ AgentRunner (implementer | planner;
                           │                                  │   OpenCode; test: FakeAgent / FakePlannerAgent)
                           │                                  ├─ GateRunner (checks container; test: FakeGate)
-                          │                                  ├─ RepoProvider (GitHub; test: fixture)
+                          │                                  ├─ RepoProvider (GitHub: clone/PR + issue pull/list; test: fixture)
                           │                                  └─ IssueTracker (plan runs; GitHub; test: fake)
                           │
                           ├─ SandboxDriver ──docker run──▶ agent sandbox (minimal image, internal network,
@@ -119,14 +119,26 @@ tokens, and component inventory: [`cockpit.md`](cockpit.md).
 
 ## 3. Request lifecycle
 
-1. User submits `{task, repo?, issue?}` in the cockpit → `POST /api/runs`.
+A run begins one of three ways: a typed prompt (the cockpit's composer), a **selected
+GitHub issue** (the picker; ADR 0025), or — for a run the human cancelled at the
+escalation decision — a verification-only resume (ADR 0024). The first two dispatch
+through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
+
+1. The user dispatches from the cockpit → `POST /api/runs`: either a typed task, or —
+   from `GET /api/issues`, the connected repository's open issues — a selected issue
+   (the dispatch carries the issue number and a short label task like
+   `Issue #12: Stream the report API`).
 2. Backend inserts a `queued` run and emits `run.created`.
 3. Worker claims it (atomically `queued → running`) and emits `run.status` + `phase.started`.
 4. LangGraph runs the implement graph
    `prepare → code → commit → rebase → checks → tests → publish → review → merge → done`.
    Every node checks cancellation on entry, so there is no separate guard phase.
+   For an issue-driven run, `prepare` pulls the issue's content with the backend-owned
+   token — the agent has no GitHub access — and that content, not the label task, is
+   what `code` sends as the agent prompt; a provider that cannot resolve the reference
+   fails the run rather than downgrading it to the label.
    The `code` node opens the run's **persistent agent session** on disk and sends
-   the task; a clarifying question goes straight back to code without escalating.
+   the prompt; a clarifying question goes straight back to code without escalating.
 5. If a question exists, the `clarify` node calls LangGraph `interrupt()`; the run becomes
    `needs_input` and an `agent_question` interrupt is stored/emitted. The worker stops.
 6. Cockpit shows the card; user answers → `POST /api/runs/{id}/interrupts/{iid}/respond`.
@@ -163,7 +175,9 @@ tokens, and component inventory: [`cockpit.md`](cockpit.md).
     - A fix always re-commits (amends), re-rebases and re-runs both gates, so `tests` failures are
       fixed from the same fresh state as `checks` failures.
 11. For pull-request providers, `publish` pushes the branch and opens a PR. The backend owns the
-    token; the job workspace was cloned from a local mirror and never had credentials.
+    token; the job workspace was cloned from a local mirror and never had credentials. The PR
+    body is workflow-written, never agent-authored: an issue-driven run's body statically carries
+    `Closes #<n>`, so merging the PR is what closes the selected issue.
 12. When `OPENFACTORY_PR_REVIEW=1`, `review` raises a `pr_review` interrupt. Approving resumes the
     graph and merges; rejecting closes the PR on the provider; leaving it open ends the run
     with the PR still open. The cockpit can re-sync PR state from GitHub at any time, and can

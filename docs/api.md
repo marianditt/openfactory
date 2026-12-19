@@ -40,6 +40,11 @@ Base URL: `/api`. JSON in/out unless noted. The cockpit is the only client.
 `plan` is the interview-and-file-issues workflow. `issue_links` is the issues a plan run filed
 on the work tracker, in filing order — empty for implement runs.
 
+`issue` marks an **issue-driven** implement run — one dispatched from the cockpit's issue
+picker rather than a typed prompt. The workflow (never the agent) pulls the issue's content
+and uses it as the agent prompt; the PR the run publishes statically carries `Closes #<n>`,
+so merging it closes the issue. `null` for prompt-dispatched runs and all plan runs.
+
 ### Event
 
 ```jsonc
@@ -185,6 +190,25 @@ agent entry.
 
 `GET /api/health` reports the implementer's *effective* model (the database choice if any).
 
+### `GET /api/issues`
+The connected repository's open issues, for the dispatch picker — the third way an
+implement run begins. Response:
+
+```json
+[
+  { "number": 12, "title": "Stream the report API", "url": "https://github.com/acme/widgets/issues/12", "labels": ["feature"] }
+]
+```
+
+The listing is **title-grade by design**: the issue's content is not part of it. When a
+selected issue's run starts, the workflow pulls the content with the backend-owned token
+and hands only text to the sandboxed agent — the agent has no GitHub access — so the
+picker never carries what the prompt will.
+
+Defaults to the connected default repository; `?repo=owner/name` overrides. `400` when no
+repository is connected, `409` when the repository provider has no issues to list (the
+directory provider, the test fixture), `502` when GitHub rejects the call.
+
 ### `POST /api/runs`
 Create and enqueue a run.
 
@@ -205,6 +229,16 @@ well-clustered issues, and — after the human confirms through the `graph_decis
 (`OPENFACTORY_ISSUE_TRACKER`, GitHub today). The finished run carries them in `issue_links`.
 Refusing to file asks for revision feedback (free text) and re-enters the interview, so the
 loop closes only when the agent is satisfied *and* the human confirms.
+
+With `issue` set, the run is **issue-driven** — the dispatch the cockpit's issue picker
+sends: a short label `task` (`Issue #12: Stream the report API`) plus the issue it stands
+for. The workflow — never the agent — pulls the issue's content in `prepare` and sends it as
+the agent prompt, so the issue, not the label, is what the run implements; the sandboxed
+agent receives text only. The published PR body statically carries `Closes #<n>`, so
+merging it is what closes the issue — workflow behavior, not an agent decision. `issue`
+must reference a number (`#123`, `123`, or an issue URL) and belongs to the implement
+workflow only: a `plan` dispatch with `issue` returns `400`, because the plan workflow's
+input is the idea itself.
 
 `repo` may be omitted when a default repository is configured. Production runs require an
 activated factory: if no repository or agent runtime is connected, the API returns `409` with
@@ -382,8 +416,10 @@ Standard FastAPI status codes (400/404/409/503).
 
 ## Notes
 - All timestamps are UTC ISO-8601.
-- `repo` accepts `owner/name`, a GitHub HTTPS URL, or `git@github.com:owner/name`. `issue` accepts
-  `#123` or an issue URL. If `repo` is omitted, the backend uses `OPENFACTORY_REPO_DEFAULT`.
+- `repo` accepts `owner/name`, a GitHub HTTPS URL, or `git@github.com:owner/name`. If `repo`
+  is omitted, the backend uses `OPENFACTORY_REPO_DEFAULT`. `issue` accepts `#123`, `123`, or
+  an issue URL — and makes the run issue-driven (see `POST /api/runs`): the workflow pulls
+  the content and the merged PR closes the issue.
 - `pr_review` interrupts carry `pr_url`, `pr_number`, `branch`, `commit_sha`, `summary`,
   `choices` (`Approve and merge`, `Reject and close`, `Leave open`), and `destructive`
   (`Reject and close` — the choices the cockpit renders as danger buttons). The answer

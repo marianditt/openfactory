@@ -145,9 +145,6 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
         provider = get_repo_provider(settings, state.get("repo"))
         base_sha = await provider.prepare(workspace, state.get("repo"))
         context = _repo_context(workspace)
-        issue_text = await provider.issue_context(state.get("repo"), state.get("issue"))
-        if issue_text:
-            context = f"{context}\n\nIssue:\n{issue_text}"
         await store.update_run(run_id, base_sha=base_sha)
         await emit(
             run_id,
