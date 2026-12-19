@@ -15,7 +15,7 @@ Base URL: `/api`. JSON in/out unless noted. The cockpit is the only client.
   "repo": "string|null",
   "issue": "string|null",
   "issue_links": [
-    { "title": "Add the report module", "url": "https://github.com/…", "number": 41, "cluster": "reporting" }
+    { "title": "Add the report module", "url": "https://github.com/…", "number": 41, "label": "Reporting for the demo app" }
   ],
   "branch": "string|null",
   "commit_sha": "string|null",
@@ -161,7 +161,7 @@ the database choice if the operator switched one, else the connector default.
 [
   {
     "name": "implementer",
-    "skill": "# OpenFactory conventions\n\nYou are an agent operating inside OpenFactory…",
+    "skill": "# OpenFactory coding-agent contract\n\nYou are the coding agent inside OpenFactory…",
     "model": {
       "current": "kimi-k3",
       "default": "claude-opus-5",
@@ -170,7 +170,7 @@ the database choice if the operator switched one, else the connector default.
   },
   {
     "name": "planner",
-    "skill": "# OpenFactory planner\n\nYou are the planner inside OpenFactory…",
+    "skill": "# OpenFactory planner contract\n\nYou are the planner inside OpenFactory…",
     "model": {
       "current": "claude-haiku-5-5",
       "default": "claude-haiku-5-5",
@@ -225,12 +225,14 @@ Request:
 ```
 `workflow` is optional and defaults to `implement`. With `"workflow": "plan"`, the task is a
 feature idea, not a coding assignment: the planner agent interviews the human (one question
-per round, through `agent_question` interrupts), proposes a breakdown into small,
-well-clustered issues, and — after the human confirms through the `graph_decision` interrupt
-(`File the issues` / `Keep refining`) — files them on the configured issue tracker
-(`OPENFACTORY_ISSUE_TRACKER`, GitHub today). The finished run carries them in `issue_links`.
-Refusing to file asks for revision feedback (free text) and re-enters the interview, so the
-loop closes only when the agent is satisfied *and* the human confirms.
+per round, through `agent_question` interrupts), proposes a plan — a titled goal, a brief
+numbered outline, one item per step — and, after the human confirms through the
+`graph_decision` interrupt (`File the issues` / `Keep refining`), files one issue per item on
+the configured issue tracker (`OPENFACTORY_ISSUE_TRACKER`, GitHub today): the goal title as
+each issue's label, the outline as its introduction, the item's contribution as its
+in-scope section, and every other step fenced out. The finished run carries them in
+`issue_links`. Refusing to file asks for revision feedback (free text) and re-enters the
+interview, so the loop closes only when the agent is satisfied *and* the human confirms.
 
 With `issue` set, the run is **issue-driven** — the dispatch the cockpit's issue picker
 sends: a short label `task` (`Issue #12: Stream the report API`) plus the issue it stands

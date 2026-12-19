@@ -42,9 +42,10 @@ AGENTS.md
 .opencode/skills/openfactory/SKILL.md
 ```
 
-One workspace serves one run of one workflow, so the bundle's `default_agent`, skill, and
-`AGENTS.md` are tailored to the role that is about to run (the send command also passes
-`--agent` explicitly).
+One workspace serves one run of one workflow, so the bundle's `default_agent` and skill
+are tailored to the role that is about to run (the send command also passes `--agent`
+explicitly). `AGENTS.md` is agent-agnostic on purpose: it is the same route to the
+skill for either role.
 
 The skill is **operator-editable**: the backend seeds the factory default to
 `<state>/skills/<name>/SKILL.md` on startup and injects that file — falling
@@ -53,19 +54,32 @@ applies on the next run; the factory never overwrites an operator's edit.
 `/api/config` exposes each agent's resolved skill so the cockpit settings
 page can show it.
 
-The default skills tell each agent what it is and what it must not do:
+The default skills are each agent's complete contract, and the only place a policy or a
+protocol shape lives. They are self-contained — nothing in them refers to another
+document — and ordered general to specific: identity and always-rules first, the
+round-specific policies next, the exact `OPENFACTORY_RESULT:` shapes last. The
+description line is minimal and tells the agent to aim for minimal, professional
+results. Concretely:
 
-- It is an agent inside **OpenFactory** — the automation around it commits,
-  pushes, opens PRs, and runs the static checks (implementer), or relays its
-  questions to the human and files its drafted issues (planner).
-- The implementer must **not** run checks, linters, or test suites itself: verification is
-  the automation's responsibility, results arrive as a `<check_report>`, and
-  a missing toolchain in the sandbox is expected, not an error.
-- The planner must never modify, commit, or push anything — it reads the
-  repository for context and drafts issues; the interview asks **one question
-  at a time** and stops when nothing material is missing.
-- The sandbox rules (stay inside the workspace, never touch factory-managed
-  files) and the `OPENFACTORY_RESULT:` protocol.
+- **Identity and boundaries** — who the agent is inside OpenFactory, what the
+  automation owns around it (commits, pushes, PRs, and the checks for the
+  implementer; relaying questions and filing the issues for the planner), the
+  sandbox's deliberate limits, the factory-managed files it must never touch, and
+  the standard for its own output: professional, concise, relevant only.
+- **Round policies** — for the implementer: checks are run *for* it, never by it
+  (results arrive as a `<check_report>`), and a `<rebase_conflict>` round is
+  autonomous and file-editing only. For the planner: the interview asks one
+  focused question only where a plan would otherwise rest on an assumption, and
+  the plan balances item count against item complexity — few simple items, one
+  item per plan step.
+- **The result protocol** — the exact JSON lines, including the planner's
+  structured plan: `goal_title`, `plan`, and `items` (a `title` and a
+  `contribution` each), which become one filed issue per item with the goal
+  title as the grouping label.
+
+The always-visible files around the skill only route to it — they never restate it:
+the agent definition names the role and mandates reading the skill; `AGENTS.md`
+points at the same skill. The agent meets every fact exactly once.
 
 The `agents:` mapping is the per-agent root in settings — one entry per agent
 (the implementer and the planner today), ready for the reviewer agent of later
@@ -135,37 +149,39 @@ mode: primary
 model: factory/coder
 ---
 
-You are the OpenFactory implementer. Understand the task and the repository, then implement it.
-If a single clarification is genuinely required, ask exactly one question and stop.
-You are an agent inside a factory: the automation commits, pushes, opens pull requests,
-and runs the static checks after you finish — never do those yourself.
-...
+You are the OpenFactory implementer: turn the assigned task into a
+focused, well-tested change inside this workspace.
+`.opencode/skills/openfactory/SKILL.md` is your contract for every
+round of this run — read it before your first action and follow it
+through the final `OPENFACTORY_RESULT:` line it defines.
 ```
 
 `.opencode/agents/factory-planner.md` is the plan workflow's role — same front-matter
-shape with `model: factory/planner` — but a different contract:
+shape with `model: factory/planner` — and the same shape of body:
 
 ```markdown
 ---
-description: Refines a feature idea into small, well-clustered issues.
+description: Refines a feature idea into a plan of issues.
 mode: primary
 model: factory/planner
 ---
 
-You are the OpenFactory planner. You do not write code: you take a feature idea,
-interview the human until nothing material is unclear, and break the result into
-small, well-clustered issues. Read the repository for context; never modify
-files, never commit or push. The automation relays your questions to the human
-and files the issues you draft on the work tracker — never contact it yourself.
-...
+You are the OpenFactory planner: refine the assigned feature idea
+into a plan the factory can file as issues. You do not write code.
+`.opencode/skills/openfactory/SKILL.md` is your contract for every
+round of this run — read it before your first action and follow it
+through the final `OPENFACTORY_RESULT:` line it defines.
 ```
+
+Neither definition carries a policy or a protocol shape: the skill is the single
+source, and the definition only names the role and routes to it. `AGENTS.md`
+is the same route, workspace-level and agent-agnostic.
 
 ### Skills
 
-`.opencode/skills/openfactory/SKILL.md` is discovered automatically. It gives the agent its
-factory context — including the rule that **checks are run by the automation, never by the
-agent** — plus the sandbox rules and the result protocol. Operators can see and edit it:
-the backend seeds the factory default to
+`.opencode/skills/openfactory/SKILL.md` is the run's one contract: identity and
+boundaries, the round policies, and the exact result-protocol shapes. Operators
+can see and edit it: the backend seeds the factory default to
 `.openfactory/skills/implementer/SKILL.md` and injects it from there; see above.
 
 ## Result protocol
@@ -176,12 +192,18 @@ sentinel the agent must emit as its **final line**:
 ```text
 OPENFACTORY_RESULT: {"status":"question","question":"…"}
 OPENFACTORY_RESULT: {"status":"done","summary":"…","changed_files":["…"]}
-OPENFACTORY_RESULT: {"status":"done","summary":"…","issues":[{"title":"…","cluster":"…","body":"…"}]}
+OPENFACTORY_RESULT: {"status":"done","goal_title":"…","plan":"…","items":[{"title":"…","contribution":"…"}]}
 ```
 
-The first two shapes are the implementer's; the third is the planner's — its `issues` array is
-the drafted breakdown, one draft per issue (`title`, `cluster`, `body`). Only shaped drafts
-survive parsing; the plan workflow validates the rest before anything reaches the tracker.
+The first two shapes are the implementer's; the third is the planner's — the structured
+plan: `goal_title` names the goal (the tracker label that groups the plan's issues),
+`plan` is the brief numbered outline (the introduction every filed issue carries), and
+`items` holds one entry per plan step in step order, its `title` naming the contribution
+and its `contribution` stating what the item delivers toward the goal. Only shaped
+items survive parsing; the plan workflow validates the whole proposal before anything
+reaches the tracker, and files one issue per item — the goal title as its label, the
+plan as its introduction, the contribution as its in-scope section, and every other
+step fenced out as the plan's other issues' work.
 
 The driver parses the **last** occurrence of `OPENFACTORY_RESULT:` (falling back to the last fenced
 JSON block). Malformed output degrades gracefully: the implementer treats the whole reply as a summary.

@@ -60,9 +60,10 @@ class RunState(TypedDict, total=False):
     # and `gate_failures` keeps its count, so a failing gate escalates again
     # immediately instead of buying another fix round.
     resume_verify: bool
-    # Plan workflow: the drafts the planner proposed (title, body, cluster)
-    # and the links the issue tracker returned after filing them.
-    issue_drafts: list[dict] | None
+    # Plan workflow: the validated proposal the planner returned (goal_title,
+    # plan, items) and the links the issue tracker returned after filing one
+    # issue per item.
+    plan_proposal: dict | None
     issue_links: list[dict] | None
-    # The human's confirmation of the proposed breakdown (a PLAN choice).
+    # The human's confirmation of the proposed plan (a PLAN choice).
     plan_decision: str | None

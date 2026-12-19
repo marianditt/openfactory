@@ -69,23 +69,23 @@ with a fix loop and human escalation (`checks`/`tests` phases).
 
 ## Milestone 3 — Planning as a first-class workflow *(implemented; release verification pending)*
 
-**Goal:** an idea goes in, small well-clustered issues come out — drafted by an agent,
-confirmed by a human, filed on the work tracker.
+**Goal:** an idea goes in, a labeled plan of small issues comes out — drafted by an agent,
+confirmed by a human, filed on the work tracker, one issue per planned step.
 
 - A second workflow on the same runner: `RunCreate(workflow="plan")` executes the plan
   graph (`prepare → interview → clarify → confirm → file → done`) while `implement` runs
   the coding pipeline unchanged.
 - The planner agent: its own skill, its own `factory/planner` alias behind a
   cheap-but-effective default model, the same per-agent model override, interview prompts,
-  and a result protocol that carries drafted issues.
+  and a result protocol that carries the structured plan.
 - The interview loop closes only from both sides: agent questions one at a time until
-  nothing material is missing; the human confirms the breakdown button-only or sends it
+  nothing material is missing; the human confirms the plan button-only or sends it
   back with revision feedback (ADR 0019 rules apply — nothing destructive).
 - The issue-tracker connector: `IssueTracker` protocol + registry,
   `OPENFACTORY_ISSUE_TRACKER` config, GitHub built in, Jira/Azure-style connectors
   addable without graph changes (ADR 0020).
-- The cockpit: a workflow picker, workflow-specific phase graphs, filed-issue cards grouped
-  by cluster, `run.issues`/`issue.created` events.
+- The cockpit: a workflow picker, workflow-specific phase graphs, filed-issue cards
+  grouped by the plan's label, `run.issues`/`issue.created` events.
 
 Acceptance criteria:
 - [x] A plan run interviews (question interrupt), proposes, and files exactly after

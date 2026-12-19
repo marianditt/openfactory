@@ -11,6 +11,7 @@ import base64
 import re
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -19,6 +20,9 @@ from ..config import Settings
 _GITHUB_HOSTS = {"github.com", "www.github.com"}
 _OWNER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 _NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+# The color the plan workflow's grouping labels get when the factory creates
+# them: one calm, recognizable tone for every factory-drafted plan.
+LABEL_COLOR = "0366d6"
 
 
 class GitHubError(RuntimeError):
@@ -236,16 +240,41 @@ class GitHubClient:
         *,
         title: str,
         body: str,
+        labels: list[str] | None = None,
     ) -> dict[str, Any]:
-        payload = await self._request(
-            "POST",
-            ref.api_path("/issues"),
-            json={"title": title, "body": body},
-        )
-        number = payload.get("number")
+        payload: dict[str, Any] = {"title": title, "body": body}
+        if labels:
+            payload["labels"] = list(labels)
+        created = await self._request("POST", ref.api_path("/issues"), json=payload)
+        number = created.get("number")
         if not number:
             raise GitHubError("GitHub created the issue but returned no number")
-        return payload
+        return created
+
+    async def ensure_label(self, ref: RepoRef, name: str) -> dict[str, Any]:
+        """The label, created when the repository does not have it yet.
+
+        Filing an issue that names a missing label fails with 422, so the
+        plan's grouping label is ensured before filing. A failed create retries
+        the lookup once: a concurrent filing may have created it in between,
+        and only that case is allowed to pass — any other error surfaces.
+        """
+        encoded = quote(str(name), safe="")
+        try:
+            return await self._request("GET", ref.api_path(f"/labels/{encoded}"))
+        except GitHubError:
+            pass
+        try:
+            return await self._request(
+                "POST",
+                ref.api_path("/labels"),
+                json={"name": name, "color": LABEL_COLOR},
+            )
+        except GitHubError as create_error:
+            try:
+                return await self._request("GET", ref.api_path(f"/labels/{encoded}"))
+            except GitHubError:
+                raise create_error from None
 
     async def create_pull_request(
         self,

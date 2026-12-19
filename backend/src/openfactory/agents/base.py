@@ -89,9 +89,11 @@ class AgentResult:
     question: str | None = None
     summary: str | None = None
     changed_files: list[str] = field(default_factory=list)
-    # Planner sends only: the drafted issues, one dict per issue
-    # (title, body, cluster) as emitted in the result protocol.
-    issues: list[dict] = field(default_factory=list)
+    # Planner sends only: the plan's goal title, its brief outline, and the
+    # proposed items (title, contribution) as emitted in the result protocol.
+    goal_title: str | None = None
+    plan: str | None = None
+    items: list[dict] = field(default_factory=list)
     error: str | None = None
 
 

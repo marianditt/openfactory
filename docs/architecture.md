@@ -210,19 +210,25 @@ graph and a different agent. The task is a feature idea, not a coding assignment
    interrupts: **one focused question per round**, about anything unclear, conflicting, or
    blocking — anywhere a plan would otherwise rest on an implicit assumption. Answers return
    into the same planner session, so the interview accumulates context.
-2. When the planner has nothing material left to ask, it proposes a breakdown into
-   **small, self-contained, briefly-worded, well-clustered issues** (validated before use:
-   only shaped drafts survive).
-3. A button-only `graph_decision` interrupt shows the proposed breakdown:
+2. When the planner has nothing material left to ask, it proposes a **plan: a titled
+   goal, a brief numbered outline, and one item per step** (validated before use: only a
+   whole shaped proposal survives). The skill also sets the balance: few simple items are
+   the ideal — merge work that belongs together, split only when an item would be too
+   complex for one implementer run.
+3. A button-only `graph_decision` interrupt shows the proposed plan:
    `File the issues` / `Keep refining` (per ADR 0019, nothing destructive; prose is refused
    by the respond API). Refusing asks for revision feedback (free text) and re-enters the
    interview, so the loop closes only when the agent is satisfied *and* the human confirms.
-4. On confirmation, the `file` node files each draft through the configured **issue
-   tracker** (`OPENFACTORY_ISSUE_TRACKER`; GitHub is built in). Filing runs strictly after
-   the interrupt, so a resume can never file twice. Each issue emits an `issue.created`
-   event; the run's `issue_links` carries the links in filing order; the success path emits
-   a `run.issues` summary — the plan counterpart of the implementer's `artifact.updated`.
-   A partial tracker failure persists the links that did land before failing the run.
+4. On confirmation, the `file` node files the plan through the configured **issue
+   tracker** (`OPENFACTORY_ISSUE_TRACKER`; GitHub is built in): one issue per item,
+   each labeled with the plan's goal title — the label that identifies the plan's
+   issues as one group — with the plan outline as the issue's introduction, the item's
+   contribution as its in-scope section, and every other step fenced out as the plan's
+   other issues' work. Filing runs strictly after the interrupt, so a resume can never
+   file twice. Each issue emits an `issue.created` event; the run's `issue_links`
+   carries the links in filing order; the success path emits a `run.issues` summary —
+   the plan counterpart of the implementer's `artifact.updated`. A partial tracker
+   failure persists the links that did land before failing the run.
 
 The planner never writes code: it reads the repository for context and changes nothing.
 
@@ -381,8 +387,8 @@ Per job the backend writes a factory-managed bundle into the workspace:
 ```
 opencode.json                 providers → the backend's gateway, permissions, model/agent defaults
 .opencode/agents/*.md         implementer and planner agent definitions
-.opencode/skills/*/SKILL.md   injected skills (factory context, checks/interview policy)
-AGENTS.md                     repository instructions, tailored to the run's agent
+.opencode/skills/*/SKILL.md   injected skills — each agent's full contract
+AGENTS.md                     repository instructions, routing to the run's skill
 ```
 
 The skill is operator-editable: the manifest's per-agent subsettings

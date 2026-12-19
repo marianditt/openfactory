@@ -83,18 +83,21 @@ def test_parses_fenced_json_fallback() -> None:
     assert result.changed_files == ["a.py"]
 
 
-def test_parses_planner_issue_drafts() -> None:
-    # The planner's result carries the drafted issues; only shaped drafts
-    # survive, and the plan graph validates the rest.
+def test_parses_the_planner_plan() -> None:
+    # The planner's result carries the structured plan; only shaped items
+    # survive parsing, and the plan workflow validates the rest.
     text = (
-        'Plan ready.\nOPENFACTORY_RESULT: {"status":"done","summary":"planned",'
-        '"issues":[{"title":"Add a report","cluster":"reporting","body":"Goal: a report"},'
+        'Plan ready.\nOPENFACTORY_RESULT: {"status":"done",'
+        '"goal_title":"Add reporting","plan":"1. Add the module.",'
+        '"items":[{"title":"Add a report","contribution":"Add factory_report.py"},'
         '"junk","not-a-dict"]}'
     )
     result = parse_result(text)
     assert result.status == "done"
-    assert result.issues == [
-        {"title": "Add a report", "cluster": "reporting", "body": "Goal: a report"}
+    assert result.goal_title == "Add reporting"
+    assert result.plan == "1. Add the module."
+    assert result.items == [
+        {"title": "Add a report", "contribution": "Add factory_report.py"}
     ]
 
 
@@ -109,13 +112,14 @@ def test_prompts_carry_the_result_protocol() -> None:
     assert "Add a feature" in implement
     assert "Yes please" in implement
     assert "OPENFACTORY_RESULT" in implement
-    # The factory runs the checks; the agent must not.
-    assert "Do not run static checks" in implement
+    # The prompt frames the round; the policies live in the skill alone.
+    assert "Do not run static checks" not in implement
 
     fix = fix_prompt('Check "lint" failed:\nE501')
     assert "static checks" in fix.lower()
     assert "E501" in fix
-    assert "you do not need to run" in fix
+    assert "without breaking the original task" in fix
+    assert "re-run after your reply" in fix
     assert "OPENFACTORY_RESULT" in fix
 
 
@@ -125,9 +129,11 @@ def test_plan_prompt_carries_the_interview_contract() -> None:
     first = plan_prompt("A reporting feature", None, "Files:\n- a.py")
     assert "A reporting feature" in first
     assert "No answer yet" in first
-    assert "ask exactly one focused question" in first
-    assert "never modify anything" in first
+    assert "continues an interview" in first
     assert "OPENFACTORY_RESULT" in first
+    # The interview and plan rules live in the planner's skill, not here.
+    assert "ask exactly one focused question" not in first
+    assert "cluster" not in first.lower()
 
     second = plan_prompt("A reporting feature", "Target the demo area", "Files:\n- a.py")
     assert "Target the demo area" in second
@@ -151,18 +157,9 @@ def test_conflict_prompt_carries_the_resolution_contract() -> None:
     assert "app.py" in prompt
     assert "lib/util.py" in prompt
     assert "the rebase onto origin/main stopped with conflicts" in prompt
-    # The contract: resolve everything, preserving both intents.
+    # The round's own task and outcome; the resolution policy lives in the skill.
     assert "Resolve every reported conflict" in prompt
-    assert "the original task's intent and the upstream base's intent" in prompt
-    assert "Edit workspace files only" in prompt
-    # Explicitly forbidden: Git, checks, and human questions.
-    assert "Do not run Git" in prompt
-    assert "git rebase" in prompt
-    assert "git commit" in prompt
-    assert "git push" in prompt
-    assert "Do not run static checks" in prompt
-    assert "Do not ask the human any question" in prompt
-    # And the round finishes with the normal done sentinel.
+    assert "autonomously" in prompt
     assert "OPENFACTORY_RESULT" in prompt
     assert '"done"' in prompt
 
@@ -177,11 +174,14 @@ def test_conflict_prompt_falls_back_gracefully_on_missing_fields() -> None:
 
 def test_default_skill_sets_the_factory_policy() -> None:
     assert "OpenFactory" in DEFAULT_IMPLEMENTER_SKILL
-    assert "You are an agent operating inside **OpenFactory**" in DEFAULT_IMPLEMENTER_SKILL
+    # The description is minimal and instructs minimal, professional output.
+    assert "keep responses minimal and professional" in DEFAULT_IMPLEMENTER_SKILL
     # The core rule: checks belong to the automation, not the agent.
     assert "Do **not** run static checks" in DEFAULT_IMPLEMENTER_SKILL
     assert "<check_report>" in DEFAULT_IMPLEMENTER_SKILL
     assert "pytest" in DEFAULT_IMPLEMENTER_SKILL
+    # The skill also sets the communication standard.
+    assert "Write professionally and concisely" in DEFAULT_IMPLEMENTER_SKILL
 
 
 def test_default_skill_sets_the_conflict_resolution_policy() -> None:
@@ -191,21 +191,41 @@ def test_default_skill_sets_the_conflict_resolution_policy() -> None:
     assert "<rebase_conflict>" in skill
     assert "Resolve every reported conflict" in skill
     assert "preserving the original task's intent and the upstream intent" in skill
-    assert "never run Git in any form" in skill
+    assert "Never run Git in any form" in skill
     assert "git rebase --continue" in skill
     assert "never run checks" in skill
     assert "never ask the human a question" in skill
-    assert "normal done sentinel" in skill
+
+
+def test_default_skill_is_self_contained() -> None:
+    """The skill carries everything the agent needs — including the exact
+    result-protocol shapes — and never defers to another document."""
+    for skill in (DEFAULT_IMPLEMENTER_SKILL, DEFAULT_PLANNER_SKILL):
+        assert "OPENFACTORY_RESULT:" in skill
+        assert "see the" not in skill
+        assert "agent definition" not in skill
+    assert '"status":"done"' in DEFAULT_IMPLEMENTER_SKILL
+    assert '"changed_files"' in DEFAULT_IMPLEMENTER_SKILL
+    assert '"status":"question"' in DEFAULT_IMPLEMENTER_SKILL
 
 
 def test_planner_skill_sets_the_planning_policy() -> None:
     assert "planner" in DEFAULT_PLANNER_SKILL.lower()
-    # The interview asks one question at a time and stops when nothing
-    # material is missing; issues are small, self-contained, brief, clustered.
-    assert "one question at a time" in DEFAULT_PLANNER_SKILL
-    assert "**Small**" in DEFAULT_PLANNER_SKILL
-    assert "**Clustered**" in DEFAULT_PLANNER_SKILL
+    # The interview asks one focused question and stops when nothing
+    # material is missing.
+    assert "one focused question" in DEFAULT_PLANNER_SKILL
     assert "never modify, commit, or push" in DEFAULT_PLANNER_SKILL
+    # The plan balances item count against item complexity: few simple items.
+    skill = " ".join(DEFAULT_PLANNER_SKILL.split())
+    assert "few simple items" in skill
+    # The result protocol carries the structured plan.
+    assert '"goal_title"' in skill
+    assert '"plan"' in skill
+    assert '"items"' in skill
+    assert '"contribution"' in skill
+    # And it explains how the fields become the filed issues.
+    assert "tracker label" in skill
+    assert "in-scope section" in skill
 
 
 def test_agent_skill_prefers_the_operator_file(tmp_path: Path) -> None:
@@ -242,16 +262,20 @@ def test_write_bundle_injects_the_resolved_skill(tmp_path: Path) -> None:
         encoding="utf-8"
     )
     assert injected == "# Operator skill\n\nNever run tests yourself.\n"
-    # The workspace instructions carry the same policy.
+    # The workspace instructions route to the skill — the one contract.
     agents_md = (workspace / "AGENTS.md").read_text(encoding="utf-8")
-    assert "never do those yourself" in agents_md.lower()
+    assert ".opencode/skills/openfactory/SKILL.md" in agents_md
+    assert "OPENFACTORY_RESULT:" in agents_md
     implementer_md = (workspace / ".opencode" / "agents" / "factory-implementer.md").read_text(
         encoding="utf-8"
     )
-    assert "Never run" in implementer_md
+    assert ".opencode/skills/openfactory/SKILL.md" in implementer_md
 
 
-def test_agent_definition_scopes_the_conflict_round(tmp_path: Path) -> None:
+def test_the_bundle_has_one_source_per_fact(tmp_path: Path) -> None:
+    """Policies and protocol shapes live in the skill alone; the agent
+    definition and the workspace instructions only name the role and route to
+    it, so the agent never meets the same information twice."""
     settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -262,19 +286,25 @@ def test_agent_definition_scopes_the_conflict_round(tmp_path: Path) -> None:
         .read_text(encoding="utf-8")
         .split()
     )
-    # The conflict round is a distinct, autonomous input in the definition.
-    assert "rebase-conflict report" in definition
-    assert "resolve every reported conflict" in definition
-    assert "preserving the original task's intent and the upstream intent" in definition
-    assert "Never run Git in any form" in definition
-    # The one-question allowance is scoped out of that round.
-    assert "Do not ask a question in it" in definition
-    assert "done sentinel" in definition
-
-    # The workspace-level instructions say the same thing.
     agents_md = " ".join((workspace / "AGENTS.md").read_text(encoding="utf-8").split())
-    assert "resolve them in the workspace files alone" in agents_md
-    assert "that round asks the human nothing" in agents_md
+    skill = " ".join(
+        (workspace / ".opencode" / "skills" / "openfactory" / "SKILL.md")
+        .read_text(encoding="utf-8")
+        .split()
+    )
+
+    # Both always-visible files route to the one contract.
+    assert ".opencode/skills/openfactory/SKILL.md" in definition
+    assert ".opencode/skills/openfactory/SKILL.md" in agents_md
+    # And neither restates the skill's policies or its protocol shapes.
+    for general in (definition, agents_md):
+        assert "static checks" not in general
+        assert "rebase" not in general.lower()
+        assert '"status"' not in general
+    # The skill carries them all — the conflict round's autonomy included.
+    assert "Resolve every reported conflict" in skill
+    assert "Never run Git in any form" in skill
+    assert '"status":"done"' in skill
 
 
 def test_write_bundle_binds_the_switched_model(tmp_path: Path) -> None:
@@ -334,13 +364,15 @@ def test_write_bundle_planner_agent(tmp_path: Path) -> None:
     )
     assert injected == "# Operator planner skill\n\nInterview well.\n"
     agents_md = (workspace / "AGENTS.md").read_text(encoding="utf-8")
-    assert "planning" in agents_md
+    assert ".opencode/skills/openfactory/SKILL.md" in agents_md
     planner_md = (workspace / ".opencode" / "agents" / "factory-planner.md").read_text(
         encoding="utf-8"
     )
-    # The planner rides its own alias and its result protocol carries issues.
+    # The planner rides its own alias and defers to the skill for its
+    # contract; the plan protocol lives in the skill, not the definition.
     assert f"model: {settings.planner_model}" in planner_md
-    assert '"issues"' in planner_md
+    assert ".opencode/skills/openfactory/SKILL.md" in planner_md
+    assert '"status"' not in planner_md
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
     assert config["default_agent"] == "factory-planner"
     assert config["providers"]["factory"]["models"]["planner"]["modelID"] == "planner"
@@ -470,8 +502,9 @@ async def test_agent_send_planner_uses_the_planner_role(tmp_path: Path) -> None:
 async def test_agent_send_planner_binds_the_operators_choice(tmp_path: Path) -> None:
     keys = _StubKeys()
     done_stream = (
-        'OPENFACTORY_RESULT: {"status":"done","summary":"planned",'
-        '"issues":[{"title":"Add a report","cluster":"reporting","body":"Goal"}]}'
+        'OPENFACTORY_RESULT: {"status":"done","goal_title":"Add a report",'
+        '"plan":"1. Add it.","items":[{"title":"Add a report",'
+        '"contribution":"Add factory_report.py"}]}'
     )
     sandbox = _StubSandbox(
         _settings(tmp_path),
@@ -494,7 +527,11 @@ async def test_agent_send_planner_binds_the_operators_choice(tmp_path: Path) -> 
         emit=_quiet,
     )
     assert result.status == "done"
-    assert result.issues == [{"title": "Add a report", "cluster": "reporting", "body": "Goal"}]
+    assert result.goal_title == "Add a report"
+    assert result.plan == "1. Add it."
+    assert result.items == [
+        {"title": "Add a report", "contribution": "Add factory_report.py"}
+    ]
 
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
     models = config["providers"]["factory"]["models"]
