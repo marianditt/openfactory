@@ -144,9 +144,9 @@ async def test_plan_workflow_and_issue_links_roundtrip(store: Store) -> None:
 
     links = [
         IssueLink(title="Add the report module", url="https://x.test/1", number=1,
-                  cluster="reporting"),
+                  label="Reporting for the demo app"),
         IssueLink(title="Cover it with a test", url="https://x.test/2", number=2,
-                  cluster="reporting"),
+                  label="Reporting for the demo app"),
     ]
     finished = await store.finish_run(
         run.id, RunStatus.SUCCEEDED, summary="2 issue(s) filed", issue_links=links

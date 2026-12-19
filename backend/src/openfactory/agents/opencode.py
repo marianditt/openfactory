@@ -33,6 +33,11 @@ def _error_message(payload: object) -> str | None:
 
 
 def implement_prompt(task: str, answer: str | None, repo_context: str) -> str:
+    """The implementer's first round: the input, the goal, the outcome line.
+
+    The how — boundaries, round policies, and the exact protocol shapes —
+    lives in the injected skill alone; the prompt only frames this round.
+    """
     return textwrap.dedent(
         f"""\
         Implement the following engineering task in this repository.
@@ -49,20 +54,20 @@ def implement_prompt(task: str, answer: str | None, repo_context: str) -> str:
         {answer or "No clarification was needed."}
         </clarification>
 
-        Stay inside the workspace. Do not commit or push. Do not modify
-        factory-managed files. Do not run static checks or test suites
-        yourself — the factory's automation runs them after you finish and
-        delivers the results back to you. Focus on the implementation and
-        end with the OPENFACTORY_RESULT line.
+        Focus on the implementation and end with the OPENFACTORY_RESULT line.
         """
     )
 
 
 def plan_prompt(task: str, answer: str | None, repo_context: str) -> str:
+    """The planner's next interview round: the idea and the latest answer.
+
+    The how — the interview and plan rules and the exact protocol shapes —
+    lives in the injected skill alone; the prompt only frames this round.
+    """
     return textwrap.dedent(
         f"""\
-        Refine the following feature idea into a plan of small,
-        well-clustered issues.
+        Refine the following feature idea into a plan of issues.
 
         <idea>
         {task.strip()}
@@ -79,19 +84,7 @@ def plan_prompt(task: str, answer: str | None, repo_context: str) -> str:
         This continues an interview: earlier questions and answers are already
         in the session. Consider everything said so far.
 
-        If — and only if — something about the idea is still unclear,
-        conflicting, or blocking for planning — anywhere the plan would
-        otherwise rest on an implicit assumption —
-        ask exactly one focused question and stop.
-
-        Otherwise, break the refined idea into issues. Every issue must be
-        small (one focused change), self-contained (the body alone is enough
-        to start work), and as brief as possible without losing information.
-        Cluster issues by coherent areas of the codebase, and keep each
-        cluster's issues in a sensible order.
-
-        Read files for context as needed, but never modify anything. End
-        with the OPENFACTORY_RESULT line.
+        End with the OPENFACTORY_RESULT line.
         """
     )
 
@@ -100,29 +93,22 @@ def fix_prompt(report: str) -> str:
     return textwrap.dedent(
         f"""\
         The static checks below failed for the change you just made.
-        Fix the failures in this workspace.
+        Fix the reported failures without breaking the original task.
 
         <check_report>
         {report.strip()}
         </check_report>
 
-        The same checks will re-run after your reply; you do not need to run
-        them yourself. Make them pass without breaking the original task.
-        Stay inside the workspace. Do not commit or push. Do not modify
-        factory-managed files. End with the OPENFACTORY_RESULT line.
+        The same checks re-run after your reply. End with the
+        OPENFACTORY_RESULT line.
         """
     )
 
 
 def conflict_prompt(report: ConflictReport) -> str:
-    """The autonomous rebase-conflict resolution prompt.
-
-    A distinct input with distinct rules: the session receives the base/ref
-    diagnostics and the conflicted paths, resolves every reported conflict by
-    editing workspace files alone, never touches Git, and never asks the
-    human anything. The automation owns staging and continuing the rebase
-    once the session replies with the done sentinel.
-    """
+    """The rebase-conflict round: the report is the input, the resolution
+    contract lives in the injected skill, and the automation owns staging and
+    continuing the rebase once the session replies with the done sentinel."""
     base = report.base_branch or "the configured base branch"
     base_sha = report.base_sha or "unknown"
     head = report.head_sha or "unknown"
@@ -143,23 +129,8 @@ Conflicted paths:
 {output}
 </rebase_conflict>
 
-The conflicted files in this workspace carry both sides of every conflict,
-marked with <<<<<<< / ======= / >>>>>>>. Resolve every reported conflict by
-editing those files directly. Preserve the original task's intent and the
-upstream base's intent in each merged result — neither side may silently
-discard the other.
-
-This round is autonomous and file-editing only:
-- Edit workspace files only. Do not run Git in any form — no git add, no git
-status, no git rebase, no git commit, no git push, no other git command. The
-factory's automation owns staging and continuing the rebase; it runs them
-after you finish.
-- Do not run static checks or test suites yourself — the factory runs them
-after you finish and delivers the results back to you.
-- Do not ask the human any question. Make the resolution yourself.
-
-Finish with the normal done sentinel, an OPENFACTORY_RESULT line whose
-status is "done".
+Resolve every reported conflict, and finish with the normal done sentinel,
+an OPENFACTORY_RESULT line whose status is "done".
 """
     )
 

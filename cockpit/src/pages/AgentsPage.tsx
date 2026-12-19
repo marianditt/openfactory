@@ -22,7 +22,7 @@ const WORKFLOW_GROUPS: {
   {
     id: "plan",
     label: "Plan workflow",
-    description: "Interviews the idea and files small, clustered issues.",
+    description: "Interviews the idea and files one labeled issue per planned item.",
     agents: ["planner"],
   },
 ];

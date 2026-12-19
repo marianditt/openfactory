@@ -117,19 +117,33 @@ async def test_plan_run_interviews_then_files_issues(settings: Settings) -> None
         decision = seen[1].payload
         assert decision["choices"] == [PLAN_FILE, PLAN_REVISE]
         assert decision["destructive"] == []
-        # The confirm question carries the proposed breakdown.
-        assert "reporting:" in seen[1].body
+        # The confirm question carries the proposed plan.
+        assert "Goal: Reporting for the demo app" in seen[1].body
+        assert "Plan:" in seen[1].body
+        assert "1. Add the report module." in seen[1].body
         assert "Add the report module" in seen[1].body
 
         # The interview answers reached the planner's session, in order.
         assert planner.sent_answers == [None, "The demo area first"]
 
-        # Two issues filed, once, with links back to the human.
+        # Two issues filed, once — one per plan step — with links back.
         assert len(FakeIssueTracker.filed) == 2
-        assert FakeIssueTracker.filed[0]["cluster"] == "reporting"
-        assert "Cluster: reporting" in FakeIssueTracker.filed[0]["body"]
+        first = FakeIssueTracker.filed[0]
+        assert first["label"] == "Reporting for the demo app"
+        # The body: the plan as the introduction, the contribution as the
+        # in-scope section, and every other step fenced out.
+        assert "## Plan: Reporting for the demo app" in first["body"]
+        assert "1. Add the report module." in first["body"]
+        assert "2. Cover the report module with a test." in first["body"]
+        assert "## In scope" in first["body"]
+        assert "describe()" in first["body"]
+        assert "## Out of scope" in first["body"]
+        assert "step 1 of the plan" in first["body"]
+        second = FakeIssueTracker.filed[1]
+        assert "step 2 of the plan" in second["body"]
         assert len(finished.issue_links) == 2
         assert finished.issue_links[0].title == "Add the report module"
+        assert finished.issue_links[0].label == "Reporting for the demo app"
         assert finished.issue_links[0].url
         assert finished.issue_links[0].number is not None
         assert finished.summary and "filed" in finished.summary.lower()
@@ -179,17 +193,17 @@ async def test_plan_run_revision_loop_closes_only_on_confirmation(
 
         assert [interrupt.kind for interrupt in seen] == [
             InterruptKind.AGENT_QUESTION,  # the planner's interview question
-            InterruptKind.GRAPH_DECISION,  # confirm the breakdown
+            InterruptKind.GRAPH_DECISION,  # confirm the plan
             InterruptKind.AGENT_QUESTION,  # what should change?
-            InterruptKind.GRAPH_DECISION,  # the revised breakdown, confirmed
+            InterruptKind.GRAPH_DECISION,  # the revised plan, confirmed
         ]
         # The revision feedback went back into the same session.
         assert planner.sent_answers == [
             None,
             "The demo area first",
-            "The human reviewed the proposed issues and said: Nothing, file as proposed",
+            "The human reviewed the proposed plan and said: Nothing, file as proposed",
         ]
-        # The confirmed breakdown was filed exactly once.
+        # The confirmed plan was filed exactly once.
         assert len(FakeIssueTracker.filed) == 2
         assert len(finished.issue_links) == 2
 

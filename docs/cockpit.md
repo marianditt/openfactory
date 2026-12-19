@@ -77,7 +77,7 @@ together.
 back · status · id · repo · cancel
 task · issue · branch · sha
 [ pull request card ]                   ← implement runs: number, state, branch, merged sha, Open, Reject, Sync
-[ filed issues card ]                   ← plan runs: #number, title, cluster chip, Open link
+[ filed issues card ]                   ← plan runs: #number, title, plan-label chip, Open link
 [ attention card + answer form ]        ← only while pending, else omitted
 pipeline (implement: prepare → … → merge → done; plan: prepare → interview → clarify → confirm → file → done)
 [ Stream | Changes ]                    ← segmented tabs
@@ -87,7 +87,8 @@ pipeline (implement: prepare → … → merge → done; plan: prepare → inter
 
 The run page derives the pipeline, the cards, and the affordances from `run.workflow`.
 A plan run ends with its **filed issues** instead of a pull request: one row per issue
-with its tracker number, title, and cluster chip, each linking out to the tracker. The
+with its tracker number and title, the plan's label naming the group in the card
+header, and each row linking out to the tracker. The
 run list marks plan runs with a violet `plan` chip.
 
 The **Cancel** button is shown while a run is queued, running, or waiting on input.
@@ -152,7 +153,8 @@ Rules:
   plan runs walk prepare → interview → clarify → confirm → file → done.
 - `PullRequestCard` — PR number/state/branch/merged sha, an external link, a destructive
   reject action (close without merging), and a state sync action. Implement runs only.
-- `IssuesCard` — the issues a plan run filed: tracker number, title, cluster chip, and an
+- `IssuesCard` — the issues a plan run filed: tracker number, title, the plan's
+  label chip in the header, and an
   external link per issue. Plan runs only.
 - `LogStream` — SSE-backed, filterable, auto-scrolls only when pinned to the bottom.
 - `InterruptPanel` — typed interrupt cards: choice buttons for decisions (styled from the

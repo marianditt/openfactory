@@ -5,7 +5,9 @@ import { Badge } from "./ui/badge";
 export function IssuesCard({ run }: { run: Run }) {
   const links = run.issue_links;
   if (links.length === 0) return null;
-  const clusters = new Set(links.map((link) => link.cluster ?? "general"));
+  // Every issue of one run belongs to one plan and shares its label, so the
+  // label names the group once, here — not per row.
+  const label = links.find((link) => link.label)?.label ?? null;
 
   return (
     <section className="surface overflow-hidden">
@@ -14,8 +16,13 @@ export function IssuesCard({ run }: { run: Run }) {
         <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
           Filed issues
         </span>
+        {label && (
+          <span className="rounded-full border border-midnight-600/60 bg-midnight-800/70 px-2 py-0.5 font-mono text-[9.5px] text-ink-faint">
+            {label}
+          </span>
+        )}
         <Badge tone="success" className="ml-auto">
-          {links.length} in {clusters.size} cluster{clusters.size === 1 ? "" : "s"}
+          {links.length}
         </Badge>
       </div>
 
@@ -27,11 +34,6 @@ export function IssuesCard({ run }: { run: Run }) {
               {link.number ? `#${link.number} ` : ""}
               {link.title || `Issue ${index + 1}`}
             </span>
-            {link.cluster && (
-              <span className="rounded-full border border-midnight-600/60 bg-midnight-800/70 px-2 py-0.5 font-mono text-[9.5px] text-ink-faint">
-                {link.cluster}
-              </span>
-            )}
             <a
               href={link.url}
               target="_blank"

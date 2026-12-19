@@ -3,15 +3,16 @@
 **A cockpit-driven factory for agentic software development.**
 
 OpenFactory turns a task or issue into reviewed code — or a feature idea into a plan of
-small, well-clustered issues. You describe the work in the **cockpit**; a pipeline runs
+small, well-scoped issues. You describe the work in the **cockpit**; a pipeline runs
 an agent in an isolated workspace, and brings the result back as a diff and a pull
-request for you to review — or as a set of issues filed on your tracker.
+request for you to review — or as a set of issues filed on your tracker, one per
+planned step and all sharing the plan's label.
 
 Every question the agent has, and every decision that needs approval, comes back to the cockpit —
 so you stay in control without babysitting a terminal.
 
 > **Status:** Milestone 3 — GitHub pull requests, review/merge, cockpit-driven setup, and the
-> plan workflow (idea in, clustered issues out). See the
+> plan workflow (idea in, a labeled plan of issues out). See the
 > [roadmap](docs/roadmap.md).
 
 ## How it works
@@ -20,7 +21,7 @@ so you stay in control without babysitting a terminal.
    resolve, or a feature idea to plan.
 2. **OpenFactory runs it** — planning, coding, and checks happen in an isolated workspace.
    A plan run interviews you first: the planner asks about anything unclear, proposes a
-   breakdown, and files the issues only after you confirm it.
+   plan — a labeled group of issues, one per step — and files them only after you confirm it.
 3. **You review the result** — inspect the diff, answer questions, and approve, reject, or
    leave the pull request open; or read the issues the planner filed and follow their links.
 
@@ -48,8 +49,9 @@ does exactly that, without sudo.
 The factory boots **disconnected**: it has no repository and no agent runtime, so its functions
 stay disabled. Open the cockpit (default `http://localhost:5173`) and use **Settings > Connectors** to:
 
-1. **Connect a repository.** For GitHub, provide a fine-grained token with Contents and Pull
-   requests access. The token is validated live and written only to the state directory's `.env`.
+1. **Connect a repository.** For GitHub, provide a fine-grained token with Contents,
+   Issues, and Pull requests access. The token is validated live and written only to the
+   state directory's `.env`.
 2. **Connect an agent runtime.** Pick a provider (OpenCode today) and paste its API key. The key
    is validated against the provider before it is saved.
 
@@ -94,7 +96,7 @@ The cockpit is the single place to set up and work with OpenFactory:
 - **Connectors** (Settings) — activate/manage the repository, agent runtime, model connector, and per-repo static checks.
 - **Runs** — submit work and follow its progress. The composer picks the workflow:
   **Implement** (code the change, checks-gated, merged by review) or **Plan** (interview
-  the idea, file small clustered issues).
+  the idea, file one issue per planned step).
 - **Run detail** — see live activity, changes, and the resulting pull request; for a plan
   run, the issues the planner filed with links back to your tracker; cancel
   the run from here if it goes off the rails, even mid-phase.
@@ -118,7 +120,8 @@ OpenFactory pulls the issue's content itself and prompts the agent with it, prep
 isolated workspace, opens a pull request with the result, and asks for your
 review in the cockpit before merging — merging the PR closes the issue. A plan run files
 its confirmed issues in the repository
-instead — through the pluggable issue tracker (`OPENFACTORY_ISSUE_TRACKER`; GitHub built in).
+instead — through the pluggable issue tracker (`OPENFACTORY_ISSUE_TRACKER`; GitHub built
+in), one issue per planned item, each labeled with the plan's goal title.
 Repository credentials stay with OpenFactory — the agents never see them.
 
 ## Documentation

@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from urllib.parse import unquote
 
 import httpx
 import pytest
 
 from openfactory.config import Settings
 from openfactory.connectors.github import (
+    LABEL_COLOR,
     GitHubClient,
     GitHubError,
     PullRequest,
@@ -174,12 +176,32 @@ class FakeGitHub:
         self.last_issue: dict = {}
         self.last_issues_params: dict = {}
         self.next_issue_number = 41
+        self.labels: dict[str, dict] = {}
+        self.last_label: dict = {}
+        # Injected failures: label creates 422, and a label that materializes
+        # between the lookup and the create — the "lost the race" hook.
+        self.fail_label_creates = False
+        self.label_appears_after_lookup = False
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         assert request.headers.get("authorization") == "Bearer test-token"
         path = request.url.path
         if request.method == "GET" and path == "/repos/owner/name":
             return httpx.Response(200, json={"default_branch": "main"})
+        if request.method == "GET" and path.startswith("/repos/owner/name/labels/"):
+            name = unquote(path.rsplit("/", 1)[1])
+            if name in self.labels:
+                return httpx.Response(200, json=self.labels[name])
+            if self.label_appears_after_lookup:
+                self.labels[name] = {"name": name, "color": "999999"}
+            return httpx.Response(404, json={"message": "Not Found"})
+        if request.method == "POST" and path == "/repos/owner/name/labels":
+            payload = json.loads(request.content)
+            if self.fail_label_creates:
+                return httpx.Response(422, json={"message": "Validation Failed"})
+            self.last_label = payload
+            self.labels[payload["name"]] = payload
+            return httpx.Response(201, json=payload)
         if request.method == "GET" and path == "/repos/owner/name/issues":
             # The dispatch picker's listing: two real issues, newest first,
             # and one pull request GitHub insists on mixing in.
@@ -1151,7 +1173,7 @@ async def test_github_provider_has_uncommitted_changes(
 
 
 async def test_github_issue_tracker_files_issues(settings: Settings) -> None:
-    """The plan workflow's tracker: POST /issues through the GitHub client."""
+    """The plan workflow's tracker: ensure the grouping label, then POST /issues."""
     from openfactory.connectors.issues import (
         GitHubIssueTracker,
         IssueTrackerError,
@@ -1166,17 +1188,37 @@ async def test_github_issue_tracker_files_issues(settings: Settings) -> None:
     created = await tracker.create_issue(
         "owner/name",
         title="Add a report",
-        body="**Cluster: reporting**\n\nGoal: a report",
-        cluster="reporting",
+        body="## Plan: Reporting for the demo app\n\n1. Add a report.",
+        label="Reporting for the demo app",
     )
     assert created.number == 41
     assert created.url == "https://github.test/owner/name/issues/41"
     assert created.title == "Add a report"
-    assert created.cluster == "reporting"
+    assert created.label == "Reporting for the demo app"
+    # The label existed nowhere, so the tracker created it first — with the
+    # factory's label color — and the issue creation then named it.
+    assert fake.last_label == {
+        "name": "Reporting for the demo app",
+        "color": LABEL_COLOR,
+    }
     assert fake.last_issue == {
         "title": "Add a report",
-        "body": "**Cluster: reporting**\n\nGoal: a report",
+        "body": "## Plan: Reporting for the demo app\n\n1. Add a report.",
+        "labels": ["Reporting for the demo app"],
     }
+
+    # An existing label is reused as-is: no create call, the issue still
+    # gets it — the plan's issues all share one label.
+    fake.last_label = {}
+    second = await tracker.create_issue(
+        "owner/name",
+        title="Cover it with a test",
+        body="Scope",
+        label="Reporting for the demo app",
+    )
+    assert second.label == "Reporting for the demo app"
+    assert fake.last_label == {}
+    assert fake.last_issue["labels"] == ["Reporting for the demo app"]
 
     # The registry resolves the configured tracker name.
     register_issue_tracker("github", lambda s: GitHubIssueTracker(s, client=client))
@@ -1187,6 +1229,28 @@ async def test_github_issue_tracker_files_issues(settings: Settings) -> None:
         await tracker.create_issue(None, title="Add a report", body="Goal")
     with pytest.raises(IssueTrackerError):
         await tracker.create_issue("not-a-repo", title="Add a report", body="Goal")
+
+
+async def test_github_ensure_label_survives_a_lost_race(settings: Settings) -> None:
+    """A concurrent filing may create the label between the lookup and the
+    create; the create fails, the retry finds it — not an error."""
+    fake = FakeGitHub()
+    fake.label_appears_after_lookup = True
+    fake.fail_label_creates = True
+    client = GitHubClient(settings, transport=httpx.MockTransport(fake.handler))
+
+    await client.ensure_label(parse_repo_ref("owner/name"), "Reporting")
+
+
+async def test_github_ensure_label_reports_uncreatable_labels(settings: Settings) -> None:
+    """A label that stays missing after the create attempt is a real error:
+    filing would fail with a confusing 422, so it surfaces here."""
+    fake = FakeGitHub()
+    fake.fail_label_creates = True
+    client = GitHubClient(settings, transport=httpx.MockTransport(fake.handler))
+
+    with pytest.raises(GitHubError, match="Validation Failed"):
+        await client.ensure_label(parse_repo_ref("owner/name"), "Not creatable")
 
 
 async def test_commit_guard_rejects_an_oversized_change(

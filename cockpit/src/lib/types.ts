@@ -15,7 +15,8 @@ export interface IssueLink {
   title: string;
   url: string;
   number: number | null;
-  cluster: string | null;
+  // The plan's grouping label — its goal title — shared by every issue of one plan.
+  label: string | null;
 }
 
 // One open issue of the connected repository, as the dispatch picker shows

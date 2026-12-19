@@ -244,7 +244,7 @@ const PLAN: PipelineSpec = {
       label: "Clarify",
       hint: "a question or your revision notes — both return to Interview",
     },
-    { id: "confirm", label: "Confirm", hint: "you approve the issue breakdown" },
+    { id: "confirm", label: "Confirm", hint: "you approve the plan" },
     { id: "file", label: "File", hint: "issues land on the tracker" },
     { id: "done", label: "Done", hint: "run complete" },
   ],
@@ -262,7 +262,7 @@ const PLAN: PipelineSpec = {
       from: "interview",
       to: "confirm",
       kind: "rail",
-      condition: "breakdown proposed",
+      condition: "plan proposed",
     },
     {
       id: "confirm-file",

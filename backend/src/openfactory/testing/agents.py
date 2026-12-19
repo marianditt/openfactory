@@ -217,8 +217,9 @@ class FakePlannerAgent:
     """Deterministic planner for the test factory.
 
     Follows the planner's result protocol: one interview question while no
-    answer has arrived, then a clustered issue breakdown. It never touches
-    files — the plan workflow's job is to file the drafts, not to code.
+    answer has arrived, then a plan — a titled goal, a brief outline, and one
+    item per step. It never touches files — the plan workflow's job is to
+    file the issues, not to code.
     """
 
     def __init__(self, settings: Settings, *, ask: bool = True) -> None:
@@ -279,28 +280,25 @@ class FakePlannerAgent:
         if answer:
             await self._log(emit, f"Using your answer: {answer}")
 
-        await self._log(emit, "Drafting the issue breakdown…")
+        await self._log(emit, "Drafting the plan…")
         return AgentResult(
             status="done",
             text=f"Planned the idea: {task.strip()}",
-            summary=f"Broke the idea into small clustered issues for: {task.strip()}",
-            issues=[
+            goal_title="Reporting for the demo app",
+            plan="1. Add the report module.\n2. Cover the report module with a test.",
+            items=[
                 {
                     "title": "Add the report module",
-                    "cluster": "reporting",
-                    "body": (
-                        "## Goal\nAdd `src/demo/factory_report.py` with a "
-                        "`describe()` function.\n\n## Acceptance\n"
-                        "- `describe()` returns a short human-readable summary."
+                    "contribution": (
+                        "Add `src/demo/factory_report.py` with a `describe()` "
+                        "function that returns a short human-readable summary."
                     ),
                 },
                 {
                     "title": "Cover the report module with a test",
-                    "cluster": "reporting",
-                    "body": (
-                        "## Goal\nAdd `tests/test_factory_report.py`.\n\n"
-                        "## Acceptance\n- The test asserts `describe()` mentions "
-                        "OpenFactory."
+                    "contribution": (
+                        "Add `tests/test_factory_report.py` asserting that "
+                        "`describe()` mentions OpenFactory."
                     ),
                 },
             ],

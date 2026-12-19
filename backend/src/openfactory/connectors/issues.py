@@ -33,7 +33,7 @@ class CreatedIssue:
     number: int | None
     url: str
     title: str = ""
-    cluster: str | None = None
+    label: str | None = None
 
 
 class IssueTracker(Protocol):
@@ -45,12 +45,13 @@ class IssueTracker(Protocol):
         *,
         title: str,
         body: str,
-        cluster: str | None = None,
+        label: str | None = None,
     ) -> CreatedIssue:
         """File one issue in `repo_ref`; return its link.
 
-        `cluster` is the planner's grouping label. Trackers that have no
-        native grouping keep it in the issue body or ignore it — the graph
+        `label` is the plan's grouping label — the plan's goal title. On
+        GitHub it is created when missing and applied to the issue; trackers
+        without native labels keep it in the body or ignore it — the graph
         always records it on the run, so the cockpit can group either way.
         """
 
@@ -80,11 +81,17 @@ class GitHubIssueTracker:
         *,
         title: str,
         body: str,
-        cluster: str | None = None,
+        label: str | None = None,
     ) -> CreatedIssue:
         ref = self._ref(repo_ref)
         try:
-            payload = await self.github.create_issue(ref, title=title, body=body)
+            if label:
+                # Naming a missing label on a new issue fails with 422, so the
+                # grouping label exists before the issue names it.
+                await self.github.ensure_label(ref, label)
+            payload = await self.github.create_issue(
+                ref, title=title, body=body, labels=[label] if label else None
+            )
         except GitHubError as exc:
             raise IssueTrackerError(str(exc)) from exc
         url = str(payload.get("html_url") or payload.get("url") or "")
@@ -96,7 +103,7 @@ class GitHubIssueTracker:
             number=payload.get("number"),
             url=url,
             title=str(payload.get("title") or title),
-            cluster=cluster,
+            label=label,
         )
 
 

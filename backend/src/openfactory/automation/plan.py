@@ -4,14 +4,18 @@
 
 The planner agent interviews the human — one question per round — about
 anything unclear, conflicting, or blocking, until it has nothing material
-left to ask; then it proposes a breakdown into small, well-clustered
-issues. The `confirm` decision lets the human agree that *both* sides are
-done refining before anything leaves the factory. Choosing to refine more
-asks what should change (free text) and re-enters the interview, so the
-loop closes only when the agent is satisfied *and* the human confirms.
+left to ask; then it proposes a plan: a titled goal, a brief numbered
+outline, and one item per step. The `confirm` decision lets the human agree
+that *both* sides are done refining before anything leaves the factory.
+Choosing to refine more asks what should change (free text) and re-enters
+the interview, so the loop closes only when the agent is satisfied *and*
+the human confirms.
 
 Everything with side effects happens after its interrupt: filing runs
 strictly once the human confirmed, so a resume never files an issue twice.
+Each item becomes one tracker issue — the goal title as the grouping label,
+the plan outline as the introduction, the item's contribution as the
+in-scope section, and every other step fenced out as other issues' work.
 Issues are created through the pluggable issue-tracker connector — the
 graph never talks to GitHub directly, so Jira/Azure-style connectors can
 register later without touching this file.
@@ -27,12 +31,12 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
-from ..agents.base import AgentHandle, AgentRunner
+from ..agents.base import AgentHandle, AgentResult, AgentRunner
 from ..config import Settings
 from ..connectors.issues import IssueTrackerError, get_issue_tracker
 from ..connectors.repos import get_repo_provider
 from ..events import EventRecorder
-from ..models import IssueDraft, IssueLink
+from ..models import IssueLink, PlanProposal
 from ..store import Store
 from .graph import RunCancelled, _repo_context
 from .state import RunState
@@ -58,60 +62,75 @@ class PlanGraphDeps:
     planner: AgentRunner
 
 
-def _validate_drafts(raw: list[dict]) -> list[dict]:
-    """Keep only shaped issue drafts; the agent's result protocol is a contract."""
-    drafts: list[dict] = []
-    for item in raw:
-        try:
-            draft = IssueDraft.model_validate(
-                {
-                    "title": str(item.get("title") or "").strip(),
-                    "body": str(item.get("body") or "").strip(),
-                    "cluster": item.get("cluster"),
-                }
-            )
-        except ValidationError:
-            continue
-        if not draft.title:
-            continue
-        drafts.append(draft.model_dump())
-    return drafts
+def _validate_proposal(result: AgentResult) -> dict | None:
+    """Keep only a shaped plan proposal; the result protocol is a contract.
+
+    The whole proposal validates at once: the items are the steps of one
+    outline, so a malformed item must not silently drop a step from the plan.
+    """
+    items = [
+        {
+            "title": str(item.get("title") or "").strip(),
+            "contribution": str(item.get("contribution") or "").strip(),
+        }
+        for item in result.items
+        if isinstance(item, dict)
+    ]
+    try:
+        proposal = PlanProposal.model_validate(
+            {
+                "goal_title": str(result.goal_title or "").strip(),
+                "plan": str(result.plan or "").strip(),
+                "items": items,
+            }
+        )
+    except ValidationError:
+        return None
+    return proposal.model_dump()
 
 
-def _plan_question(drafts: list[dict], repo: str | None) -> str:
-    """Render the proposed breakdown for the confirm decision (plain text)."""
-    clusters: dict[str, list[dict]] = {}
-    order: list[str] = []
-    for draft in drafts:
-        cluster = str(draft.get("cluster") or "general")
-        if cluster not in clusters:
-            clusters[cluster] = []
-            order.append(cluster)
-        clusters[cluster].append(draft)
-    lines = [f"The planner proposes {len(drafts)} issue(s) in {len(order)} cluster(s):"]
-    for cluster in order:
-        lines.append("")
-        lines.append(f"{cluster}:")
-        for index, draft in enumerate(clusters[cluster], start=1):
-            lines.append(f"{index}. {draft['title']}")
-            body = str(draft.get("body") or "").strip()
-            if body:
-                lines.append(f"   {body[:_BODY_IN_QUESTION]}")
+def _plan_question(proposal: dict, repo: str | None) -> str:
+    """Render the proposed plan for the confirm decision (plain text)."""
+    items = proposal.get("items") or []
+    lines = [
+        f"Goal: {proposal.get('goal_title')}",
+        "",
+        "Plan:",
+        str(proposal.get("plan") or "").strip(),
+        "",
+        f"{len(items)} issue(s), one per plan step:",
+    ]
+    for index, item in enumerate(items, start=1):
+        lines.append(f"{index}. {item['title']}")
+        contribution = str(item.get("contribution") or "").strip()
+        if contribution:
+            lines.append(f"   {contribution[:_BODY_IN_QUESTION]}")
     where = repo or "the default repository"
     lines.append("")
     lines.append(f"File them on {where}?")
     return "\n".join(lines)
 
 
-def _issue_body(draft: dict, repo: str | None) -> str:
-    """The tracker body: the draft alone, with the cluster header."""
-    parts: list[str] = []
-    cluster = str(draft.get("cluster") or "").strip()
-    if cluster:
-        parts.append(f"**Cluster: {cluster}**")
-    parts.append(str(draft.get("body") or "").strip())
-    parts.append("_Drafted by OpenFactory._")
-    return "\n\n".join(part for part in parts if part)
+def _issue_body(proposal: dict, step: int, item: dict) -> str:
+    """The tracker body: the plan as the introduction, the item's
+    contribution as the in-scope section, and the other steps fenced out."""
+    parts = [
+        f"## Plan: {proposal.get('goal_title')}",
+        "",
+        str(proposal.get("plan") or "").strip(),
+        "",
+        "## In scope",
+        "",
+        str(item.get("contribution") or "").strip(),
+        "",
+        "## Out of scope",
+        "",
+        f"This issue delivers step {step} of the plan only. Every other step "
+        "is out of scope here and is delivered by this plan's other issues.",
+        "",
+        "_Drafted by OpenFactory._",
+    ]
+    return "\n".join(parts)
 
 
 def build_plan_graph(deps: PlanGraphDeps, checkpointer):
@@ -159,7 +178,7 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
         }
 
     async def interview(state: RunState) -> RunState:
-        """One interview round: a question, or the issue breakdown."""
+        """One interview round: a question, or the plan proposal."""
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Refining the idea", {"phase": "interview"})
 
@@ -211,26 +230,28 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
                 # every earlier question and answer in context.
                 "answer": None,
                 "question": question,
-                "issue_drafts": None,
+                "plan_proposal": None,
             }
         if result.status != "done":
             raise RuntimeError(f"the planner returned an unknown status: {result.status}")
 
-        drafts = _validate_drafts(result.issues)
-        if not drafts:
-            raise RuntimeError("the planner proposed no usable issues")
+        proposal = _validate_proposal(result)
+        if proposal is None:
+            raise RuntimeError("the planner proposed no usable plan")
+        items = proposal["items"]
         await emit(
             run_id,
             "phase.finished",
-            f"Breakdown proposed ({len(drafts)} issues)",
-            {"phase": "interview", "status": "done", "issues": len(drafts)},
+            f"Plan proposed ({len(items)} issue(s))",
+            {"phase": "interview", "status": "done", "issues": len(items)},
         )
         return {
             "agent_handle": handle.to_dict(),
             "answer": None,
             "question": None,
-            "issue_drafts": drafts,
-            "summary": result.summary or "Issue breakdown proposed",
+            "plan_proposal": proposal,
+            # The goal title names the plan; it is the run's summary line.
+            "summary": result.summary or result.goal_title or "Plan proposed",
         }
 
     async def ask(state: RunState) -> RunState:
@@ -252,8 +273,8 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
 
     async def confirm(state: RunState) -> RunState:
         """Both sides agree there is nothing more to refine — or not yet."""
-        drafts = state.get("issue_drafts") or []
-        if not drafts:
+        proposal = state.get("plan_proposal") or {}
+        if not proposal:
             return {}
         run_id = state["run_id"]
         await emit(
@@ -266,7 +287,7 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
             {
                 "kind": "graph_decision",
                 "title": "Confirm the issue plan",
-                "question": _plan_question(drafts, state.get("repo")),
+                "question": _plan_question(proposal, state.get("repo")),
                 "choices": list(PLAN_CHOICES),
                 "destructive": list(PLAN_DESTRUCTIVE),
             }
@@ -290,38 +311,41 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
                 "kind": "agent_question",
                 "title": "What should change about the plan?",
                 "question": (
-                    "What should change about the proposed issues? Your answer "
-                    "goes back to the planner; answer \"nothing\" to keep them "
+                    "What should change about the proposed plan? Your answer "
+                    "goes back to the planner; answer \"nothing\" to file it "
                     "as proposed."
                 ),
             }
         )
         await emit(run_id, "phase.finished", "Revision received", {"phase": "clarify"})
         return {
-            "answer": f"The human reviewed the proposed issues and said: {feedback}"
+            "answer": f"The human reviewed the proposed plan and said: {feedback}"
         }
 
     async def file(state: RunState) -> RunState:
-        """File the confirmed drafts on the work tracker, once."""
+        """File the confirmed plan on the work tracker, once: one issue per
+        item, all carrying the goal title as their grouping label."""
         run_id = state["run_id"]
-        drafts = state.get("issue_drafts") or []
+        proposal = state.get("plan_proposal") or {}
+        items = proposal.get("items") or []
+        label = str(proposal.get("goal_title") or "").strip() or None
         await emit(
             run_id,
             "phase.started",
-            f"Filing {len(drafts)} issue(s)",
+            f"Filing {len(items)} issue(s)",
             {"phase": "file"},
         )
         tracker = get_issue_tracker(settings)
         links: list[IssueLink] = []
         failures: list[str] = []
-        for draft in drafts:
-            title = str(draft.get("title") or "").strip()
+        for step, item in enumerate(items, start=1):
+            title = str(item.get("title") or "").strip()
             try:
                 created = await tracker.create_issue(
                     state.get("repo"),
                     title=title,
-                    body=_issue_body(draft, state.get("repo")),
-                    cluster=draft.get("cluster"),
+                    body=_issue_body(proposal, step, item),
+                    label=label,
                 )
             except IssueTrackerError as exc:
                 failures.append(f"{title}: {exc}")
@@ -330,7 +354,7 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
                 title=created.title or title,
                 url=created.url,
                 number=created.number,
-                cluster=created.cluster or draft.get("cluster"),
+                label=created.label or label,
             )
             links.append(link)
             await emit(
@@ -339,13 +363,13 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
                 f"Filed: {link.title}",
                 {"phase": "file", "issue": link.model_dump(mode="json")},
             )
-        # Persist what was filed even if a later draft failed: the human must
+        # Persist what was filed even if a later issue failed: the human must
         # be able to see exactly which issues exist now.
         await store.update_run(run_id, issue_links=links)
         if failures:
             filed = ", ".join(link.url for link in links) or "none"
             raise RuntimeError(
-                f"the issue tracker rejected {len(failures)} of {len(drafts)} "
+                f"the issue tracker rejected {len(failures)} of {len(items)} "
                 f"issue(s) (filed: {filed}):\n" + "\n".join(failures)
             )
         await emit(

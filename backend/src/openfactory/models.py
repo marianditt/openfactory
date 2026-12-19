@@ -29,8 +29,8 @@ class RunWorkflow(StrEnum):
     """Which graph executes a run.
 
     `implement` is the coding pipeline; `plan` is the planner workflow — an
-    agent–human interview that ends in small, well-clustered issues filed on
-    the work tracker.
+    agent–human interview that ends in a plan of issues filed on the work
+    tracker: one issue per item, all sharing the plan's label.
     """
 
     IMPLEMENT = "implement"
@@ -80,16 +80,32 @@ class RunCreate(BaseModel):
     workflow: RunWorkflow = RunWorkflow.IMPLEMENT
 
 
-class IssueDraft(BaseModel):
-    """One issue the planner proposes: everything a small change needs, briefly.
+class PlanItem(BaseModel):
+    """One item the planner proposes: a titled contribution to the goal.
 
-    The planner emits drafts in its `OPENFACTORY_RESULT` line; the plan
-    workflow validates them here before anything reaches the tracker.
+    The planner emits items in its `OPENFACTORY_RESULT` line — one per plan
+    step, in plan order. `contribution` is what the item delivers toward the
+    goal, at the scope an implementer needs to start: target files or modules
+    and acceptance criteria, and nothing beyond the item's own step.
     """
 
     title: str = Field(min_length=1, max_length=256)
-    body: str = Field(default="", max_length=20_000)
-    cluster: str | None = Field(default=None, max_length=100)
+    contribution: str = Field(min_length=1, max_length=20_000)
+
+
+class PlanProposal(BaseModel):
+    """The planner's structured result: a titled goal, its brief outline, and
+    the proposed items.
+
+    The plan workflow validates the whole proposal at once — the items are the
+    steps of one outline, so a malformed item must not silently drop a step —
+    and, once the human confirms, files one issue per item with the goal title
+    as the grouping label.
+    """
+
+    goal_title: str = Field(min_length=1, max_length=256)
+    plan: str = Field(min_length=1, max_length=20_000)
+    items: list[PlanItem] = Field(min_length=1)
 
 
 class IssueLink(BaseModel):
@@ -98,7 +114,9 @@ class IssueLink(BaseModel):
     title: str = Field(default="", max_length=256)
     url: str = Field(min_length=1, max_length=2000)
     number: int | None = None
-    cluster: str | None = Field(default=None, max_length=100)
+    # The plan's grouping label — the plan's goal title — carried on every
+    # issue of one plan.
+    label: str | None = Field(default=None, max_length=256)
 
 
 class IssuePublic(BaseModel):

@@ -29,7 +29,7 @@ const WORKFLOWS: {
   {
     id: "plan",
     label: "Plan",
-    hint: "Interview the idea, file small clustered issues.",
+    hint: "Interview the idea, file one issue per planned item.",
     Icon: ListChecks,
   },
 ];

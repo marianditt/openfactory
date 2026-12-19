@@ -42,7 +42,7 @@ class FakeIssueTracker:
         *,
         title: str,
         body: str,
-        cluster: str | None = None,
+        label: str | None = None,
     ) -> CreatedIssue:
         await asyncio.sleep(0.05)
         if title in FakeIssueTracker.fail_titles:
@@ -52,7 +52,7 @@ class FakeIssueTracker:
                 "repo": repo_ref,
                 "title": title,
                 "body": body,
-                "cluster": cluster,
+                "label": label,
             }
         )
         number = 1000 + len(FakeIssueTracker.filed)
@@ -60,5 +60,5 @@ class FakeIssueTracker:
             number=number,
             url=f"https://example.test/issues/{number}",
             title=title,
-            cluster=cluster,
+            label=label,
         )
