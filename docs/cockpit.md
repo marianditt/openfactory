@@ -79,7 +79,7 @@ task · issue · branch · sha
 [ pull request card ]                   ← implement runs: number, state, branch, merged sha, Open, Reject, Sync
 [ filed issues card ]                   ← plan runs: #number, title, plan-label chip, Open link
 [ attention card + answer form ]        ← only while pending, else omitted
-pipeline (implement: prepare → … → merge → done; plan: prepare → interview → clarify → confirm → file → done)
+phase timeline (implement: prepare → … → merge → done; plan: prepare → interview → clarify → confirm → file → done)
 [ Stream | Changes ]                    ← segmented tabs
   stream: live SSE event log (filterable)
   changes: unified diff with per-file stats
@@ -147,10 +147,20 @@ Rules:
   external link); a pick dispatches `Issue #N: title` with the issue number.
 - `RunList` — status dots, filters, a `needs you` chip, a `plan` chip for plan runs,
   relative timestamps.
-- `PhaseGraph` — React Flow pipeline per workflow: implement runs walk
-  prepare → clarify → code → rebase → precommit hook → commit → prepush hook → publish →
-  review → merge → done (providers without pull requests stop after prepush hook);
-  plan runs walk prepare → interview → clarify → confirm → file → done.
+- `PhaseGraph` — the run pipeline as a mobile-first, single-column timeline: one
+  disclosure card per phase in workflow order (implement: prepare, code, clarify,
+  commit, rebase, checks, escalate, tests, publish, review, merge, done; plan:
+  prepare, interview, clarify, confirm, file, done), each showing its icon, state
+  as a visible word, and status line. The focused phase — active, waiting, or
+  failed — opens by itself: its hint, current status and round, every visit with
+  its messages, and, while the run can still proceed, each immediate transition as
+  `condition → target`; once the run has ended, the card says so instead of
+  implying transitions that will never fire. Any other card opens on demand with
+  the same details, so nothing is hover-only and nothing is dropped on narrow
+  screens. The page scrolls to the focused phase on load and on every phase
+  change until the reader scrolls manually (wheel, touch, or a navigation key);
+  from then on a compact sticky bar shows the current phase with
+  `Jump to current`, which hands control back to the run.
 - `PullRequestCard` — PR number/state/branch/merged sha, an external link, a destructive
   reject action (close without merging), and a state sync action. Implement runs only.
 - `IssuesCard` — the issues a plan run filed: tracker number, title, the plan's
