@@ -18,6 +18,16 @@ export interface IssueLink {
   cluster: string | null;
 }
 
+// One open issue of the connected repository, as the dispatch picker shows
+// it. Title-grade by design: the issue's content is pulled by the workflow
+// when the selected issue's run starts, never sent along with the listing.
+export interface IssueInfo {
+  number: number;
+  title: string;
+  url: string;
+  labels: string[];
+}
+
 export interface Run {
   id: string;
   status: RunStatus;

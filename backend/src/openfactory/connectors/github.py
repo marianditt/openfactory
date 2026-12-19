@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import base64
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -23,6 +23,19 @@ _NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 
 class GitHubError(RuntimeError):
     pass
+
+
+def issue_number(value: str | None) -> str | None:
+    """The issue number a reference names: `#123`, `123`, or an issue URL.
+
+    One shared narrowing for every consumer — the dispatch validation, the
+    provider's content pull, and the PR's closing reference — so they cannot
+    drift on what counts as an issue reference.
+    """
+    if not value:
+        return None
+    match = re.search(r"(\d+)\s*$", value.strip())
+    return match.group(1) if match else None
 
 
 @dataclass(frozen=True)
@@ -49,6 +62,21 @@ class PullRequest:
     @property
     def merged(self) -> bool:
         return self.state == "merged"
+
+
+@dataclass
+class IssueSummary:
+    """One open issue of a repository, as the dispatch picker shows it.
+
+    Deliberately title-grade: the issue's *content* is pulled separately — by
+    the workflow, with the backend-owned token — when a selected issue
+    actually runs, never handed out for a list.
+    """
+
+    number: int
+    title: str = ""
+    url: str = ""
+    labels: list[str] = field(default_factory=list)
 
 
 def parse_repo_ref(value: str) -> RepoRef:
@@ -119,16 +147,18 @@ class GitHubClient:
             transport=self._transport,
         )
 
-    async def _request(
+    async def _send(
         self,
         method: str,
         path: str,
         *,
         json: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        params: dict[str, Any] | None = None,
+    ) -> Any:
+        """One authenticated request; returns the decoded JSON body."""
         try:
             async with self._client() as client:
-                response = await client.request(method, path, json=json)
+                response = await client.request(method, path, json=json, params=params)
         except httpx.HTTPError as exc:
             raise GitHubError(f"GitHub request failed: {exc}") from exc
         if response.status_code >= 400:
@@ -144,10 +174,32 @@ class GitHubClient:
         if not response.content:
             return {}
         try:
-            value = response.json()
+            return response.json()
         except ValueError as exc:
             raise GitHubError("GitHub returned a non-JSON response") from exc
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        value = await self._send(method, path, json=json, params=params)
         if not isinstance(value, dict):
+            raise GitHubError("GitHub returned an unexpected response shape")
+        return value
+
+    async def _request_many(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> list[Any]:
+        value = await self._send(method, path, params=params)
+        if not isinstance(value, list):
             raise GitHubError("GitHub returned an unexpected response shape")
         return value
 
@@ -157,6 +209,26 @@ class GitHubClient:
 
     async def get_issue(self, ref: RepoRef, number: int) -> dict[str, Any]:
         return await self._request("GET", ref.api_path(f"/issues/{number}"))
+
+    async def list_issues(self, ref: RepoRef, *, limit: int = 50) -> list[dict[str, Any]]:
+        """The repository's open issues, newest first.
+
+        GitHub's issues endpoint also answers with pull requests; a PR is not
+        an issue to pick, so those entries are filtered out here.
+        """
+        items = await self._request_many(
+            "GET",
+            ref.api_path("/issues"),
+            params={
+                "state": "open",
+                "sort": "created",
+                "direction": "desc",
+                "per_page": limit,
+            },
+        )
+        return [
+            item for item in items if isinstance(item, dict) and "pull_request" not in item
+        ]
 
     async def create_issue(
         self,

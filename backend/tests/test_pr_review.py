@@ -28,17 +28,29 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class FakePRProvider(FixtureRepoProvider):
-    """A fixture repository that can publish, merge, and close PR #9."""
+    """A fixture repository that can publish, merge, and close PR #9.
+
+    Providers are constructed per node, so the records the tests read ride
+    the class.
+    """
 
     name = "fakepr"
     supports_pull_requests = True
+    # What the workflow last pulled and published for a selected issue.
+    last_issue_content: str = ""
+    last_pr_body: str = ""
 
-    async def issue_context(self, repo_ref: str | None, issue: str | None) -> str:
-        return "Issue: Add a report"
+    async def issue_content(self, repo_ref: str | None, issue: str | None) -> str:
+        FakePRProvider.last_issue_content = str(issue)
+        return (
+            "Issue #3: Add a report\n\nPage the report endpoint and link it "
+            "from the header."
+        )
 
     async def publish(
         self, workspace: Path, *, repo_ref: str | None, title: str, body: str
     ) -> PullRequest | None:
+        FakePRProvider.last_pr_body = body
         return PullRequest(number=9, url="https://example.test/pull/9", state="open")
 
     async def merge_pull_request(
@@ -148,6 +160,58 @@ async def test_an_approval_merges_the_pull_request(pr_review_settings: Settings)
     assert finished.pr_state == "merged"
     assert finished.merged_sha == "merged-sha"
     assert "Merged PR #9" in (finished.summary or "")
+
+
+async def test_a_selected_issue_is_the_prompt_and_closes_on_merge(
+    pr_review_settings: Settings,
+) -> None:
+    """The issue entry point, end to end.
+
+    Selecting an issue dispatches a run whose agent prompt is the issue's
+    content — pulled by the workflow, never fetched by the agent — and whose
+    PR body statically carries the closing reference, so the merge is what
+    closes the issue. Both are workflow behavior; the agent decides neither.
+    """
+    store = Store(pr_review_settings.db_path)
+    await store.init()
+    async with AsyncSqliteSaver.from_conn_string(
+        str(pr_review_settings.checkpoints_db)
+    ) as checkpointer:
+        review = await given_a_run_awaiting_pr_review(
+            pr_review_settings, store, checkpointer, issue="3"
+        )
+
+        # the workflow pulled the selected issue…
+        assert FakePRProvider.last_issue_content == "3"
+
+        # …and its content — not the short task label — was the agent prompt:
+        # the deterministic agent writes its prompt into the change it makes.
+        workspace = pr_review_settings.workspaces_dir / review.run_id
+        report = (workspace / "src" / "demo" / "factory_report.py").read_text(
+            encoding="utf-8"
+        )
+        assert "Issue #3: Add a report" in report
+        assert "Add pagination" not in report
+
+        # …while the issue never rode along as repository context.
+        context_logs = [
+            event.message
+            for event in await store.list_events(review.run_id)
+            if event.type == "log" and (event.message or "").startswith("Repository context:")
+        ]
+        assert context_logs
+        assert all("Issue #3" not in message for message in context_logs)
+
+        # the PR body the workflow wrote statically closes the issue: no
+        # agent choice can drop the link, and the merge lands it.
+        assert "Closes #3" in FakePRProvider.last_pr_body
+
+        finished = await when_the_review_is_answered(
+            pr_review_settings, store, checkpointer, review, "Approve and merge"
+        )
+
+    assert finished.status is RunStatus.SUCCEEDED
+    assert finished.pr_state == "merged"
 
 
 async def test_a_rejection_closes_the_pull_request(pr_review_settings: Settings) -> None:

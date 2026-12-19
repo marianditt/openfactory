@@ -14,6 +14,7 @@ from .. import __version__
 from ..agents.base import PLANNER
 from ..automation.graph import PR_REVIEW_CHOICES, PR_REVIEW_REJECT
 from ..automation.plan import PLAN_CHOICES
+from ..connectors.github import issue_number
 from ..connectors.models import (
     available_model_connectors,
     connector_models,
@@ -37,6 +38,7 @@ from ..models import (
     InterruptKind,
     InterruptResponse,
     InterruptStatus,
+    IssuePublic,
     PublicConfig,
     RepoCheck,
     RepoChecksConfig,
@@ -324,11 +326,58 @@ def _require_activated(settings) -> None:
         )
 
 
+@router.get("/issues", response_model=list[IssuePublic])
+async def list_issues(request: Request, repo: str | None = None) -> list[IssuePublic]:
+    """The connected repository's open issues, for the dispatch picker.
+
+    The picker needs numbers and titles only: a selected issue's *content* is
+    pulled by the workflow when its run starts — with the backend-owned
+    token, so the text reaches the agent through the backend alone — and
+    never travels with this listing. Read-only; an unreachable GitHub
+    surfaces as `502`, a provider without issues as `409`.
+    """
+    state = _state(request)
+    _require_activated(state.settings)
+    repo_ref = _repo_ref(request, repo)
+    provider = get_repo_provider(state.settings, repo_ref)
+    if not getattr(provider, "supports_issue_listing", False):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The connected repository provider has no issues to list.",
+        )
+    try:
+        issues = await provider.list_open_issues(repo_ref)
+    except GitError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return [
+        IssuePublic(
+            number=issue.number, title=issue.title, url=issue.url, labels=issue.labels
+        )
+        for issue in issues
+    ]
+
+
 @router.post("/runs", response_model=Run, status_code=status.HTTP_201_CREATED)
 async def create_run(payload: RunCreate, request: Request) -> Run:
     state = _state(request)
     settings = state.settings
     _require_activated(settings)
+    if payload.issue is not None:
+        # Selecting an issue is an implement-workflow entry point; the plan
+        # workflow's input is the idea itself.
+        if payload.workflow == RunWorkflow.PLAN:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Selecting an issue is an implement-workflow entry point; "
+                    "describe the idea as the task instead."
+                ),
+            )
+        if issue_number(payload.issue) is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The issue must reference an issue number, like '#123' or an issue URL.",
+            )
     if payload.repo is None and settings.repo_default:
         payload = payload.model_copy(update={"repo": settings.repo_default})
     run = await state.store.create_run(payload)

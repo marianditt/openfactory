@@ -18,7 +18,16 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from ..config import Settings
-from .github import GitHubClient, GitHubError, PullRequest, RepoRef, git_auth_args, parse_repo_ref
+from .github import (
+    GitHubClient,
+    GitHubError,
+    IssueSummary,
+    PullRequest,
+    RepoRef,
+    git_auth_args,
+    issue_number,
+    parse_repo_ref,
+)
 
 GIT_IDENTITY = (
     "-c",
@@ -256,6 +265,8 @@ class RebaseResult:
 class RepoProvider(Protocol):
     name: str
     supports_pull_requests: bool
+    # Whether the cockpit's issue picker can list this repository's issues.
+    supports_issue_listing: bool
 
     async def prepare(self, workspace: Path, repo_ref: str | None) -> str:
         """Create a clean checkout in `workspace`; return the base commit sha."""
@@ -294,8 +305,16 @@ class RepoProvider(Protocol):
     async def has_uncommitted_changes(self, workspace: Path) -> bool:
         """Whether the workspace has uncommitted/staged/untracked changes."""
 
-    async def issue_context(self, repo_ref: str | None, issue: str | None) -> str:
-        """Return optional issue text to add to the planning context."""
+    async def issue_content(self, repo_ref: str | None, issue: str | None) -> str:
+        """The selected issue's full text — the prompt for an issue-driven run.
+
+        Failures are raised, never swallowed: the content *is* the run's
+        prompt, so a repository that cannot resolve the reference must fail
+        the run instead of silently downgrading it to the short task label.
+        """
+
+    async def list_open_issues(self, repo_ref: str | None) -> list[IssueSummary]:
+        """The repository's open issues, for the dispatch picker."""
 
     async def publish(
         self,
@@ -328,6 +347,7 @@ class DirectoryRepoProvider:
 
     name = "directory"
     supports_pull_requests = False
+    supports_issue_listing = False
 
     def __init__(self, settings: Settings, source: Path) -> None:
         self.settings = settings
@@ -456,8 +476,14 @@ class DirectoryRepoProvider:
         status = await _git(workspace, "status", "--porcelain", home=home)
         return bool(status.strip())
 
-    async def issue_context(self, repo_ref: str | None, issue: str | None) -> str:
-        return ""
+    async def issue_content(self, repo_ref: str | None, issue: str | None) -> str:
+        """A copied tree has no issue source to resolve a reference against."""
+        if not issue:
+            return ""
+        raise GitError("this repository provider cannot load issues")
+
+    async def list_open_issues(self, repo_ref: str | None) -> list[IssueSummary]:
+        raise GitError("this repository provider has no issues to list")
 
     async def publish(
         self,
@@ -484,6 +510,7 @@ class DirectoryRepoProvider:
 class GitHubRepoProvider:
     name = "github"
     supports_pull_requests = True
+    supports_issue_listing = True
 
     def __init__(self, settings: Settings, client: GitHubClient | None = None) -> None:
         self.settings = settings
@@ -1071,26 +1098,56 @@ class GitHubRepoProvider:
         status = await self._wgit(workspace, "status", "--porcelain")
         return bool(status.strip())
 
-    async def issue_context(self, repo_ref: str | None, issue: str | None) -> str:
-        if not issue:
-            return ""
-        match = re.search(r"(\d+)\s*$", issue.strip())
-        if not match:
-            return ""
+    async def issue_content(self, repo_ref: str | None, issue: str | None) -> str:
+        """The selected issue's full text — the prompt for an issue-driven run.
+
+        The backend owns the token and makes this one call; only the returned
+        text ever crosses toward the agent, which has no GitHub access at
+        all. A failure is raised, never swallowed: without this content the
+        run has no prompt.
+        """
+        number = issue_number(issue)
+        if not number:
+            raise GitError(f"the issue reference {issue!r} does not name an issue number")
         ref = self._ref(repo_ref)
         try:
-            payload = await self.github.get_issue(ref, int(match.group(1)))
-        except GitHubError:
-            return ""
+            payload = await self.github.get_issue(ref, int(number))
+        except GitHubError as exc:
+            raise GitError(f"could not load the selected issue #{number}: {exc}") from exc
         title = str(payload.get("title") or "").strip()
         body = str(payload.get("body") or "").strip()
         labels = ", ".join(
             str(label.get("name")) for label in payload.get("labels", []) if isinstance(label, dict)
         )
-        parts = [f"Issue #{match.group(1)}: {title}", body]
+        parts = [f"Issue #{number}: {title}", body]
         if labels:
             parts.append(f"Labels: {labels}")
         return "\n\n".join(part for part in parts if part)
+
+    async def list_open_issues(self, repo_ref: str | None) -> list[IssueSummary]:
+        """The repository's open issues as the picker shows them: title-grade.
+
+        The issue's content is not part of the listing — it is pulled by
+        `issue_content` when a selected issue's run actually starts.
+        """
+        ref = self._ref(repo_ref)
+        try:
+            items = await self.github.list_issues(ref)
+        except GitHubError as exc:
+            raise GitError(str(exc)) from exc
+        return [
+            IssueSummary(
+                number=int(item.get("number") or 0),
+                title=str(item.get("title") or ""),
+                url=str(item.get("html_url") or ""),
+                labels=[
+                    str(label.get("name"))
+                    for label in item.get("labels", [])
+                    if isinstance(label, dict)
+                ],
+            )
+            for item in items
+        ]
 
     async def publish(
         self,

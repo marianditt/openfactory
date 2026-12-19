@@ -138,7 +138,12 @@ Rules:
 - `ui/button`, `ui/input`, `ui/badge`, `ui/card` — shadcn-style copied primitives (cva + cn).
 - `TopBar` — brand and the persistent "needs you / all clear" pill.
 - `AppNav` (`SideNav`, `MobileNav`) — routed navigation with the pending badge.
-- `Composer` — workflow picker (Implement / Plan), task, optional repo/issue, ⌘↵ dispatch.
+- `Composer` — the dispatch surface, one of two entry points at a time: a typed task
+  with the workflow picker (Implement / Plan), or the GitHub issue picker. Picking an
+  issue dispatches an implement run for it; the workflow pulls the issue's content and
+  the merged PR closes it. ⌘↵ dispatches the typed task.
+- `IssuePicker` — the connected repository's open issues (number, title, labels, an
+  external link); a pick dispatches `Issue #N: title` with the issue number.
 - `RunList` — status dots, filters, a `needs you` chip, a `plan` chip for plan runs,
   relative timestamps.
 - `PhaseGraph` — React Flow pipeline per workflow: implement runs walk

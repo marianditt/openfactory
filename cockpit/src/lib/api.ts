@@ -3,6 +3,7 @@ import type {
   DiffResponse,
   FactoryReadiness,
   Interrupt,
+  IssueInfo,
   PublicConfig,
   RepoChecksConfig,
   Run,
@@ -85,6 +86,10 @@ export const api = {
     }),
   runs: () => request<Run[]>("/runs"),
   run: (id: string) => request<Run>(`/runs/${id}`),
+  // The issue entry point's picker list: the connected repository's open
+  // issues, titles only — the content is pulled by the backend when the
+  // selected issue runs.
+  issues: () => request<IssueInfo[]>("/issues"),
   createRun: (
     task: string,
     repo: string | null,

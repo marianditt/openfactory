@@ -16,8 +16,8 @@ so you stay in control without babysitting a terminal.
 
 ## How it works
 
-1. **You submit work** in the cockpit: a task to implement (optionally linked to an issue)
-   or a feature idea to plan.
+1. **You submit work** in the cockpit: a task to implement, an open GitHub issue to
+   resolve, or a feature idea to plan.
 2. **OpenFactory runs it** — planning, coding, and checks happen in an isolated workspace.
    A plan run interviews you first: the planner asks about anything unclear, proposes a
    breakdown, and files the issues only after you confirm it.
@@ -113,9 +113,11 @@ switch the repository at any time. Static checks are configured per repository t
 The factory owns two predefined agents (the implementer of the coding workflow, the planner of the plan workflow);
 you cannot add agents, but you can pick each one's model in Settings > Agents.
 
-For a GitHub repository, submit a task with an optional issue reference (`#123` or an issue URL).
-OpenFactory prepares an isolated workspace, opens a pull request with the result, and asks for your
-review in the cockpit before merging. A plan run files its confirmed issues in the repository
+For a GitHub repository, pick an open issue in the composer (or just type a task).
+OpenFactory pulls the issue's content itself and prompts the agent with it, prepares an
+isolated workspace, opens a pull request with the result, and asks for your
+review in the cockpit before merging — merging the PR closes the issue. A plan run files
+its confirmed issues in the repository
 instead — through the pluggable issue tracker (`OPENFACTORY_ISSUE_TRACKER`; GitHub built in).
 Repository credentials stay with OpenFactory — the agents never see them.
 
