@@ -263,7 +263,7 @@ the Docker CLI with the compose plugin). Every gate round also gets a throwaway 
 A fix round amends the single run commit, re-rebases and re-runs both gates. Every check runs
 (no early exit); failures are aggregated into a short report that is sent back into the persistent
 session with fix instructions. After `OPENFACTORY_ESCALATION_THRESHOLD` failed gate rounds
-(default 1) the `escalation` node pauses on a `graph_decision` interrupt: **Continue** (resetting
+(default 3) the `escalation` node pauses on a `graph_decision` interrupt: **Continue** (resetting
 the count) or **Cancel** (which ends the run as `cancelled`). Rebase conflicts go straight back
 to the agent and never count toward escalation.
 

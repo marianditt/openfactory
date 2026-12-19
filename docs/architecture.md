@@ -160,7 +160,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       The repo's saved checks for the stage run in the gate container. Failures are reported back
       into the agent session as a fix prompt and increment a failed-gate counter (since the run
       began or the human last chose Continue). When the counter
-      reaches `OPENFACTORY_ESCALATION_THRESHOLD` (default 1), an `escalation` node raises a
+      reaches `OPENFACTORY_ESCALATION_THRESHOLD` (default 3), an `escalation` node raises a
       `graph_decision` interrupt offering **Continue** or **Cancel**. Continue resets the count and
       routes back through `code`; cancelling ends the run as `cancelled`, not `failed`.
     - A run cancelled at that decision can later be **resumed for verification only**
@@ -434,7 +434,7 @@ and continues the rebase — autonomously, bounded by `OPENFACTORY_CHECKS_ATTEMP
 conflict rounds per rebase, and never by pausing the run (ADR 0021). Conflicts
 do not count as gate failures. A failing check report is sent back into the same
 agent session with instructions to fix; after `OPENFACTORY_ESCALATION_THRESHOLD`
-failed gate rounds (default 1), an `escalation` node raises a `graph_decision`
+failed gate rounds (default 3), an `escalation` node raises a `graph_decision`
 interrupt letting the human continue or cancel the run. Cancelling there is
 not final: the run can be resumed for verification only — re-entering the
 checkpoint at `rebase` with the failure count kept, so the gates re-run without

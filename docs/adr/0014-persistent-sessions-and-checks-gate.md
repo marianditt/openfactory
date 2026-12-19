@@ -50,6 +50,11 @@ persistence is *for*. After `OPENFACTORY_ESCALATION_THRESHOLD` failed gate round
 containers use the same hardened sandbox image (workspace mounted, no key, no egress), so the
 toolchain must be baked into the image.
 
+> **Update (2026-12-19):** the default threshold is **3** again, not 1 — a single
+> failing gate round no longer escalates; the agent gets three unresolved
+> failures to fix the gates before the human is asked to continue or cancel.
+> `OPENFACTORY_ESCALATION_THRESHOLD` still overrides it.
+
 > **Update (2026-12-16):** the gate has its own sandbox now — a toolchain image
 > on an egress-enabled network, with Docker-in-docker for e2e suites
 > ([ADR 0023](0023-separate-agent-and-checks-sandboxes.md)). "No egress" above
