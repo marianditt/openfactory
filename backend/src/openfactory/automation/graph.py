@@ -48,6 +48,7 @@ from ..config import Settings
 from ..connectors.github import issue_number
 from ..connectors.repos import RebaseResult, RepoProvider, get_repo_provider
 from ..events import EventRecorder
+from ..layout import load_layout
 
 # The escalation gate choices live in `models`: the store recognizes a run
 # cancelled at escalation by them, so they are domain constants, not graph
@@ -187,6 +188,33 @@ def build_graph(deps: GraphDeps, checkpointer):
         workspace = (settings.workspaces_dir / run_id).resolve()
         provider = provider_for(state)
         base_sha = await provider.prepare(workspace, state.get("repo"))
+        # The layout contract: the root `apps:` registry of the workspace's
+        # openfactory.yaml is the one place that decides which paths are
+        # source and which are test. It is loaded and validated here —
+        # before any agent sees the workspace — so a missing app or an
+        # unmapped path fails the run with the app path and the offending
+        # glob, never as a surprise mid-run. The plan workflow skips this
+        # gate: it files issues, it never judges the tree.
+        layout = load_layout(workspace)
+        if layout.apps:
+            await emit(
+                run_id,
+                "log",
+                "Resolved the workspace layout: "
+                + ", ".join(f"{app.name} at {app.path}" for app in layout.apps),
+                {
+                    "stream": "system",
+                    "phase": "prepare",
+                    "apps": [
+                        {
+                            "name": app.name,
+                            "path": app.path,
+                            "tests": list(app.tests),
+                        }
+                        for app in layout.apps
+                    ],
+                },
+            )
         context = _repo_context(workspace)
         # The issue entry point: the workflow — never the agent — pulls the
         # selected issue with the backend-owned token, and the content becomes

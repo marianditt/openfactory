@@ -1,0 +1,37 @@
+# OpenFactory workspace layout manifest.
+#
+# The root `apps:` registry declares how this repository is laid out. The
+# physical source root is `src/`: every app declares `path: src/<app>` — the
+# directory that owns that app's source — and `tests:` — repo-relative globs
+# naming that app's test files.
+#
+# Schema:
+#
+#   apps:
+#     <name>:                 # the app's registry key
+#       path: src/<app>       # required: the app's source directory,
+#                            # a literal path under the source root `src/`
+#       tests:                # required: repo-relative globs that name
+#         - <glob>           # the app's test files
+#
+# There is no language field: the globs encode the toolchain's convention,
+# so colocated tests (a glob inside the app's own path, e.g. the Go
+# `src/cli/**/*_test.go` or the Vitest `src/frontend/src/**/*.test.{ts,tsx}`)
+# and separate test roots (a glob such as this repo's `tests/**`) are
+# equally valid. In a glob, `*` and `?` stay within one path segment, `**`
+# crosses segments, and `{ts,tsx}` alternates. Quote a glob that starts
+# with `*` — a YAML plain scalar beginning with `*` reads as an alias —
+# as in `tests: ['- *_test.go']`.
+#
+# OpenFactory loads this contract before a run starts and fails loudly —
+# naming the app path and the offending glob — when a declared app's path
+# does not exist in the workspace, when a path under the source root is
+# mapped by no app, or when two declarations overlap (one path claimed by
+# two apps). Repos without this manifest keep working: nothing is declared,
+# so nothing is validated.
+apiVersion: openfactory/v1
+apps:
+  demo:
+    path: src/demo
+    tests:
+      - tests/**
