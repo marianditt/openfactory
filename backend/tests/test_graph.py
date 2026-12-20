@@ -101,6 +101,33 @@ class ScriptedRebaseProvider(FixtureRepoProvider):
         return _step(self.continues.pop(0))(workspace)
 
 
+class GhostLayoutProvider(FixtureRepoProvider):
+    """A fixture workspace whose manifest declares an app that does not exist.
+
+    The stock demo fixture conforms to its own `openfactory.yaml`; this
+    provider swaps in one that names `src/ghost`, so a run through it must
+    fail the layout gate at `prepare` — before any agent sees the tree.
+    """
+
+    name = "ghost-layout"
+
+    async def prepare(self, workspace: Path, repo_ref: str | None) -> str:
+        base_sha = await super().prepare(workspace, repo_ref)
+        (workspace / "openfactory.yaml").write_text(
+            "apiVersion: openfactory/v1\n"
+            "apps:\n"
+            "  ghost:\n"
+            "    path: src/ghost\n"
+            "    tests:\n"
+            "      - tests/**\n",
+            encoding="utf-8",
+        )
+        return base_sha
+
+
+register_repo_provider("ghost-layout", GhostLayoutProvider)
+
+
 class RecordingGate(FakeGate):
     """The deterministic gate, recording every run into the provider's order.
 
@@ -240,6 +267,74 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
             "prepare", "clarify", "code", "commit", "rebase", "checks", "tests",
             "done",
         } <= phases
+
+
+async def test_prepare_enforces_the_layout_contract(settings: Settings) -> None:
+    """The root `apps:` registry gates the run at `prepare`.
+
+    A workspace whose manifest declares an app that does not exist fails
+    there — the error naming the app, its path, and its test globs, before
+    any agent sees the tree — while the stock fixture, which declares its
+    own layout and conforms, proceeds past the gate into the agent phase.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        # The broken workspace: its manifest names an app that is not there.
+        settings.repo_connector = "ghost-layout"
+        broken_runner = GraphRunner(
+            settings, store, recorder, FakeAgent(settings), checkpointer
+        )
+        broken = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await broken_runner.execute(claimed)
+
+        failed = await store.get_run(broken.id)
+        assert failed is not None
+        assert failed.status is RunStatus.FAILED
+        assert "'ghost'" in (failed.error or "")
+        assert "src/ghost" in (failed.error or "")
+        assert "'tests/**'" in (failed.error or "")
+        events = await store.list_events(broken.id)
+        phases = {
+            event.data.get("phase") for event in events if event.type == "phase.started"
+        }
+        assert phases == {"prepare"}
+        assert await store.list_interrupts(broken.id, InterruptStatus.PENDING) == []
+
+        # The stock fixture declares its layout and conforms: the same task,
+        # through the same gate, proceeds to the agent's question.
+        settings.repo_connector = "fixture"
+        conforming_runner = GraphRunner(
+            settings, store, recorder, FakeAgent(settings), checkpointer
+        )
+        conforming = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        assert claimed.id == conforming.id
+        await conforming_runner.execute(claimed)
+
+        paused = await store.get_run(conforming.id)
+        assert paused is not None
+        assert paused.status is RunStatus.NEEDS_INPUT
+        events = await store.list_events(conforming.id)
+        phases = {
+            event.data.get("phase") for event in events if event.type == "phase.started"
+        }
+        assert {"prepare", "code"} <= phases
+        resolved = [
+            event
+            for event in events
+            if event.type == "log" and event.data.get("apps") is not None
+        ]
+        assert resolved
+        assert resolved[0].data["apps"] == [
+            {"name": "demo", "path": "src/demo", "tests": ["tests/**"]}
+        ]
 
 
 async def test_checks_failure_feeds_report_back_into_the_session(

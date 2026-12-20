@@ -11,6 +11,10 @@ src/demo/        package modules
 tests/           pytest tests
 ```
 
+The root `openfactory.yaml` declares this layout for OpenFactory: the
+`apps:` registry maps `src/demo` as the app's source and `tests/**` as its
+test files. See the comments in that file for the schema.
+
 ## Run tests
 
 ```bash
