@@ -221,9 +221,11 @@ graph and a different agent. The task is a feature idea, not a coding assignment
    interview, so the loop closes only when the agent is satisfied *and* the human confirms.
 4. On confirmation, the `file` node files the plan through the configured **issue
    tracker** (`OPENFACTORY_ISSUE_TRACKER`; GitHub is built in): one issue per item,
-   each labeled with the plan's goal title — the label that identifies the plan's
-   issues as one group — with the plan outline as the issue's introduction, the item's
-   contribution as its in-scope section, and every other step fenced out as the plan's
+   each labeled with a GitHub-safe label derived from the plan's goal title — truncated
+   with a stable hash when needed, so the label identifies the plan's issues as one group
+   without exceeding GitHub's 50-character limit — with the plan outline as the issue's
+   introduction, the item's contribution as its in-scope section, and every other step
+   fenced out as the plan's
    other issues' work. Filing runs strictly after the interrupt, so a resume can never
    file twice. Each issue emits an `issue.created` event; the run's `issue_links`
    carries the links in filing order; the success path emits a `run.issues` summary —

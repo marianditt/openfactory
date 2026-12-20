@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from ..config import Settings
-from .github import GitHubClient, GitHubError, RepoRef, parse_repo_ref
+from .github import GitHubClient, GitHubError, RepoRef, grouping_label, parse_repo_ref
 
 
 class IssueTrackerError(RuntimeError):
@@ -34,6 +34,7 @@ class CreatedIssue:
     url: str
     title: str = ""
     label: str | None = None
+    label_warning: str | None = None
 
 
 class IssueTracker(Protocol):
@@ -49,10 +50,11 @@ class IssueTracker(Protocol):
     ) -> CreatedIssue:
         """File one issue in `repo_ref`; return its link.
 
-        `label` is the plan's grouping label — the plan's goal title. On
-        GitHub it is created when missing and applied to the issue; trackers
-        without native labels keep it in the body or ignore it — the graph
-        always records it on the run, so the cockpit can group either way.
+        `label` is the plan's grouping label — derived from the goal title and
+        made safe for the tracker. On GitHub it is created when missing and
+        applied to the issue; trackers without native labels keep it in the
+        body or ignore it — the graph always records it on the run, so the
+        cockpit can group either way.
         """
 
 
@@ -84,13 +86,23 @@ class GitHubIssueTracker:
         label: str | None = None,
     ) -> CreatedIssue:
         ref = self._ref(repo_ref)
-        try:
-            if label:
+        # GitHub caps label names at 50 characters, while plan goal titles may
+        # be much longer. Derive a label that fits before touching the API.
+        safe_label = grouping_label(label)
+        label_warning: str | None = None
+        if safe_label:
+            try:
                 # Naming a missing label on a new issue fails with 422, so the
                 # grouping label exists before the issue names it.
-                await self.github.ensure_label(ref, label)
+                await self.github.ensure_label(ref, safe_label)
+            except GitHubError as exc:
+                # A labelling problem must never block the issue itself: file
+                # it without the label and surface the warning to the human.
+                label_warning = f"grouping label {safe_label!r} was not applied: {exc}"
+                safe_label = None
+        try:
             payload = await self.github.create_issue(
-                ref, title=title, body=body, labels=[label] if label else None
+                ref, title=title, body=body, labels=[safe_label] if safe_label else None
             )
         except GitHubError as exc:
             raise IssueTrackerError(str(exc)) from exc
@@ -103,7 +115,8 @@ class GitHubIssueTracker:
             number=payload.get("number"),
             url=url,
             title=str(payload.get("title") or title),
-            label=label,
+            label=safe_label,
+            label_warning=label_warning,
         )
 
 

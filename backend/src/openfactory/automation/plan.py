@@ -13,9 +13,10 @@ the human confirms.
 
 Everything with side effects happens after its interrupt: filing runs
 strictly once the human confirmed, so a resume never files an issue twice.
-Each item becomes one tracker issue — the goal title as the grouping label,
-the plan outline as the introduction, the item's contribution as the
-in-scope section, and every other step fenced out as other issues' work.
+Each item becomes one tracker issue — a tracker-safe label derived from the goal
+title as the grouping label, the plan outline as the introduction, the item's
+contribution as the in-scope section, and every other step fenced out as other
+issues' work.
 Issues are created through the pluggable issue-tracker connector — the
 graph never talks to GitHub directly, so Jira/Azure-style connectors can
 register later without touching this file.
@@ -357,6 +358,18 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
                 label=created.label or label,
             )
             links.append(link)
+            warning = getattr(created, "label_warning", None)
+            if warning:
+                await emit(
+                    run_id,
+                    "issue.label_warning",
+                    f"{link.title}: {warning}",
+                    {
+                        "phase": "file",
+                        "issue": link.model_dump(mode="json"),
+                        "warning": warning,
+                    },
+                )
             await emit(
                 run_id,
                 "issue.created",

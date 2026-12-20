@@ -50,6 +50,10 @@ tomorrow, and the graph must not care which.
   `issue.created` event records one, the run's `issue_links` column carries them in filing
   order, and a partial filing failure persists what did land before failing the run — the
   human must see exactly which issues exist now.
+- **Tracker-native labels are best-effort.** The goal title is a grouping key, not a valid
+  GitHub label by construction: names over 50 characters are derived into a readable prefix
+  plus a short stable hash, and a label that still cannot be created never blocks filing —
+  the issue lands without it and an `issue.label_warning` event says why.
 
 ## Consequences
 

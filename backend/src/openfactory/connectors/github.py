@@ -8,6 +8,7 @@ credentials.
 from __future__ import annotations
 
 import base64
+import hashlib
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -23,6 +24,46 @@ _NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 # The color the plan workflow's grouping labels get when the factory creates
 # them: one calm, recognizable tone for every factory-drafted plan.
 LABEL_COLOR = "0366d6"
+# GitHub refuses label names longer than this; plan goal titles are not bound
+# by the same limit, so the tracker derives a label that fits.
+LABEL_MAX_LENGTH = 50
+
+
+def grouping_label(name: str | None) -> str | None:
+    """A deterministic, GitHub-safe label derived from a plan's goal title.
+
+    Long titles keep a readable prefix plus a short hash of the full title, so
+    distinct plans do not silently collapse onto the same label. Short titles
+    pass through unchanged.
+    """
+    value = str(name or "").strip()
+    if not value:
+        return None
+    if len(value) <= LABEL_MAX_LENGTH:
+        return value
+    suffix = "-" + hashlib.sha1(value.encode("utf-8")).hexdigest()[:8]
+    return value[: LABEL_MAX_LENGTH - len(suffix)].rstrip() + suffix
+
+
+def _error_detail(payload: Any, fallback: str) -> str:
+    """GitHub's useful validation detail lives in `errors`, not `message`."""
+    if not isinstance(payload, dict):
+        return fallback
+    parts: list[str] = []
+    message = payload.get("message")
+    if isinstance(message, str) and message:
+        parts.append(message)
+    errors = payload.get("errors")
+    if isinstance(errors, list):
+        for error in errors:
+            if not isinstance(error, dict):
+                continue
+            field = error.get("field")
+            reason = error.get("message") or error.get("code")
+            if not reason:
+                continue
+            parts.append(f"{field}: {reason}" if field else str(reason))
+    return "; ".join(dict.fromkeys(parts)) or fallback
 
 
 class GitHubError(RuntimeError):
@@ -168,12 +209,11 @@ class GitHubClient:
         if response.status_code >= 400:
             detail = response.text.strip()[:500]
             try:
-                payload = response.json()
-                detail = payload.get("message", detail)
+                detail = _error_detail(response.json(), detail)
             except ValueError:
                 pass
             raise GitHubError(
-                f"GitHub API {method} {path} returned {response.status_code}: {detail}"
+                f"GitHub API {method} {path} returned {response.status_code}: {detail[:500]}"
             )
         if not response.content:
             return {}

@@ -53,9 +53,11 @@ def settings(tmp_path: Path) -> Settings:
 def _fresh_tracker():
     FakeIssueTracker.filed.clear()
     FakeIssueTracker.fail_titles.clear()
+    FakeIssueTracker.warning_titles.clear()
     yield
     FakeIssueTracker.filed.clear()
     FakeIssueTracker.fail_titles.clear()
+    FakeIssueTracker.warning_titles.clear()
 
 
 def _pending(store: Store, run_id: str):
@@ -159,6 +161,40 @@ async def test_plan_run_interviews_then_files_issues(settings: Settings) -> None
         assert "artifact.updated" not in types
         phases = {event.data.get("phase") for event in events if event.type == "phase.started"}
         assert {"prepare", "interview", "clarify", "confirm", "file", "done"} <= phases
+
+
+async def test_plan_run_reports_label_warning_without_failing(settings: Settings) -> None:
+    """A tracker that cannot apply a label still files the issue and says why."""
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    FakeIssueTracker.warning_titles.add("Add the report module")
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings,
+            store,
+            recorder,
+            FakeAgent(settings),
+            checkpointer,
+            planner=FakePlannerAgent(settings),
+        )
+        run = await store.create_run(
+            RunCreate(task="A reporting feature", workflow=RunWorkflow.PLAN)
+        )
+        await _drive(runner, store, run.id, ["The demo area first", PLAN_FILE])
+
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+        assert len(finished.issue_links) == 2
+
+        events = await store.list_events(run.id)
+        warnings = [event for event in events if event.type == "issue.label_warning"]
+        assert len(warnings) == 1
+        assert "injected label warning" in (warnings[0].message or "")
+        assert warnings[0].data["warning"]
 
 
 async def test_plan_run_revision_loop_closes_only_on_confirmation(

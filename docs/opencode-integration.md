@@ -74,8 +74,8 @@ results. Concretely:
   item per plan step.
 - **The result protocol** — the exact JSON lines, including the planner's
   structured plan: `goal_title`, `plan`, and `items` (a `title` and a
-  `contribution` each), which become one filed issue per item with the goal
-  title as the grouping label.
+  `contribution` each), which become one filed issue per item with a GitHub-safe
+  grouping label derived from the goal title.
 
 The always-visible files around the skill only route to it — they never restate it:
 the agent definition names the role and mandates reading the skill; `AGENTS.md`
@@ -201,9 +201,10 @@ plan: `goal_title` names the goal (the tracker label that groups the plan's issu
 `items` holds one entry per plan step in step order, its `title` naming the contribution
 and its `contribution` stating what the item delivers toward the goal. Only shaped
 items survive parsing; the plan workflow validates the whole proposal before anything
-reaches the tracker, and files one issue per item — the goal title as its label, the
-plan as its introduction, the contribution as its in-scope section, and every other
-step fenced out as the plan's other issues' work.
+reaches the tracker, and files one issue per item — a GitHub-safe label derived from
+the goal title (truncated with a stable hash when the title exceeds GitHub's 50-character
+limit), the plan as its introduction, the contribution as its in-scope section, and every
+other step fenced out as the plan's other issues' work.
 
 The driver parses the **last** occurrence of `OPENFACTORY_RESULT:` (falling back to the last fenced
 JSON block). Malformed output degrades gracefully: the implementer treats the whole reply as a summary.

@@ -27,6 +27,7 @@ class FakeIssueTracker:
 
     filed: list[dict] = []
     fail_titles: set[str] = set()
+    warning_titles: set[str] = set()
 
     def __init__(self, settings: Settings) -> None:
         if not settings.testing:
@@ -56,9 +57,15 @@ class FakeIssueTracker:
             }
         )
         number = 1000 + len(FakeIssueTracker.filed)
+        warning = (
+            f"injected label warning for {title!r}"
+            if title in FakeIssueTracker.warning_titles
+            else None
+        )
         return CreatedIssue(
             number=number,
             url=f"https://example.test/issues/{number}",
             title=title,
             label=label,
+            label_warning=warning,
         )

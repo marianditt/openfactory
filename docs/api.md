@@ -228,9 +228,10 @@ feature idea, not a coding assignment: the planner agent interviews the human (o
 per round, through `agent_question` interrupts), proposes a plan — a titled goal, a brief
 numbered outline, one item per step — and, after the human confirms through the
 `graph_decision` interrupt (`File the issues` / `Keep refining`), files one issue per item on
-the configured issue tracker (`OPENFACTORY_ISSUE_TRACKER`, GitHub today): the goal title as
-each issue's label, the outline as its introduction, the item's contribution as its
-in-scope section, and every other step fenced out. The finished run carries them in
+the configured issue tracker (`OPENFACTORY_ISSUE_TRACKER`, GitHub today): a GitHub-safe
+label derived from the goal title as each issue's label, the outline as its
+introduction, the item's contribution as its in-scope section, and every other
+step fenced out. The finished run carries them in
 `issue_links`. Refusing to file asks for revision feedback (free text) and re-enters the
 interview, so the loop closes only when the agent is satisfied *and* the human confirms.
 

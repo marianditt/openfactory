@@ -11,10 +11,12 @@ import pytest
 from openfactory.config import Settings
 from openfactory.connectors.github import (
     LABEL_COLOR,
+    LABEL_MAX_LENGTH,
     GitHubClient,
     GitHubError,
     PullRequest,
     git_auth_args,
+    grouping_label,
     parse_repo_ref,
 )
 from openfactory.connectors.repos import GitError, GitHubRepoProvider
@@ -178,10 +180,12 @@ class FakeGitHub:
         self.next_issue_number = 41
         self.labels: dict[str, dict] = {}
         self.last_label: dict = {}
+        self.label_attempts: list[dict] = []
         # Injected failures: label creates 422, and a label that materializes
         # between the lookup and the create — the "lost the race" hook.
         self.fail_label_creates = False
         self.label_appears_after_lookup = False
+        self.label_errors: list[dict] | None = None
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         assert request.headers.get("authorization") == "Bearer test-token"
@@ -197,8 +201,12 @@ class FakeGitHub:
             return httpx.Response(404, json={"message": "Not Found"})
         if request.method == "POST" and path == "/repos/owner/name/labels":
             payload = json.loads(request.content)
+            self.label_attempts.append(payload)
             if self.fail_label_creates:
-                return httpx.Response(422, json={"message": "Validation Failed"})
+                body: dict = {"message": "Validation Failed"}
+                if self.label_errors is not None:
+                    body["errors"] = self.label_errors
+                return httpx.Response(422, json=body)
             self.last_label = payload
             self.labels[payload["name"]] = payload
             return httpx.Response(201, json=payload)
@@ -1229,6 +1237,74 @@ async def test_github_issue_tracker_files_issues(settings: Settings) -> None:
         await tracker.create_issue(None, title="Add a report", body="Goal")
     with pytest.raises(IssueTrackerError):
         await tracker.create_issue("not-a-repo", title="Add a report", body="Goal")
+
+
+def test_grouping_label_fits_github_name_limit() -> None:
+    """Long plan titles get a short, stable suffix instead of a 422."""
+    title = "Build the four-agent implement workflow on the opinionated src/test layout"
+    label = grouping_label(title)
+    assert label is not None
+    assert len(label) <= LABEL_MAX_LENGTH
+    assert label != title
+    assert label.startswith("Build the four-agent implement workflow")
+    assert grouping_label(title) == label  # deterministic across runs
+    assert grouping_label(" Reporting for the demo app ") == "Reporting for the demo app"
+    assert grouping_label(None) is None
+    assert grouping_label("") is None
+
+
+async def test_github_issue_tracker_truncates_long_plan_labels(settings: Settings) -> None:
+    """The exact failure from the plan run: a 74-char goal title as a label."""
+    from openfactory.connectors.issues import GitHubIssueTracker
+
+    fake = FakeGitHub()
+    client = GitHubClient(settings, transport=httpx.MockTransport(fake.handler))
+    tracker = GitHubIssueTracker(settings, client=client)
+    title = "Build the four-agent implement workflow on the opinionated src/test layout"
+
+    created = await tracker.create_issue(
+        "owner/name", title="Move the backend", body="Scope", label=title
+    )
+
+    assert created.number == 41
+    assert created.label and len(created.label) <= LABEL_MAX_LENGTH
+    assert fake.label_attempts == [{"name": created.label, "color": LABEL_COLOR}]
+    assert fake.last_issue["labels"] == [created.label]
+    assert created.label_warning is None
+
+
+async def test_github_issue_tracker_files_issue_when_label_cannot_be_created(
+    settings: Settings,
+) -> None:
+    """A label failure is a warning, not a reason to lose the filed issue."""
+    from openfactory.connectors.issues import GitHubIssueTracker
+
+    fake = FakeGitHub()
+    fake.fail_label_creates = True
+    fake.label_errors = [
+        {
+            "resource": "Label",
+            "field": "name",
+            "code": "custom",
+            "message": "name is too long (maximum is 50 characters)",
+        }
+    ]
+    client = GitHubClient(settings, transport=httpx.MockTransport(fake.handler))
+    tracker = GitHubIssueTracker(settings, client=client)
+
+    created = await tracker.create_issue(
+        "owner/name",
+        title="Move the backend",
+        body="Scope",
+        label="Build the four-agent implement workflow on the opinionated src/test layout",
+    )
+
+    assert created.number == 41
+    assert created.url == "https://github.test/owner/name/issues/41"
+    assert created.label is None
+    assert created.label_warning and "name: name is too long" in created.label_warning
+    assert "labels" not in fake.last_issue
+    assert len(fake.label_attempts[0]["name"]) <= LABEL_MAX_LENGTH
 
 
 async def test_github_ensure_label_survives_a_lost_race(settings: Settings) -> None:
