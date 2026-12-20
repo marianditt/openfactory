@@ -367,7 +367,7 @@ async def test_checks_exhaustion_escalates_then_cancel_cancels(settings: Setting
         claimed = await store.claim_next()
         assert claimed is not None
 
-        # One failed gate round (the default threshold) pauses for a decision.
+        # One failed gate round (threshold 1) pauses for a decision.
         await runner.execute(claimed)
         paused = await store.get_run(run.id)
         assert paused is not None
@@ -402,6 +402,51 @@ async def test_checks_exhaustion_escalates_then_cancel_cancels(settings: Setting
         # The cancel path closes the session and leaves no pending decision.
         assert agent.closed == [run.id]
         assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
+
+
+async def test_three_unresolved_gate_failures_reach_the_default_threshold(
+    settings: Settings,
+) -> None:
+    """The unset threshold is 3: two failures authorize fix rounds, the third asks.
+
+    The default is what production runs with, so it is pinned here: a single
+    failing gate round must not escalate — only a third unresolved failure
+    pauses the run for a Continue/Cancel decision.
+    """
+    settings.static_check_command = "make lint"
+    # escalation_threshold stays unset — the default is the value under test.
+    assert settings.escalation_threshold == 3
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    agent = FakeAgent(settings, ask=False)
+    gate = FakeGate(settings, fail_times=99)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, gate=gate
+        )
+        run = await store.create_run(RunCreate(task="Outlast the fix rounds"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+
+        await runner.execute(claimed)
+
+        # The third unresolved failure is what pauses the run for a decision.
+        paused = await store.get_run(run.id)
+        assert paused is not None
+        assert paused.status is RunStatus.NEEDS_INPUT
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["graph_decision"]
+        assert "3 time(s)" in (pending[0].body or "")
+        # The gate ran three failing rounds; only the first two reports went
+        # back into the session as authorized fix rounds.
+        assert gate.calls["precommit"] == 3
+        reports = [report for report in agent.sent_reports if report]
+        assert len(reports) == 2
+        assert "fake failure #1" in reports[0]
+        assert "fake failure #2" in reports[1]
 
 
 async def test_continue_resets_the_gate_failure_count(settings: Settings) -> None:

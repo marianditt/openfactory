@@ -395,7 +395,7 @@ class PublicConfig(BaseModel):
     virtual_keys: bool = False
     static_check_command: str = ""
     checks_auto: bool = False
-    escalation_threshold: int = 1
+    escalation_threshold: int = 3
     checks_attempts: int = 1
     ready: bool = False
     missing: list[str] = Field(default_factory=list)

@@ -115,7 +115,7 @@ status, legacy/global static-check settings, and derived factory readiness.
   "virtual_keys": true,
   "static_check_command": "",
   "checks_auto": false,
-  "escalation_threshold": 1,
+  "escalation_threshold": 3,
   "checks_attempts": 1,
   "ready": true,
   "missing": [],
