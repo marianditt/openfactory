@@ -118,6 +118,7 @@ async def lifespan(app: FastAPI):
     agent = get_agent_runner(settings, store=store)
     planner = get_agent_runner(settings, store=store, agent="planner")
     drafter = get_agent_runner(settings, store=store, agent="drafter")
+    tester = get_agent_runner(settings, store=store, agent="tester")
 
     # Drop gateway tokens whose runs are long gone, then hand every live
     # component the same async client.
@@ -135,7 +136,14 @@ async def lifespan(app: FastAPI):
 
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
         runner = GraphRunner(
-            settings, store, recorder, agent, checkpointer, planner=planner, drafter=drafter
+            settings,
+            store,
+            recorder,
+            agent,
+            checkpointer,
+            planner=planner,
+            drafter=drafter,
+            tester=tester,
         )
         worker = Worker(store, recorder, runner, RuntimeReadiness(settings))
 

@@ -96,11 +96,16 @@ const IMPLEMENT: PipelineSpec = {
       label: "Draft",
       hint: "the drafter plans the change — read-only",
     },
+    {
+      id: "tester",
+      label: "Tester",
+      hint: "the tester writes tests to falsify the plan — before any code",
+    },
     { id: "code", label: "Code", hint: "the agent implements the plan" },
     {
       id: "clarify",
       label: "Clarify",
-      hint: "a question from the drafter or the coder — your answer returns to whoever asked",
+      hint: "a question from the drafter, the tester, or the coder — your answer returns to whoever asked",
     },
     { id: "commit", label: "Commit", hint: "one commit for the whole run" },
     { id: "rebase", label: "Rebase", hint: "move it onto the latest base" },
@@ -123,6 +128,7 @@ const IMPLEMENT: PipelineSpec = {
   rows: [
     { id: "prepare" },
     { id: "draft" },
+    { id: "tester" },
     { id: "code", side: "clarify" },
     { id: "commit" },
     { id: "rebase" },
@@ -138,11 +144,18 @@ const IMPLEMENT: PipelineSpec = {
     // The happy path, spine top to bottom.
     { id: "prepare-draft", from: "prepare", to: "draft", kind: "rail" },
     {
-      id: "draft-code",
+      id: "draft-tester",
       from: "draft",
-      to: "code",
+      to: "tester",
       kind: "rail",
       condition: "plan drafted",
+    },
+    {
+      id: "tester-code",
+      from: "tester",
+      to: "code",
+      kind: "rail",
+      condition: "tests ready",
     },
     {
       id: "code-commit",
@@ -194,6 +207,20 @@ const IMPLEMENT: PipelineSpec = {
       to: "draft",
       kind: "curve",
       condition: "answered → the drafter",
+    },
+    {
+      id: "tester-clarify",
+      from: "tester",
+      to: "clarify",
+      kind: "curve",
+      condition: "tester asks",
+    },
+    {
+      id: "clarify-tester",
+      from: "clarify",
+      to: "tester",
+      kind: "curve",
+      condition: "answered → the tester",
     },
     {
       id: "code-clarify",

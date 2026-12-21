@@ -169,12 +169,14 @@ def get_agent_runner(settings: Settings, store=None, *, agent: str = IMPLEMENTER
     # test explicitly enables the test factory. The store (optional) carries
     # runtime-editable per-agent settings such as the model override.
     if settings.testing:
-        from ..testing import FakeAgent, FakeDrafterAgent, FakePlannerAgent
+        from ..testing import FakeAgent, FakeDrafterAgent, FakePlannerAgent, FakeTesterAgent
 
         if agent == PLANNER:
             return FakePlannerAgent(settings)
         if agent == DRAFTER:
             return FakeDrafterAgent(settings)
+        if agent == TESTER:
+            return FakeTesterAgent(settings)
         return FakeAgent(settings, agent=agent)
 
     from .opencode import OpenCodeAgent

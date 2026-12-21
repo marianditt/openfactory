@@ -189,6 +189,54 @@ def draft_prompt(task: str, answer: str | None, repo_context: str) -> str:
     )
 
 
+def tester_prompt(
+    task: str,
+    answer: str | None,
+    repo_context: str,
+    implementation_plan: dict | None = None,
+) -> str:
+    """The tester's round: the drafter's plan is the prompt.
+
+    The how — the falsifying-test contract and the exact result protocol
+    shapes — lives in the injected skill alone; the prompt only frames
+    this round. The plan is the whole input: the tester works from it,
+    never from an implementation, and the task wording that produced the
+    plan stays with the drafter's session — which is why ``task`` is
+    accepted and never rendered. The frame also names the one boundary
+    this round cannot state too plainly: only the declared test paths are
+    in this session's view.
+    """
+    plan_block = ""
+    if implementation_plan:
+        # The rendered lines carry the template's own indent so `dedent`
+        # strips the whole prompt uniformly; blank lines inside the plan
+        # stay truly empty, which dedent ignores for the margin.
+        plan_block = (
+            f"\n        <implementation_plan>\n"
+            f"{textwrap.indent(_render_plan(implementation_plan), 8 * ' ')}\n"
+            f"        </implementation_plan>"
+        )
+    return textwrap.dedent(
+        f"""\
+        Write the tests that would falsify the following plan's implementation.
+
+        {plan_block}
+        <repository_context>
+        {repo_context or "No additional context."}
+        </repository_context>
+
+        <clarification>
+        {answer or "No clarification was needed."}
+        </clarification>
+
+        Only the declared test paths are in your view: write test files
+        there, and nowhere else.
+
+        End with the OPENFACTORY_RESULT line.
+        """
+    )
+
+
 def fix_prompt(report: str) -> str:
     return textwrap.dedent(
         f"""\
@@ -325,6 +373,7 @@ class OpenCodeAgent:
         alias = AGENT_MODEL_ALIASES[self.agent]
         planner = self.agent == "planner"
         drafter = self.agent == "drafter"
+        tester = self.agent == "tester"
         # This agent's alias binding only: every other agent's entry keeps
         # its default, so a switch never rewrites the whole picker. The
         # bulk tool's scope rides along, generated from the workspace's
@@ -338,9 +387,10 @@ class OpenCodeAgent:
         )
         # The most specific input selects the prompt: a rebase conflict is
         # its own autonomous round, never a fix or a first implementation.
-        # The drafter's plan reaches the implementer's first round only —
-        # fix and conflict rounds keep their own report prompts, and the
-        # plan-owning roles never see a plan.
+        # The drafter's validated plan reaches the implementer's and the
+        # tester's first rounds only — fix and conflict rounds keep their
+        # own report prompts, the drafter never sees a plan, and the
+        # tester never sees the task wording that produced it.
         if conflict_report:
             prompt = conflict_prompt(conflict_report)
         elif check_report:
@@ -349,6 +399,8 @@ class OpenCodeAgent:
             prompt = plan_prompt(task, answer, repo_context)
         elif drafter:
             prompt = draft_prompt(task, answer, repo_context)
+        elif tester:
+            prompt = tester_prompt(task, answer, repo_context, implementation_plan)
         else:
             prompt = implement_prompt(task, answer, repo_context, implementation_plan)
         command = self._command(

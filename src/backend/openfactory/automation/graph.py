@@ -1,6 +1,6 @@
 """The run graph.
 
-    prepare → draft → code → commit → rebase → checks → tests → publish → review → merge → done
+    prepare → draft → tester → code → commit → rebase → checks → tests → publish → review → merge → done
 
 A run begins one of three ways: a typed prompt, a verification-only resume
 of a run cancelled at escalation (ADR 0024), or a selected GitHub issue. In
@@ -20,6 +20,16 @@ checkpointed state into the implementer's prompt; the drafter's Q&A never
 crosses roles with it. An unshaped plan fails the run loudly: the result
 protocol is a contract, and a plan that drops a step silently is worse than
 a run that stops.
+
+`tester` runs next, from the plan alone: it writes the tests that would
+falsify a buggy implementation of the drafter's plan — before any
+implementation exists. Its view is the layout manifest's declared test
+paths and nothing else, so no source crosses into its session, and its
+`changed_files` are validated against the same declared globs — a path
+outside them fails the run loudly, naming the path. It may ask the human
+one question at a time through the shared `clarify`, and the answer
+returns to its own session. The tests it writes ride the run's single
+commit like any other workspace change.
 
 `code` may also pause through `clarify` when the implementer asks a
 question; that answer goes straight back to the implementer's session.
@@ -62,6 +72,7 @@ from pydantic import ValidationError
 from ..agents.base import (
     DRAFTER,
     IMPLEMENTER,
+    TESTER,
     AgentHandle,
     AgentResult,
     AgentRunner,
@@ -72,7 +83,7 @@ from ..config import Settings
 from ..connectors.github import issue_number
 from ..connectors.repos import RebaseResult, RepoProvider, get_repo_provider
 from ..events import EventRecorder
-from ..layout import glob_matches, load_layout
+from ..layout import Layout, glob_matches, load_layout, parse_layout
 
 # The escalation gate choices live in `models`: the store recognizes a run
 # cancelled at escalation by them, so they are domain constants, not graph
@@ -88,7 +99,7 @@ from ..models import (
 )
 from ..reports import sanitize_report
 from ..store import Store
-from ..views import role_view
+from ..views import projected_paths, role_view
 from .state import RunState
 
 # Choices offered by the `pr_review` interrupt. Decisions are deterministic
@@ -135,6 +146,10 @@ class GraphDeps:
     # The read-only drafter whose plan the implementer codes against; one
     # persistent session per (run, agent), like every role.
     drafter: AgentRunner
+    # The tester whose falsifying tests are written from the drafter's
+    # plan, before any implementation exists; one persistent session per
+    # (run, agent), like every role.
+    tester: AgentRunner
     gate: GateRunner
 
 
@@ -162,6 +177,28 @@ def _repo_context(workspace: Path, hidden: tuple[str, ...] = ()) -> str:
             files.append(rel)
     listing = "\n".join(files)
     return f"Files:\n{listing}\n\nREADME:\n{readme}".strip()
+
+
+def _tester_context(workspace: Path, layout: Layout) -> str:
+    """The tester's repository listing: the declared test paths alone.
+
+    The same declared globs that bound the tester's view bound this
+    listing: every file it names is a test path the tester may touch,
+    and nothing else crosses — no source, no README, not even the
+    manifest that names the bounds. The scaffold directories its globs
+    are anchored under are named alongside, so the tester can create
+    new tests where they are declared even where none exist yet.
+    """
+    view = role_view(TESTER, layout)
+    files = projected_paths(workspace, layout, TESTER)
+    listing = "\n".join(files) or "(no test files exist yet — write the first ones)"
+    parts = [f"Files:\n{listing}"]
+    if view.scaffold:
+        parts.append(
+            "Scaffolded test directories (create new tests there):\n"
+            + "\n".join(f"- {rel}" for rel in view.scaffold)
+        )
+    return "\n\n".join(parts)
 
 
 def _pr_body(state: RunState) -> str:
@@ -209,6 +246,7 @@ def build_graph(deps: GraphDeps, checkpointer):
     recorder = deps.recorder
     agent = deps.agent
     drafter = deps.drafter
+    tester = deps.tester
     gate = deps.gate
 
     async def emit(run_id: str, type: str, message: str | None = None, data: dict | None = None):
@@ -295,10 +333,13 @@ def build_graph(deps: GraphDeps, checkpointer):
         # The implementer never sees the tests: the same declared globs
         # that bound the tester's view hide every test path from the
         # implementer's listing, so its rounds carry the blind context.
-        # The full listing stays with the read-only roles that keep the
-        # full view, and both are frozen here — one pass, one contract.
+        # The tester never sees the source: its listing is the declared
+        # test paths alone. The full listing stays with the read-only
+        # roles that keep the full view, and all three are frozen here —
+        # one pass, one contract.
         hidden = role_view(IMPLEMENTER, layout).deny
         blind_context = _repo_context(workspace, hidden) if hidden else context
+        tester_context = _tester_context(workspace, layout)
         # The issue entry point: the workflow — never the agent — pulls the
         # selected issue with the backend-owned token, and the content becomes
         # the agent prompt (see `code`). Only text crosses toward the session,
@@ -325,6 +366,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             "base_sha": base_sha,
             "repo_context": context,
             "repo_context_blind": blind_context,
+            "repo_context_tests": tester_context,
             "issue_text": issue_text,
         }
 
@@ -433,6 +475,113 @@ def build_graph(deps: GraphDeps, checkpointer):
             "summary": result.summary or plan["goal"],
         }
 
+    async def write_tests(state: RunState) -> RunState:
+        """One testing round: a question, or the falsifying tests.
+
+        The tester writes the tests that would falsify a buggy
+        implementation of the drafter's plan — before any implementation
+        exists, from the plan alone, at the paths the layout manifest
+        declares as tests. Its context is frozen at `prepare` and carries
+        only those paths, so the plan is the one input the round works
+        from. A question pauses through `clarify` and the human's answer
+        returns to this same session; anything the tester asked stays
+        between it and the human. A done round validates every changed
+        path against the declared test globs — a path outside them fails
+        the run loudly, naming it — and the tests ride the run's single
+        commit like any other workspace change.
+        """
+        run_id = state["run_id"]
+        await emit(run_id, "phase.started", "Writing the tests", {"phase": "tester"})
+
+        async def agent_emit(*args, **kwargs):
+            return await emit(run_id, *args, **kwargs)
+
+        # The session persists across rounds; the handle rides the state.
+        handle = await tester.open(run_id, emit=agent_emit)
+        result = None
+        for attempt in range(settings.agent_rate_limit_retries + 1):
+            result = await tester.send(
+                handle,
+                task=state.get("issue_text") or state["task"],
+                answer=state.get("answer"),
+                check_report=None,
+                implementation_plan=state.get("implementation_plan"),
+                workspace=Path(state["workspace"]),
+                repo_context=state.get("repo_context_tests") or "",
+                emit=agent_emit,
+                run_id=run_id,
+            )
+            if result.status != "rate_limited":
+                break
+            if attempt < settings.agent_rate_limit_retries:
+                wait = settings.agent_rate_limit_backoff * (attempt + 1)
+                await emit(
+                    run_id,
+                    "log",
+                    f"Rate limited; retrying in {wait}s",
+                    {"stream": "system", "phase": "tester", "retry": attempt + 1},
+                )
+                await asyncio.sleep(wait)
+        if result is not None and result.status == "rate_limited":
+            raise RuntimeError(
+                result.error or "the tester stayed rate-limited; try again later"
+            )
+        if result.status == "error":
+            raise RuntimeError(result.error or "the tester failed")
+        if result.status == "question":
+            question = result.question or result.text or "Could you clarify what you want?"
+            await emit(
+                run_id,
+                "phase.finished",
+                "Waiting for clarification",
+                {"phase": "tester", "status": "question"},
+            )
+            return {
+                "agent_handles": {
+                    **(state.get("agent_handles") or {}),
+                    TESTER: handle.to_dict(),
+                },
+                # The answer was consumed by this round; the session keeps
+                # every earlier question and answer in context.
+                "answer": None,
+                "question": question,
+                # Who asked: the clarify resume routes the answer back into
+                # the asking role's own session.
+                "question_agent": TESTER,
+            }
+        if result.status != "done":
+            raise RuntimeError(f"the tester returned an unknown status: {result.status}")
+
+        # Parse-only, never the full validation: `prepare` already judged
+        # the tree, and this re-read happens mid-run, while the run
+        # itself is changing the tree. The declared test globs decide
+        # what the tester may report — anything outside them fails the
+        # run loudly, naming the path and the declared globs.
+        view = role_view(TESTER, parse_layout(Path(state["workspace"])))
+        offenders = [path for path in result.changed_files if view.owns(path) is None]
+        if offenders:
+            declared = ", ".join(view.include) or "none declared"
+            raise RuntimeError(
+                "the tester's changed_files must match a declared test glob; "
+                f"outside them: {', '.join(offenders)} "
+                f"(declared test globs: {declared})"
+            )
+        await emit(
+            run_id,
+            "phase.finished",
+            "Tests ready",
+            {"phase": "tester", "status": "done", "tests": list(result.changed_files)},
+        )
+        return {
+            "agent_handles": {
+                **(state.get("agent_handles") or {}),
+                TESTER: handle.to_dict(),
+            },
+            "answer": None,
+            "question": None,
+            "question_agent": None,
+        }
+
     async def clarify(state: RunState) -> RunState:
         """Relay one role's question to the human, tagged for its return.
 
@@ -446,7 +595,12 @@ def build_graph(deps: GraphDeps, checkpointer):
             return {"answer": None}
         run_id = state["run_id"]
         asker = str(state.get("question_agent") or IMPLEMENTER)
-        return_to = "draft" if asker == DRAFTER else "code"
+        if asker == DRAFTER:
+            return_to = "draft"
+        elif asker == TESTER:
+            return_to = "tester"
+        else:
+            return_to = "code"
         await emit(run_id, "phase.started", "Clarification needed", {"phase": "clarify"})
         answer = interrupt(
             {
@@ -1125,7 +1279,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         # agent's own runner — so the workflow owns the cleanup. Failure
         # and cancellation paths close in the runner; anything still left
         # over is reconciled at startup.
-        closers = {IMPLEMENTER: agent, DRAFTER: drafter}
+        closers = {IMPLEMENTER: agent, DRAFTER: drafter, TESTER: tester}
         for handle in handles_of(state):
             try:
                 await closers.get(str(handle.agent or IMPLEMENTER), agent).close(handle)
@@ -1143,6 +1297,11 @@ def build_graph(deps: GraphDeps, checkpointer):
     def after_draft(state: RunState) -> str:
         if state.get("question"):
             return "clarify"
+        return "tester"
+
+    def after_tester(state: RunState) -> str:
+        if state.get("question"):
+            return "clarify"
         return "code"
 
     def after_code(state: RunState) -> str:
@@ -1152,7 +1311,12 @@ def build_graph(deps: GraphDeps, checkpointer):
 
     def after_clarify(state: RunState) -> str:
         """The answer returns to the asking role's own session."""
-        return "draft" if state.get("question_agent") == DRAFTER else "code"
+        asker = state.get("question_agent")
+        if asker == DRAFTER:
+            return "draft"
+        if asker == TESTER:
+            return "tester"
+        return "code"
 
     def after_gate(state: RunState, next_ok: str) -> str:
         if state.get("check_report"):
@@ -1179,6 +1343,7 @@ def build_graph(deps: GraphDeps, checkpointer):
     for name, node in (
         ("prepare", prepare),
         ("draft", draft),
+        ("tester", write_tests),
         ("clarify", clarify),
         ("code", code),
         ("commit", commit),
@@ -1196,7 +1361,10 @@ def build_graph(deps: GraphDeps, checkpointer):
     graph.add_edge(START, "prepare")
     graph.add_edge("prepare", "draft")
     graph.add_conditional_edges(
-        "draft", after_draft, {"clarify": "clarify", "code": "code"}
+        "draft", after_draft, {"clarify": "clarify", "tester": "tester"}
+    )
+    graph.add_conditional_edges(
+        "tester", after_tester, {"clarify": "clarify", "code": "code"}
     )
     graph.add_conditional_edges(
         "code", after_code, {"clarify": "clarify", "commit": "commit"}
@@ -1204,7 +1372,9 @@ def build_graph(deps: GraphDeps, checkpointer):
     # A clarification answer is context, not a failed gate: it never
     # escalates, and it returns to whichever role's session asked.
     graph.add_conditional_edges(
-        "clarify", after_clarify, {"draft": "draft", "code": "code"}
+        "clarify",
+        after_clarify,
+        {"draft": "draft", "tester": "tester", "code": "code"},
     )
     graph.add_edge("commit", "rebase")
     graph.add_edge("rebase", "checks")

@@ -250,6 +250,60 @@ def test_implement_prompt_carries_the_drafted_plan() -> None:
     assert "Focus on the implementation" in plain
 
 
+def test_tester_prompt_carries_the_plan_as_the_prompt() -> None:
+    # Imported locally, like the planner's prompt test: a module-level
+    # import would put a `test*`-named function into this module's
+    # namespace, and pytest would collect the prompt itself as a test.
+    from openfactory.agents.opencode import tester_prompt
+
+    plan = {
+        "goal": "Add a report module",
+        "interfaces": [
+            {
+                "signature": "def describe() -> str",
+                "contract": "Returns a short summary; never raises.",
+                "location": "src/demo/factory_report.py",
+            }
+        ],
+        "acceptance_criteria": ["describe() mentions OpenFactory"],
+        "steps": ["Add the module", "Cover it with a test"],
+        "known_bugs": ["describe() drops the task context"],
+        "pseudo_code": "def describe(): return TASK",
+    }
+    # A single-line repo context, because `dedent` strips the template's
+    # indent only when every line shares it (see the implementer's test).
+    task = "This task wording stays with the drafter"
+    prompt = tester_prompt(task, None, "Files: a.py", plan)
+
+    # The drafter's plan is the whole input: rendered whole, guidance
+    # marked, and the task wording that produced it never crossing.
+    assert "Write the tests that would falsify" in prompt
+    assert "<implementation_plan>" in prompt
+    assert "Goal: Add a report module" in prompt
+    assert "def describe() -> str (src/demo/factory_report.py)" in prompt
+    assert "describe() mentions OpenFactory" in prompt
+    assert "Known bugs to cover with regression tests:" in prompt
+    assert "def describe(): return TASK" in prompt
+    assert task not in prompt
+    # The frame names the one boundary this round carries: only the
+    # declared test paths are in this session's view.
+    assert "Only the declared test paths are in your view" in prompt
+    assert "OPENFACTORY_RESULT" in prompt
+    # The plan block dedents with the template: it never carries an indent
+    # of its own, and it sits before the repository context.
+    assert "        <implementation_plan>" not in prompt
+    assert "\nGoal: Add a report module\n" in prompt
+    assert prompt.index("<implementation_plan>") < prompt.index("<repository_context>")
+
+    # A clarification answer reaches the tester's own resumed round.
+    resumed = tester_prompt(task, "Cover the demo module", "Files: a.py", plan)
+    assert "Cover the demo module" in resumed
+    # A plan-less round keeps the frame without an empty plan block.
+    plain = tester_prompt(task, None, "Files:\n- a.py")
+    assert "<implementation_plan>" not in plain
+    assert "Write the tests that would falsify" in plain
+
+
 def test_conflict_prompt_carries_the_resolution_contract() -> None:
     report = ConflictReport(
         base_branch="main",

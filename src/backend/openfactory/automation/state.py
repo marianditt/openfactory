@@ -18,6 +18,13 @@ class RunState(TypedDict, total=False):
     # the full view, and no declared test path ever reaches the
     # implementer's session through either.
     repo_context_blind: str | None
+    # The tester's listing: the declared test paths alone, plus the
+    # scaffold directories its globs are anchored under — no source, no
+    # README, nothing else. The tester node carries this one; the
+    # drafter's plan, never an implementation, is what its tests are
+    # written against, so nothing outside the declared test paths ever
+    # reaches the tester's session through it.
+    repo_context_tests: str | None
     # The selected issue's full text, pulled by `prepare` with the
     # backend-owned token. When set, it — not the short task label — is the
     # agent prompt: selecting an issue is a dispatch entry point, and the
