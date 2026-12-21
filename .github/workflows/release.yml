@@ -28,13 +28,13 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: cli/go.mod
+          go-version-file: src/cli/go.mod
           # The CLI module is stdlib-only: no go.sum, nothing to cache.
           cache: false
       - run: go vet ./...
-        working-directory: cli
+        working-directory: src/cli
       - run: go test ./...
-        working-directory: cli
+        working-directory: src/cli
 
       - uses: actions/setup-node@v4
         with:
@@ -137,17 +137,17 @@ jobs:
         run: |
           set -eu
           mkdir -p release
-          cd cli
+          cd src/cli
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
             -ldflags "-s -w -X github.com/marianditt/openfactory/cli/internal/version.Version=${{ steps.semver.outputs.version }}" \
-            -o ../release/openfactory-linux-amd64 ./cmd/openfactory
-          cd ../release
+            -o ../../release/openfactory-linux-amd64 ./cmd/openfactory
+          cd ../../release
           sha256sum openfactory-linux-* > checksums.txt
 
       - name: render the release Compose file
         run: |
           sed "s/__VERSION__/${{ steps.semver.outputs.version }}/g" \
-            cli/internal/assets/compose.release.yaml > release/compose.yaml
+            src/cli/internal/assets/compose.release.yaml > release/compose.yaml
       - name: publish the GitHub release
         uses: softprops/action-gh-release@v2
         with:

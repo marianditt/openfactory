@@ -19,6 +19,10 @@ apps:
     path: src/backend
     tests:
       - src/backend/tests/**
+  cli:
+    path: src/cli
+    tests:
+      - src/cli/**/*_test.go
   frontend:
     path: src/frontend
     tests:

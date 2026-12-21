@@ -14,7 +14,7 @@ install: ## Install backend (uv workspace) and cockpit (pnpm) dependencies
 	cd src/frontend && pnpm install
 
 cli: ## Build the openfactory CLI into ./bin
-	cd cli && go build -o ../bin/openfactory ./cmd/openfactory
+	cd src/cli && go build -o ../../bin/openfactory ./cmd/openfactory
 
 dev-backend: ## Run the backend on :8000 (the test factory is opt-in: OPENFACTORY_TESTING=1)
 	OPENFACTORY_TESTING=$${OPENFACTORY_TESTING:-0} $(UV) run uvicorn openfactory.api.app:app --reload --port 8000
@@ -45,14 +45,14 @@ test: ## Run every suite: backend pytest, cockpit UI tests, and the Go CLI
 	$(MAKE) test-cli
 
 test-cli: ## Run the Go CLI tests
-	cd cli && go test ./...
+	cd src/cli && go test ./...
 
 test-cockpit: ## Run the cockpit UI tests (vitest + jsdom)
 	cd src/frontend && pnpm test
 
 lint: ## Lint backend, vet the CLI, and typecheck the cockpit
 	$(UV) run ruff check src/backend
-	cd cli && go vet ./...
+	cd src/cli && go vet ./...
 	cd src/frontend && pnpm typecheck
 
 demo: ## Fire a demo run at a locally running backend

@@ -12,7 +12,7 @@ is meant to be extended by others.
 
 ## Decision
 
-- One **monorepo**: `src/backend/` (Python), `src/frontend/` (React/TS), `docker/`, `fixtures/`, `docs/`.
+- One **monorepo**: `src/backend/` (Python), `src/cli/` (Go), `src/frontend/` (React/TS), `docker/`, `fixtures/`, `docs/`.
 - The backend is a **modular monolith**: FastAPI + an in-process worker, with state, queue, events,
   repos, agents, and sandbox behind interfaces. Extract a worker process or swap backends later.
 - Treat OpenFactory as an **integrated development factory** (a runtime + connectors + declarative

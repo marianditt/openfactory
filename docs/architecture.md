@@ -92,7 +92,7 @@ time, this is simple and adequate.
   aliases to concrete models, attaches the upstream credential and session
   header, and streams the response back.
 - `paths` / `manifest` — canonical state layout and the manifest schema. The
-  lifecycle CLI is a separate Go module in `cli/`; connector scaffolding ships
+  lifecycle CLI is a separate Go module in `src/cli/`; connector scaffolding ships
   as a documented template instead of generated code.
 - `system` — release version reporting and cockpit-driven stack upgrades.
 - `setup` / `runtimes` — cockpit-driven activation: readiness, runtime and repository
@@ -108,7 +108,8 @@ member. This keeps one lockfile and one virtualenv for local development while l
 extract shared packages (protocol, connector SDK) without moving the world. The root
 `openfactory.yaml` declares the same layout contract OpenFactory enforces on the repositories it
 runs: the `apps:` registry maps each app's source directory and test files — the backend
-(`src/backend`, tests `src/backend/tests/**`) and the cockpit (`src/frontend`, tests
+(`src/backend`, tests `src/backend/tests/**`), the CLI (`src/cli`, tests
+`src/cli/**/*_test.go`), and the cockpit (`src/frontend`, tests
 `src/frontend/src/**/*.test.{ts,tsx}`). The cockpit is a separate pnpm project under `src/frontend/`.
 Runtime is packaged with Docker images built from each directory.
 
