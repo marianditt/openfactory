@@ -28,7 +28,7 @@ and a light glow.
 ## Consequences
 
 - Live vs. idle state is legible at a glance without reading text.
-- The design tokens live in `cockpit/tailwind.config.js`; new components must reuse `surface`,
+- The design tokens live in `src/frontend/tailwind.config.js`; new components must reuse `surface`,
   `control-shell`, `glow-text`, and the `glow` shadow scale for consistency.
 - Accessibility relies on contrast and focus rings (`ring-glow`); glow is decorative, never the sole
   signal (status also has labels/icons).

@@ -19,3 +19,7 @@ apps:
     path: src/backend
     tests:
       - src/backend/tests/**
+  frontend:
+    path: src/frontend
+    tests:
+      - src/frontend/src/**/*.test.{ts,tsx}

@@ -306,7 +306,7 @@ commit.
 
 Static checks are defined per repository. The gate runs a repo's configured checks after rebase and only when the repo is touched (static diff against the recorded base / uncommitted changes is non-empty).
 
-All three endpoints read/write `{ "checks": [...], "setup_command": "..." }` (defaults to the configured default repo when `repo` is omitted). `setup_command` is an optional idempotent shell command run in a subshell in the gate container before each check (a `cd` in setup does not move the check's working directory) — use it to install dependencies (e.g. `uv sync --all-extras && cd cockpit && pnpm install --frozen-lockfile`). Installed files must be git-ignored, since the commit stages untracked files.
+All three endpoints read/write `{ "checks": [...], "setup_command": "..." }` (defaults to the configured default repo when `repo` is omitted). `setup_command` is an optional idempotent shell command run in a subshell in the gate container before each check (a `cd` in setup does not move the check's working directory) — use it to install dependencies (e.g. `uv sync --all-extras && cd src/frontend && pnpm install --frozen-lockfile`). Installed files must be git-ignored, since the commit stages untracked files.
 
 ### `GET /api/repo-checks?repo=owner/name`
 Returns the saved configuration for the repository.

@@ -50,7 +50,7 @@ src/backend/       Python control plane
     db.py/store.py  SQLite schema, migrations, persistence
     worker.py       in-process queue (one job at a time)
   tests/           the backend's pytest suite
-cockpit/            React + TypeScript cockpit
+src/frontend/      React + TypeScript cockpit (pnpm project)
   src/
     pages/          Runs, Run detail, Inbox, Settings
     components/     nav, composer, phase graph, log stream, diff, interrupts, PR card
@@ -63,9 +63,10 @@ docs/               Architecture, API, OpenCode integration, models, roadmap, AD
 scripts/            Installer, demo, smoke test, sandbox verification
 ```
 
-The root `openfactory.yaml` is the workspace layout manifest: its `apps:` registry
-declares `src/backend` as the backend app's source directory and
-`src/backend/tests/**` as its test files — the same contract OpenFactory enforces on
+The root `openfactory.yaml` is the workspace layout manifest: its `apps:` registry declares
+each app's source directory and test files — the backend (`src/backend`, tests
+`src/backend/tests/**`) and the cockpit (`src/frontend`, tests
+`src/frontend/src/**/*.test.{ts,tsx}`) — the same contract OpenFactory enforces on
 the repositories it runs (see `fixtures/demo-repo/openfactory.yaml` for the schema).
 
 ## Set up a development environment
@@ -80,7 +81,7 @@ make cli              # builds ./bin/openfactory from cli/
 `make install` installs the backend workspace and cockpit dependencies; `make cli` builds the
 lifecycle CLI. The cockpit's dev-only test toolchain (vitest, jsdom, Testing Library) installs the
 same way; the first `pnpm install` after a cockpit dependency change refreshes
-`cockpit/pnpm-lock.yaml`, so commit the refreshed lockfile alongside `package.json` to keep image
+`src/frontend/pnpm-lock.yaml`, so commit the refreshed lockfile alongside `package.json` to keep image
 and CI installs pinned. A local env file is optional for test-factory work; copy `.env.example` to
 `.openfactory/.env` (or a root `.env` for quick overrides) when you need non-default settings.
 Generated project state — manifest, secrets, Compose stack, gateway config, plugins, and data —
@@ -125,7 +126,7 @@ Run these before opening a pull request:
 ```bash
 make test             # pytest src/backend/tests + cockpit UI tests + go test ./... (cli)
 make lint             # ruff + go vet + cockpit tsc --noEmit
-cd cockpit && pnpm build   # production build
+cd src/frontend && pnpm build   # production build
 ```
 
 End-to-end and sandbox checks (need a running stack/Docker):

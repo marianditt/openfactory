@@ -11,7 +11,7 @@ help: ## Show available targets
 
 install: ## Install backend (uv workspace) and cockpit (pnpm) dependencies
 	$(UV) sync --all-packages --all-extras
-	cd cockpit && pnpm install
+	cd src/frontend && pnpm install
 
 cli: ## Build the openfactory CLI into ./bin
 	cd cli && go build -o ../bin/openfactory ./cmd/openfactory
@@ -20,7 +20,7 @@ dev-backend: ## Run the backend on :8000 (the test factory is opt-in: OPENFACTOR
 	OPENFACTORY_TESTING=$${OPENFACTORY_TESTING:-0} $(UV) run uvicorn openfactory.api.app:app --reload --port 8000
 
 dev-cockpit: ## Run the cockpit dev server on :5173
-	cd cockpit && pnpm dev
+	cd src/frontend && pnpm dev
 
 agent-image: ## Build the minimal OpenCode agent sandbox image
 	docker build -t $${OPENFACTORY_AGENT_IMAGE:-openfactory-agent:dev} docker/agent
@@ -48,12 +48,12 @@ test-cli: ## Run the Go CLI tests
 	cd cli && go test ./...
 
 test-cockpit: ## Run the cockpit UI tests (vitest + jsdom)
-	cd cockpit && pnpm test
+	cd src/frontend && pnpm test
 
 lint: ## Lint backend, vet the CLI, and typecheck the cockpit
 	$(UV) run ruff check src/backend
 	cd cli && go vet ./...
-	cd cockpit && pnpm typecheck
+	cd src/frontend && pnpm typecheck
 
 demo: ## Fire a demo run at a locally running backend
 	./scripts/demo.sh

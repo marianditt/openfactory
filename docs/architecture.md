@@ -107,8 +107,9 @@ The repo is a single **uv workspace** rooted at `pyproject.toml`; `src/backend/`
 member. This keeps one lockfile and one virtualenv for local development while leaving room to
 extract shared packages (protocol, connector SDK) without moving the world. The root
 `openfactory.yaml` declares the same layout contract OpenFactory enforces on the repositories it
-runs: the `apps:` registry maps `src/backend` as the backend app's source and
-`src/backend/tests/**` as its test files. The cockpit is a separate pnpm project under `cockpit/`.
+runs: the `apps:` registry maps each app's source directory and test files — the backend
+(`src/backend`, tests `src/backend/tests/**`) and the cockpit (`src/frontend`, tests
+`src/frontend/src/**/*.test.{ts,tsx}`). The cockpit is a separate pnpm project under `src/frontend/`.
 Runtime is packaged with Docker images built from each directory.
 
 ### Cockpit

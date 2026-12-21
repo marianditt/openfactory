@@ -6,6 +6,11 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     environment: "jsdom",
+    // Mirrors the root manifest's declared test glob for this app
+    // (`src/frontend/src/**/*.test.{ts,tsx}` in openfactory.yaml,
+    // project-root-relative here): exactly the files the factory counts
+    // as this app's tests are the ones vitest runs.
+    include: ["src/**/*.test.{ts,tsx}"],
     setupFiles: ["src/test/setup.ts"],
   },
 });
