@@ -36,7 +36,7 @@ func TestIsCheckout(t *testing.T) {
 
 func TestFindCheckoutWalksUp(t *testing.T) {
 	root := fakeCheckout(t, t.TempDir())
-	nested := filepath.Join(root, "cockpit", "src")
+	nested := filepath.Join(root, "src", "frontend")
 	if err := os.MkdirAll(nested, 0o755); err != nil {
 		t.Fatal(err)
 	}

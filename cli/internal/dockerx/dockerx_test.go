@@ -17,7 +17,7 @@ func TestImageRefsFromCompose(t *testing.T) {
 		"  backend:\n" +
 		"    image: \"ghcr.io/marianditt/openfactory-backend:v1.2.3\"\n" +
 		"  cockpit:\n" +
-		"    build: ./cockpit\n" +
+		"    build: ./src/frontend\n" +
 		"networks:\n" +
 		"  default: {}\n"
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {

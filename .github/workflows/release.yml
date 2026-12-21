@@ -41,11 +41,11 @@ jobs:
           node-version: 22
       - run: npm install -g pnpm@12.8.2
       - run: pnpm install --frozen-lockfile
-        working-directory: cockpit
+        working-directory: src/frontend
       - run: pnpm typecheck
-        working-directory: cockpit
+        working-directory: src/frontend
       - run: pnpm test
-        working-directory: cockpit
+        working-directory: src/frontend
 
   release:
     needs: test
@@ -129,7 +129,7 @@ jobs:
             docker push "ghcr.io/marianditt/openfactory-$name:$SHA_TAG"
           }
           build_and_push backend ./src/backend --build-arg "OPENFACTORY_VERSION=$VERSION"
-          build_and_push cockpit ./cockpit
+          build_and_push cockpit ./src/frontend
           build_and_push agent ./docker/agent
           build_and_push gate ./docker/checks
 

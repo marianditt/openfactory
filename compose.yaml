@@ -52,7 +52,7 @@ services:
       - agent
 
   cockpit:
-    build: ${OPENFACTORY_COCKPIT_CONTEXT:-./cockpit}
+    build: ${OPENFACTORY_COCKPIT_CONTEXT:-./src/frontend}
     restart: unless-stopped
     ports:
       - "${OPENFACTORY_COCKPIT_PORT:-5173}:80"

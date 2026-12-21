@@ -21,8 +21,8 @@ The suite is organized by what a test proves; each feature owns its own module.
 
 | Tier | What it proves | Where |
 | --- | --- | --- |
-| **Unit** | Pure helpers and parsers: setup/readiness, connection checks, OpenCode event parsing, manifest rendering, settings resolution, connector config, checks discovery/resolution, and the cockpit's diff parsing and formatting. | `src/backend/tests/test_setup.py`, `test_opencode.py`, `test_checks.py`, `test_config.py`, `test_manifest.py`, `test_model_connectors.py`, `cockpit/src/lib/*.test.ts` |
-| **Component** | One collaborator in isolation: SQLite store/queue, virtual-key broker, Docker sandbox command construction, the persistent-session runtime (`open`/`send`/`close`), the containerized gate, GitHub client auth/ref parsing, per-agent model persistence, and the cockpit's status badges, run list filters, and choice-only interrupt panel. | `src/backend/tests/test_store.py`, `test_github.py`, `test_opencode.py`, `test_checks.py`, `test_sandbox.py`, `test_tokens.py`, `test_agent_models.py`, `cockpit/src/components/*.test.tsx` |
+| **Unit** | Pure helpers and parsers: setup/readiness, connection checks, OpenCode event parsing, manifest rendering, settings resolution, connector config, checks discovery/resolution, and the cockpit's diff parsing and formatting. | `src/backend/tests/test_setup.py`, `test_opencode.py`, `test_checks.py`, `test_config.py`, `test_manifest.py`, `test_model_connectors.py`, `src/frontend/src/lib/*.test.ts` |
+| **Component** | One collaborator in isolation: SQLite store/queue, virtual-key broker, Docker sandbox command construction, the persistent-session runtime (`open`/`send`/`close`), the containerized gate, GitHub client auth/ref parsing, per-agent model persistence, and the cockpit's status badges, run list filters, and choice-only interrupt panel. | `src/backend/tests/test_store.py`, `test_github.py`, `test_opencode.py`, `test_checks.py`, `test_sandbox.py`, `test_tokens.py`, `test_agent_models.py`, `src/frontend/src/components/*.test.tsx` |
 | **Integration** | Collaborators wired together: GitHub provider against a local bare remote + mocked API, plugin registry loading, the full LangGraph with the test agent, test gate, and fixture repository — including the check-fix loop, the human escalation interrupt, and cancellation (on node entry, mid-node, and over a pending question); the plan graph with the fake planner and fake issue tracker — the interview, the confirm decision, the revise loop, and filing; and the respond, retry, resume-verification, and diagnostics routes over a wired app. | `src/backend/tests/test_github.py`, `test_graph.py`, `test_plan.py`, `test_plugins.py`, `test_interrupts_api.py`, `test_runs_api.py`, `test_diagnostics_api.py` |
 | **Acceptance** | User-visible flows: `openfactory up` seeds a valid state directory (manifest, `.env`, gateway config, Compose stack); the cockpit connects a repository and runtime to activate the factory; the committed stack honors the split-network and secret-handling contracts; a run reaches PR review and merge; `reset` removes generated state. | `cli/internal/...` Go tests, `src/backend/tests/test_setup.py`, `test_stack.py`, `test_pr_review.py`, `test_system.py` |
 | **End-to-end** | A real process boundary: smoke run against a running backend, the split-network boundary check (agent network internal, gate network egress-enabled), and live `doctor` connectivity checks. | `scripts/smoke_backend.py`, `scripts/verify_sandbox.sh`, `openfactory doctor` |
@@ -33,7 +33,7 @@ The suite is organized by what a test proves; each feature owns its own module.
 make install         # backend (uv sync) + cockpit (pnpm) dependencies
 make test            # backend pytest + cockpit UI tests + Go CLI tests
 make lint            # ruff + go vet + cockpit typecheck
-cd cockpit && pnpm build
+cd src/frontend && pnpm build
 ```
 
 The default suite needs no model key, no GitHub token, and no Docker. It does include the tests
@@ -41,7 +41,7 @@ that exercise the Docker CLI — the backend's upgrade path and the CLI's no-sud
 gate-network idempotence — which skip honestly (rather than fake the daemon) on a host without it.
 The cockpit's dev-only test toolchain (vitest, jsdom, Testing Library) installs via `make install`;
 the first `pnpm install` after a cockpit dependency change refreshes
-`cockpit/pnpm-lock.yaml`, so commit the refreshed lockfile alongside `package.json`. Tests that
+`src/frontend/pnpm-lock.yaml`, so commit the refreshed lockfile alongside `package.json`. Tests that
 need the test factory opt in explicitly:
 
 ```python

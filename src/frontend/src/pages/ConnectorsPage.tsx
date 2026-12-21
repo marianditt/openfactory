@@ -300,7 +300,7 @@ function StaticChecksCard({ repo }: { repo: string | null }) {
             id="checks-setup"
             value={setupCommand}
             onChange={(e) => { setSetupCommand(e.target.value); setDirty(true); }}
-            placeholder="uv sync --all-extras && cd cockpit && pnpm install --frozen-lockfile"
+            placeholder="uv sync --all-extras && cd src/frontend && pnpm install --frozen-lockfile"
             rows={3}
             className="w-full rounded-lg border border-midnight-600/70 bg-midnight-900/80 p-2 font-mono text-xs text-ink placeholder:text-ink-faint"
           />
