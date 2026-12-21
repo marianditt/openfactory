@@ -75,7 +75,7 @@ func TestEnsureStateSeedsDefaultsOnce(t *testing.T) {
 
 func TestEnsureStateDevCopiesCheckoutCompose(t *testing.T) {
 	checkout := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(checkout, "backend"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(checkout, "src", "backend"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(checkout, "compose.yaml"), []byte("name: dev-stack\n"), 0o644); err != nil {

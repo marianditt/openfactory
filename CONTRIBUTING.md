@@ -34,8 +34,8 @@ cli/               The openfactory CLI — one static Go binary
   cmd/openfactory/ entrypoint and command dispatch
   internal/        state resolution, bootstrap, compose/docker wrappers, upgrade
   internal/assets/ the release Compose template, default gateway config, completions
-backend/           Python control plane
-  src/openfactory/
+src/backend/       Python control plane
+  openfactory/
     api/            FastAPI routes + SSE
     automation/     LangGraph graph, runner, state
     agents/         production OpenCode agent runner
@@ -49,6 +49,7 @@ backend/           Python control plane
     config.py       pydantic settings
     db.py/store.py  SQLite schema, migrations, persistence
     worker.py       in-process queue (one job at a time)
+  tests/           the backend's pytest suite
 cockpit/            React + TypeScript cockpit
   src/
     pages/          Runs, Run detail, Inbox, Settings
@@ -61,6 +62,11 @@ fixtures/           Fixture repo used only by the test factory
 docs/               Architecture, API, OpenCode integration, models, roadmap, ADRs
 scripts/            Installer, demo, smoke test, sandbox verification
 ```
+
+The root `openfactory.yaml` is the workspace layout manifest: its `apps:` registry
+declares `src/backend` as the backend app's source directory and
+`src/backend/tests/**` as its test files — the same contract OpenFactory enforces on
+the repositories it runs (see `fixtures/demo-repo/openfactory.yaml` for the schema).
 
 ## Set up a development environment
 
@@ -117,7 +123,7 @@ component, integration, acceptance, and end-to-end tiers.
 Run these before opening a pull request:
 
 ```bash
-make test             # pytest backend/tests + cockpit UI tests + go test ./... (cli)
+make test             # pytest src/backend/tests + cockpit UI tests + go test ./... (cli)
 make lint             # ruff + go vet + cockpit tsc --noEmit
 cd cockpit && pnpm build   # production build
 ```
@@ -154,7 +160,7 @@ GitHub Release.
 Connector plugins are Python modules dropped into `<state>/openfactory_plugins/` (or the path in
 `OPENFACTORY_PLUGIN_PATH`); they are imported at backend startup and register themselves with
 `register_model_connector` or `register_repo_provider`. Copy the pattern from an existing connector
-in `backend/src/openfactory/connectors/models.py`, then select yours with
+in `src/backend/openfactory/connectors/models.py`, then select yours with
 `OPENFACTORY_MODEL_CONNECTOR` / `OPENFACTORY_REPO_CONNECTOR`. See
 [`docs/models.md`](docs/models.md) and
 [`docs/architecture.md`](docs/architecture.md#11-extension-points).

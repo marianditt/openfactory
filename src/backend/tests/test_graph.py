@@ -24,7 +24,7 @@ from openfactory.models import (
 from openfactory.store import Store
 from openfactory.testing import FakeAgent, FakeGate, FixtureRepoProvider
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 register_repo_provider("fixture", FixtureRepoProvider)

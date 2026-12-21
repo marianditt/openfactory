@@ -103,10 +103,13 @@ time, this is simple and adequate.
 
 ### Packaging
 
-The repo is a single **uv workspace** rooted at `pyproject.toml`; `backend/` is the first member.
-This keeps one lockfile and one virtualenv for local development while leaving room to extract
-shared packages (protocol, connector SDK) without moving the world. The cockpit is a separate pnpm
-project under `cockpit/`. Runtime is packaged with Docker images built from each directory.
+The repo is a single **uv workspace** rooted at `pyproject.toml`; `src/backend/` is the first
+member. This keeps one lockfile and one virtualenv for local development while leaving room to
+extract shared packages (protocol, connector SDK) without moving the world. The root
+`openfactory.yaml` declares the same layout contract OpenFactory enforces on the repositories it
+runs: the `apps:` registry maps `src/backend` as the backend app's source and
+`src/backend/tests/**` as its test files. The cockpit is a separate pnpm project under `cockpit/`.
+Runtime is packaged with Docker images built from each directory.
 
 ### Cockpit
 

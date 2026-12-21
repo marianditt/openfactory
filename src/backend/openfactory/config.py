@@ -21,8 +21,11 @@ class Settings(BaseSettings):
         env_prefix="OPENFACTORY_",
         # `.openfactory/.env` is the canonical generated config and wins over a
         # legacy root `.env`. Parent-directory entries support running from
-        # backend/; loading them first keeps the nearest canonical file on top.
+        # src/backend/ (two levels below the repo root); loading them first
+        # keeps the nearest canonical file on top.
         env_file=(
+            "../../.env",
+            f"../../{ENV_PATH}",
             "../.env",
             f"../{ENV_PATH}",
             ".env",

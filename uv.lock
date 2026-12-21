@@ -667,7 +667,7 @@ wheels = [
 [[package]]
 name = "openfactory"
 version = "0.1.0"
-source = { editable = "backend" }
+source = { editable = "src/backend" }
 dependencies = [
     { name = "aiosqlite" },
     { name = "fastapi" },
@@ -713,7 +713,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "openfactory", editable = "backend" }]
+requires-dist = [{ name = "openfactory", editable = "src/backend" }]
 
 [[package]]
 name = "opentelemetry-api"

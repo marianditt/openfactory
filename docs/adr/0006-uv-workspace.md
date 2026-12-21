@@ -11,7 +11,7 @@ without prematurely creating many packages.
 
 ## Decision
 
-- Root `pyproject.toml` defines a **uv workspace**; `backend/` is the first member.
+- Root `pyproject.toml` defines a **uv workspace**; `src/backend/` is the first member.
 - One `uv.lock` and one `.venv` at the repo root. Dev tooling is installed via
   `uv sync --all-packages --all-extras`.
 - The cockpit stays a separate pnpm project under `cockpit/`.

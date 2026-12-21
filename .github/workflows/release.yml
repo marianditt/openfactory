@@ -23,8 +23,8 @@ jobs:
 
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --all-packages --all-extras
-      - run: uv run ruff check backend
-      - run: uv run pytest backend/tests
+      - run: uv run ruff check src/backend
+      - run: uv run pytest src/backend/tests
 
       - uses: actions/setup-go@v5
         with:
@@ -128,7 +128,7 @@ jobs:
             docker push "ghcr.io/marianditt/openfactory-$name:$VERSION"
             docker push "ghcr.io/marianditt/openfactory-$name:$SHA_TAG"
           }
-          build_and_push backend ./backend --build-arg "OPENFACTORY_VERSION=$VERSION"
+          build_and_push backend ./src/backend --build-arg "OPENFACTORY_VERSION=$VERSION"
           build_and_push cockpit ./cockpit
           build_and_push agent ./docker/agent
           build_and_push gate ./docker/checks

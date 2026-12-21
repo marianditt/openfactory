@@ -23,7 +23,7 @@ from openfactory.connectors.repos import GitError, GitHubRepoProvider
 from openfactory.connectors.repos import _git as provider_git
 from openfactory.testing import FixtureRepoProvider
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _git(*args: str, cwd: Path | None = None) -> str:

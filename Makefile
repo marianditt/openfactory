@@ -40,7 +40,7 @@ logs: ## Tail stack logs
 	$(COMPOSE) logs -f
 
 test: ## Run every suite: backend pytest, cockpit UI tests, and the Go CLI
-	$(UV) run pytest backend/tests
+	$(UV) run pytest src/backend/tests
 	$(MAKE) test-cockpit
 	$(MAKE) test-cli
 
@@ -51,7 +51,7 @@ test-cockpit: ## Run the cockpit UI tests (vitest + jsdom)
 	cd cockpit && pnpm test
 
 lint: ## Lint backend, vet the CLI, and typecheck the cockpit
-	$(UV) run ruff check backend
+	$(UV) run ruff check src/backend
 	cd cli && go vet ./...
 	cd cockpit && pnpm typecheck
 

@@ -27,7 +27,7 @@ from openfactory.testing import (
     FixtureRepoProvider,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 register_repo_provider("fixture", FixtureRepoProvider)
