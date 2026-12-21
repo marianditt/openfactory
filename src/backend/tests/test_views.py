@@ -70,14 +70,26 @@ def test_every_role_gets_the_view_the_manifest_grants(tmp_path: Path) -> None:
     assert tester.deny == ()
     assert tester.scaffold == ("tests", "src/demo")
 
-    # Everyone else keeps today's full view: the implementer until the
-    # barrier step narrows it, the automation phases because checks and
-    # commits judge the workspace as it is.
-    for role in (IMPLEMENTER, GATE, COMMIT):
+    # The implementer's information barrier: the whole workspace minus
+    # every declared test path — the same globs that bound the tester.
+    implementer = role_view(IMPLEMENTER, layout)
+    assert implementer.read_only is False
+    assert implementer.include == ("**",)
+    assert implementer.deny == ("tests/**", "src/demo/**/*_test.go")
+    assert not implementer.is_full()
+    assert implementer.owns("tests/test_app.py") is None
+    assert implementer.owns("src/demo/new_test.go") is None
+    assert implementer.owns("src/demo/app.py") == "**"
+    assert implementer.owns("README.md") == "**"
+
+    # The automation phases keep the full view: checks and commits judge
+    # the workspace exactly as it is.
+    for role in (GATE, COMMIT):
         view = role_view(role, layout)
         assert view.is_full()
         assert view.read_only is False
         assert view.include == ("**",)
+        assert view.deny == ()
 
     for role in (PLANNER, DRAFTER, REVIEWER):
         view = role_view(role, layout)
@@ -102,11 +114,17 @@ def test_projected_paths_are_exactly_the_declared_ones(tmp_path: Path) -> None:
     assert tester.owns("src/demo/app.py") is None
     assert tester.owns("README.md") is None
 
-    # A full view carries the whole tree, manifest and readme included.
-    everything = projected_paths(root, layout, IMPLEMENTER)
-    assert "README.md" in everything
-    assert "src/demo/app.py" in everything
-    assert MANIFEST_NAME in everything
+    # The implementer's view carries the whole tree minus the tests: no
+    # declared test path crosses, from either declared glob, and the
+    # readme stays — the barrier hides tests, not the repo. The manifest
+    # crosses neither: it names the very globs the view hides, so the
+    # contract itself stays out of the content listing.
+    blind = projected_paths(root, layout, IMPLEMENTER)
+    assert "README.md" in blind
+    assert "src/demo/app.py" in blind
+    assert MANIFEST_NAME not in blind
+    assert "tests/test_app.py" not in blind
+    assert "tests/unit/test_util.py" not in blind
 
 
 def test_project_materializes_the_tester_view(tmp_path: Path) -> None:
@@ -142,12 +160,64 @@ def test_project_materializes_the_tester_view(tmp_path: Path) -> None:
 def test_full_views_project_the_workspace_itself(tmp_path: Path) -> None:
     root, layout = _workspace(tmp_path)
 
-    for role in (IMPLEMENTER, PLANNER, DRAFTER, REVIEWER):
+    # The read-only roles keep the unprojected workspace; the implementer
+    # no longer does — its view hides the tests, so it materializes.
+    for role in (PLANNER, DRAFTER, REVIEWER):
         projection = project(root, layout, role, tmp_path / "unused")
         assert projection.full is True
         assert projection.view == root
         assert projection.content == ()
         assert copy_back(projection) == CopyBack()
+
+
+def test_project_materializes_the_implementer_view(tmp_path: Path) -> None:
+    """The barrier, materialized: everything but the tests, and no manifest.
+
+    The implementer's projection carries every non-test file and nothing
+    else. The layout manifest — which names the very globs the view
+    hides — does not cross: a contract that names what a role must not
+    see never enters that role's view.
+    """
+    root, layout = _workspace(tmp_path)
+    target = tmp_path / "views" / "implementer"
+
+    projection = project(root, layout, IMPLEMENTER, target)
+
+    assert projection.full is False
+    assert projection.view == target
+    assert "README.md" in projection.content
+    assert "src/demo/app.py" in projection.content
+    assert "tests/test_app.py" not in projection.content
+    assert "tests/unit/test_util.py" not in projection.content
+    assert not (target / "tests").exists()
+    assert not (target / MANIFEST_NAME).exists()
+    assert not (target / "tests" / "test_app.py").exists()
+
+
+def test_copy_back_rejects_a_test_path_from_the_implementer(tmp_path: Path) -> None:
+    """A test path the round smuggled into its view never crosses back.
+
+    The implementer's own directory could hold a file at a denied path
+    (nothing stopped the round from creating one there), but the merge
+    validates every changed path against the view *before* applying
+    anything — so the whole round is refused and the workspace keeps
+    the tester's tests exactly as they were.
+    """
+    root, layout = _workspace(tmp_path)
+    projection = project(root, layout, IMPLEMENTER, tmp_path / "views" / "implementer")
+
+    (projection.view / "src" / "demo" / "app.py").write_text("APP = 2\n", encoding="utf-8")
+    smuggled = projection.view / "tests" / "test_app.py"
+    smuggled.parent.mkdir(parents=True, exist_ok=True)
+    smuggled.write_text("from demo.app import APP  # smuggled\n", encoding="utf-8")
+
+    with pytest.raises(ViewError, match="outside them"):
+        copy_back(projection)
+
+    assert (root / "src" / "demo" / "app.py").read_text(encoding="utf-8") == "APP = 1\n"
+    assert (root / "tests" / "test_app.py").read_text(encoding="utf-8") == (
+        "from demo.app import APP\n"
+    )
 
 
 def test_copy_back_merges_only_owned_changes(tmp_path: Path) -> None:
@@ -228,11 +298,13 @@ def test_workspace_scope_is_the_view_in_tool_form(tmp_path: Path) -> None:
         "allow": ["tests/**", "src/demo/**/*_test.go"],
         "deny": [],
     }
+    # The implementer's bulk selectors meet the same barrier: the full
+    # allow, minus every declared test path.
     assert workspace_scope(IMPLEMENTER, layout) == {
         "role": IMPLEMENTER,
         "read_only": False,
         "allow": ["**"],
-        "deny": [],
+        "deny": ["tests/**", "src/demo/**/*_test.go"],
     }
     for role in (PLANNER, DRAFTER, REVIEWER):
         assert workspace_scope(role, layout)["read_only"] is True

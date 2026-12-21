@@ -7,9 +7,10 @@ sees, the exact paths its written changes may touch, and the allow/deny
 policy the injected bulk filesystem tool enforces, all generated from the
 same declared globs so no role can bypass its view through bulk selectors:
 
-- the **implementer** keeps today's full view — every path, read-write —
-  until the information-barrier step narrows it by hiding every declared
-  ``tests`` path;
+- the **implementer** sees the whole workspace *minus* every declared
+  ``tests`` path — the information barrier: the tests are the tester's,
+  so no declared test path is ever in the implementer's view, read or
+  write;
 - the **tester** sees only the declared test paths, read-write inside
   them, with the directories its globs are anchored under scaffolded so
   it can create new tests there, and blind to everything else;
@@ -45,12 +46,16 @@ from .paths import MANIFEST_NAME
 GATE = "gate"
 COMMIT = "commit"
 
+# The roles whose view really is the whole workspace: the relay's
+# read-only planners, and the automation phases that judge the tree as it
+# is. The implementer is deliberately absent — its view is the whole
+# workspace minus every declared test path (see `role_view`).
+FULL_VIEW_ROLES = frozenset({PLANNER, DRAFTER, REVIEWER, GATE, COMMIT})
+READ_ONLY_ROLES = frozenset({PLANNER, DRAFTER, REVIEWER})
 # Every role the projection machinery knows. A role outside this set has
 # no view to build, so asking for one fails loudly instead of quietly
 # handing over the full repository.
-FULL_VIEW_ROLES = frozenset({IMPLEMENTER, PLANNER, DRAFTER, REVIEWER, GATE, COMMIT})
-READ_ONLY_ROLES = frozenset({PLANNER, DRAFTER, REVIEWER})
-VIEW_ROLES = FULL_VIEW_ROLES | {TESTER}
+VIEW_ROLES = FULL_VIEW_ROLES | {IMPLEMENTER, TESTER}
 
 # Characters that turn a path segment into a pattern; a glob's literal
 # directory prefix ends at the first of them.
@@ -60,9 +65,10 @@ _WILDCARDS = "*?[{"
 # OpenCode bundle, the state directory. They are never a role's content.
 _FACTORY_TOP = frozenset({".git", ".opencode", ".openfactory"})
 # Files the factory writes beside the repository's own content. The layout
-# manifest rides along into every projected view — it is the shared
-# contract that names the view's bounds, and it names no source content —
-# while never counting as a change a role could own.
+# manifest rides along into every projected view that hides nothing it
+# names — it is the shared contract that names the view's bounds — while
+# never counting as a change a role could own. A view that hides what the
+# manifest names (the implementer's) does not carry it at all.
 _FACTORY_FILES = frozenset(
     {"opencode.json", "opencode.jsonc", "AGENTS.md", MANIFEST_NAME}
 )
@@ -107,11 +113,11 @@ class RoleView:
 
     ``include`` names every path the view carries — and the only paths
     the role's written changes may touch. ``deny`` names paths hidden
-    from it on top of that (empty until the implementer's barrier step).
-    ``scaffold`` lists the literal directories that exist in the view
-    even when empty, so a role can create files where its globs name
-    them. ``read_only`` roles never write and never get the mutation
-    tool at all.
+    from it on top of that: the implementer's barrier, the union of
+    every declared test glob. ``scaffold`` lists the literal directories
+    that exist in the view even when empty, so a role can create files
+    where its globs name them. ``read_only`` roles never write and never
+    get the mutation tool at all.
     """
 
     role: str
@@ -127,10 +133,14 @@ class RoleView:
     def owns(self, rel: str | Path) -> str | None:
         """The first include glob naming ``rel``, or ``None``.
 
-        ``None`` means the path is outside the role's view: the role
-        neither sees it nor may touch it.
+        ``None`` means the path is outside the role's view — the role
+        neither sees it nor may touch it — because no include glob names
+        it or because a deny glob hides it.
         """
         text = str(rel)
+        for glob in self.deny:
+            if glob_matches(glob, text):
+                return None
         for glob in self.include:
             if glob == "**" or glob_matches(glob, text):
                 return glob
@@ -140,28 +150,39 @@ class RoleView:
 def role_view(role: str, layout: Layout) -> RoleView:
     """The role's view generated from a validated ``apps:`` registry.
 
-    The tester's bounds are the union of every app's declared test globs,
-    in declaration order; a workspace that declares no tests grants the
-    tester nothing, which is exactly as narrow as it sounds. Every other
-    role keeps the full view today — the implementer's narrowing is a
-    later, deliberate flip, never a side effect of this machinery.
+    The declared test globs — the union of every app's, in declaration
+    order — decide both narrow views, from the same one contract. The
+    tester's bounds *are* those globs: a workspace that declares no
+    tests grants the tester nothing, which is exactly as narrow as it
+    sounds. The implementer's view is the whole workspace *minus* them:
+    the tests are the tester's, so no declared test path is ever in the
+    implementer's view — not to read, not to write, not even to name.
+    Every other role keeps the full view: the automation phases judge
+    the workspace exactly as it is, and the read-only roles read all.
     """
+    tests: list[str] = []
+    for app in layout.apps:
+        for glob in app.tests:
+            if glob not in tests:
+                tests.append(glob)
     if role == TESTER:
-        include: list[str] = []
-        for app in layout.apps:
-            for glob in app.tests:
-                if glob not in include:
-                    include.append(glob)
         scaffold: list[str] = []
-        for glob in include:
+        for glob in tests:
             prefix = _scaffold_prefix(glob)
             if prefix and prefix not in scaffold:
                 scaffold.append(prefix)
         return RoleView(
             role=role,
             read_only=False,
-            include=tuple(include),
+            include=tuple(tests),
             scaffold=tuple(scaffold),
+        )
+    if role == IMPLEMENTER:
+        return RoleView(
+            role=role,
+            read_only=False,
+            include=("**",),
+            deny=tuple(tests),
         )
     if role in FULL_VIEW_ROLES:
         return RoleView(
@@ -210,16 +231,25 @@ def _all_files(root: Path) -> list[str]:
 def projected_paths(root: Path, layout: Layout, role: str) -> list[str]:
     """Every repo-relative file the role's *content* view of ``root`` carries.
 
-    A full view carries the whole tree; the tester's carries exactly the
-    files its apps' declared globs name — no source file, no repository
-    README, nothing but tests. What ``project`` adds on top (the layout
-    manifest, the scaffold directories) is the factory's own furniture,
-    not the role's content.
+    A full view carries the whole tree. A narrow view carries exactly the
+    files the role's globs name, and never the factory's own furniture:
+    the manifest, the injected bundle, and the workspace instructions are
+    the contract and the machinery around it, not content a role owns.
+    The tester's content is its tests alone; the implementer's is the
+    whole tree minus every file the declared test globs name — and minus
+    the manifest, the one file that names those very globs. What
+    ``project`` adds on top (the scaffold directories; the manifest, for
+    a view that hides nothing it names) rides alongside the content as
+    furniture, never as it.
     """
     view = role_view(role, layout)
     if view.is_full():
         return _all_files(Path(root))
-    return [rel for rel in _all_files(Path(root)) if view.owns(rel) is not None]
+    return [
+        rel
+        for rel in _all_files(Path(root))
+        if view.owns(rel) is not None and not is_factory_path(rel)
+    ]
 
 
 @dataclass(frozen=True)
@@ -243,14 +273,18 @@ class Projection:
 def project(root: Path, layout: Layout, role: str, target: Path) -> Projection:
     """Materialize the role's view of ``root`` at ``target``.
 
-    A full view needs no copy — the projection *is* the workspace, so
-    today's implementer rounds keep their exact behavior and the
-    automation phases keep judging the real tree. A narrow view is a
-    fresh directory holding only the role's content files, the empty
-    directories its globs are anchored under (so it can create files
-    where they are declared), and the layout manifest itself — the
-    shared contract that names the view's bounds; no source file ever
-    crosses. ``target`` must live outside ``root``: a projection of a
+    A full view needs no copy — the projection *is* the workspace, so the
+    read-only rounds keep their exact behavior and the automation phases
+    keep judging the real tree. A narrow view is a fresh directory
+    holding only the role's content files, the empty directories its
+    globs are anchored under (so it can create files where they are
+    declared), and — for a view that hides nothing — the layout manifest
+    itself, the shared contract that names the view's bounds. A view
+    that *does* hide paths the manifest names (the implementer's, which
+    hides every declared test glob) must not carry it: the bounds are not
+    content, and a contract that names what a role must not see never
+    crosses into that role's view. No file outside the view crosses
+    either way. ``target`` must live outside ``root``: a projection of a
     workspace never nests inside the workspace it projects.
     """
     root = Path(root)
@@ -276,7 +310,7 @@ def project(root: Path, layout: Layout, role: str, target: Path) -> Projection:
     for rel in spec.scaffold:
         (target / rel).mkdir(parents=True, exist_ok=True)
     manifest = root / MANIFEST_NAME
-    if manifest.is_file():
+    if manifest.is_file() and not spec.deny:
         shutil.copy2(manifest, target / MANIFEST_NAME)
     return Projection(
         root=root, view=target, role=role, spec=spec, full=False, content=content

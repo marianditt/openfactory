@@ -37,6 +37,59 @@ _WORKSPACE_FS_PROTECTED = [
 ]
 _PLUGIN_SOURCE = Path(__file__).with_name("workspace_fs_plugin.ts")
 
+
+def _expand_braces(pattern: str) -> list[str]:
+    """Expand ``{a,b}`` alternations into one brace-free pattern each.
+
+    The layout's glob engine accepts alternations; OpenCode permission
+    resources are plain globs. One declared deny glob that alternates
+    (``src/**/*.{ts,tsx}``) therefore becomes one rule per variant, so
+    the deny never widens because a matcher did not speak braces.
+    """
+    start = pattern.find("{")
+    if start == -1:
+        return [pattern]
+    depth = 0
+    end = -1
+    for index in range(start, len(pattern)):
+        if pattern[index] == "{":
+            depth += 1
+        elif pattern[index] == "}":
+            depth -= 1
+            if depth == 0:
+                end = index
+                break
+    if end == -1:
+        return [pattern]
+    parts: list[str] = []
+    level = 0
+    current: list[str] = []
+    for char in pattern[start + 1 : end]:
+        if char == "{":
+            level += 1
+        elif char == "}":
+            level -= 1
+        if char == "," and level == 0:
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    parts.append("".join(current))
+    expanded: list[str] = []
+    for part in parts:
+        expanded.extend(_expand_braces(pattern[:start] + part + pattern[end + 1 :]))
+    return expanded
+
+
+def _denied_resources(denied: list[str]) -> list[str]:
+    """The view's deny globs as permission resources, alternations expanded."""
+    resources: list[str] = []
+    for pattern in denied:
+        for variant in _expand_braces(str(pattern)):
+            if variant not in resources:
+                resources.append(variant)
+    return resources
+
 DEFAULT_IMPLEMENTER_SKILL = """\
 ---
 name: openfactory
@@ -51,9 +104,17 @@ step around you: it prepares the workspace, commits, pushes, opens and reviews
 pull requests, and runs the static checks. You implement the change — nothing
 else.
 
+## The tests are the tester's
+
+Another agent — the tester — owns this run's tests. Every declared test path
+is outside your view: you can neither read it nor write it. Never try, never
+work around the refusal, and never name a test path in your output. Implement
+the drafter's plan in the source it belongs to; the tests that judge your work
+are written without you and are not yours to see or touch.
+
 ## Always
 
-- Stay inside the workspace, and prefer small, focused changes with tests.
+- Stay inside the workspace, and prefer small, focused changes.
 - Never modify factory-managed files: `opencode.json`, `.opencode/**`,
   `AGENTS.md`. Do not create or touch `.git`.
 - The sandbox is deliberately minimal: network access is limited to the model
@@ -63,7 +124,7 @@ else.
   injected `workspace_bulk_fs` tool. It takes workspace-relative paths and
   glob/regex selectors, refuses anything outside the workspace or your role's
   allowed paths, and fails the entire batch atomically instead of leaving a
-  half-finished move behind.
+  half-finished move behind. Its refusals never name the refused path.
 - Ask at most one question per round: if — and only if — a single
   clarification is genuinely required before you can continue this round,
   ask exactly one question and stop. The answer returns to you in this same
@@ -76,8 +137,12 @@ else.
 Do **not** run static checks, linters, type checkers, or test suites yourself
 (no `pytest`, `ruff`, `npm test`, `make test`, or the like). Verification is
 the automation's responsibility: the checks run in a separate gate after you
-finish, and their results come back to you as a `<check_report>`. When one
-arrives, fix the reported findings and nothing else.
+finish, and their results come back to you as a `<check_report>` already
+reduced to your view — the failing checks, and at most the source paths and
+lines they flagged. Test paths, test names, and raw tool output never appear
+in it, and nothing you could act on was removed. Fix the reported findings
+and nothing else; when a report names no source path, the failure is outside
+your view — re-verify your change against the plan instead of guessing.
 
 ## Rebase conflicts
 
@@ -102,7 +167,8 @@ nothing after it:
     OPENFACTORY_RESULT: {"status":"question","question":"<one question>"}
 
 - `summary` — one sentence about the change itself.
-- `changed_files` — the paths the run changed, relative to the workspace root.
+- `changed_files` — the paths the run changed, relative to the workspace
+  root; every one of them is inside your view.
 """
 
 DEFAULT_DRAFTER_SKILL = """\
@@ -503,7 +569,9 @@ def _agent_definitions(settings: Settings) -> dict[str, str]:
     bodies = {
         "implementer": (
             "You are the OpenFactory implementer: turn the assigned task into a\n"
-            "focused, well-tested change inside this workspace.\n"
+            "focused change inside this workspace. Implement the drafter's plan\n"
+            "in the source it belongs to — the tests are the tester's, and every\n"
+            "declared test path is outside your view.\n"
             f"{routing}\n"
             "For bulk file moves, copies, renames, and deletes, use the injected\n"
             "`workspace_bulk_fs` tool; it is workspace-scoped and fails the\n"
@@ -579,6 +647,7 @@ def _opencode_config(
     settings: Settings,
     agent: str = "implementer",
     model_bindings: dict[str, str] | None = None,
+    denied_paths: list[str] | None = None,
 ) -> dict:
     """The factory-managed OpenCode config.
 
@@ -589,6 +658,14 @@ def _opencode_config(
     OpenCode keeps sending `factory/<alias>`; only the binding changes.
     ``agent`` selects whose definition is the workspace's default; the send
     command also passes ``--agent`` explicitly.
+
+    ``denied_paths`` are the role view's deny globs — the implementer's
+    declared test paths. Each becomes a read *and* an edit deny, so no
+    tool can reach what the view hides. The files that carry those bounds
+    — the layout manifest that declares them, the bulk tool's scope file
+    that repeats them, this very config — are unreadable alongside them:
+    the bounds are policy, not content, and a single read of any of them
+    would hand the role the very paths it must not see.
 
     The provider points at the backend's gateway proxy: OpenCode presents the
     per-run token (`OPENFACTORY_LLM_KEY`) and the backend swaps in the real
@@ -639,6 +716,34 @@ def _opencode_config(
             }
         },
     }
+    # The information barrier, whenever this role's view carries one: every
+    # denied path is unreadable and unwritable.
+    for resource in _denied_resources(denied_paths or []):
+        config["permissions"].append(
+            {"action": "read", "resource": resource, "effect": "deny"}
+        )
+        config["permissions"].append(
+            {"action": "edit", "resource": resource, "effect": "deny"}
+        )
+    if denied_paths:
+        # The manifest names the denied globs, so a view that hides them
+        # hides it too.
+        config["permissions"].append(
+            {"action": "read", "resource": MANIFEST_NAME, "effect": "deny"}
+        )
+    if agent in WORKSPACE_FS_AGENTS:
+        # The tool's scope file repeats the bounds; it exists only for the
+        # roles the tool is injected into.
+        config["permissions"].append(
+            {"action": "read", "resource": WORKSPACE_FS_SCOPE_REL, "effect": "deny"}
+        )
+    # The config itself is factory-managed: no role needs to read its own.
+    config["permissions"].append(
+        {"action": "read", "resource": "opencode.json", "effect": "deny"}
+    )
+    config["permissions"].append(
+        {"action": "read", "resource": "opencode.jsonc", "effect": "deny"}
+    )
     if agent in WORKSPACE_FS_AGENTS:
         # The tool is auto-discovered from .opencode/plugins/ in the generated
         # workspace. It registers no commands, MCP servers, or network/shell
@@ -669,10 +774,23 @@ def write_bundle(
     model name behind it (see `_opencode_config`).
     ``workspace_tool_scope`` carries the role-derived allow/deny policy for
     the bulk filesystem tool; the manifest-driven views supply it on every
-    send so the tool cannot bypass the role's view.
+    send so the tool cannot bypass the role's view. Its ``deny`` globs are
+    also the OpenCode permission denies, so neither the tools the agent
+    brings nor the tool the factory injects can reach what the view hides.
     """
     (workspace / "opencode.json").write_text(
-        json.dumps(_opencode_config(settings, agent, model_bindings), indent=2),
+        json.dumps(
+            _opencode_config(
+                settings,
+                agent,
+                model_bindings,
+                denied_paths=[
+                    str(item)
+                    for item in ((workspace_tool_scope or {}).get("deny") or [])
+                ],
+            ),
+            indent=2,
+        ),
         encoding="utf-8",
     )
     scope_target = workspace / WORKSPACE_FS_SCOPE_REL

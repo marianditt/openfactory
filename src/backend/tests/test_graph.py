@@ -286,7 +286,20 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         workspace = settings.workspaces_dir / run.id
         diff, files = await FixtureRepoProvider(settings).diff(workspace)
         assert "factory_report.py" in diff
-        assert "tests/test_factory_report.py" in files
+        # The fake implementer wrote only source: even an answer that says
+        # "add a test" changes no test path, and the tester's tests sit in
+        # the workspace exactly as the fixture left them.
+        assert "tests/test_factory_report.py" not in files
+        assert (workspace / "tests" / "test_greeting.py").read_text(
+            encoding="utf-8"
+        ) == (
+            "from demo.greeting import greet\n"
+            "\n"
+            "\n"
+            "def test_greet() -> None:\n"
+            '    assert greet("factory") == "Hello, factory!"\n'
+        )
+        assert not (workspace / "tests" / "test_factory_report.py").exists()
 
         events = await store.list_events(run.id)
         types = [event.type for event in events]
@@ -342,6 +355,72 @@ async def test_the_drafted_plan_reaches_the_code_prompt(settings: Settings) -> N
             if event.type == "phase.started"
         ]
         assert order[:3] == ["prepare", "draft", "code"]
+
+
+async def test_the_implementer_never_sees_a_test_path(settings: Settings) -> None:
+    """The information barrier, end to end on a fake-driven run.
+
+    The fixture declares `tests/**` and carries the tester's test file.
+    The implementer's rounds — first round, and every listing after —
+    carry the blind context: no test path appears in it, while the
+    drafter's round keeps the full one. The gates still run and pass,
+    and the tester's tests sit in the workspace exactly as the fixture
+    left them.
+    """
+    settings.static_check_command = "make lint"  # the gates really run
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    drafter = FakeDrafterAgent(settings)
+    agent = FakeAgent(settings, ask=False)
+    gate = FakeGate(settings)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, drafter=drafter, gate=gate
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+
+        # The drafter read the full repository: its listing names the
+        # fixture's test file.
+        assert len(drafter.sent_contexts) == 1
+        assert "tests/test_greeting.py" in drafter.sent_contexts[0]
+
+        # No round of the implementer's ever names a test path. (The README
+        # is an ordinary file in its view and may mention the tests
+        # directory in prose — the barrier hides test paths, not the repo's
+        # own documentation.)
+        assert agent.sent_contexts
+        for context in agent.sent_contexts:
+            assert "tests/test_greeting.py" not in context
+            assert "test_greeting" not in context
+        # The source it works on is all there.
+        assert "src/demo/greeting.py" in agent.sent_contexts[0]
+        assert "README.md" in agent.sent_contexts[0]
+
+        # The gates ran and passed, with the tester's tests intact.
+        assert gate.calls.get("precommit") == 1
+        workspace = settings.workspaces_dir / run.id
+        assert (workspace / "tests" / "test_greeting.py").read_text(
+            encoding="utf-8"
+        ) == (
+            "from demo.greeting import greet\n"
+            "\n"
+            "\n"
+            "def test_greet() -> None:\n"
+            '    assert greet("factory") == "Hello, factory!"\n'
+        )
+        assert sorted(path.name for path in (workspace / "tests").iterdir()) == [
+            "test_greeting.py"
+        ]
 
 
 async def test_drafter_question_round_returns_to_draft(settings: Settings) -> None:
@@ -558,15 +637,29 @@ async def test_checks_failure_feeds_report_back_into_the_session(
         assert finished is not None
         assert finished.status is RunStatus.SUCCEEDED
 
-        # The failing report went back through the same session as a fix round.
+        # The failing report went back through the same session as a fix
+        # round — sanitized to the implementer's view: the failure class
+        # survives, the raw gate output never reaches the session.
         reports = [report for report in agent.sent_reports if report]
         assert len(reports) == 1
-        assert "fake failure #1" in reports[0]
+        assert reports[0].startswith('Check "static" failed.')
+        assert "fake failure #1" not in reports[0]
+        assert "No source finding survived the filter." in reports[0]
+        # The full report stayed with the human-facing event stream.
+        events = await store.list_events(run.id)
+        published = [
+            event
+            for event in events
+            if event.type == "phase.finished"
+            and event.data.get("phase") == "checks"
+            and event.data.get("passed") is False
+        ]
+        assert published
+        assert "fake failure #1" in published[0].data["report"]
         # Every code entry reattaches the same instance/session.
         assert agent.opened == [run.id, run.id]
         assert agent.closed == [run.id]
 
-        events = await store.list_events(run.id)
         assert len(_gate_events(events, "checks")) == 2
         failed = [
             event
@@ -635,9 +728,13 @@ async def test_checks_test_stage_fixes_before_push(settings: Settings) -> None:
 
         # One failed test round, one fix, then a passing test before done.
         assert len(_gate_events(await store.list_events(run.id), "tests")) == 2
+        # The fix round reached the implementer sanitized: the failure
+        # class alone — the raw gate output never crosses the barrier.
         reports = [report for report in agent.sent_reports if report]
         assert len(reports) == 1
-        assert "fake failure #1" in reports[0]
+        assert reports[0] == (
+            'Check "tests" failed.\nNo source finding survived the filter.'
+        )
 
 
 async def test_checks_exhaustion_escalates_then_cancel_cancels(settings: Settings) -> None:
@@ -734,10 +831,16 @@ async def test_three_unresolved_gate_failures_reach_the_default_threshold(
         # The gate ran three failing rounds; only the first two reports went
         # back into the session as authorized fix rounds.
         assert gate.calls["precommit"] == 3
+        # Both fix rounds reached the implementer sanitized — the failure
+        # class alone; the raw gate output, with its per-round numbering,
+        # stays with the human-facing decision instead.
         reports = [report for report in agent.sent_reports if report]
         assert len(reports) == 2
-        assert "fake failure #1" in reports[0]
-        assert "fake failure #2" in reports[1]
+        for report in reports:
+            assert report == (
+                'Check "static" failed.\nNo source finding survived the filter.'
+            )
+        assert "fake failure" not in "\n".join(reports)
 
 
 async def test_continue_resets_the_gate_failure_count(settings: Settings) -> None:
@@ -775,7 +878,6 @@ async def test_continue_resets_the_gate_failure_count(settings: Settings) -> Non
         assert finished is not None
         assert finished.status is RunStatus.SUCCEEDED
         assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
-
 
 
 async def test_cancelled_escalation_can_resume_verification(settings: Settings) -> None:

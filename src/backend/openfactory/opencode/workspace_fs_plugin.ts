@@ -238,8 +238,11 @@ async function readScope(root) {
 }
 
 function checkPolicy(policy, rel) {
+  // The refusal never names the path: a role whose view hides tests (the
+  // implementer's information barrier) must not learn a hidden path by
+  // probing the tool, and no error or result may echo one back.
   if (policy.denied(rel) || !policy.allowed(rel)) {
-    fail(`path is outside this agent's filesystem policy: ${rel}`)
+    fail("a path in this batch is outside this agent's filesystem policy")
   }
 }
 

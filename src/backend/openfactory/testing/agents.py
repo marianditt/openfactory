@@ -70,6 +70,7 @@ class FakeAgent:
         self.sent_answers: list[str | None] = []
         self.sent_plans: list[dict | None] = []
         self.sent_tasks: list[str] = []
+        self.sent_contexts: list[str] = []
         self.sent_conflicts: list[ConflictReport | None] = []
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
@@ -144,6 +145,7 @@ class FakeAgent:
         self.sent_answers.append(answer)
         self.sent_plans.append(implementation_plan)
         self.sent_tasks.append(task)
+        self.sent_contexts.append(repo_context)
         self.sent_conflicts.append(conflict_report)
         await self._log(emit, "Reading the repository and the task…")
         await self._log(emit, f"Repository context: {repo_context or 'empty'}")
@@ -206,26 +208,10 @@ class FakeAgent:
             encoding="utf-8",
         )
 
+        # The fake implementer writes only source, exactly like the real
+        # one behind the information barrier: the tests are the tester's,
+        # so even an answer that says "add a test" changes no test path.
         changed = ["src/demo/factory_report.py"]
-
-        wants_tests = bool(answer and ("test" in answer.lower() or "yes" in answer.lower()))
-        if wants_tests:
-            await self._log(emit, "Adding tests/test_factory_report.py")
-            test = workspace / "tests" / "test_factory_report.py"
-            test.parent.mkdir(parents=True, exist_ok=True)
-            test.write_text(
-                textwrap.dedent(
-                    """\
-                    from demo.factory_report import describe
-
-
-                    def test_describe_mentions_openfactory() -> None:
-                        assert "OpenFactory" in describe()
-                    """
-                ),
-                encoding="utf-8",
-            )
-            changed.append("tests/test_factory_report.py")
 
         await self._log(emit, "Change ready.")
         return AgentResult(
@@ -401,6 +387,7 @@ class FakeDrafterAgent:
         self.closed_runs: list[str] = []
         self.sent_tasks: list[str] = []
         self.sent_answers: list[str | None] = []
+        self.sent_contexts: list[str] = []
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
         await emit("log", message, {"stream": "agent", **data})
@@ -441,6 +428,7 @@ class FakeDrafterAgent:
         # the contract arguments but the draft node never sends them.
         self.sent_tasks.append(task)
         self.sent_answers.append(answer)
+        self.sent_contexts.append(repo_context)
         await self._log(emit, "Reading the repository and the task…")
         await self._log(emit, f"Repository context: {repo_context or 'empty'}")
 
