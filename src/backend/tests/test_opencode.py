@@ -153,6 +153,9 @@ def test_prompts_carry_the_result_protocol() -> None:
     assert "OPENFACTORY_RESULT" in implement
     # The prompt frames the round; the policies live in the skill alone.
     assert "Do not run static checks" not in implement
+    # The one boundary the frame itself carries: the tests are not the
+    # implementer's to touch.
+    assert "The tests are the tester's" in implement
 
     fix = fix_prompt('Check "lint" failed:\nE501')
     assert "static checks" in fix.lower()
@@ -160,6 +163,10 @@ def test_prompts_carry_the_result_protocol() -> None:
     assert "without breaking the original task" in fix
     assert "re-run after your reply" in fix
     assert "OPENFACTORY_RESULT" in fix
+    # The fix round states what its report is and is not.
+    assert "reduced to your view" in fix
+    assert "raw tool output never appear" in fix
+    assert "instead of guessing" in fix
 
 
 def test_plan_prompt_carries_the_interview_contract() -> None:
@@ -298,6 +305,29 @@ def test_default_skill_sets_the_conflict_resolution_policy() -> None:
     assert "git rebase --continue" in skill
     assert "never run checks" in skill
     assert "never ask the human a question" in skill
+
+
+def test_default_skill_sets_the_information_barrier() -> None:
+    """The implementer's contract: the tests are the tester's.
+
+    The skill never names a concrete test path — it cannot, one run's
+    globs are not another's — but the boundary itself is stated once as
+    a first-class section and echoed wherever a round could forget it:
+    the plan rounds, the check reports, the result protocol.
+    """
+    skill = " ".join(DEFAULT_IMPLEMENTER_SKILL.split())
+    assert "The tests are the tester's" in skill
+    assert "outside your view" in skill
+    assert "never name a test path in your output" in skill
+    # The check-report round arrives pre-filtered, and the skill says so.
+    assert "reduced to your view" in skill
+    assert "Test paths, test names, and raw tool output never appear" in skill
+    assert "re-verify your change against the plan instead of guessing" in skill
+    # The result protocol keeps the same boundary.
+    assert "every one of them is inside your view" in skill
+    # And the old "with tests" framing is gone: the implementer does not
+    # write tests at all.
+    assert "changes with tests" not in skill
 
 
 def test_default_skill_is_self_contained() -> None:
@@ -649,6 +679,67 @@ def test_workspace_fs_scope_keeps_an_empty_allow_empty(tmp_path: Path) -> None:
     assert "openfactory.yaml" in scope["deny"]
 
 
+def test_denied_paths_become_permission_rules_without_leaking_the_bounds(
+    tmp_path: Path,
+) -> None:
+    """The view's deny globs are the OpenCode read and edit denies.
+
+    One declared deny glob that alternates becomes one rule per variant,
+    so the deny never widens because a permission matcher did not speak
+    braces — and with no deny there is no barrier, so no rule appears.
+    """
+    settings = Settings(_env_file=None)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    write_bundle(
+        workspace,
+        settings,
+        agent="implementer",
+        workspace_tool_scope={
+            "role": "implementer",
+            "allow": ["**"],
+            "deny": ["tests/**", "src/frontend/**/*.{test.ts,spec.tsx}"],
+        },
+    )
+
+    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    denies = {
+        (entry["action"], entry["resource"])
+        for entry in config["permissions"]
+        if entry["effect"] == "deny"
+    }
+    for resource in (
+        "tests/**",
+        "src/frontend/**/*.test.ts",
+        "src/frontend/**/*.spec.tsx",
+    ):
+        assert ("read", resource) in denies
+        assert ("edit", resource) in denies
+    # The bounds themselves are policy, not content.
+    for resource in ("openfactory.yaml", "opencode.json", "opencode.jsonc"):
+        assert ("read", resource) in denies
+    assert (
+        "read",
+        ".opencode/workspace-fs.scope.json",
+    ) in denies
+
+    # No deny in the view: no barrier rules, and the manifest stays
+    # readable — it names nothing this role must not see.
+    other = tmp_path / "other"
+    other.mkdir()
+    write_bundle(other, settings, agent="implementer")
+    bare = json.loads((other / "opencode.json").read_text(encoding="utf-8"))
+    bare_denies = {
+        (entry["action"], entry["resource"])
+        for entry in bare["permissions"]
+        if entry["effect"] == "deny"
+    }
+    assert all(
+        ("read", resource) not in bare_denies
+        for resource in ("tests/**", "openfactory.yaml")
+    )
+
+
 def test_workspace_fs_plugin_guards_escapes_and_applies_atomically() -> None:
     source = workspace_fs_plugin_source()
     assert "must be relative to the workspace" in source
@@ -662,6 +753,11 @@ def test_workspace_fs_plugin_guards_escapes_and_applies_atomically() -> None:
     assert "destination is also a source" in source
     assert "invalid regex selector" in source
     assert "escapes the workspace through a symlink" in source
+    # A policy refusal never names the refused path: the implementer must
+    # not learn a hidden test path by probing the tool.
+    assert "outside this agent's filesystem policy" in source
+    assert "filesystem policy: ${rel}" not in source
+    assert "filesystem policy: ${childRel}" not in source
 
 
 def test_write_bundle_planner_agent(tmp_path: Path) -> None:
@@ -1561,8 +1657,11 @@ async def test_agent_send_scopes_the_bulk_tool_to_the_declared_view(
     """The bulk tool's bounds come from the workspace's layout manifest.
 
     The tester's tool selects only the declared test globs; the
-    implementer keeps its full view; a manifest broken mid-run fails
-    closed — the tester may touch nothing rather than everything.
+    implementer's selectors meet the information barrier — the full
+    allow minus every declared test path — and the same globs deny
+    read and edit in the OpenCode permissions, so no tool the agent
+    brings can reach what the view hides. A manifest broken mid-run
+    fails closed — the tester may touch nothing rather than everything.
     """
     keys = _StubKeys()
     sandbox = _StubSandbox(
@@ -1606,7 +1705,9 @@ async def test_agent_send_scopes_the_bulk_tool_to_the_declared_view(
     for protected in (".git/**", ".opencode/**", "AGENTS.md"):
         assert protected in scope["deny"]
 
-    # The implementer's full view is unchanged by the manifest.
+    # The implementer's view is the full allow minus every declared test
+    # path: the bulk selectors meet the same barrier the read and edit
+    # permissions enforce.
     implementer = OpenCodeAgent(_settings(tmp_path))
     implementer.runtime = AgentRuntime(_settings(tmp_path), keys=keys, sandbox=sandbox)
     handle = await implementer.open("run_2", emit=_quiet)
@@ -1625,6 +1726,31 @@ async def test_agent_send_scopes_the_bulk_tool_to_the_declared_view(
     )
     assert scope["role"] == "implementer"
     assert scope["allow"] == ["**"]
+    # The declared test path leads the deny list; the factory's own
+    # protected paths are merged in behind it, exactly as for the tester.
+    assert scope["deny"][0] == "tests/**"
+    for protected in (".git/**", ".opencode/**", "AGENTS.md", "openfactory.yaml"):
+        assert protected in scope["deny"]
+    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    assert {"action": "read", "resource": "tests/**", "effect": "deny"} in config[
+        "permissions"
+    ]
+    assert {"action": "edit", "resource": "tests/**", "effect": "deny"} in config[
+        "permissions"
+    ]
+    # The files that carry the bounds are unreadable too: the manifest
+    # names them, the scope file repeats them, the config holds them.
+    assert {"action": "read", "resource": "openfactory.yaml", "effect": "deny"} in (
+        config["permissions"]
+    )
+    assert {
+        "action": "read",
+        "resource": ".opencode/workspace-fs.scope.json",
+        "effect": "deny",
+    } in config["permissions"]
+    assert {"action": "read", "resource": "opencode.json", "effect": "deny"} in config[
+        "permissions"
+    ]
 
     # A manifest the run itself broke: the tester's tool fails closed,
     # granting nothing instead of defaulting to everything.

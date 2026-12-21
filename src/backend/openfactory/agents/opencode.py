@@ -54,7 +54,9 @@ def implement_prompt(
     The drafter's validated plan rides along when one exists — this
     implementer's own clarification, not the drafter's, is the only Q&A in
     the frame, because a plan and its drafting conversation are different
-    things and only the plan crosses roles.
+    things and only the plan crosses roles. The frame also names the one
+    boundary this round cannot state too plainly: the tests are the
+    tester's, and no declared test path is in this session's view.
     """
     plan_block = ""
     if implementation_plan:
@@ -81,6 +83,9 @@ def implement_prompt(
         <clarification>
         {answer or "No clarification was needed."}
         </clarification>
+
+        The tests are the tester's: every declared test path is outside your
+        view, and you never read or write one.
 
         Focus on the implementation and end with the OPENFACTORY_RESULT line.
         """
@@ -188,7 +193,12 @@ def fix_prompt(report: str) -> str:
     return textwrap.dedent(
         f"""\
         The static checks below failed for the change you just made.
-        Fix the reported failures without breaking the original task.
+        Fix the reported failures without breaking the original task. The
+        report is already reduced to your view: the failing checks, and at
+        most the source paths and lines they flagged. Test paths, test
+        names, and raw tool output never appear in it, and nothing you
+        could act on was removed. When the report names no source path,
+        re-verify your change against the plan instead of guessing.
 
         <check_report>
         {report.strip()}
@@ -284,9 +294,10 @@ class OpenCodeAgent:
         so no selector can reach through the view. Parsing alone — never
         the full validation — because `prepare` already validated the
         tree and this re-read happens mid-run, while the run itself is
-        changing the tree. A manifest broken mid-flight fails closed:
-        with the empty registry, which grants the tester nothing and
-        leaves the implementer's full view exactly as it was.
+        changing the tree. A manifest broken mid-flight degrades to the
+        empty registry, which is the no-contract view: the tester may
+        touch nothing, and the implementer keeps the full view — exactly
+        the view a workspace that declares no tests grants it.
         """
         if self.agent not in WORKSPACE_FS_AGENTS:
             return None

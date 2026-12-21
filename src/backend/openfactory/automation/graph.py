@@ -22,7 +22,12 @@ protocol is a contract, and a plan that drops a step silently is worse than
 a run that stops.
 
 `code` may also pause through `clarify` when the implementer asks a
-question; that answer goes straight back to the implementer's session. The
+question; that answer goes straight back to the implementer's session.
+The implementer works behind the information barrier: every test path
+the workspace's layout manifest declares is outside its view — excluded
+from its repository listing, denied to its tools, and never named by a
+gate report, which is reduced to the failure class and the source paths
+it flags before it reaches the session. The
 single run commit is rebased onto the latest selected base before both QA
 gates, so they judge the exact commit that will be published. A failing
 gate sends its report back into the same session and counts as a gate
@@ -67,7 +72,7 @@ from ..config import Settings
 from ..connectors.github import issue_number
 from ..connectors.repos import RebaseResult, RepoProvider, get_repo_provider
 from ..events import EventRecorder
-from ..layout import load_layout
+from ..layout import glob_matches, load_layout
 
 # The escalation gate choices live in `models`: the store recognizes a run
 # cancelled at escalation by them, so they are domain constants, not graph
@@ -81,7 +86,9 @@ from ..models import (
     CheckSpec,
     ImplementationPlan,
 )
+from ..reports import sanitize_report
 from ..store import Store
+from ..views import role_view
 from .state import RunState
 
 # Choices offered by the `pr_review` interrupt. Decisions are deterministic
@@ -131,7 +138,13 @@ class GraphDeps:
     gate: GateRunner
 
 
-def _repo_context(workspace: Path) -> str:
+def _repo_context(workspace: Path, hidden: tuple[str, ...] = ()) -> str:
+    """The repository listing and README shared into agent prompts.
+
+    ``hidden`` globs remove every matching path from the listing: a role
+    that must not see the tests — the implementer, whose view denies
+    every declared test glob — must not learn their names here either.
+    """
     readme = ""
     for name in ("README.md", "README.rst", "README.txt"):
         candidate = workspace / name
@@ -143,7 +156,10 @@ def _repo_context(workspace: Path) -> str:
         if ".git" in path.parts or len(files) >= 120:
             continue
         if path.is_file():
-            files.append(str(path.relative_to(workspace)))
+            rel = str(path.relative_to(workspace))
+            if any(glob_matches(glob, rel) for glob in hidden):
+                continue
+            files.append(rel)
     listing = "\n".join(files)
     return f"Files:\n{listing}\n\nREADME:\n{readme}".strip()
 
@@ -276,6 +292,13 @@ def build_graph(deps: GraphDeps, checkpointer):
                 },
             )
         context = _repo_context(workspace)
+        # The implementer never sees the tests: the same declared globs
+        # that bound the tester's view hide every test path from the
+        # implementer's listing, so its rounds carry the blind context.
+        # The full listing stays with the read-only roles that keep the
+        # full view, and both are frozen here — one pass, one contract.
+        hidden = role_view(IMPLEMENTER, layout).deny
+        blind_context = _repo_context(workspace, hidden) if hidden else context
         # The issue entry point: the workflow — never the agent — pulls the
         # selected issue with the backend-owned token, and the content becomes
         # the agent prompt (see `code`). Only text crosses toward the session,
@@ -301,6 +324,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             "workspace": str(workspace),
             "base_sha": base_sha,
             "repo_context": context,
+            "repo_context_blind": blind_context,
             "issue_text": issue_text,
         }
 
@@ -450,6 +474,13 @@ def build_graph(deps: GraphDeps, checkpointer):
         handle.attempts = previous.attempts
 
         check_report = state.get("check_report")
+        if check_report:
+            # The implementer never sees the raw gate report — a check's
+            # output can quote the tester's tests. It is reduced to the
+            # failure class and the source paths it names, fail closed;
+            # the unsanitized report stays with the human (escalation)
+            # and the event stream, never with this session.
+            check_report = sanitize_report(check_report, Path(state["workspace"]))
         # An issue-driven run prompts the session with the content the
         # workflow pulled; a typed task keeps its own wording. Fix and
         # conflict rounds ignore the task in favor of their own report
@@ -468,7 +499,7 @@ def build_graph(deps: GraphDeps, checkpointer):
                 check_report=check_report,
                 implementation_plan=implementation_plan,
                 workspace=Path(state["workspace"]),
-                repo_context=state.get("repo_context") or "",
+                repo_context=state.get("repo_context_blind") or "",
                 emit=agent_emit,
                 run_id=run_id,
             )
@@ -590,7 +621,9 @@ def build_graph(deps: GraphDeps, checkpointer):
                     check_report=None,
                     conflict_report=report,
                     workspace=workspace,
-                    repo_context=state.get("repo_context") or "",
+                    # The conflict round is the implementer's too: its
+                    # listing carries no test path either.
+                    repo_context=state.get("repo_context_blind") or "",
                     emit=agent_emit,
                     run_id=run_id,
                 )

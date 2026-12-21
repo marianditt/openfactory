@@ -12,6 +12,12 @@ class RunState(TypedDict, total=False):
     issue: str | None
     workspace: str
     repo_context: str | None
+    # The same listing with every declared test path removed — the
+    # implementer's view. The code and conflict rounds carry this one;
+    # the full `repo_context` stays with the read-only roles that keep
+    # the full view, and no declared test path ever reaches the
+    # implementer's session through either.
+    repo_context_blind: str | None
     # The selected issue's full text, pulled by `prepare` with the
     # backend-owned token. When set, it — not the short task label — is the
     # agent prompt: selecting an issue is a dispatch entry point, and the
