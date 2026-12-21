@@ -264,7 +264,9 @@ async def test_implement_run_unchanged_by_the_plan_workflow(settings: Settings) 
         assert finished is not None
         assert finished.status is RunStatus.SUCCEEDED
         assert finished.commit_sha
-        assert [interrupt.kind for interrupt in seen] == [InterruptKind.AGENT_QUESTION]
+        # The implement workflow's agent question rides the role-tagged
+        # clarify kind; the plan workflow above keeps agent_question.
+        assert [interrupt.kind for interrupt in seen] == [InterruptKind.CLARIFY]
         assert FakeIssueTracker.filed == []
         assert finished.issue_links == []
 

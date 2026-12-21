@@ -79,17 +79,28 @@ export interface PipelineRuntime {
   focus: string | null;
   /** Highest relevant event id — the reference point for fading. */
   latest: number;
+  /**
+   * While a role-tagged clarify parks the run: the node its answer
+   * returns to (`return_to`), so the Clarify card discloses the return
+   * edge the run will actually take instead of every possible one.
+   */
+  clarifyReturnTo: string | null;
 }
 
 const IMPLEMENT: PipelineSpec = {
   workflow: "implement",
   nodes: [
     { id: "prepare", label: "Prepare", hint: "clone the repo, gather context" },
-    { id: "code", label: "Code", hint: "the agent implements the task" },
+    {
+      id: "draft",
+      label: "Draft",
+      hint: "the drafter plans the change — read-only",
+    },
+    { id: "code", label: "Code", hint: "the agent implements the plan" },
     {
       id: "clarify",
       label: "Clarify",
-      hint: "the agent's question — your answer returns to Code",
+      hint: "a question from the drafter or the coder — your answer returns to whoever asked",
     },
     { id: "commit", label: "Commit", hint: "one commit for the whole run" },
     { id: "rebase", label: "Rebase", hint: "move it onto the latest base" },
@@ -111,6 +122,7 @@ const IMPLEMENT: PipelineSpec = {
   ],
   rows: [
     { id: "prepare" },
+    { id: "draft" },
     { id: "code", side: "clarify" },
     { id: "commit" },
     { id: "rebase" },
@@ -124,7 +136,14 @@ const IMPLEMENT: PipelineSpec = {
   ],
   edges: [
     // The happy path, spine top to bottom.
-    { id: "prepare-code", from: "prepare", to: "code", kind: "rail" },
+    { id: "prepare-draft", from: "prepare", to: "draft", kind: "rail" },
+    {
+      id: "draft-code",
+      from: "draft",
+      to: "code",
+      kind: "rail",
+      condition: "plan drafted",
+    },
     {
       id: "code-commit",
       from: "code",
@@ -163,18 +182,32 @@ const IMPLEMENT: PipelineSpec = {
     { id: "merge-done", from: "merge", to: "done", kind: "rail" },
     // Every other transition, drawn through the gutter.
     {
+      id: "draft-clarify",
+      from: "draft",
+      to: "clarify",
+      kind: "curve",
+      condition: "drafter asks",
+    },
+    {
+      id: "clarify-draft",
+      from: "clarify",
+      to: "draft",
+      kind: "curve",
+      condition: "answered → the drafter",
+    },
+    {
       id: "code-clarify",
       from: "code",
       to: "clarify",
       kind: "curve",
-      condition: "agent asks",
+      condition: "coder asks",
     },
     {
       id: "clarify-code",
       from: "clarify",
       to: "code",
       kind: "curve",
-      condition: "answered",
+      condition: "answered → the coder",
     },
     {
       id: "checks-code",
@@ -366,7 +399,10 @@ function waitingTarget(
   note: InterruptNote,
   known: Record<string, PhaseRuntime>,
 ): { id: string; meta: string } | null {
-  if (note.kind === "agent_question" && "clarify" in known) {
+  // Both question kinds park on the one Clarify card: the role-tagged
+  // `clarify` (the implement workflow) and the planner's
+  // `agent_question`. Whichever role asked, the answer returns there.
+  if ((note.kind === "clarify" || note.kind === "agent_question") && "clarify" in known) {
     return { id: "clarify", meta: "waiting for your answer" };
   }
   if (note.kind === "pr_review" && "review" in known) {
@@ -543,10 +579,16 @@ export function derivePipeline(
 
   // A pending interrupt parks the run on its node.
   const pendingNote = [...interrupts].reverse().find((note) => !note.answeredAt);
+  let clarifyReturnTo: string | null = null;
   if (pendingNote) {
     const target = waitingTarget(pendingNote, phases);
     if (target) {
       phases[target.id] = { state: "waiting", at: pendingNote.at, meta: target.meta };
+    }
+    // The role-tagged clarify carries its own routing: whoever asked gets
+    // the answer, so the card's return edge follows `return_to`.
+    if (pendingNote.kind === "clarify" && typeof pendingNote.payload.return_to === "string") {
+      clarifyReturnTo = pendingNote.payload.return_to;
     }
   }
 
@@ -600,7 +642,7 @@ export function derivePipeline(
     }
   }
 
-  return { phases, edges, focus, latest };
+  return { phases, edges, focus, latest, clarifyReturnTo };
 }
 
 /** The events the pipeline state depends on, oldest first. */

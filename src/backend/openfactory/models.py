@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -41,6 +41,12 @@ class InterruptKind(StrEnum):
     AGENT_QUESTION = "agent_question"
     GRAPH_DECISION = "graph_decision"
     PR_REVIEW = "pr_review"
+    # A role-tagged clarification: the payload names which agent asked
+    # (`agent`) and where its answer returns (`return_to`), so the cockpit
+    # can say whose session the human is talking to. The implement workflow
+    # rides this kind; the plan workflow's single-agent interview keeps
+    # `agent_question`.
+    CLARIFY = "clarify"
 
 
 class InterruptStatus(StrEnum):
@@ -106,6 +112,47 @@ class PlanProposal(BaseModel):
     goal_title: str = Field(min_length=1, max_length=256)
     plan: str = Field(min_length=1, max_length=20_000)
     items: list[PlanItem] = Field(min_length=1)
+
+
+# One non-empty line of the drafter's plan: a criterion, a step, or a known
+# bug. A blank entry is a hole in the plan, not a plan entry, so it fails
+# validation instead of surviving as filler.
+PlanLine = Annotated[str, Field(min_length=1, max_length=20_000)]
+
+
+class PlanInterface(BaseModel):
+    """One interface the drafter's plan adds or alters.
+
+    `signature` is the function, type, module, or API; `contract` is its
+    behavioral contract — inputs, outputs, side effects, error behavior —
+    and `location` the module or package path an implementer or a tester
+    needs to find it.
+    """
+
+    signature: str = Field(min_length=1, max_length=2000)
+    contract: str = Field(min_length=1, max_length=20_000)
+    location: str = Field(min_length=1, max_length=2000)
+
+
+class ImplementationPlan(BaseModel):
+    """The drafter's structured result: what the change accomplishes, the
+    interfaces it adds or alters, the testable criteria that judge it, the
+    ordered steps that reach it, and the known bugs it must not regress.
+
+    The implement workflow validates the whole plan at once — the steps and
+    criteria are one contract, so a malformed step must not silently drop
+    from the plan — and the validated plan rides the checkpointed state into
+    the implementer's prompt. `interfaces` may be empty when the change
+    touches no new interface; `known_bugs` may be empty when none are known.
+    `pseudo_code` is optional and always guidance only.
+    """
+
+    goal: str = Field(min_length=1, max_length=20_000)
+    interfaces: list[PlanInterface]
+    acceptance_criteria: list[PlanLine] = Field(min_length=1)
+    steps: list[PlanLine] = Field(min_length=1)
+    known_bugs: list[PlanLine]
+    pseudo_code: str | None = Field(default=None, max_length=200_000)
 
 
 class IssueLink(BaseModel):

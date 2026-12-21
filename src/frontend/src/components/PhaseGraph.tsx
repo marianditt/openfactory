@@ -477,6 +477,17 @@ export function PhaseGraph({ events, run }: { events: RunEvent[]; run: Run | und
     }
     return map;
   }, [spec]);
+  // A parked Clarify card follows the pending interrupt's routing: the
+  // answer returns to whoever asked (`return_to`), so that one return
+  // edge is disclosed instead of both. Unparked — or an `agent_question`
+  // without routing — the card discloses every way out, like every other
+  // card.
+  const clarifyEdges = useMemo(() => {
+    const edges = outgoing["clarify"] ?? [];
+    return runtime.clarifyReturnTo
+      ? edges.filter((edge) => edge.to === runtime.clarifyReturnTo)
+      : edges;
+  }, [outgoing, runtime.clarifyReturnTo]);
 
   const focusId = runtime.focus;
   const focusNode = focusId ? nodeById(spec, focusId) : undefined;
@@ -624,7 +635,7 @@ export function PhaseGraph({ events, run }: { events: RunEvent[]; run: Run | und
             spec={spec}
             runtime={runtime.phases[node.id]}
             visits={visits[node.id] ?? []}
-            edges={outgoing[node.id] ?? []}
+            edges={node.id === "clarify" ? clarifyEdges : outgoing[node.id] ?? []}
             nextRuntime={
               index + 1 < spec.nodes.length ? runtime.phases[spec.nodes[index + 1].id] : undefined
             }

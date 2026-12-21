@@ -117,6 +117,7 @@ async def lifespan(app: FastAPI):
     recorder = EventRecorder(store, bus)
     agent = get_agent_runner(settings, store=store)
     planner = get_agent_runner(settings, store=store, agent="planner")
+    drafter = get_agent_runner(settings, store=store, agent="drafter")
 
     # Drop gateway tokens whose runs are long gone, then hand every live
     # component the same async client.
@@ -133,7 +134,9 @@ async def lifespan(app: FastAPI):
     app.state.http = http_client
 
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(settings, store, recorder, agent, checkpointer, planner=planner)
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, planner=planner, drafter=drafter
+        )
         worker = Worker(store, recorder, runner, RuntimeReadiness(settings))
 
         app.state.settings = settings

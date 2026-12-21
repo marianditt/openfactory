@@ -114,6 +114,12 @@ class AgentResult:
     goal_title: str | None = None
     plan: str | None = None
     items: list[dict] = field(default_factory=list)
+    # Drafter sends only: the structured implementation plan (goal,
+    # interfaces, acceptance_criteria, steps, known_bugs, and optional
+    # guidance-only pseudo_code) as emitted in the result protocol. The
+    # draft node validates the whole plan at once — an unshaped plan fails
+    # the run rather than silently dropping a step.
+    implementation_plan: dict | None = None
     error: str | None = None
 
 
@@ -134,6 +140,11 @@ class AgentRunner(Protocol):
         answer: str | None,
         check_report: str | None,
         conflict_report: ConflictReport | None = None,
+        # The drafter's validated plan, when the send's role works from one.
+        # The code node passes it so the implementer's first-round prompt
+        # carries the plan; fix and conflict rounds keep their own report
+        # prompts, and the plan-owning roles never receive one.
+        implementation_plan: dict | None = None,
         workspace: Path,
         repo_context: str,
         emit: EmitFn,
@@ -158,10 +169,12 @@ def get_agent_runner(settings: Settings, store=None, *, agent: str = IMPLEMENTER
     # test explicitly enables the test factory. The store (optional) carries
     # runtime-editable per-agent settings such as the model override.
     if settings.testing:
-        from ..testing import FakeAgent, FakePlannerAgent
+        from ..testing import FakeAgent, FakeDrafterAgent, FakePlannerAgent
 
         if agent == PLANNER:
             return FakePlannerAgent(settings)
+        if agent == DRAFTER:
+            return FakeDrafterAgent(settings)
         return FakeAgent(settings, agent=agent)
 
     from .opencode import OpenCodeAgent

@@ -610,8 +610,9 @@ async def list_interrupts(
 # Interrupt kinds answered with a defined choice instead of free text. The
 # cockpit renders their `choices` as buttons; the API refuses any other answer
 # so prose can never be matched into a merge, close, or fail action. Free
-# text is reserved for `agent_question`, where the answer is consumed by the
-# agent rather than interpreted as an action.
+# text is reserved for the question kinds — `agent_question` and the
+# role-tagged `clarify` — where the answer is consumed by the asking agent
+# rather than interpreted as an action.
 _DECISION_KINDS = (InterruptKind.PR_REVIEW, InterruptKind.GRAPH_DECISION)
 
 

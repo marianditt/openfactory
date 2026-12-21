@@ -8,7 +8,10 @@ export type RunStatus =
 
 export type RunWorkflow = "implement" | "plan";
 
-export type InterruptKind = "agent_question" | "graph_decision" | "pr_review";
+// A role-tagged clarification: the payload names which agent asked
+// (`agent`) and where its answer returns (`return_to`). The implement
+// workflow rides this kind; the plan workflow keeps `agent_question`.
+export type InterruptKind = "agent_question" | "clarify" | "graph_decision" | "pr_review";
 export type InterruptStatus = "pending" | "answered" | "cancelled";
 
 export interface IssueLink {

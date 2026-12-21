@@ -40,12 +40,32 @@ def _error_message(payload: object) -> str | None:
     return None
 
 
-def implement_prompt(task: str, answer: str | None, repo_context: str) -> str:
-    """The implementer's first round: the input, the goal, the outcome line.
+def implement_prompt(
+    task: str,
+    answer: str | None,
+    repo_context: str,
+    implementation_plan: dict | None = None,
+) -> str:
+    """The implementer's first round: the input, the plan, the goal, the
+    outcome line.
 
     The how — boundaries, round policies, and the exact protocol shapes —
     lives in the injected skill alone; the prompt only frames this round.
+    The drafter's validated plan rides along when one exists — this
+    implementer's own clarification, not the drafter's, is the only Q&A in
+    the frame, because a plan and its drafting conversation are different
+    things and only the plan crosses roles.
     """
+    plan_block = ""
+    if implementation_plan:
+        # The rendered lines carry the template's own indent so `dedent`
+        # strips the whole prompt uniformly; blank lines inside the plan
+        # stay truly empty, which dedent ignores for the margin.
+        plan_block = (
+            f"\n        <implementation_plan>\n"
+            f"{textwrap.indent(_render_plan(implementation_plan), 8 * ' ')}\n"
+            f"        </implementation_plan>"
+        )
     return textwrap.dedent(
         f"""\
         Implement the following engineering task in this repository.
@@ -53,7 +73,7 @@ def implement_prompt(task: str, answer: str | None, repo_context: str) -> str:
         <task>
         {task.strip()}
         </task>
-
+        {plan_block}
         <repository_context>
         {repo_context or "No additional context."}
         </repository_context>
@@ -65,6 +85,41 @@ def implement_prompt(task: str, answer: str | None, repo_context: str) -> str:
         Focus on the implementation and end with the OPENFACTORY_RESULT line.
         """
     )
+
+
+def _render_plan(plan: dict) -> str:
+    """The validated plan as plain text an implementer can follow.
+
+    The dict is already validated whole by the draft node; this only lays
+    it out. Pseudo code is marked guidance only — the implementer may
+    deviate from it freely.
+    """
+    lines = [f"Goal: {plan.get('goal', '')}", ""]
+    interfaces = plan.get("interfaces") or []
+    if interfaces:
+        lines.append("Interfaces:")
+        for item in interfaces:
+            lines.append(f"- {item.get('signature', '')} ({item.get('location', '')})")
+            contract = str(item.get("contract") or "").strip()
+            if contract:
+                lines.append(f"  contract: {contract}")
+    sections = (
+        ("Acceptance criteria:", "acceptance_criteria"),
+        ("Steps:", "steps"),
+        ("Known bugs to cover with regression tests:", "known_bugs"),
+    )
+    for heading, key in sections:
+        entries = plan.get(key) or []
+        if entries:
+            lines.append("")
+            lines.append(heading)
+            lines.extend(f"- {entry}" for entry in entries)
+    pseudo = str(plan.get("pseudo_code") or "").strip()
+    if pseudo:
+        lines.append("")
+        lines.append("Pseudo code (guidance only — you may deviate freely):")
+        lines.append(pseudo)
+    return "\n".join(lines).strip()
 
 
 def plan_prompt(task: str, answer: str | None, repo_context: str) -> str:
@@ -91,6 +146,38 @@ def plan_prompt(task: str, answer: str | None, repo_context: str) -> str:
 
         This continues an interview: earlier questions and answers are already
         in the session. Consider everything said so far.
+
+        End with the OPENFACTORY_RESULT line.
+        """
+    )
+
+
+def draft_prompt(task: str, answer: str | None, repo_context: str) -> str:
+    """The drafter's next drafting round: the input and the latest answer.
+
+    The how — the plan's shape and the exact result protocol — lives in the
+    injected skill alone; the prompt only frames this round. A clarification
+    answer returns to this same session, never to another agent as a fresh
+    prompt.
+    """
+    return textwrap.dedent(
+        f"""\
+        Draft the implementation plan for the following engineering task.
+
+        <task>
+        {task.strip()}
+        </task>
+
+        <repository_context>
+        {repo_context or "No additional context."}
+        </repository_context>
+
+        <latest_answer>
+        {answer or "No answer yet — this is the first round."}
+        </latest_answer>
+
+        This continues the session: earlier questions and answers are already
+        in it. Consider everything said so far.
 
         End with the OPENFACTORY_RESULT line.
         """
@@ -217,6 +304,7 @@ class OpenCodeAgent:
         answer: str | None,
         check_report: str | None,
         conflict_report: ConflictReport | None = None,
+        implementation_plan: dict | None = None,
         workspace: Path,
         repo_context: str,
         emit: EmitFn,
@@ -225,6 +313,7 @@ class OpenCodeAgent:
         model_id = await self._model_id()
         alias = AGENT_MODEL_ALIASES[self.agent]
         planner = self.agent == "planner"
+        drafter = self.agent == "drafter"
         # This agent's alias binding only: every other agent's entry keeps
         # its default, so a switch never rewrites the whole picker. The
         # bulk tool's scope rides along, generated from the workspace's
@@ -238,14 +327,19 @@ class OpenCodeAgent:
         )
         # The most specific input selects the prompt: a rebase conflict is
         # its own autonomous round, never a fix or a first implementation.
+        # The drafter's plan reaches the implementer's first round only —
+        # fix and conflict rounds keep their own report prompts, and the
+        # plan-owning roles never see a plan.
         if conflict_report:
             prompt = conflict_prompt(conflict_report)
         elif check_report:
             prompt = fix_prompt(check_report)
         elif planner:
             prompt = plan_prompt(task, answer, repo_context)
+        elif drafter:
+            prompt = draft_prompt(task, answer, repo_context)
         else:
-            prompt = implement_prompt(task, answer, repo_context)
+            prompt = implement_prompt(task, answer, repo_context, implementation_plan)
         command = self._command(
             OPENCODE_AGENTS[self.agent],
             self.settings.model_alias_for(self.agent),
