@@ -136,8 +136,9 @@ describe("PhaseGraph", () => {
       "Checks",
       "Escalate",
       "Tests",
+      "Agent Review",
       "Publish",
-      "Review",
+      "PR Review",
       "Merge",
       "Done",
     ]);
@@ -205,7 +206,7 @@ describe("PhaseGraph", () => {
       screen.getByRole("button", { name: /^Clarify — waiting/ }).getAttribute("aria-expanded"),
     ).toBe("true");
     expect(
-      screen.getByText("a question from the drafter, the tester, or the coder — your answer returns to whoever asked"),
+      screen.getByText("a question from the drafter, the tester, the coder, or the reviewer — your answer returns to whoever asked"),
     ).toBeTruthy();
     expect(screen.getByText("waiting — waiting for your answer")).toBeTruthy();
     // the coder asked, so the card discloses the one return edge the
@@ -276,6 +277,79 @@ describe("PhaseGraph", () => {
     // return edge the card discloses.
     expect(screen.getByText("answered → the tester → Tester")).toBeTruthy();
     expect(screen.queryByText("answered → the coder → Code")).toBeNull();
+  });
+
+  it("parks a reviewer's question with the answer returning to Agent Review", () => {
+    renderGraph(
+      [
+        ...walkToCode(),
+        finished("code", "Implementation ready"),
+        started("commit", "Committing"),
+        finished("commit", "Committed"),
+        started("rebase", "Rebasing onto latest base"),
+        finished("rebase", "Rebased onto the latest base"),
+        started("checks", "Running checks checks (2)"),
+        finished("checks", "Checks passed", { passed: true }),
+        started("tests", "Running tests checks (3)"),
+        finished("tests", "Tests passed", { passed: true }),
+        started("agent_review", "Agent review"),
+        anEvent("interrupt.created", "Should the verdict weigh the fixture's own tests?", {
+          interrupt: {
+            id: "int_6",
+            kind: "clarify",
+            title: "The reviewer needs a clarification",
+            payload: { agent: "reviewer", return_to: "agent_review" },
+          },
+        }),
+      ],
+      aRun({ status: "needs_input" }),
+    );
+
+    expect(
+      screen.getByRole("button", { name: /^Clarify — waiting/ }).getAttribute("aria-expanded"),
+    ).toBe("true");
+    // the review round stays open while the human answers — asking is not
+    // a verdict, so the run parks mid-judgment, never past it.
+    expect(screen.getByRole("button", { name: /^Agent Review — running/ })).toBeTruthy();
+    // the answer resumes the reviewer's own session at Agent Review — the
+    // only return edge the card discloses.
+    expect(screen.getByText("answered → the reviewer → Agent Review")).toBeTruthy();
+    expect(screen.queryByText("answered → the coder → Code")).toBeNull();
+  });
+
+  it("walks a reviewer rejection back into the relay", () => {
+    renderGraph([
+      ...walkToCode(),
+      finished("code", "Implementation ready"),
+      started("commit", "Committing"),
+      finished("commit", "Committed"),
+      started("rebase", "Rebasing onto latest base"),
+      finished("rebase", "Rebased onto the latest base"),
+      started("checks", "Running checks checks (2)"),
+      finished("checks", "Checks passed", { passed: true }),
+      started("tests", "Running tests checks (3)"),
+      finished("tests", "Tests passed", { passed: true }),
+      started("agent_review", "Agent review"),
+      finished("agent_review", "Rejected — the relay re-runs: implementer", {
+        approved: false,
+      }),
+      started("code", "Implementing"),
+    ]);
+
+    // the implementer-only rejection re-entered the code alone: the recode
+    // round is the run's focus, at round 2.
+    expect(screen.getByRole("button", { name: /^Code — running/ })).toBeTruthy();
+    expect(screen.getByText("running — round 2 · Implementing")).toBeTruthy();
+    // the verdict is spent, its card holds the rejection
+    fireEvent.click(screen.getByRole("button", { name: /^Agent Review — done/ }));
+    expect(
+      screen.getByText("Agent review → Rejected — the relay re-runs: implementer"),
+    ).toBeTruthy();
+    // the transitions name the relay the verdict can still re-enter
+    expect(screen.getByText("approved → Publish")).toBeTruthy();
+    expect(screen.getByText("rejected → re-plan → Draft")).toBeTruthy();
+    expect(screen.getByText("rejected → retest → Tester")).toBeTruthy();
+    expect(screen.getByText("rejected → recode → Code")).toBeTruthy();
   });
 
   it("parks a plan run on the confirm card with both of its choices", () => {
@@ -355,10 +429,12 @@ describe("PhaseGraph", () => {
         finished("checks", "Checks passed", { passed: true }),
         started("tests", "Running tests checks (3)"),
         finished("tests", "Tests passed", { passed: true }),
+        started("agent_review", "Agent review"),
+        finished("agent_review", "Approved", { approved: true }),
         started("publish", "Publishing branch"),
         finished("publish", "Pull request opened"),
-        started("review", "Waiting for review"),
-        finished("review", "Review received"),
+        started("pr_review", "Waiting for review"),
+        finished("pr_review", "Review received"),
         started("merge", "Merging"),
         finished("merge", "Merged"),
         started("done", "Finishing"),
@@ -369,7 +445,7 @@ describe("PhaseGraph", () => {
 
     // nothing is in progress, so no card opens itself and the page never moves
     const headers = within(screen.getByRole("list")).getAllByRole("button");
-    expect(headers).toHaveLength(14);
+    expect(headers).toHaveLength(15);
     expect(headers.every((button) => button.getAttribute("aria-expanded") === "false")).toBe(true);
     expect(scrollIntoView).not.toHaveBeenCalled();
 
@@ -469,7 +545,15 @@ describe("PhaseGraph", () => {
     expect(screen.getByText("fails → fix round → Code")).toBeTruthy();
     expect(screen.getByText("fails ×N → Escalate")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /^Review — pending/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Agent Review — pending/ }));
+    expect(screen.getByText("approved → Publish")).toBeTruthy();
+    expect(screen.getByText("reviewer asks → Clarify")).toBeTruthy();
+    expect(screen.getByText("rejected → re-plan → Draft")).toBeTruthy();
+    expect(screen.getByText("rejected → retest → Tester")).toBeTruthy();
+    expect(screen.getByText("rejected → recode → Code")).toBeTruthy();
+    expect(screen.getByText("no pull requests → Done")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /^PR Review — pending/ }));
     expect(screen.getByText("→ Merge")).toBeTruthy();
     expect(screen.getByText("no PR opened → Done")).toBeTruthy();
   });

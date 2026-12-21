@@ -11,6 +11,10 @@ from openfactory.agents.opencode import (
     draft_prompt,
     fix_prompt,
     implement_prompt,
+    recode_prompt,
+    redraft_prompt,
+    retest_prompt,
+    review_prompt,
 )
 from openfactory.agents.runtime import (
     SESSION_MOUNT,
@@ -302,6 +306,122 @@ def test_tester_prompt_carries_the_plan_as_the_prompt() -> None:
     plain = tester_prompt(task, None, "Files:\n- a.py")
     assert "<implementation_plan>" not in plain
     assert "Write the tests that would falsify" in plain
+
+
+def test_review_prompt_ranks_the_task_over_the_plan() -> None:
+    plan = {
+        "goal": "Add a report module",
+        "interfaces": [
+            {
+                "signature": "def describe() -> str",
+                "contract": "Returns a short summary; never raises.",
+                "location": "src/demo/factory_report.py",
+            }
+        ],
+        "acceptance_criteria": ["describe() mentions OpenFactory"],
+        "steps": ["Add the module", "Cover it with a test"],
+        "known_bugs": ["describe() drops the task context"],
+        "pseudo_code": "def describe(): return TASK",
+    }
+    diff = "diff --git a/src/demo/factory_report.py b/src/demo/factory_report.py"
+    # A single-line repo context, because `dedent` strips the template's
+    # indent only when every line shares it (see the implementer's test).
+    prompt = review_prompt("Add a report", None, "Files: a.py", plan, diff)
+
+    # The judged round: the authoritative prompt, the plan as context, the
+    # diff, the repository, and the answer's slot.
+    assert "Judge the following change production-ready." in prompt
+    assert "<task>" in prompt
+    assert "Add a report" in prompt
+    assert "<diff>" in prompt
+    assert diff in prompt
+    assert "<repository_context>" in prompt
+    assert "Files: a.py" in prompt
+    assert "No clarification was needed." in prompt
+    # The whole plan rides along, rendered — and the one ranking the frame
+    # states: the task is authoritative, the plan is context only.
+    assert "<implementation_plan>" in prompt
+    assert "Goal: Add a report module" in prompt
+    assert "The task is authoritative" in prompt
+    assert "context only" in prompt
+    # The verdict shapes live in the reviewer's skill, not here.
+    assert "approved" not in prompt
+    assert "feedback" not in prompt
+    assert "OPENFACTORY_RESULT" in prompt
+    # The plan block dedents with the template and sits between the task
+    # and the diff.
+    assert "        <implementation_plan>" not in prompt
+    assert prompt.index("<task>") < prompt.index("<implementation_plan>")
+    assert prompt.index("<implementation_plan>") < prompt.index("<diff>")
+
+    # A plan-less round, an empty diff, and an answer each keep the frame.
+    plain = review_prompt("Add a report", "Cover errors too", "Files: a.py", None, "")
+    assert "<implementation_plan>" not in plain
+    assert "(the run changed nothing)" in plain
+    assert "Cover errors too" in plain
+
+
+def test_rejection_prompts_frame_the_relay_rounds() -> None:
+    plan = {
+        "goal": "Add a report module",
+        "interfaces": [
+            {
+                "signature": "def describe() -> str",
+                "contract": "Returns a short summary; never raises.",
+                "location": "src/demo/factory_report.py",
+            }
+        ],
+        "acceptance_criteria": ["describe() mentions OpenFactory"],
+        "steps": ["Add the module", "Cover it with a test"],
+        "known_bugs": ["describe() drops the task context"],
+        "pseudo_code": "def describe(): return TASK",
+    }
+
+    # The drafter's round: its own section is the whole input, and the
+    # plan's shape stays in the skill — the drafter owns the plan, so its
+    # round never carries one.
+    redraft = redraft_prompt("The plan misses the header link.")
+    assert "<review_feedback>" in redraft
+    assert "The plan misses the header link." in redraft
+    assert "Re-draft the implementation plan" in redraft
+    assert "implementation_plan" not in redraft
+    assert "OPENFACTORY_RESULT" in redraft
+
+    # The tester's round: its own section, or — when the section is the
+    # explicit `none` — the re-drafted plan the tests must follow instead.
+    # The barrier phrases are asserted on the whitespace-joined prompt,
+    # which the template's own line wrapping never breaks.
+    retest = retest_prompt("The tests must pin the summary's wording.", plan)
+    assert "<review_feedback>" in retest
+    assert "The tests must pin the summary's wording." in retest
+    assert "<implementation_plan>" in retest
+    assert "Goal: Add a report module" in retest
+    assert "Only the declared test paths are in your view" in " ".join(retest.split())
+    moved = retest_prompt("none", plan)
+    assert "<review_feedback>" not in moved
+    assert "Nothing is addressed to you" in moved
+    assert "the drafter re-planned upstream" in moved
+    assert "<implementation_plan>" in moved
+    assert "Goal: Add a report module" in moved
+    # The plan block dedents with the template in both branches.
+    assert "        <implementation_plan>" not in moved
+    assert "        <implementation_plan>" not in retest
+
+    # The implementer's round: its own section or the `none`, the plan
+    # either way, and the information barrier unchanged.
+    recode = recode_prompt("Cover the report module's error behavior.", plan)
+    assert "<review_feedback>" in recode
+    assert "Cover the report module's error behavior." in recode
+    assert "<implementation_plan>" in recode
+    assert "every declared test path is outside your view" in recode
+    upstream = recode_prompt("none", plan)
+    assert "<review_feedback>" not in upstream
+    assert "Nothing is addressed to you" in upstream
+    assert "the relay upstream of you changed" in upstream
+    assert "<implementation_plan>" in upstream
+    assert "Goal: Add a report module" in upstream
+    assert "every declared test path is outside your view" in " ".join(upstream.split())
+    assert "        <implementation_plan>" not in upstream
 
 
 def test_conflict_prompt_carries_the_resolution_contract() -> None:
@@ -1151,6 +1271,160 @@ async def test_agent_send_drafter_uses_the_drafter_role(tmp_path: Path) -> None:
 
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
     assert config["default_agent"] == "factory-drafter"
+
+
+async def test_agent_send_reviewer_uses_the_reviewer_role(tmp_path: Path) -> None:
+    keys = _StubKeys()
+    approved_stream = (
+        '{"type":"text","part":{"type":"text","text":"Approved."}}\n'
+        'OPENFACTORY_RESULT: {"status":"done","summary":"Approved the change",'
+        '"approved":true}'
+    )
+    sandbox = _StubSandbox(
+        _settings(tmp_path),
+        [SandboxResult(0, approved_stream + "\n", "", [])],
+    )
+    settings = _settings(tmp_path)
+    reviewer = OpenCodeAgent(settings, store=_StubStore(model=None), agent="reviewer")
+    reviewer.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    handle = await reviewer.open("run_1", emit=_quiet)
+    result = await reviewer.send(
+        handle,
+        task="Add a report",
+        answer=None,
+        check_report=None,
+        implementation_plan={
+            "goal": "Add a report module",
+            "interfaces": [],
+            "acceptance_criteria": ["describe() mentions OpenFactory"],
+            "steps": ["Add the module"],
+            "known_bugs": [],
+        },
+        diff="diff --git a/src/demo/factory_report.py b/src/demo/factory_report.py",
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+    )
+
+    # The verdict rides the result typed: a boolean approved, no feedback.
+    assert result.status == "done"
+    assert result.approved is True
+    assert result.feedback is None
+
+    command = sandbox.calls[0]["command"]
+    assert "factory-reviewer" in command
+    assert settings.reviewer_model in command
+    prompt = command[-1]
+    # The judged round: the authoritative prompt, the plan as context, and
+    # the diff — never a first implementation or a drafting frame.
+    assert "Judge the following change production-ready." in prompt
+    assert "Add a report" in prompt
+    assert "Goal: Add a report module" in prompt
+    assert "diff --git a/src/demo/factory_report.py" in prompt
+    assert "The task is authoritative" in prompt
+    assert "Implement the following engineering task" not in prompt
+    assert "Draft the implementation plan" not in prompt
+
+
+async def test_agent_send_rejection_sections_select_the_relay_prompts(
+    tmp_path: Path,
+) -> None:
+    keys = _StubKeys()
+    sandbox = _StubSandbox(
+        _settings(tmp_path),
+        [_ok_result(), _ok_result(), _ok_result(), _ok_result()],
+    )
+    settings = _settings(tmp_path)
+    plan = {
+        "goal": "Add a report module",
+        "interfaces": [],
+        "acceptance_criteria": ["describe() mentions OpenFactory"],
+        "steps": ["Add the module"],
+        "known_bugs": [],
+    }
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    # The rejection's relay frames the round it re-enters — each role's own
+    # section, or the upstream change when the section is `none` — ahead of
+    # any role prompt a first round would have used.
+    drafter = OpenCodeAgent(settings, agent="drafter")
+    drafter.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
+    handle = await drafter.open("run_1", emit=_quiet)
+    await drafter.send(
+        handle,
+        task="Add a report",
+        answer=None,
+        check_report=None,
+        review_feedback="The plan misses the header link.",
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+    )
+    prompt = sandbox.calls[0]["command"][-1]
+    assert "Re-draft the implementation plan" in prompt
+    assert "The plan misses the header link." in prompt
+    assert "Draft the implementation plan" not in prompt
+
+    tester = OpenCodeAgent(settings, agent="tester")
+    tester.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
+    handle = await tester.open("run_2", emit=_quiet)
+    await tester.send(
+        handle,
+        task="Add a report",
+        answer=None,
+        check_report=None,
+        implementation_plan=plan,
+        review_feedback="none",
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+    )
+    prompt = sandbox.calls[1]["command"][-1]
+    assert "Nothing is addressed to you" in prompt
+    assert "the drafter re-planned upstream" in prompt
+    assert "Goal: Add a report module" in prompt
+    assert "Rewrite the tests that would falsify" in prompt
+
+    implementer = OpenCodeAgent(settings)
+    implementer.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
+    handle = await implementer.open("run_3", emit=_quiet)
+    await implementer.send(
+        handle,
+        task="Add a report",
+        answer=None,
+        check_report=None,
+        implementation_plan=plan,
+        review_feedback="Cover the report module's error behavior.",
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+    )
+    prompt = sandbox.calls[2]["command"][-1]
+    assert "Fix the implementation" in prompt
+    assert "Cover the report module's error behavior." in prompt
+    assert "Goal: Add a report module" in prompt
+    # The relay round is its own frame, never a first implementation.
+    assert "Implement the following engineering task" not in prompt
+
+    # A rejection addressed to the implementer alone never re-enters the
+    # drafter: a send without a section keeps each role's own round.
+    await implementer.send(
+        handle,
+        task="Add a report",
+        answer=None,
+        check_report=None,
+        implementation_plan=plan,
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+    )
+    prompt = sandbox.calls[3]["command"][-1]
+    assert "Implement the following engineering task" in prompt
+    assert "The reviewer rejected the change" not in prompt
 
 
 async def test_agent_send_embeds_the_drafted_plan_in_the_implementers_prompt(

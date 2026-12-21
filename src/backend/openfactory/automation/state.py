@@ -79,8 +79,26 @@ class RunState(TypedDict, total=False):
     check_stage: str | None
     # Failed checks/tests rounds since the run began or the human last chose
     # Continue. Reaching escalation_threshold asks the human; rebase conflicts
-    # never touch this count.
+    # never touch this count. A reviewer rejection counts as a failed round
+    # here too: it is the same loop of amend-and-retry, on the same counter.
     gate_failures: int
+    # The reviewer's binary verdict on the run's diff, set by `agent_review`:
+    # true publishes, false re-enters the relay. A question round never
+    # touches it — asking is not a verdict.
+    review_approved: bool
+    # A rejection's structured feedback: one actionable section per relay
+    # agent — `drafter`, `tester`, `implementer` — with the explicit word
+    # "none" where an agent has nothing to address. It rides the checkpoint
+    # while the rejection's relay is in flight and is spent when the relay
+    # completes at `code`, so no round ever re-consumes stale feedback.
+    review_feedback: dict | None
+    # The statically selected relay agents a rejection still owes a round,
+    # in relay order (drafter → tester → implementer). `agent_review` fills
+    # it once from the feedback sections — an agent runs when its own or
+    # any earlier section is actionable — and each relay node pops its own
+    # head when its round completes, so the routers can only ever re-enter
+    # the agents the rejection selected.
+    relay_agents: list[str]
     # Set by the runner (with a `commit` checkpoint) when a run cancelled at
     # escalation is resumed for verification: the thread re-enters at `rebase`
     # and `gate_failures` keeps its count, so a failing gate escalates again

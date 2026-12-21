@@ -105,7 +105,7 @@ const IMPLEMENT: PipelineSpec = {
     {
       id: "clarify",
       label: "Clarify",
-      hint: "a question from the drafter, the tester, or the coder — your answer returns to whoever asked",
+      hint: "a question from the drafter, the tester, the coder, or the reviewer — your answer returns to whoever asked",
     },
     { id: "commit", label: "Commit", hint: "one commit for the whole run" },
     { id: "rebase", label: "Rebase", hint: "move it onto the latest base" },
@@ -116,8 +116,17 @@ const IMPLEMENT: PipelineSpec = {
       hint: "the gate keeps failing — continue at Code or cancel the run",
     },
     { id: "tests", label: "Tests", hint: "pre-push gate" },
+    {
+      id: "agent_review",
+      label: "Agent Review",
+      hint: "the reviewer judges the diff against the prompt — approval publishes",
+    },
     { id: "publish", label: "Publish", hint: "open the pull request" },
-    { id: "review", label: "Review", hint: "you approve, reject, or leave it open" },
+    {
+      id: "pr_review",
+      label: "PR Review",
+      hint: "you approve, reject, or leave it open",
+    },
     {
       id: "merge",
       label: "Merge",
@@ -135,8 +144,9 @@ const IMPLEMENT: PipelineSpec = {
     { id: "checks" },
     { id: null, side: "escalation" },
     { id: "tests" },
+    { id: "agent_review" },
     { id: "publish" },
-    { id: "review" },
+    { id: "pr_review" },
     { id: "merge" },
     { id: "done" },
   ],
@@ -174,21 +184,28 @@ const IMPLEMENT: PipelineSpec = {
       condition: "checks pass",
     },
     {
-      id: "tests-publish",
+      id: "tests-agent_review",
       from: "tests",
-      to: "publish",
+      to: "agent_review",
       kind: "rail",
       condition: "tests pass",
     },
     {
-      id: "publish-review",
+      id: "agent_review-publish",
+      from: "agent_review",
+      to: "publish",
+      kind: "rail",
+      condition: "approved",
+    },
+    {
+      id: "publish-pr_review",
       from: "publish",
-      to: "review",
+      to: "pr_review",
       kind: "rail",
     },
     {
-      id: "review-merge",
-      from: "review",
+      id: "pr_review-merge",
+      from: "pr_review",
       to: "merge",
       kind: "rail",
     },
@@ -237,6 +254,20 @@ const IMPLEMENT: PipelineSpec = {
       condition: "answered → the coder",
     },
     {
+      id: "agent_review-clarify",
+      from: "agent_review",
+      to: "clarify",
+      kind: "curve",
+      condition: "reviewer asks",
+    },
+    {
+      id: "clarify-agent_review",
+      from: "clarify",
+      to: "agent_review",
+      kind: "curve",
+      condition: "answered → the reviewer",
+    },
+    {
       id: "checks-code",
       from: "checks",
       to: "code",
@@ -275,17 +306,44 @@ const IMPLEMENT: PipelineSpec = {
       kind: "curve",
       condition: "continue",
     },
+    // A rejection re-enters only the agents its feedback selected, at their
+    // own nodes — the same nodes a clarification answer returns each role
+    // to. The rail edges between them carry the rest of the relay.
     {
-      id: "tests-done",
-      from: "tests",
+      id: "agent_review-draft",
+      from: "agent_review",
+      to: "draft",
+      kind: "curve",
+      condition: "rejected → re-plan",
+      labeled: true,
+    },
+    {
+      id: "agent_review-tester",
+      from: "agent_review",
+      to: "tester",
+      kind: "curve",
+      condition: "rejected → retest",
+      labeled: true,
+    },
+    {
+      id: "agent_review-code",
+      from: "agent_review",
+      to: "code",
+      kind: "curve",
+      condition: "rejected → recode",
+      labeled: true,
+    },
+    {
+      id: "agent_review-done",
+      from: "agent_review",
       to: "done",
       kind: "curve",
       condition: "no pull requests",
       labeled: true,
     },
     {
-      id: "review-done",
-      from: "review",
+      id: "pr_review-done",
+      from: "pr_review",
       to: "done",
       kind: "curve",
       condition: "no PR opened",
@@ -432,8 +490,8 @@ function waitingTarget(
   if ((note.kind === "clarify" || note.kind === "agent_question") && "clarify" in known) {
     return { id: "clarify", meta: "waiting for your answer" };
   }
-  if (note.kind === "pr_review" && "review" in known) {
-    return { id: "review", meta: "approve · reject · leave open" };
+  if (note.kind === "pr_review" && "pr_review" in known) {
+    return { id: "pr_review", meta: "approve · reject · leave open" };
   }
   if (note.kind === "graph_decision") {
     if (typeof note.payload.stage === "string" && "escalation" in known) {
@@ -449,7 +507,7 @@ function waitingTarget(
 function skippedMeta(id: string, run: Run | undefined): string {
   if (id === "clarify") return "no question";
   if (id === "escalation") return "gates held";
-  if (id === "publish" || id === "review" || id === "merge") {
+  if (id === "publish" || id === "pr_review" || id === "merge") {
     return run?.pr_number ? "not reached" : "no pull request";
   }
   return "not reached";

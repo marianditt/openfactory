@@ -16,6 +16,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Bot,
   ChevronDown,
   ClipboardCheck,
   ClipboardList,
@@ -60,8 +61,11 @@ const ICONS: Record<string, LucideIcon> = {
   checks: ShieldCheck,
   escalation: ShieldAlert,
   tests: FlaskConical,
+  // The agent reviewer: a bot judges the diff before anything publishes.
+  agent_review: Bot,
   publish: GitPullRequestArrow,
-  review: Eye,
+  // The human's review of the pull request, after the agent's own.
+  pr_review: Eye,
   merge: GitMerge,
   file: FilePlus2,
   confirm: ClipboardCheck,

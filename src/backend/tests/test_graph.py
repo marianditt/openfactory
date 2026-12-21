@@ -8,6 +8,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from openfactory.agents.base import AgentResult
 from openfactory.automation.runner import GraphRunner
 from openfactory.config import Settings
+from openfactory.connectors.github import PullRequest
 from openfactory.connectors.repos import (
     GitError,
     RebaseResult,
@@ -26,6 +27,7 @@ from openfactory.testing import (
     FakeAgent,
     FakeDrafterAgent,
     FakeGate,
+    FakeReviewerAgent,
     FakeTesterAgent,
     FixtureRepoProvider,
 )
@@ -133,6 +135,33 @@ class GhostLayoutProvider(FixtureRepoProvider):
 
 
 register_repo_provider("ghost-layout", GhostLayoutProvider)
+
+
+class PRFixtureProvider(FixtureRepoProvider):
+    """A fixture repository that publishes PR #4 and merges it.
+
+    The stock fixture cannot publish; this one stands in for a PR-capable
+    connector so a run through it walks the whole publication leg — the
+    agent review, the publish, the merge — with the human PR review
+    disabled, the same auto-approve a merged deployment would take.
+    """
+
+    name = "pr-fixture"
+    supports_pull_requests = True
+
+    async def publish(
+        self, workspace: Path, *, repo_ref: str | None, title: str, body: str
+    ) -> PullRequest | None:
+        return PullRequest(number=4, url="https://example.test/pull/4", state="open")
+
+    async def merge_pull_request(
+        self, repo_ref: str | None, number: int, *, title: str
+    ) -> str:
+        assert number == 4
+        return "merged-sha"
+
+
+register_repo_provider("pr-fixture", PRFixtureProvider)
 
 
 class RecordingGate(FakeGate):
@@ -1872,3 +1901,524 @@ async def test_repo_checks_setup_command_reaches_the_gate(settings: Settings) ->
     assert finished.status is RunStatus.SUCCEEDED
     assert gate.calls
     assert gate.last_setup_command == "echo install"
+
+
+# ── the reviewer's verdict between the gates and publication ────────────────
+
+
+def _phase_order(events) -> list[str]:
+    """The run's phases in the order their rounds started."""
+    return [
+        event.data.get("phase") for event in events if event.type == "phase.started"
+    ]
+
+
+async def test_reviewer_approval_gates_publication(settings: Settings) -> None:
+    """The reviewer's approval is what publishes.
+
+    Once both gates pass, the read-only reviewer judges the run's diff
+    against the authoritative prompt — the plan along as context only —
+    and its approval is what moves the run on to publication and the
+    merge. Its round carries the full view: the fixture's own test file
+    is in the context, tests included, exactly as the gates judged them.
+    """
+    settings.repo_connector = "pr-fixture"
+    settings.pr_review = False  # the merge leg runs without the human pause
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    agent = FakeAgent(settings, ask=False)
+    reviewer = FakeReviewerAgent(settings)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, reviewer=reviewer
+        )
+        run = await store.create_run(
+            RunCreate(task="Add a health check endpoint", repo="owner/name")
+        )
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+        assert finished.pr_number == 4
+        assert finished.merged_sha == "merged-sha"
+
+        # The verdict sits between the gates and publication: the reviewer
+        # judged exactly once, after `tests` and before `publish`.
+        order = _phase_order(await store.list_events(run.id))
+        assert order.index("agent_review") == order.index("tests") + 1
+        assert order.index("publish") == order.index("agent_review") + 1
+        assert "merge" in order
+
+        # The judged round carried the authoritative prompt, the plan as
+        # context, the run's diff, and the full view.
+        assert reviewer.sent_tasks == ["Add a health check endpoint"]
+        assert reviewer.sent_plans == [{**DEFAULT_FAKE_PLAN, "pseudo_code": None}]
+        assert "factory_report.py" in (reviewer.sent_diffs[0] or "")
+        assert "tests/test_greeting.py" in reviewer.sent_contexts[0]
+        # The graph owns the reviewer's session cleanup on success, like
+        # every role's.
+        assert reviewer.closed == [run.id]
+
+
+async def test_an_implementer_rejection_recodes_alone(settings: Settings) -> None:
+    """A rejection addressed to the implementer alone re-enters only it.
+
+    The feedback names one actionable section — the implementer's — so the
+    relay skips the drafter and the tester entirely: their sessions get no
+    second round, the implementer's own session takes its section, and the
+    amended single commit is rebased and both gates re-run before the
+    reviewer judges again and approves. The rejection counted as one failed
+    round on the gates' own counter.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    drafter = FakeDrafterAgent(settings)
+    tester = FakeTesterAgent(settings)
+    agent = FakeAgent(settings, ask=False)
+    reviewer = FakeReviewerAgent(
+        settings,
+        script=[
+            {
+                "approved": False,
+                "feedback": {
+                    "drafter": "none",
+                    "tester": "none",
+                    "implementer": (
+                        "Cover the report module's error behavior in the change."
+                    ),
+                },
+            }
+        ],
+    )
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings,
+            store,
+            recorder,
+            agent,
+            checkpointer,
+            drafter=drafter,
+            tester=tester,
+            reviewer=reviewer,
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+
+        events = await store.list_events(run.id)
+        order = _phase_order(events)
+        first = order.index("agent_review")
+        assert order[: first + 1] == [
+            "prepare",
+            "draft",
+            "tester",
+            "code",
+            "commit",
+            "rebase",
+            "checks",
+            "tests",
+            "agent_review",
+        ]
+        # The relay skipped straight to the implementer's own node, and the
+        # amended commit moved through the rebase and both gates before the
+        # second judgment.
+        assert order[first + 1 : first + 6] == [
+            "code",
+            "commit",
+            "rebase",
+            "checks",
+            "tests",
+        ]
+        assert order.count("agent_review") == 2
+
+        # The static selection named the implementer alone.
+        rejected = [
+            event
+            for event in events
+            if event.type == "phase.finished"
+            and event.data.get("phase") == "agent_review"
+            and event.data.get("approved") is False
+        ]
+        assert rejected[0].data["relay"] == ["implementer"]
+
+        # Only the implementer re-ran: the drafter and the tester saw one
+        # round each — their first — while the implementer's second round
+        # carried its own section.
+        assert drafter.sent_feedback == [None]
+        assert tester.sent_feedback == [None]
+        assert agent.sent_feedback == [
+            None,
+            "Cover the report module's error behavior in the change.",
+        ]
+
+        # The rejection counted as one failed round; the approval spent the
+        # relay and its feedback, and nothing after it failed a gate.
+        values = (
+            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
+        ).values
+        assert values["gate_failures"] == 1
+        assert values["review_approved"] is True
+        assert values["review_feedback"] is None
+        assert values["relay_agents"] == []
+
+
+async def test_a_tester_rejection_retests_and_recodes(settings: Settings) -> None:
+    """A rejection addressed to the tester runs the tester, then the code.
+
+    The tester's section is actionable and the implementer's is `none`:
+    the relay re-enters the tester with its own section, and the
+    implementer with the explicit `none` — the change it must answer sits
+    upstream of it, in the rewritten tests — while the drafter, whose
+    section is `none` too but is upstream of the last actionable one,
+    never re-runs.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    drafter = FakeDrafterAgent(settings)
+    tester = FakeTesterAgent(settings)
+    agent = FakeAgent(settings, ask=False)
+    reviewer = FakeReviewerAgent(
+        settings,
+        script=[
+            {
+                "approved": False,
+                "feedback": {
+                    "drafter": "none",
+                    "tester": "The tests must pin the summary's exact wording.",
+                    "implementer": "none",
+                },
+            }
+        ],
+    )
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings,
+            store,
+            recorder,
+            agent,
+            checkpointer,
+            drafter=drafter,
+            tester=tester,
+            reviewer=reviewer,
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+
+        # The relay entered the tester's own node, then the implementer's —
+        # never the drafter's.
+        order = _phase_order(await store.list_events(run.id))
+        first = order.index("agent_review")
+        assert order[first + 1 : first + 3] == ["tester", "code"]
+
+        # The tester took its own section; the implementer took the
+        # explicit `none`; the drafter never re-ran.
+        assert drafter.sent_feedback == [None]
+        assert tester.sent_feedback == [
+            None,
+            "The tests must pin the summary's exact wording.",
+        ]
+        assert agent.sent_feedback == [None, "none"]
+
+
+async def test_a_drafter_rejection_re_plans_the_whole_relay(
+    settings: Settings,
+) -> None:
+    """A plan out of line with the prompt re-plans the whole relay.
+
+    The actionable section is the drafter's — a plan the reviewer judged
+    out of line with the authoritative prompt — so every relay agent
+    re-runs: the drafter with its own section, the tester with the
+    explicit `none` and the re-drafted plan, and the implementer with the
+    `none` and the same re-drafted plan. The re-validated plan rides the
+    state into both downstream rounds.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    drafter = FakeDrafterAgent(settings)
+    tester = FakeTesterAgent(settings)
+    agent = FakeAgent(settings, ask=False)
+    reviewer = FakeReviewerAgent(
+        settings,
+        script=[
+            {
+                "approved": False,
+                "feedback": {
+                    "drafter": (
+                        "The plan must keep the task's report module at the "
+                        "declared source path."
+                    ),
+                    "tester": "none",
+                    "implementer": "none",
+                },
+            }
+        ],
+    )
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings,
+            store,
+            recorder,
+            agent,
+            checkpointer,
+            drafter=drafter,
+            tester=tester,
+            reviewer=reviewer,
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+
+        # The relay re-entered every agent, in relay order.
+        order = _phase_order(await store.list_events(run.id))
+        first = order.index("agent_review")
+        assert order[first + 1 : first + 4] == ["draft", "tester", "code"]
+
+        # The drafter took its own section; the tester and the implementer
+        # took the explicit `none` — the change they must answer sits in
+        # the re-drafted plan.
+        assert drafter.sent_feedback == [
+            None,
+            "The plan must keep the task's report module at the declared "
+            "source path.",
+        ]
+        assert tester.sent_feedback == [None, "none"]
+        assert agent.sent_feedback == [None, "none"]
+        # The re-drafted plan rode into both downstream rounds.
+        assert tester.sent_plans[-1]["goal"] == "Add a report module to the demo app"
+        assert agent.sent_plans[-1]["goal"] == "Add a report module to the demo app"
+
+
+async def test_a_rejection_without_content_fails_the_run(settings: Settings) -> None:
+    """A rejection that names nothing to change fails the run loudly.
+
+    The rejection validates whole, like the drafter's plan: an all-`none`
+    rejection is a loop without content, and a missing section is a
+    feedback shape the relay cannot route. Both fail the run at the
+    review, before any relay round runs, instead of silently looping.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        # The all-`none` rejection: no agent is owed a round, so there is
+        # nothing to amend and nothing to re-run.
+        blank = FakeReviewerAgent(
+            settings,
+            script=[
+                {
+                    "approved": False,
+                    "feedback": {
+                        "drafter": "none",
+                        "tester": "none",
+                        "implementer": "none",
+                    },
+                }
+            ],
+        )
+        runner = GraphRunner(
+            settings,
+            store,
+            recorder,
+            FakeAgent(settings, ask=False),
+            checkpointer,
+            reviewer=blank,
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        failed = await store.get_run(run.id)
+        assert failed is not None
+        assert failed.status is RunStatus.FAILED
+        assert "every feedback section is none" in (failed.error or "")
+        # The failure belongs to the review: the run died at the judgment,
+        # and no relay round followed it.
+        order = _phase_order(await store.list_events(run.id))
+        assert order[-1] == "agent_review"
+        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
+
+        # The missing-section rejection: the feedback shape the relay
+        # cannot route fails the same way, naming the section.
+        lopsided = FakeReviewerAgent(
+            settings,
+            script=[
+                {
+                    "approved": False,
+                    "feedback": {"implementer": "Fix the summary's wording."},
+                }
+            ],
+        )
+        second_runner = GraphRunner(
+            settings,
+            store,
+            recorder,
+            FakeAgent(settings, ask=False),
+            checkpointer,
+            reviewer=lopsided,
+        )
+        second = await store.create_run(RunCreate(task="Add a report"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        assert claimed.id == second.id
+        await second_runner.execute(claimed)
+
+        failed_again = await store.get_run(second.id)
+        assert failed_again is not None
+        assert failed_again.status is RunStatus.FAILED
+        assert "'drafter' section" in (failed_again.error or "")
+        assert "none" in (failed_again.error or "")
+
+
+async def test_a_verdict_without_its_shape_fails_the_run(settings: Settings) -> None:
+    """A done round without the protocol's verdict fails the run loudly.
+
+    The verdict is binary and shaped: a round that ends done but carries
+    no `approved` boolean is a result-protocol breach, and the run fails
+    at the review rather than guessing what the reviewer meant.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+
+    class VerdictlessReviewer(FakeReviewerAgent):
+        """A reviewer whose round ends without the protocol's verdict."""
+
+        async def send(self, handle, **kwargs):
+            return AgentResult(status="done", text="I read the change.")
+
+    reviewer = VerdictlessReviewer(settings)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings,
+            store,
+            recorder,
+            FakeAgent(settings, ask=False),
+            checkpointer,
+            reviewer=reviewer,
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        failed = await store.get_run(run.id)
+        assert failed is not None
+        assert failed.status is RunStatus.FAILED
+        assert "no usable verdict" in (failed.error or "")
+        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
+
+
+async def test_a_reviewer_question_returns_to_the_reviewer(settings: Settings) -> None:
+    """The reviewer asks through the shared clarify; asking is not rejecting.
+
+    The question pauses the run tagged with its routing — the reviewer
+    asked, the answer returns to `agent_review` — and the resumed round
+    delivers the answer to the reviewer's own session alone. No feedback
+    section exists, the failure count stands still, and the second round
+    judges with the answer in context before approving.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    agent = FakeAgent(settings, ask=False)
+    reviewer = FakeReviewerAgent(settings, ask=True)
+    answer = (
+        "No — the fixture's own tests are the connector's contract; judge "
+        "the run's diff alone."
+    )
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, reviewer=reviewer
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        paused = await store.get_run(run.id)
+        assert paused is not None
+        assert paused.status is RunStatus.NEEDS_INPUT
+
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert len(pending) == 1
+        assert pending[0].kind.value == "clarify"
+        # The clarify payload routes the answer: who asked, and which node
+        # the answer returns to.
+        assert pending[0].payload["agent"] == "reviewer"
+        assert pending[0].payload["return_to"] == "agent_review"
+
+        # Asking counted as nothing: no verdict, no feedback, no failed
+        # round — the keys the rejection would have written were never
+        # written at all.
+        values = (
+            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
+        ).values
+        assert values["question_agent"] == "reviewer"
+        assert values.get("gate_failures", 0) == 0
+        assert values.get("review_feedback") is None
+        assert values.get("relay_agents", []) == []
+
+        await store.answer_interrupt(run.id, pending[0].id, answer)
+
+        resumed = await store.claim_next()
+        assert resumed is not None
+        assert resumed.resume is True
+        await runner.execute(resumed)
+
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+
+        # The answer returned to the reviewer's own session: the same fake
+        # session judged twice, the second round with the answer in it,
+        # and the routing is spent once the verdict lands.
+        assert reviewer.opened == [run.id, run.id]
+        assert reviewer.sent_answers == [None, answer]
+        assert reviewer.closed == [run.id]
+
+        order = _phase_order(await store.list_events(run.id))
+        assert order.count("agent_review") == 2
+        assert order[-1] == "done"
+        values = (
+            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
+        ).values
+        assert values["review_approved"] is True
+        assert values.get("gate_failures", 0) == 0

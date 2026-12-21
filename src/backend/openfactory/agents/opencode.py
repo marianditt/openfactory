@@ -237,6 +237,200 @@ def tester_prompt(
     )
 
 
+def review_prompt(
+    task: str,
+    answer: str | None,
+    repo_context: str,
+    implementation_plan: dict | None = None,
+    diff: str | None = None,
+) -> str:
+    """The reviewer's round: the authoritative prompt, the plan as
+    context, the diff, the repository, and the latest answer.
+
+    The how — what outranks what, and the exact verdict shapes — lives in
+    the injected skill alone; the prompt only frames this round. The task
+    is authoritative and the drafter's plan rides along as context only —
+    the one ranking the frame itself states, because a plan must never
+    excuse a change that misses the prompt. The diff is the change as it
+    sits; the repository around it is mounted in full.
+    """
+    plan_block = ""
+    if implementation_plan:
+        # The rendered lines carry the template's own indent so `dedent`
+        # strips the whole prompt uniformly; blank lines inside the plan
+        # stay truly empty, which dedent ignores for the margin.
+        plan_block = (
+            f"\n        <implementation_plan>\n"
+            f"{textwrap.indent(_render_plan(implementation_plan), 8 * ' ')}\n"
+            f"        </implementation_plan>"
+        )
+    return textwrap.dedent(
+        f"""\
+        Judge the following change production-ready.
+
+        <task>
+        {task.strip()}
+        </task>
+        {plan_block}
+        <diff>
+        {(diff or "").strip() or "(the run changed nothing)"}
+        </diff>
+        <repository_context>
+        {repo_context or "No additional context."}
+        </repository_context>
+
+        <clarification>
+        {answer or "No clarification was needed."}
+        </clarification>
+
+        The task is authoritative: the plan above is context only — use it
+        to understand the intent, never to excuse a change that misses the
+        task. Judge the change as it sits in the code.
+
+        End with the OPENFACTORY_RESULT line.
+        """
+    )
+
+
+def redraft_prompt(feedback: str) -> str:
+    """The drafter's rejection round: its own section is the input.
+
+    The how — the plan's shape and the exact result protocol — lives in
+    the injected skill alone; the prompt only frames this round. The
+    reviewer judged the plan out of line with the task, and the drafter
+    re-drafts against the same authoritative prompt, in the same session
+    that drafted the rejected plan.
+    """
+    return textwrap.dedent(
+        f"""\
+        The reviewer rejected the change, and this section is addressed to
+        you:
+
+        <review_feedback>
+        {feedback.strip()}
+        </review_feedback>
+
+        Re-draft the implementation plan for the original task so the
+        rejected defect cannot recur. This continues the session: the task,
+        your earlier plan, and the reviewer's verdict are already in it.
+
+        End with the OPENFACTORY_RESULT line.
+        """
+    )
+
+
+def retest_prompt(feedback: str, implementation_plan: dict | None = None) -> str:
+    """The tester's rejection round: its section, or the plan that moved.
+
+    The how — the falsifying-test contract and the exact result protocol
+    shapes — lives in the injected skill alone; the prompt only frames
+    this round. A `none` section means the reviewer addressed nothing to
+    the tester: the drafter re-planned upstream, and the tests must be
+    rewritten against the new plan, which rides along rendered.
+    """
+    plan_block = ""
+    if implementation_plan:
+        # The rendered lines carry the template's own indent so `dedent`
+        # strips the whole prompt uniformly; blank lines inside the plan
+        # stay truly empty, which dedent ignores for the margin.
+        plan_block = (
+            f"\n        <implementation_plan>\n"
+            f"{textwrap.indent(_render_plan(implementation_plan), 8 * ' ')}\n"
+            f"        </implementation_plan>"
+        )
+    if feedback.strip().lower() == "none":
+        return textwrap.dedent(
+            f"""\
+        The reviewer rejected the change. Nothing is addressed to you
+        directly — the drafter re-planned upstream — and the tests you
+        wrote must follow the plan as it now stands.
+        {plan_block}
+
+        Rewrite the tests that would falsify the new plan's
+        implementation, at the declared test paths. Only the declared
+        test paths are in your view, as ever.
+
+        End with the OPENFACTORY_RESULT line.
+            """
+        )
+    return textwrap.dedent(
+        f"""\
+        The reviewer rejected the change, and this section is addressed to
+        you:
+
+        <review_feedback>
+        {feedback.strip()}
+        </review_feedback>
+        {plan_block}
+
+        Rewrite the tests that would falsify the plan's implementation so
+        the rejected defect cannot recur, at the declared test paths. Only
+        the declared test paths are in your view, as ever.
+
+        End with the OPENFACTORY_RESULT line.
+        """
+    )
+
+
+def recode_prompt(feedback: str, implementation_plan: dict | None = None) -> str:
+    """The implementer's rejection round: its section, or the relay that
+    moved upstream of it.
+
+    The how — the information barrier and the exact result protocol —
+    lives in the injected skill alone; the prompt only frames this round.
+    A `none` section means the reviewer addressed nothing to the
+    implementer: the plan or the tests changed upstream, and its round is
+    to redo the implementation against the plan as it now stands, which
+    rides along rendered. The tests stay the tester's either way: no
+    declared test path is in this session's view.
+    """
+    plan_block = ""
+    if implementation_plan:
+        # The rendered lines carry the template's own indent so `dedent`
+        # strips the whole prompt uniformly; blank lines inside the plan
+        # stay truly empty, which dedent ignores for the margin.
+        plan_block = (
+            f"\n        <implementation_plan>\n"
+            f"{textwrap.indent(_render_plan(implementation_plan), 8 * ' ')}\n"
+            f"        </implementation_plan>"
+        )
+    if feedback.strip().lower() == "none":
+        return textwrap.dedent(
+            f"""\
+        The reviewer rejected the change. Nothing is addressed to you
+        directly — the relay upstream of you changed — and the plan
+        your implementation followed has changed with it.
+        {plan_block}
+
+        Redo the implementation against the plan as it now stands, so
+        the change as it sits meets the task. The tests are the
+        tester's, as ever: every declared test path is outside your
+        view.
+
+        End with the OPENFACTORY_RESULT line.
+            """
+        )
+    return textwrap.dedent(
+        f"""\
+        The reviewer rejected the change, and this section is addressed to
+        you:
+
+        <review_feedback>
+        {feedback.strip()}
+        </review_feedback>
+        {plan_block}
+
+        Fix the implementation so the rejected defect cannot recur,
+        without breaking the original task. The tests are the tester's,
+        as ever: every declared test path is outside your view. This
+        continues the session: your earlier rounds and the reviewer's
+        verdict are already in it.
+
+        End with the OPENFACTORY_RESULT line.
+        """
+    )
+
+
 def fix_prompt(report: str) -> str:
     return textwrap.dedent(
         f"""\
@@ -364,6 +558,8 @@ class OpenCodeAgent:
         check_report: str | None,
         conflict_report: ConflictReport | None = None,
         implementation_plan: dict | None = None,
+        review_feedback: str | None = None,
+        diff: str | None = None,
         workspace: Path,
         repo_context: str,
         emit: EmitFn,
@@ -374,6 +570,7 @@ class OpenCodeAgent:
         planner = self.agent == "planner"
         drafter = self.agent == "drafter"
         tester = self.agent == "tester"
+        reviewer = self.agent == "reviewer"
         # This agent's alias binding only: every other agent's entry keeps
         # its default, so a switch never rewrites the whole picker. The
         # bulk tool's scope rides along, generated from the workspace's
@@ -386,15 +583,32 @@ class OpenCodeAgent:
             workspace_tool_scope=self._tool_scope(workspace),
         )
         # The most specific input selects the prompt: a rebase conflict is
-        # its own autonomous round, never a fix or a first implementation.
-        # The drafter's validated plan reaches the implementer's and the
-        # tester's first rounds only — fix and conflict rounds keep their
-        # own report prompts, the drafter never sees a plan, and the
-        # tester never sees the task wording that produced it.
+        # its own autonomous round, never a fix or a first implementation;
+        # a reviewer rejection addressed to this role is its own round
+        # before any role prompt applies. The drafter's validated plan
+        # reaches the implementer's and the tester's first rounds only —
+        # fix and conflict rounds keep their own report prompts, the
+        # drafter never sees a plan, and the tester never sees the task
+        # wording that produced it. The reviewer judges the diff against
+        # the authoritative prompt, with the plan as context only.
         if conflict_report:
             prompt = conflict_prompt(conflict_report)
         elif check_report:
             prompt = fix_prompt(check_report)
+        elif review_feedback:
+            # A rejection's relay round: this role's own section, or the
+            # upstream change when the section is the explicit "none".
+            # The re-drafted plan rides along for the relay's downstream
+            # roles; the drafter owns the plan, so its round never carries
+            # one.
+            if drafter:
+                prompt = redraft_prompt(review_feedback)
+            elif tester:
+                prompt = retest_prompt(review_feedback, implementation_plan)
+            else:
+                prompt = recode_prompt(review_feedback, implementation_plan)
+        elif reviewer:
+            prompt = review_prompt(task, answer, repo_context, implementation_plan, diff)
         elif planner:
             prompt = plan_prompt(task, answer, repo_context)
         elif drafter:
