@@ -1,10 +1,10 @@
-"""Persistent per-run OpenCode sessions.
+"""Persistent per-(run, agent) OpenCode sessions.
 
 The session lives on disk, not in memory. Each `send` starts a fresh sandbox
 container that mounts a per-instance session directory and continues the same
 OpenCode session (`opencode run --session <id>`). The LangGraph state holds
-only a small handle (instance id, session id, fix attempts), so restarts,
-interrupts, and idle waits are harmless:
+only a small handle (instance id, session id, fix attempts, agent), so
+restarts, interrupts, and idle waits are harmless:
 
 - ``open`` creates the instance directory, mints a per-instance gateway key,
   and returns a handle. When the directory already exists (backend restart,
@@ -12,17 +12,23 @@ interrupts, and idle waits are harmless:
 - ``send`` runs one container with the workspace and the session store
   mounted, then classifies the outcome (done / question / failed /
   rate-limited / auth failure with one key re-mint retry).
-- ``close`` revokes the key and deletes the instance directory. The graph's
-  final node calls it on success; the runner calls it on failure or cancel;
-  the startup reconciler calls it for anything left behind.
+- ``close`` revokes the key and deletes the agent's instance directory;
+  ``close_run`` does the same for every agent instance of the run. The
+  graph's final node closes what it checkpointed on success; the runner
+  calls the close paths on failure or cancel; the startup reconciler calls
+  them for anything left behind.
 
-Layout (backend side), per instance:
+Layout (backend side), per (run, agent):
 
-    <agents_dir>/<instance_id>/session    # mounted into sandboxes at
+    <agents_dir>/<run_id>/<agent>/session   # mounted into sandboxes at
                                           # /home/agent/.local/share/opencode
-    <agents_dir>/<instance_id>/meta.json  # backend-private, mode 0600, never
-                                          # mounted: session id, run id, the
+    <agents_dir>/<run_id>/<agent>/meta.json  # backend-private, mode 0600, never
+                                          # mounted: session id, run id, the agent,
                                           # per-instance key and its expiry
+
+A backend written before the per-agent layout kept one instance per run,
+flat under `<agents_dir>/<run_id>/`; those directories are still read,
+closed, and reconciled, so an upgrade never leaks a session.
 
 `meta.json` keeps the token value so the run can reattach after a backend
 restart; the TTL bounds the blast radius if the file leaks.
@@ -53,7 +59,7 @@ from ..sandbox.docker import (
     SandboxResult,
 )
 from ..tokens import GatewayKey, GatewayKeyError, TokenBroker
-from .base import AgentHandle, EmitFn
+from .base import IMPLEMENTER, AgentHandle, EmitFn
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +108,7 @@ def looks_like_auth_failure(text: str) -> bool:
 
 @dataclass
 class _InstanceMeta:
-    """Backend-private facts about a persistent session instance."""
+    """Backend-private facts about one (run, agent) session instance."""
 
     run_id: str
     session_id: str
@@ -112,6 +118,7 @@ class _InstanceMeta:
     key_virtual: bool = True
     key_expires_at: datetime | None = None
     sends: int = 0
+    agent: str = IMPLEMENTER
 
     def save(self, path: Path) -> None:
         payload = {
@@ -125,6 +132,7 @@ class _InstanceMeta:
             if self.key_expires_at
             else None,
             "sends": self.sends,
+            "agent": self.agent,
         }
         path.write_text(json.dumps(payload), encoding="utf-8")
         try:
@@ -164,6 +172,7 @@ class _InstanceMeta:
                 key_virtual=bool(payload.get("key_virtual", True)),
                 key_expires_at=expires,
                 sends=int(payload.get("sends") or 0),
+                agent=str(payload.get("agent") or IMPLEMENTER),
             )
         except (TypeError, ValueError):
             return None
@@ -197,36 +206,50 @@ class AgentRuntime:
 
     # ── paths ────────────────────────────────────────────────────────────────
 
-    def instance_dir(self, instance_id: str) -> Path:
-        return self.settings.agents_dir / _safe_dir(instance_id)
+    def instance_dir(self, instance_id: str, agent: str = IMPLEMENTER) -> Path:
+        """The run's instance directory for one agent's session."""
+        return self.settings.agents_dir / _safe_dir(instance_id) / _safe_dir(agent)
 
-    def session_dir(self, instance_id: str) -> Path:
-        return self.instance_dir(instance_id) / "session"
+    def session_dir(self, instance_id: str, agent: str = IMPLEMENTER) -> Path:
+        return self.instance_dir(instance_id, agent) / "session"
 
-    def _meta_path(self, instance_id: str) -> Path:
-        return self.instance_dir(instance_id) / "meta.json"
+    def _meta_path(self, instance_id: str, agent: str = IMPLEMENTER) -> Path:
+        return self.instance_dir(instance_id, agent) / "meta.json"
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
-    async def open(self, run_id: str, *, emit: EmitFn | None = None) -> AgentHandle:
-        """Create the run's session instance, or reattach to an existing one."""
-        meta = _InstanceMeta.load(self._meta_path(run_id))
+    async def open(
+        self,
+        run_id: str,
+        *,
+        emit: EmitFn | None = None,
+        agent: str = IMPLEMENTER,
+    ) -> AgentHandle:
+        """Create the run's session instance for this agent, or reattach.
+
+        A run keeps one instance per agent, so no role ever continues
+        another role's conversation: each agent's session, key, and state
+        live under the run's directory for that agent alone.
+        """
+        meta = _InstanceMeta.load(self._meta_path(run_id, agent))
         if meta is not None and meta.session_id:
             if emit is not None:
                 await emit(
                     "log",
                     f"Reattached agent session {meta.session_id[:18]}",
-                    {"stream": "system", "session_id": meta.session_id},
+                    {"stream": "system", "session_id": meta.session_id, "agent": agent},
                 )
-            return AgentHandle(instance_id=run_id, session_id=meta.session_id)
+            return AgentHandle(
+                instance_id=run_id, session_id=meta.session_id, agent=agent
+            )
 
-        session = self.session_dir(run_id)
+        session = self.session_dir(run_id, agent)
         # Creates the instance directory as a side effect of the parents.
         session.mkdir(parents=True, exist_ok=True)
         self._chown_session_dir(session)
 
         session_id = f"ses_{uuid.uuid4().hex[:26]}"
-        key = await self._mint_key(run_id)
+        key = await self._mint_key(run_id, agent)
         meta = _InstanceMeta(
             run_id=run_id,
             session_id=session_id,
@@ -235,15 +258,16 @@ class AgentRuntime:
             key_alias=key.alias,
             key_virtual=key.virtual,
             key_expires_at=key.expires_at,
+            agent=agent,
         )
-        meta.save(self._meta_path(run_id))
+        meta.save(self._meta_path(run_id, agent))
         if emit is not None:
             await emit(
                 "log",
                 f"Opened agent session {session_id}",
-                {"stream": "system", "session_id": session_id},
+                {"stream": "system", "session_id": session_id, "agent": agent},
             )
-        return AgentHandle(instance_id=run_id, session_id=session_id)
+        return AgentHandle(instance_id=run_id, session_id=session_id, agent=agent)
 
     async def send(
         self,
@@ -262,24 +286,28 @@ class AgentRuntime:
         instance so the startup reconciler can clean up strays.
         """
         instance_id = handle.instance_id
-        meta = _InstanceMeta.load(self._meta_path(instance_id))
+        agent = handle.agent or IMPLEMENTER
+        meta = _InstanceMeta.load(self._meta_path(instance_id, agent))
         if meta is None or not meta.session_id:
             raise AgentRuntimeError(
-                f"agent session instance {instance_id!r} is missing; the run "
-                "cannot continue its conversation. Re-run the task to start a "
-                "fresh session."
+                f"agent session instance {instance_id!r} for {agent!r} is missing; "
+                "the run cannot continue its conversation. Re-run the task to "
+                "start a fresh session."
             )
 
         key = await self._fresh_key(instance_id, meta)
         host_session = self.settings.host_agent_dir_for(
-            self.session_dir(instance_id)
+            self.session_dir(instance_id, agent)
         )
         labels = {
+            # The run label stays the run id alone: cancel sweeps and stray
+            # removal key on it, never on the agent that happened to run.
             "openfactory.run": instance_id,
             "openfactory.instance": instance_id,
             "openfactory.role": "agent",
+            "openfactory.agent": agent,
         }
-        name = _safe_dir(f"openfactory-job-{instance_id}-s{meta.sends + 1}")
+        name = _safe_dir(f"openfactory-job-{instance_id}-{agent}-s{meta.sends + 1}")
 
         async def attempt() -> SandboxResult:
             return await self.sandbox.run(
@@ -307,16 +335,16 @@ class AgentRuntime:
                     "The session key was rejected; minting a fresh one.",
                     {"stream": "system"},
                 )
-            key = await self._mint_key(instance_id)
+            key = await self._mint_key(instance_id, agent)
             meta.key = key.key
             meta.key_alias = key.alias
             meta.key_virtual = key.virtual
             meta.key_expires_at = key.expires_at
-            meta.save(self._meta_path(instance_id))
+            meta.save(self._meta_path(instance_id, agent))
             result = await attempt()
 
         meta.sends += 1
-        meta.save(self._meta_path(instance_id))
+        meta.save(self._meta_path(instance_id, agent))
 
         rate_limited = result.returncode != 0 and looks_rate_limited(result.stdout + result.stderr)
         return SendOutcome(
@@ -328,38 +356,88 @@ class AgentRuntime:
         )
 
     async def close(self, handle: AgentHandle, *, emit: EmitFn | None = None) -> None:
-        """Revoke the instance key and delete the session state. Idempotent."""
+        """Revoke the instance key and delete the agent's session state.
+
+        Idempotent: closing an instance that is already gone is a no-op.
+        Only the named agent's directory is removed — the run's other
+        agents keep their sessions; the run directory itself disappears
+        once it holds no instance anymore.
+        """
         instance_id = handle.instance_id
-        meta = _InstanceMeta.load(self._meta_path(instance_id))
-        if meta is not None and meta.key and meta.key_virtual:
-            await self.keys.revoke(
-                GatewayKey(
-                    key=meta.key,
-                    alias=meta.key_alias,
-                    virtual=True,
-                    expires_at=meta.key_expires_at,
-                )
-            )
-        instance = self.instance_dir(instance_id)
+        agent = handle.agent or IMPLEMENTER
+        meta = _InstanceMeta.load(self._meta_path(instance_id, agent))
+        await self._revoke_key(meta)
+        instance = self.instance_dir(instance_id, agent)
         if instance.is_dir():
             shutil.rmtree(instance, ignore_errors=True)
+        try:
+            # A run directory left holding no agent instance is clutter.
+            instance.parent.rmdir()
+        except OSError:
+            pass
         if emit is not None:
             await emit(
                 "log",
                 f"Closed agent session {handle.session_id[:18]}",
-                {"stream": "system", "session_id": handle.session_id},
+                {"stream": "system", "session_id": handle.session_id, "agent": agent},
+            )
+
+    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:
+        """Close every agent session of a run. Idempotent.
+
+        The close paths call this after the handles they hold, so a
+        session the graph opened but never checkpointed — a crash between
+        the two — is still cleaned up, for every agent the run touched. A
+        pre-agent-layout instance (one flat directory per run) closes the
+        same way: its key is revoked and the directory removed with it.
+        """
+        run_dir = self.settings.agents_dir / _safe_dir(run_id)
+        if not run_dir.is_dir():
+            return
+        for agent_name, meta_path in _instances_of_run(run_dir):
+            meta = _InstanceMeta.load(meta_path)
+            try:
+                await self._revoke_key(meta)
+            except Exception:  # noqa: BLE001 - one bad instance never blocks the rest
+                logger.warning(
+                    "could not revoke the session key of the %s instance of run %s",
+                    agent_name or "flat",
+                    run_id,
+                    exc_info=True,
+                )
+        shutil.rmtree(run_dir, ignore_errors=True)
+        if emit is not None:
+            await emit(
+                "log",
+                f"Closed the agent sessions of run {run_id}",
+                {"stream": "system", "run_id": run_id},
             )
 
     # ── keys ────────────────────────────────────────────────────────────────
 
-    async def _mint_key(self, instance_id: str) -> GatewayKey:
+    async def _revoke_key(self, meta: _InstanceMeta | None) -> None:
+        """Revoke a stored instance key, if there is one to revoke."""
+        if meta is None or not meta.key or not meta.key_virtual:
+            return
+        await self.keys.revoke(
+            GatewayKey(
+                key=meta.key,
+                alias=meta.key_alias,
+                virtual=True,
+                expires_at=meta.key_expires_at,
+            )
+        )
+
+    async def _mint_key(self, instance_id: str, agent: str = IMPLEMENTER) -> GatewayKey:
         # Session tokens cover every agent's stable alias and the switch
         # namespace, so whatever model the operator picks for any agent stays
-        # reachable.
+        # reachable. The phase names the session's agent, so each role's
+        # session rides its own gateway alias.
+        phase = "session" if agent == IMPLEMENTER else f"session-{agent}"
         try:
             return await self.keys.issue(
                 instance_id,
-                "session",
+                phase,
                 duration=self.settings.agent_key_ttl,
                 models=list(KEY_MODELS),
             )
@@ -381,12 +459,12 @@ class AgentRuntime:
                 virtual=meta.key_virtual,
                 expires_at=expires,
             )
-        key = await self._mint_key(instance_id)
+        key = await self._mint_key(instance_id, meta.agent)
         meta.key = key.key
         meta.key_alias = key.alias
         meta.key_virtual = key.virtual
         meta.key_expires_at = key.expires_at
-        meta.save(self._meta_path(instance_id))
+        meta.save(self._meta_path(instance_id, meta.agent))
         return key
 
     def _chown_session_dir(self, session: Path) -> None:
@@ -403,6 +481,28 @@ def _safe_dir(value: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_.-]", "-", value)[:80]
 
 
+def _instances_of_run(run_dir: Path) -> list[tuple[str, Path]]:
+    """The (agent, meta path) instances a run directory holds.
+
+    A run directory nests one instance per agent — ``<run>/<agent>/``, each
+    with its own ``meta.json``. One written before the per-agent layout
+    keeps a single flat ``meta.json`` for the whole run; it is still an
+    instance, closed as one unit. A directory holding neither (a crash
+    left a bare session store behind) holds nothing to revoke — only its
+    remains. Per-agent instances come first and the flat one last, so a
+    caller closing them in order revokes every key before any wholesale
+    removal of the run directory.
+    """
+    found: list[tuple[str, Path]] = []
+    for child in sorted(run_dir.iterdir()):
+        if child.is_dir() and (child / "meta.json").is_file():
+            found.append((child.name, child / "meta.json"))
+    flat = run_dir / "meta.json"
+    if flat.is_file():
+        found.append(("", flat))
+    return found
+
+
 # ── startup reconciliation ───────────────────────────────────────────────────
 #
 # The worker executes one run at a time and has not started yet when the
@@ -413,9 +513,10 @@ def _safe_dir(value: str) -> str:
 async def reconcile_instances(settings: Settings, store) -> list[str]:
     """Remove stray containers and close orphaned session instances.
 
-    Keeps instances of runs that can still resume (`queued`, `needs_input`);
-    everything else is closed (key revoked, directory deleted). Returns the
-    closed instance ids.
+    Keeps every agent instance of runs that can still resume (`queued`,
+    `needs_input`); everything else is closed (key revoked, directory
+    deleted). Returns the closed instance ids — the run, plus the agent
+    for per-agent instances.
     """
     return list((await reconcile_instances_detailed(settings, store))["closed"])
 
@@ -423,10 +524,10 @@ async def reconcile_instances(settings: Settings, store) -> list[str]:
 async def reconcile_instances_detailed(settings: Settings, store) -> dict[str, Any]:
     """Reconcile as above, with counts for the startup diagnostic record.
 
-    The returned dict has ``closed`` (instance ids),
-    ``stray_containers_removed`` (count), and ``gate_copies_removed`` (count).
-    Cleanup behaviour is unchanged; this only exposes what the existing code
-    already determines.
+    The returned dict has ``closed`` (instance ids — the run, plus the
+    agent for per-agent instances), ``stray_containers_removed`` (count),
+    and ``gate_copies_removed`` (count). Cleanup behaviour is unchanged;
+    this only exposes what the existing code already determines.
     """
     closed: list[str] = []
     stray = 0 if settings.testing else await _remove_stray_containers(settings)
@@ -442,25 +543,50 @@ async def reconcile_instances_detailed(settings: Settings, store) -> dict[str, A
         }
 
     keep = {RunStatus.QUEUED, RunStatus.NEEDS_INPUT}
-    for instance in sorted(path for path in agents_dir.iterdir() if path.is_dir()):
-        meta = _InstanceMeta.load(instance / "meta.json")
-        run_id = meta.run_id if meta and meta.run_id else instance.name
-        run = await store.get_run(run_id)
-        if run is not None and run.status in keep:
-            continue
-        handle = AgentHandle(
-            instance_id=instance.name,
-            session_id=meta.session_id if meta else "",
-        )
-        try:
-            await runtime.close(handle)
-        except Exception:  # noqa: BLE001 - never block startup on cleanup
-            logger.warning(
-                "could not close orphaned agent instance %s",
-                instance.name,
-                exc_info=True,
-            )
-        closed.append(instance.name)
+    for run_dir in sorted(path for path in agents_dir.iterdir() if path.is_dir()):
+        # A directory holding no readable instance is still an orphan: a
+        # crash left a bare session store behind. Close it as one unit with
+        # no key to revoke — the flat shape with no meta.
+        instances = _instances_of_run(run_dir) or [("", run_dir / "meta.json")]
+        for agent_name, meta_path in instances:
+            meta = _InstanceMeta.load(meta_path)
+            run_id = meta.run_id if meta and meta.run_id else run_dir.name
+            run = await store.get_run(run_id)
+            if run is not None and run.status in keep:
+                continue
+            label = f"{run_dir.name}/{agent_name}" if agent_name else run_dir.name
+            try:
+                if agent_name:
+                    await runtime.close(
+                        AgentHandle(
+                            instance_id=run_dir.name,
+                            session_id=meta.session_id if meta else "",
+                            agent=agent_name,
+                        )
+                    )
+                    # A run directory left holding no agent instance is clutter.
+                    try:
+                        run_dir.rmdir()
+                    except OSError:
+                        pass
+                else:
+                    # A flat instance (or bare remains): close it as one
+                    # unit — the whole run directory when the flat meta is
+                    # all it holds; when per-agent instances sit beside it
+                    # (a state no backend writes, only corruption), the
+                    # stray flat meta alone goes, never their sessions.
+                    await runtime._revoke_key(meta)
+                    if len(instances) > 1:
+                        meta_path.unlink(missing_ok=True)
+                    else:
+                        shutil.rmtree(run_dir, ignore_errors=True)
+            except Exception:  # noqa: BLE001 - never block startup on cleanup
+                logger.warning(
+                    "could not close orphaned agent instance %s",
+                    label,
+                    exc_info=True,
+                )
+            closed.append(label)
     if closed:
         logger.warning("reconciled orphaned agent instances: %s", ", ".join(closed))
     return {

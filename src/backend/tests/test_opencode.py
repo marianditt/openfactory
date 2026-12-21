@@ -526,6 +526,31 @@ def test_workspace_fs_scope_override_cannot_unlock_protected_paths(tmp_path: Pat
         assert protected in scope["deny"]
 
 
+def test_workspace_fs_scope_keeps_an_empty_allow_empty(tmp_path: Path) -> None:
+    """An empty allow list is a policy — touch nothing — not a missing one.
+
+    Only a *missing* key means "no policy given" and widens to the full
+    default. The layout manifest is protected like every factory path: a
+    role that could move it could rewrite its own bounds.
+    """
+    settings = Settings(_env_file=None)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    write_bundle(
+        workspace,
+        settings,
+        agent="tester",
+        workspace_tool_scope={"role": "tester", "allow": [], "deny": []},
+    )
+
+    scope = json.loads(
+        (workspace / ".opencode/workspace-fs.scope.json").read_text(encoding="utf-8")
+    )
+    assert scope["role"] == "tester"
+    assert scope["allow"] == []
+    assert "openfactory.yaml" in scope["deny"]
+
+
 def test_workspace_fs_plugin_guards_escapes_and_applies_atomically() -> None:
     source = workspace_fs_plugin_source()
     assert "must be relative to the workspace" in source
@@ -964,15 +989,17 @@ async def test_send_mounts_the_session_and_labels_the_container(tmp_path: Path) 
     call = sandbox.calls[0]
     assert call["llm_key"] == "sk-run_1-1"
     assert call["labels"] == {
+        # The run label stays the run id: cancel sweeps key on it alone.
         "openfactory.run": "run_1",
         "openfactory.instance": "run_1",
         "openfactory.role": "agent",
+        "openfactory.agent": "implementer",
     }
     assert call["volumes"] == [(str(runtime.session_dir("run_1").resolve()), SESSION_MOUNT)]
     # OpenCode finds its session store through XDG_DATA_HOME; the mount is at
     # a top-level path so ~/.local stays creatable by the sandbox user.
     assert call["extra_env"] == {"XDG_DATA_HOME": SESSION_MOUNT}
-    assert call["name"].startswith("openfactory-job-run_1-s1")
+    assert call["name"].startswith("openfactory-job-run_1-implementer-s1")
 
 
 async def test_send_remints_an_expiring_key(tmp_path: Path) -> None:
@@ -1064,6 +1091,8 @@ async def test_close_revokes_the_key_and_deletes_the_instance(tmp_path: Path) ->
 
     assert keys.revoked == ["sk-run_1-1"]
     assert not runtime.instance_dir("run_1").exists()
+    # The run directory went with its last agent instance.
+    assert not (_settings(tmp_path).agents_dir / "run_1").exists()
     # Closing is idempotent.
     await runtime.close(handle)
     assert keys.revoked == ["sk-run_1-1"]
@@ -1101,10 +1130,182 @@ async def test_reconcile_closes_orphans_but_keeps_resumable_sessions(
 
     closed = await reconcile_instances(settings, store)
 
-    assert closed == [done.id, "run_nobody"]
+    # Per-agent instances close under their agent's name; the garbage
+    # directory (a session store, no meta) closes as the flat shape.
+    assert closed == [f"{done.id}/implementer", "run_nobody"]
     assert not runtime.instance_dir(done.id).exists()
     # Sessions of runs that can still resume are kept on disk.
     assert runtime.instance_dir(paused.id).is_dir()
+
+
+async def test_one_session_per_agent_of_a_run(tmp_path: Path) -> None:
+    """A run keeps one instance per agent: separate sessions, keys, state.
+
+    No role ever continues another role's conversation — each agent's
+    session lives under the run's directory for that agent alone, and the
+    gateway key names the agent it was minted for.
+    """
+    keys = _StubKeys()
+    runtime = _runtime(tmp_path, keys, _StubSandbox(_settings(tmp_path), []))
+
+    implementer = await runtime.open("run_1")
+    tester = await runtime.open("run_1", agent="tester")
+
+    assert implementer.agent == "implementer"
+    assert tester.agent == "tester"
+    assert implementer.session_id != tester.session_id
+    assert runtime.instance_dir("run_1", "implementer") != runtime.instance_dir(
+        "run_1", "tester"
+    )
+    assert (runtime.instance_dir("run_1", "implementer") / "meta.json").is_file()
+    assert (runtime.instance_dir("run_1", "tester") / "meta.json").is_file()
+    # Per-agent keys: each session rides its own gateway phase.
+    assert keys.issued[0][1] == "session"
+    assert keys.issued[1][1] == "session-tester"
+
+    # Reattach is per agent too: each role gets its own session back.
+    assert (await runtime.open("run_1")).session_id == implementer.session_id
+    assert (await runtime.open("run_1", agent="tester")).session_id == tester.session_id
+
+    # Closing one agent's session leaves the other's untouched.
+    await runtime.close(implementer)
+    assert not runtime.instance_dir("run_1", "implementer").exists()
+    assert runtime.instance_dir("run_1", "tester").is_dir()
+    assert keys.revoked == ["sk-run_1-1"]
+
+
+async def test_close_run_sweeps_every_agent_of_the_run(tmp_path: Path) -> None:
+    keys = _StubKeys()
+    runtime = _runtime(tmp_path, keys, _StubSandbox(_settings(tmp_path), []))
+    await runtime.open("run_1")
+    await runtime.open("run_1", agent="tester")
+    # A pre-agent-layout flat instance rides under the same run.
+    legacy = runtime.settings.agents_dir / "run_1"
+    legacy_meta = legacy / "meta.json"
+    legacy_meta.write_text(
+        json.dumps(
+            {
+                "run_id": "run_1",
+                "session_id": "ses_flat",
+                "created_at": datetime.now(UTC).isoformat(),
+                "key": "sk_flat",
+                "key_alias": "openfactory-run_1-flat",
+                "key_virtual": False,
+                "key_expires_at": None,
+                "sends": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    await runtime.close_run("run_1")
+
+    # Every agent's key is revoked and the whole run directory is gone.
+    assert keys.revoked == ["sk-run_1-1", "sk-run_1-2"]
+    assert not legacy.exists()
+    # Idempotent: a run with nothing on disk closes as a no-op.
+    await runtime.close_run("run_1")
+    assert keys.revoked == ["sk-run_1-1", "sk-run_1-2"]
+
+
+async def test_a_clarify_answer_continues_the_same_session(tmp_path: Path) -> None:
+    """The clarify round-trip: question, pause, answer — one session.
+
+    The human's answer goes back into the session that asked the question,
+    through the same mounted session store and the same key.
+    """
+    keys = _StubKeys()
+    sandbox = _StubSandbox(_settings(tmp_path), [_ok_result(), _ok_result()])
+    runtime = _runtime(tmp_path, keys, sandbox)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    first = await runtime.open("run_1")
+    await runtime.send(first, ["true"], workspace)
+    # The run paused on the question; answering reattaches the session.
+    resumed = await runtime.open("run_1")
+    assert resumed.instance_id == first.instance_id
+    assert resumed.agent == first.agent
+    assert resumed.session_id == first.session_id
+    await runtime.send(resumed, ["true"], workspace)
+
+    # One session, one key, two sends — the answer reached the conversation
+    # that asked the question, not a fresh one.
+    assert len(keys.issued) == 1
+    assert sandbox.calls[0]["volumes"] == sandbox.calls[1]["volumes"]
+    assert sandbox.calls[0]["name"] != sandbox.calls[1]["name"]
+
+
+async def test_reconcile_closes_every_agent_and_legacy_flat_instances(
+    tmp_path: Path,
+) -> None:
+    """The startup reconciler walks every agent instance of every run.
+
+    A run with two orphaned agents closes both; a pre-agent-layout flat
+    instance closes as one unit; resumable runs keep every agent's
+    session; a bare session store with no meta closes too.
+    """
+    from openfactory.agents.runtime import reconcile_instances
+    from openfactory.models import RunCreate, RunStatus
+    from openfactory.store import Store
+
+    settings = Settings(
+        _env_file=None,
+        db_path=tmp_path / "openfactory.db",
+        workspaces_dir=tmp_path / "workspaces",
+        agents_dir=tmp_path / "agents",
+        testing=True,
+    )
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+
+    done = await store.create_run(RunCreate(task="finished twice over"))
+    also_done = await store.create_run(RunCreate(task="flat and finished"))
+    paused = await store.create_run(RunCreate(task="paused"))
+    for run in (done, also_done):
+        await store.finish_run(run.id, RunStatus.SUCCEEDED)
+    await store.update_run(paused.id, status=RunStatus.NEEDS_INPUT)
+
+    runtime = AgentRuntime(settings)
+    for agent in ("implementer", "tester"):
+        await runtime.open(done.id, agent=agent)
+        await runtime.open(paused.id, agent=agent)
+    # A pre-agent-layout instance: one flat meta.json for the whole run.
+    legacy = settings.agents_dir / also_done.id
+    legacy.mkdir(parents=True)
+    (legacy / "meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": also_done.id,
+                "session_id": "ses_flat_legacy",
+                "created_at": datetime.now(UTC).isoformat(),
+                "key": "sk_legacy",
+                "key_alias": "openfactory-flat-legacy",
+                "key_virtual": False,
+                "key_expires_at": None,
+                "sends": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    # A garbage directory with no run and no meta is an orphan too.
+    (settings.agents_dir / "run_nobody" / "session").mkdir(parents=True)
+
+    closed = await reconcile_instances(settings, store)
+
+    assert set(closed) == {
+        f"{done.id}/implementer",
+        f"{done.id}/tester",
+        also_done.id,
+        "run_nobody",
+    }
+    assert not (settings.agents_dir / done.id).exists()
+    assert not legacy.exists()
+    assert not (settings.agents_dir / "run_nobody").exists()
+    # Every agent of a resumable run keeps its session on disk.
+    assert runtime.instance_dir(paused.id, "implementer").is_dir()
+    assert runtime.instance_dir(paused.id, "tester").is_dir()
 
 
 async def test_agent_send_continues_the_session_and_parses_the_result(
@@ -1165,6 +1366,97 @@ async def test_agent_send_continues_the_session_and_parses_the_result(
         emit=_quiet,
     )
     assert limited.status == "rate_limited"
+
+
+async def test_agent_send_scopes_the_bulk_tool_to_the_declared_view(
+    tmp_path: Path,
+) -> None:
+    """The bulk tool's bounds come from the workspace's layout manifest.
+
+    The tester's tool selects only the declared test globs; the
+    implementer keeps its full view; a manifest broken mid-run fails
+    closed — the tester may touch nothing rather than everything.
+    """
+    keys = _StubKeys()
+    sandbox = _StubSandbox(
+        _settings(tmp_path), [_ok_result(), _ok_result(), _ok_result()]
+    )
+    workspace = tmp_path / "workspace"
+    (workspace / "tests").mkdir(parents=True)
+    (workspace / "openfactory.yaml").write_text(
+        "apiVersion: openfactory/v1\n"
+        "apps:\n"
+        "  demo:\n"
+        "    path: src/demo\n"
+        "    tests:\n"
+        "      - tests/**\n",
+        encoding="utf-8",
+    )
+
+    tester = OpenCodeAgent(_settings(tmp_path), agent="tester")
+    tester.runtime = AgentRuntime(_settings(tmp_path), keys=keys, sandbox=sandbox)
+    handle = await tester.open("run_1", emit=_quiet)
+    await tester.send(
+        handle,
+        task="Cover the report module",
+        answer=None,
+        check_report=None,
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+        run_id="run_1",
+    )
+
+    scope = json.loads(
+        (workspace / ".opencode" / "workspace-fs.scope.json").read_text(encoding="utf-8")
+    )
+    assert scope["role"] == "tester"
+    assert scope["read_only"] is False
+    assert scope["allow"] == ["tests/**"]
+    # The factory's own paths stay denied — the manifest included, since a
+    # role that could move it could rewrite its own bounds.
+    assert "openfactory.yaml" in scope["deny"]
+    for protected in (".git/**", ".opencode/**", "AGENTS.md"):
+        assert protected in scope["deny"]
+
+    # The implementer's full view is unchanged by the manifest.
+    implementer = OpenCodeAgent(_settings(tmp_path))
+    implementer.runtime = AgentRuntime(_settings(tmp_path), keys=keys, sandbox=sandbox)
+    handle = await implementer.open("run_2", emit=_quiet)
+    await implementer.send(
+        handle,
+        task="Add a report",
+        answer=None,
+        check_report=None,
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+        run_id="run_2",
+    )
+    scope = json.loads(
+        (workspace / ".opencode" / "workspace-fs.scope.json").read_text(encoding="utf-8")
+    )
+    assert scope["role"] == "implementer"
+    assert scope["allow"] == ["**"]
+
+    # A manifest the run itself broke: the tester's tool fails closed,
+    # granting nothing instead of defaulting to everything.
+    (workspace / "openfactory.yaml").write_text("apps: [\n", encoding="utf-8")
+    handle = await tester.open("run_3", emit=_quiet)
+    await tester.send(
+        handle,
+        task="Cover the report module",
+        answer=None,
+        check_report=None,
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+        run_id="run_3",
+    )
+    scope = json.loads(
+        (workspace / ".opencode" / "workspace-fs.scope.json").read_text(encoding="utf-8")
+    )
+    assert scope["allow"] == []
 
 
 async def test_agent_send_conflict_report_selects_the_conflict_prompt(

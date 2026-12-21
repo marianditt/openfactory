@@ -1,6 +1,8 @@
 """Agent runner interface, session handles, and result protocol.
 
-An agent runner owns one persistent OpenCode session per run:
+An agent runner owns one persistent OpenCode session per (run, agent) —
+the runner is role-specific, and a run keeps one session per role, so no
+agent ever continues another agent's conversation:
 
 - ``open`` creates (or reattaches to) the on-disk session and returns a small
   handle that is safe to keep in LangGraph state.
@@ -8,7 +10,8 @@ An agent runner owns one persistent OpenCode session per run:
   clarification answer, a failing check report, or a rebase-conflict report —
   each time in a fresh sandbox container that mounts the same session
   directory.
-- ``close`` revokes the session's gateway key and deletes the session state.
+- ``close`` revokes the session's gateway key and deletes the session state;
+  ``close_run`` does the same for every agent session the run opened.
 
 The deterministic test agent lives in ``openfactory.testing`` and implements
 the same protocol without Docker.
@@ -25,6 +28,17 @@ from ..config import Settings
 
 EmitFn = Callable[..., Awaitable[None]]
 
+# The agents the factory runs, one per workflow role. The name is the key for
+# the per-agent model override (`agent_settings` in the database), for the
+# built-in skill the bundle injects and the cockpit displays read-only, and
+# for the run's per-(run, agent) session: one persistent session per role, so
+# no agent ever continues another agent's conversation.
+IMPLEMENTER = "implementer"
+PLANNER = "planner"
+DRAFTER = "drafter"
+TESTER = "tester"
+REVIEWER = "reviewer"
+
 
 @dataclass
 class AgentHandle:
@@ -32,19 +46,24 @@ class AgentHandle:
 
     Only identifiers live here — never secrets — so LangGraph can checkpoint
     the handle and a restarted backend can reattach through the instance
-    directory on disk. ``attempts`` counts the fix rounds the agent has used
-    for the current failing gate.
+    directory on disk. ``instance_id`` is the run id: the session itself is
+    per-(run, agent), and ``agent`` selects which of the run's instances the
+    handle names — one session per role, so no agent ever continues another
+    agent's conversation. ``attempts`` counts the fix rounds the agent has
+    used for the current failing gate.
     """
 
     instance_id: str
     session_id: str
     attempts: int = 0
+    agent: str = IMPLEMENTER
 
     def to_dict(self) -> dict:
         return {
             "instance_id": self.instance_id,
             "session_id": self.session_id,
             "attempts": self.attempts,
+            "agent": self.agent,
         }
 
     @classmethod
@@ -59,6 +78,7 @@ class AgentHandle:
             instance_id=str(value["instance_id"]),
             session_id=str(value.get("session_id") or ""),
             attempts=attempts,
+            agent=str(value.get("agent") or IMPLEMENTER),
         )
 
 
@@ -99,7 +119,12 @@ class AgentResult:
 
 class AgentRunner(Protocol):
     async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
-        """Create or reattach the run's persistent session; return its handle."""
+        """Create or reattach the run's persistent session; return its handle.
+
+        The runner is role-specific, so the session it opens is the run's
+        instance for *its* agent — a run keeps one session per agent, and
+        no role ever reattaches another role's session.
+        """
 
     async def send(
         self,
@@ -118,15 +143,13 @@ class AgentRunner(Protocol):
     async def close(self, handle: AgentHandle, *, emit: EmitFn | None = None) -> None:
         """Revoke the session key and delete the session state. Idempotent."""
 
+    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:
+        """Close every agent session of a run. Idempotent.
 
-# The agents the factory runs, one per workflow role. The name is the key for
-# the per-agent model override (`agent_settings` in the database) and for the
-# built-in skill the bundle injects and the cockpit displays read-only.
-IMPLEMENTER = "implementer"
-PLANNER = "planner"
-DRAFTER = "drafter"
-TESTER = "tester"
-REVIEWER = "reviewer"
+        The runner close paths call this after the handles they hold, so a
+        session the graph opened but never checkpointed — a crash between
+        the two — is still cleaned up, for every agent the run touched.
+        """
 
 
 def get_agent_runner(settings: Settings, store=None, *, agent: str = IMPLEMENTER) -> AgentRunner:
@@ -139,7 +162,7 @@ def get_agent_runner(settings: Settings, store=None, *, agent: str = IMPLEMENTER
 
         if agent == PLANNER:
             return FakePlannerAgent(settings)
-        return FakeAgent(settings)
+        return FakeAgent(settings, agent=agent)
 
     from .opencode import OpenCodeAgent
 

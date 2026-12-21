@@ -9,21 +9,27 @@ from pathlib import Path
 
 from ..agents.base import AgentResult
 from ..config import Settings
+from ..paths import MANIFEST_NAME
 
 SENTINEL = "OPENFACTORY_RESULT:"
 _FENCED_JSON = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
 # The bulk filesystem tool is factory-managed and injected only into the
 # workspaces of agents that are allowed to mutate files. The plugin lives under
-# .opencode/ (read-only to agents); its scope file is generated per role so a
-# later manifest-driven view can narrow it without changing the plugin.
+# .opencode/ (read-only to agents); its scope file is generated per role from
+# the workspace's layout manifest (see ``openfactory.views``), so the tool's
+# bounds are exactly the bounds of the role's view.
 WORKSPACE_FS_PLUGIN_REL = ".opencode/plugins/workspace-fs/index.ts"
 WORKSPACE_FS_SCOPE_REL = ".opencode/workspace-fs.scope.json"
 WORKSPACE_FS_TOOL = "workspace_bulk_fs"
 WORKSPACE_FS_AGENTS = frozenset({"implementer", "tester"})
+# Factory paths the tool never touches, whatever a role's view says. The
+# layout manifest rides in every view but is the contract that *defines* the
+# views — a role that could move it could rewrite its own bounds.
 _WORKSPACE_FS_PROTECTED = [
     ".git/**",
     ".opencode/**",
+    MANIFEST_NAME,
     "opencode.json",
     "opencode.jsonc",
     "AGENTS.md",
@@ -408,13 +414,20 @@ def workspace_fs_scope(
 ) -> dict:
     """The per-role policy the injected bulk filesystem tool enforces.
 
-    ``override`` lets later manifest/view code hand down exact allow/deny globs
-    (a tester's test globs, an implementer's test-path denies) without touching
-    the plugin. Protected factory paths are always denied, even if an override
-    tries to allow them.
+    ``override`` lets the manifest-driven views hand down exact allow/deny
+    globs (a tester's test globs, an implementer's test-path denies) without
+    touching the plugin. An *empty* allow list is meaningful — a role whose
+    view grants nothing may touch nothing — so it survives as empty instead
+    of widening into a default; only a missing key means "no policy given".
+    Protected factory paths are always denied, even if an override tries to
+    allow them.
     """
     source = override or {}
-    allow = list(source.get("allow") or ["**"])
+    allow = source.get("allow")
+    if allow is None:
+        allow = ["**"]
+    else:
+        allow = [str(item) for item in allow]
     deny = list(source.get("deny") or [])
     for protected in _WORKSPACE_FS_PROTECTED:
         if protected not in deny:
@@ -654,9 +667,9 @@ def write_bundle(
     workspace serves one run of one role, while every agent's definition
     ships regardless. ``model_bindings`` maps a stable alias to the gateway
     model name behind it (see `_opencode_config`).
-    ``workspace_tool_scope`` carries a role-derived allow/deny policy for the
-    bulk filesystem tool; future manifest-driven views supply it so the tool
-    cannot bypass those views.
+    ``workspace_tool_scope`` carries the role-derived allow/deny policy for
+    the bulk filesystem tool; the manifest-driven views supply it on every
+    send so the tool cannot bypass the role's view.
     """
     (workspace / "opencode.json").write_text(
         json.dumps(_opencode_config(settings, agent, model_bindings), indent=2),

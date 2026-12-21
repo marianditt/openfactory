@@ -22,8 +22,13 @@ class RunState(TypedDict, total=False):
     # newer tip. Every later diff — the commit's, the API's — is computed from
     # the latest value.
     base_sha: str | None
+    # The pending clarification: which role's session asked it, the question
+    # itself, and the human's answer once given. An answer always returns to
+    # the asking role's session — the same `send`, the same conversation —
+    # so the checkpoint carries the routing across the pause.
     question: str | None
     answer: str | None
+    question_agent: str | None
     summary: str | None
     # Files the run changed, as of its latest commit. A gate rebase that
     # rewrites the run commit refreshes them against the moved base so the
@@ -40,13 +45,15 @@ class RunState(TypedDict, total=False):
     merged_sha: str | None
     review_decision: str | None
     error: str | None
-    # Persistent agent session: a small handle (instance id, session id,
-    # conflict attempts) that survives restarts because the session itself
-    # lives on disk. The same session takes the initial task, clarification
-    # answers, failing-gate fix rounds, and rebase-conflict resolution rounds
-    # — the latter bounded separately, per rebase, by `checks_attempts`. Never put
-    # secrets here — the checkpointer stores this state.
+    # Persistent agent sessions, one per (run, agent): the handle for each
+    # role the run opened, keyed by role, so a clarification answer returns
+    # to the session that asked and no role ever continues another role's
+    # conversation. `agent_handle` keeps the workflow owner's handle (the
+    # implementer's in the code graph, the planner's in the plan graph) for
+    # checkpoints written before the map existed. Never put secrets here —
+    # the checkpointer stores this state.
     agent_handle: dict | None
+    agent_handles: dict[str, dict]
     # A failing gate report waiting to be sent back into the session, and
     # which stage ("precommit" | "prepush") produced it.
     check_report: str | None

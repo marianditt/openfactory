@@ -14,7 +14,13 @@ import logging
 
 from langgraph.types import Command
 
-from ..agents.base import AgentHandle, AgentRunner, get_agent_runner
+from ..agents.base import (
+    IMPLEMENTER,
+    PLANNER,
+    AgentHandle,
+    AgentRunner,
+    get_agent_runner,
+)
 from ..checks import GateRunner, get_gate_runner
 from ..config import Settings
 from ..events import EventRecorder
@@ -279,35 +285,63 @@ class GraphRunner:
             await self._emit_status(run.id, updated)
 
     async def _close_session(self, run: Run) -> None:
-        """Best-effort close of the run's persistent agent session.
+        """Best-effort close of every persistent agent session the run opened.
 
-        Success closes it in the graph's final node; failure, cancellation,
-        and crashes land here so the session's key and directory never
-        outlive the run. One documented invariant makes this robust even when
-        the graph raised before checkpointing the handle: the instance id IS
-        the run id, and close is idempotent. Anything still left over is
-        reconciled at startup.
+        Success closes the sessions in the graph's final node; failure,
+        cancellation, and crashes land here so no key or session directory
+        outlives the run. Every agent instance of the run is closed: each
+        role's handle the checkpoint carries, then — through the workflow
+        owner's ``close_run`` — the whole run directory, which also catches
+        a session the graph opened but never checkpointed. Anything still
+        left over is reconciled at startup.
         """
-        handle: AgentHandle | None = None
+        # The session owner follows the workflow: the planner's sessions for
+        # plan runs, the implementer's otherwise.
+        owner = self.planner if run.workflow == RunWorkflow.PLAN else self.agent
+        owner_role = PLANNER if run.workflow == RunWorkflow.PLAN else IMPLEMENTER
+        values: dict = {}
         try:
             snapshot = await self._graph_for(run).aget_state(
                 {"configurable": {"thread_id": run.id}}
             )
-            handle = AgentHandle.from_dict(
-                snapshot.values.get("agent_handle") if snapshot else None
+            if snapshot:
+                values = snapshot.values or {}
+        except Exception:  # noqa: BLE001 - the handles are a nicety, not a need
+            values = {}
+        handles: dict[str, AgentHandle] = {}
+        for role, payload in (values.get("agent_handles") or {}).items():
+            handle = AgentHandle.from_dict(payload)
+            if handle is not None and handle.instance_id == run.id:
+                handles[str(role)] = handle
+        legacy = AgentHandle.from_dict(values.get("agent_handle"))
+        if legacy is not None and legacy.instance_id == run.id:
+            handles.setdefault(owner_role, legacy)
+        if owner_role not in handles:
+            # The graph never checkpointed a handle (an early crash, a
+            # cancel at node entry). The owner's instance is the documented
+            # invariant — its instance id IS the run id — so close it anyway,
+            # through a handle that names the owner's role.
+            handles[owner_role] = AgentHandle(
+                instance_id=run.id, session_id="", agent=owner_role
             )
-        except Exception:  # noqa: BLE001 - the handle is a nicety, not a need
-            handle = None
-        if handle is None or handle.instance_id != run.id:
-            handle = AgentHandle(instance_id=run.id, session_id="")
+        for role, handle in handles.items():
+            try:
+                # The handle names its (run, agent) instance, so the owner's
+                # runner closes it whichever role it belongs to. Close is
+                # idempotent.
+                await owner.close(handle)
+            except Exception:  # noqa: BLE001 - cleanup must not mask the failure
+                logger.warning(
+                    "could not close the %s session for run %s",
+                    role,
+                    run.id,
+                    exc_info=True,
+                )
         try:
-            # The session owner follows the workflow: the planner's session
-            # for plan runs, the implementer's otherwise. Close is idempotent.
-            owner = self.planner if run.workflow == RunWorkflow.PLAN else self.agent
-            await owner.close(handle)
+            await owner.close_run(run.id)
         except Exception:  # noqa: BLE001 - cleanup must not mask the failure
             logger.warning(
-                "could not close the agent session for run %s", run.id, exc_info=True
+                "could not sweep the agent sessions for run %s", run.id, exc_info=True
             )
 
     async def _pause(self, run: Run, result: dict, pending) -> None:

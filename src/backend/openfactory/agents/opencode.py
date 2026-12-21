@@ -1,10 +1,10 @@
 """Headless OpenCode agent executed inside the Docker sandbox.
 
-One persistent session per run. The runner protocol (``open`` / ``send`` /
-``close``) maps onto the ``AgentRuntime``: each send starts a fresh container
-that continues the same OpenCode session, so a clarification answer, a
-failing check report, or a rebase-conflict report arrives with the full
-conversation still in context.
+One persistent session per (run, agent) — the runner is role-specific. The
+runner protocol (``open`` / ``send`` / ``close`` / ``close_run``) maps onto
+the ``AgentRuntime``: each send starts a fresh container that continues the
+same OpenCode session, so a clarification answer, a failing check report, or
+a rebase-conflict report arrives with the full conversation still in context.
 """
 
 from __future__ import annotations
@@ -15,13 +15,16 @@ from pathlib import Path
 
 from ..config import Settings
 from ..connectors.models import switch_model_id
+from ..layout import Layout, LayoutError, parse_layout
 from ..opencode.bundle import (
     AGENT_MODEL_ALIASES,
     OPENCODE_AGENTS,
+    WORKSPACE_FS_AGENTS,
     parse_result,
     write_bundle,
 )
 from ..sandbox import SandboxError
+from ..views import workspace_scope
 from .base import AgentHandle, AgentResult, ConflictReport, EmitFn
 from .runtime import AgentRuntime, AgentRuntimeError, SendOutcome
 
@@ -185,7 +188,26 @@ class OpenCodeAgent:
         ]
 
     async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
-        return await self.runtime.open(run_id, emit=emit)
+        return await self.runtime.open(run_id, emit=emit, agent=self.agent)
+
+    def _tool_scope(self, workspace: Path) -> dict | None:
+        """The bulk tool's bounds for this role, from the layout manifest.
+
+        The same declared globs that bound the role's view bound the tool,
+        so no selector can reach through the view. Parsing alone — never
+        the full validation — because `prepare` already validated the
+        tree and this re-read happens mid-run, while the run itself is
+        changing the tree. A manifest broken mid-flight fails closed:
+        with the empty registry, which grants the tester nothing and
+        leaves the implementer's full view exactly as it was.
+        """
+        if self.agent not in WORKSPACE_FS_AGENTS:
+            return None
+        try:
+            layout = parse_layout(workspace)
+        except LayoutError:
+            layout = Layout(apps=())
+        return workspace_scope(self.agent, layout)
 
     async def send(
         self,
@@ -204,12 +226,15 @@ class OpenCodeAgent:
         alias = AGENT_MODEL_ALIASES[self.agent]
         planner = self.agent == "planner"
         # This agent's alias binding only: every other agent's entry keeps
-        # its default, so a switch never rewrites the whole picker.
+        # its default, so a switch never rewrites the whole picker. The
+        # bulk tool's scope rides along, generated from the workspace's
+        # own layout manifest.
         write_bundle(
             workspace,
             self.settings,
             model_bindings={alias: model_id} if model_id else None,
             agent=self.agent,
+            workspace_tool_scope=self._tool_scope(workspace),
         )
         # The most specific input selects the prompt: a rebase conflict is
         # its own autonomous round, never a fix or a first implementation.
@@ -301,3 +326,6 @@ class OpenCodeAgent:
 
     async def close(self, handle: AgentHandle, *, emit: EmitFn | None = None) -> None:
         await self.runtime.close(handle, emit=emit)
+
+    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:
+        await self.runtime.close_run(run_id, emit=emit)

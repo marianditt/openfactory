@@ -3,8 +3,8 @@
 It needs no model, no network, and no Docker, but exercises the same graph,
 interrupt, commit, diff, and rebase-conflict paths as the real OpenCode agent
 — including the persistent-session protocol (``open`` / ``send`` /
-``close``). Production code never imports it; constructing it requires
-``Settings.testing``.
+``close`` / ``close_run``). Production code never imports it; constructing
+it requires ``Settings.testing``.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import asyncio
 import textwrap
 from pathlib import Path
 
-from ..agents.base import AgentHandle, AgentResult, ConflictReport, EmitFn
+from ..agents.base import IMPLEMENTER, PLANNER, AgentHandle, AgentResult, ConflictReport, EmitFn
 from ..config import Settings
 
 
@@ -43,7 +43,9 @@ def _resolve_conflict_markers(text: str) -> str:
 
 
 class FakeAgent:
-    def __init__(self, settings: Settings, *, ask: bool = True) -> None:
+    def __init__(
+        self, settings: Settings, *, ask: bool = True, agent: str = IMPLEMENTER
+    ) -> None:
         if not settings.testing:
             raise RuntimeError(
                 "FakeAgent belongs to the test factory; set Settings(testing=True) "
@@ -51,9 +53,11 @@ class FakeAgent:
             )
         self.settings = settings
         self.ask = ask
+        self.agent = agent
         # Observability for tests: what the graph actually sent.
         self.opened: list[str] = []
         self.closed: list[str] = []
+        self.closed_runs: list[str] = []
         self.sent_reports: list[str | None] = []
         self.sent_answers: list[str | None] = []
         self.sent_conflicts: list[ConflictReport | None] = []
@@ -64,7 +68,9 @@ class FakeAgent:
 
     async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
         self.opened.append(run_id)
-        handle = AgentHandle(instance_id=run_id, session_id=f"ses_fake_{run_id}")
+        handle = AgentHandle(
+            instance_id=run_id, session_id=f"ses_fake_{run_id}", agent=self.agent
+        )
         await self._log(emit, f"Fake session opened: {handle.session_id}")
         return handle
 
@@ -72,6 +78,10 @@ class FakeAgent:
         self.closed.append(handle.instance_id)
         if emit is not None:
             await self._log(emit, f"Fake session closed: {handle.session_id}")
+
+    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:
+        """Close every agent session of the run; the fake records the sweep."""
+        self.closed_runs.append(run_id)
 
     async def _resolve_conflicts(
         self, report: ConflictReport, workspace: Path, emit: EmitFn
@@ -222,7 +232,9 @@ class FakePlannerAgent:
     file the issues, not to code.
     """
 
-    def __init__(self, settings: Settings, *, ask: bool = True) -> None:
+    def __init__(
+        self, settings: Settings, *, ask: bool = True, agent: str = PLANNER
+    ) -> None:
         if not settings.testing:
             raise RuntimeError(
                 "FakePlannerAgent belongs to the test factory; set "
@@ -230,9 +242,11 @@ class FakePlannerAgent:
             )
         self.settings = settings
         self.ask = ask
+        self.agent = agent
         # Observability for tests: what the graph actually sent.
         self.opened: list[str] = []
         self.closed: list[str] = []
+        self.closed_runs: list[str] = []
         self.sent_answers: list[str | None] = []
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
@@ -241,7 +255,9 @@ class FakePlannerAgent:
 
     async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
         self.opened.append(run_id)
-        handle = AgentHandle(instance_id=run_id, session_id=f"ses_fakeplanner_{run_id}")
+        handle = AgentHandle(
+            instance_id=run_id, session_id=f"ses_fakeplanner_{run_id}", agent=self.agent
+        )
         await self._log(emit, f"Fake planner session opened: {handle.session_id}")
         return handle
 
@@ -249,6 +265,10 @@ class FakePlannerAgent:
         self.closed.append(handle.instance_id)
         if emit is not None:
             await self._log(emit, f"Fake planner session closed: {handle.session_id}")
+
+    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:
+        """Close every agent session of the run; the fake records the sweep."""
+        self.closed_runs.append(run_id)
 
     async def send(
         self,

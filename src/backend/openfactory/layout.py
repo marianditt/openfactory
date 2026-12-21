@@ -638,16 +638,28 @@ def _adopts_the_contract(raw: dict) -> bool:
     return isinstance(raw.get("apps"), dict)
 
 
-def load_layout(root: Path | str) -> Layout:
-    """Load and validate the root ``apps:`` registry of a workspace.
+def glob_matches(glob: str, path: str | Path) -> bool:
+    """Whether one declared glob names this repo-relative path.
 
-    The registry is read from ``openfactory.yaml`` at the workspace root
-    and validated against the tree it describes: every declared app must
-    exist, declarations may not overlap, and every path under the source
-    root must classify as the source or a test of exactly one app. Anything
-    that does not hold fails with a `LayoutError` naming the app path and
-    the offending glob — a run stops at ``prepare``, before any agent sees
-    the workspace.
+    The same matcher the registry classifies with, exposed for the
+    per-role views: a view's bounds are declared globs, so what a role
+    may see and what it may touch are decided by exactly the rules
+    ``Layout.classify`` applies.
+    """
+    return _glob_match(glob, _as_rel(path))
+
+
+def parse_layout(root: Path | str) -> Layout:
+    """Read and parse the root ``apps:`` registry without judging the tree.
+
+    ``load_layout`` validates the registry against the workspace at
+    ``prepare`` — before any agent sees it. Everything after that point
+    (a send deriving a role's view, a copy-back validating a role's
+    changes) re-reads the same file and needs the registry alone: it must
+    not re-judge a tree the run itself is mid-way through changing.
+    Parsing keeps every rule the manifest's own shape must obey — the
+    version marker, the known keys, well-formed entries — and skips only
+    the checks that compare the registry with the tree.
     """
     root_path = Path(root)
     manifest = root_path / MANIFEST_NAME
@@ -677,12 +689,26 @@ def load_layout(root: Path | str) -> Layout:
         raise LayoutError(
             "the apps registry must be a mapping of app name to its 'path' and 'tests'"
         )
-    apps = tuple(_app_entry(name, entry) for name, entry in apps_raw.items())
-    layout = Layout(apps=apps)
-    if not apps:
+    return Layout(apps=tuple(_app_entry(name, entry) for name, entry in apps_raw.items()))
+
+
+def load_layout(root: Path | str) -> Layout:
+    """Load and validate the root ``apps:`` registry of a workspace.
+
+    The registry is read from ``openfactory.yaml`` at the workspace root
+    and validated against the tree it describes: every declared app must
+    exist, declarations may not overlap, and every path under the source
+    root must classify as the source or a test of exactly one app. Anything
+    that does not hold fails with a `LayoutError` naming the app path and
+    the offending glob — a run stops at ``prepare``, before any agent sees
+    the workspace.
+    """
+    layout = parse_layout(root)
+    if not layout.apps:
         return layout
-    _check_paths_declared_once(apps)
-    _check_apps_exist(root_path, apps)
-    _check_globs_declared_once(apps)
+    root_path = Path(root)
+    _check_paths_declared_once(layout.apps)
+    _check_apps_exist(root_path, layout.apps)
+    _check_globs_declared_once(layout.apps)
     _check_workspace(root_path, layout)
     return layout
