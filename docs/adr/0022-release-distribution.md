@@ -25,7 +25,7 @@ Distribution goals:
 
 ## Decision
 
-- **One CLI, one binary.** The host CLI is a static Go binary (`cli/`, stdlib only,
+- **One CLI, one binary.** The host CLI is a static Go binary (`src/cli/`, stdlib only,
   `CGO_ENABLED=0`, linux/amd64 + linux/arm64). The Python CLI is deleted; dev and prod run
   the same tool. Its commands are exactly: `up`, `down`, `status`, `doctor`, `reset`,
   `upgrade`, `uninstall` (+ `version`, `completion`). The cockpit owns everything else
@@ -35,7 +35,7 @@ Distribution goals:
   `${XDG_DATA_HOME:-~/.local/share}/openfactory`. A legacy `~/.openfactory` with a manifest
   is adopted when the XDG directory is uninitialized. The internal layout is unchanged from
   ADR 0013.
-- **Pull-based release stack.** `cli/internal/assets/compose.release.yaml` is the single
+- **Pull-based release stack.** `src/cli/internal/assets/compose.release.yaml` is the single
   template; `up` renders it into the state directory with the CLI's version and runs
   `docker compose pull` + `up -d`. Dev mode instead copies the checkout's build-based
   Compose file and runs `up --build`. Third-party images stay pinned inside the template.
@@ -62,7 +62,7 @@ Distribution goals:
 ## Consequences
 
 - Contributors need Go for the CLI; users need nothing but Docker.
-- The gateway config seed (`cli/internal/assets/litellm-config.yaml`) must stay
+- The gateway config seed (`src/cli/internal/assets/litellm-config.yaml`) must stay
   byte-identical to the backend's rendered default — `test_system.py` enforces it.
 - The backend's gateway re-creation and the release Compose both interpolate the host state
   path (`OPENFACTORY_STATE_DIR` / `${PWD}`), pinned from inside the backend container.

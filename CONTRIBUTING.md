@@ -15,7 +15,7 @@ OpenFactory, start with the [README](README.md).
 
 | Tool | Why |
 | --- | --- |
-| Go 1.25+ | The `openfactory` CLI (`cli/`) |
+| Go 1.25+ | The `openfactory` CLI (`src/cli/`) |
 | Python 3.11+ | Backend (`requires-python = ">=3.11"`) |
 | [`uv`](https://docs.astral.sh/uv/) | Python workspace + dependency management |
 | Node.js 22 + [pnpm](https://pnpm.io/) | Cockpit dev server and typecheck |
@@ -30,10 +30,6 @@ a production configuration.
 ## Repository layout
 
 ```
-cli/               The openfactory CLI — one static Go binary
-  cmd/openfactory/ entrypoint and command dispatch
-  internal/        state resolution, bootstrap, compose/docker wrappers, upgrade
-  internal/assets/ the release Compose template, default gateway config, completions
 src/backend/       Python control plane
   openfactory/
     api/            FastAPI routes + SSE
@@ -50,6 +46,10 @@ src/backend/       Python control plane
     db.py/store.py  SQLite schema, migrations, persistence
     worker.py       in-process queue (one job at a time)
   tests/           the backend's pytest suite
+src/cli/           The openfactory CLI — one static Go binary
+  cmd/openfactory/ entrypoint and command dispatch
+  internal/        state resolution, bootstrap, compose/docker wrappers, upgrade
+  internal/assets/ the release Compose template, default gateway config, completions
 src/frontend/      React + TypeScript cockpit (pnpm project)
   src/
     pages/          Runs, Run detail, Inbox, Settings
@@ -65,9 +65,10 @@ scripts/            Installer, demo, smoke test, sandbox verification
 
 The root `openfactory.yaml` is the workspace layout manifest: its `apps:` registry declares
 each app's source directory and test files — the backend (`src/backend`, tests
-`src/backend/tests/**`) and the cockpit (`src/frontend`, tests
-`src/frontend/src/**/*.test.{ts,tsx}`) — the same contract OpenFactory enforces on
-the repositories it runs (see `fixtures/demo-repo/openfactory.yaml` for the schema).
+`src/backend/tests/**`), the CLI (`src/cli`, tests `src/cli/**/*_test.go`), and the
+cockpit (`src/frontend`, tests `src/frontend/src/**/*.test.{ts,tsx}`) — the same contract
+OpenFactory enforces on the repositories it runs (see `fixtures/demo-repo/openfactory.yaml`
+for the schema).
 
 ## Set up a development environment
 
@@ -75,7 +76,7 @@ the repositories it runs (see `fixtures/demo-repo/openfactory.yaml` for the sche
 git clone https://github.com/marianditt/openfactory.git
 cd openfactory
 make install          # uv sync --all-packages --all-extras + pnpm install
-make cli              # builds ./bin/openfactory from cli/
+make cli              # builds ./bin/openfactory from src/cli/
 ```
 
 `make install` installs the backend workspace and cockpit dependencies; `make cli` builds the
@@ -124,7 +125,7 @@ component, integration, acceptance, and end-to-end tiers.
 Run these before opening a pull request:
 
 ```bash
-make test             # pytest src/backend/tests + cockpit UI tests + go test ./... (cli)
+make test             # pytest src/backend/tests + cockpit UI tests + go test ./... (src/cli)
 make lint             # ruff + go vet + cockpit tsc --noEmit
 cd src/frontend && pnpm build   # production build
 ```
@@ -183,7 +184,7 @@ decisions, and review steps must surface there as interrupts.
 
 - **Python** — `ruff` (`E, F, I, UP, B`, line length 100), type hints, `async`/`await` throughout the
   backend. Run `make lint`.
-- **Go** — stdlib only in `cli/`; `gofmt` clean, `go vet` part of `make lint`.
+- **Go** — stdlib only in `src/cli/`; `gofmt` clean, `go vet` part of `make lint`.
 - **TypeScript** — strict mode; run `pnpm typecheck` (part of `make lint`).
 - **Security boundaries** — the sandbox is untrusted. Keep mounts workspace-only, pass secrets only
   through the backend, and never hand the sandbox a GitHub token or the LiteLLM master key. See
