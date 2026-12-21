@@ -23,6 +23,7 @@ from openfactory.opencode.bundle import (
     DEFAULT_PLANNER_SKILL,
     agent_skill,
     parse_result,
+    workspace_fs_plugin_source,
     write_bundle,
 )
 from openfactory.sandbox.docker import SandboxResult
@@ -349,6 +350,89 @@ def test_write_bundle_denies_shell_and_network_tools(tmp_path: Path) -> None:
     assert permissions[0] == {"action": "*", "resource": "*", "effect": "allow"}
 
 
+def test_write_bundle_injects_the_workspace_fs_tool(tmp_path: Path) -> None:
+    """The implementer gets the bulk tool, scoped by a generated policy file.
+
+    The tool is a factory-managed plugin in the workspace bundle — not part of
+    the operator's own OpenCode config — and never adds shell or network access.
+    """
+    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    write_bundle(workspace, settings)
+
+    source = (workspace / ".opencode/plugins/workspace-fs/index.ts").read_text(encoding="utf-8")
+    assert source == workspace_fs_plugin_source()
+    assert "name: TOOL" in source
+    assert "namespace: NAMESPACE" in source
+    assert "workspace_bulk_fs" in source
+    for operation in ("move", "copy", "delete", "rename"):
+        assert f'"{operation}"' in source
+    assert "**/*.*" in source
+
+    scope = json.loads(
+        (workspace / ".opencode/workspace-fs.scope.json").read_text(encoding="utf-8")
+    )
+    assert scope["role"] == "implementer"
+    assert scope["read_only"] is False
+    assert scope["allow"] == ["**"]
+    for protected in (".git/**", ".opencode/**", "opencode.json", "opencode.jsonc", "AGENTS.md"):
+        assert protected in scope["deny"]
+
+    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    assert {"action": "workspace_bulk_fs", "resource": "*", "effect": "allow"} in config[
+        "permissions"
+    ]
+    assert "mcp" not in config
+    assert "plugins" not in config
+    assert "workspace_bulk_fs" in DEFAULT_IMPLEMENTER_SKILL
+    assert "workspace_bulk_fs" in (
+        workspace / ".opencode/agents/factory-implementer.md"
+    ).read_text(encoding="utf-8")
+
+
+def test_workspace_fs_scope_override_cannot_unlock_protected_paths(tmp_path: Path) -> None:
+    """Manifest/view code can narrow the tool, but never widen it to factory files."""
+    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    write_bundle(
+        workspace,
+        settings,
+        agent="implementer",
+        workspace_tool_scope={
+            "role": "tester",
+            "allow": ["src/backend/tests/**", ".git/**"],
+            "deny": ["src/backend/**"],
+        },
+    )
+
+    scope = json.loads(
+        (workspace / ".opencode/workspace-fs.scope.json").read_text(encoding="utf-8")
+    )
+    assert scope["role"] == "tester"
+    assert scope["allow"] == ["src/backend/tests/**", ".git/**"]
+    # The tester's source deny and all factory-protected paths survive.
+    assert "src/backend/**" in scope["deny"]
+    for protected in (".git/**", ".opencode/**", "opencode.json", "AGENTS.md"):
+        assert protected in scope["deny"]
+
+
+def test_workspace_fs_plugin_guards_escapes_and_applies_atomically() -> None:
+    source = workspace_fs_plugin_source()
+    assert "must be relative to the workspace" in source
+    assert 'part === ".."' in source
+    assert "escapes the workspace through a symlink" in source
+    assert "Validate the entire batch before touching the workspace" in source
+    assert "failed atomically" in source
+    assert "destination template" in source
+    # Collision, regex, and symlink failures must be explicit and actionable.
+    assert "destination already exists" in source
+    assert "destination is also a source" in source
+    assert "invalid regex selector" in source
+    assert "escapes the workspace through a symlink" in source
+
+
 def test_write_bundle_planner_agent(tmp_path: Path) -> None:
     settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
     custom = tmp_path / "skills" / "planner" / "SKILL.md"
@@ -376,6 +460,12 @@ def test_write_bundle_planner_agent(tmp_path: Path) -> None:
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
     assert config["default_agent"] == "factory-planner"
     assert config["providers"]["factory"]["models"]["planner"]["modelID"] == "planner"
+    # The planner is read-only; the bulk mutation tool is not in its bundle.
+    assert not (workspace / ".opencode/plugins/workspace-fs/index.ts").exists()
+    assert not (workspace / ".opencode/workspace-fs.scope.json").exists()
+    assert {"action": "workspace_bulk_fs", "resource": "*", "effect": "deny"} in config[
+        "permissions"
+    ]
 
 
 def test_write_bundle_binds_the_planners_switched_model(tmp_path: Path) -> None:

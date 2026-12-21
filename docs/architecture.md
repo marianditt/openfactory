@@ -348,7 +348,10 @@ The agent is untrusted. Layered controls:
    network tools. `--auto` resolves any remaining `ask` to allow, while
    configured `deny` rules still win. The container and the git-dir split are
    the real boundaries; permissions are defense in depth — and the agent image
-   contains no shell to run anything with even if one leaked through.
+   contains no shell to run anything with even if one leaked through. The
+   factory-injected `workspace_bulk_fs` tool adds workspace-relative,
+   role-scoped bulk file operations under the same boundary: it rejects escapes
+   and protected paths, validates atomically, and never invokes a command.
 7. **Git credential isolation** — the backend keeps a token-bearing mirror. Jobs get a
    credential-free clone (git metadata outside the mount, no `.git` in the workspace). The backend
    commits via the separate git dir, then pushes from the backend and opens the PR. The token is
@@ -491,6 +494,14 @@ Setup output must be git-ignored: `commit` stages untracked files.
 - **Agents** — add Markdown agent definitions under `.opencode/agents/` (bundled per run).
 - **Skills** — add `SKILL.md` folders under `.opencode/skills/`.
 - **Tools** — OpenCode built-ins, MCP servers, or plugins (`mcp` / `plugins` config).
+  Factory agent bundles add one workspace-scoped bulk filesystem plugin tool
+  (`workspace_bulk_fs`) for the implementer and tester: it performs batch
+  move/copy/delete/rename with glob/regex selectors, validates the whole batch
+  before mutating, rolls back on failure, and enforces a generated per-role path
+  policy plus protected-path denies. It uses the checked-out workspace as its
+  root (never a hardcoded path), needs no shell or extra runtime in the
+  distroless agent image, and is not exposed to read-only roles or to the
+  operator's own OpenCode session.
 - **Models** — add a model connector that describes an upstream endpoint and
   its default models; agents keep the stable aliases.
 - **Generated project state** — `openfactory up` initializes and writes everything under
