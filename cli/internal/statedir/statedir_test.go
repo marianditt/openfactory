@@ -9,13 +9,13 @@ import (
 // fakeCheckout writes the checkout markers into dir.
 func fakeCheckout(t *testing.T, dir string) string {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Join(dir, "backend"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "src", "backend"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "compose.yaml"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "backend", "pyproject.toml"), nil, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "src", "backend", "pyproject.toml"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return dir
@@ -26,8 +26,8 @@ func TestIsCheckout(t *testing.T) {
 	if !IsCheckout(root) {
 		t.Fatalf("%s should look like a checkout", root)
 	}
-	if IsCheckout(filepath.Join(root, "backend")) {
-		t.Fatal("a bare backend/ directory is not a checkout")
+	if IsCheckout(filepath.Join(root, "src", "backend")) {
+		t.Fatal("a bare src/backend/ directory is not a checkout")
 	}
 	if IsCheckout(t.TempDir()) {
 		t.Fatal("an empty directory is not a checkout")

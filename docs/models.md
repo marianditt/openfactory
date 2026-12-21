@@ -163,7 +163,7 @@ top bar and Settings page.
 
 ## Adding a connector
 
-Implement the `ModelConnector` protocol (`backend/src/openfactory/connectors/models.py`):
+Implement the `ModelConnector` protocol (`src/backend/openfactory/connectors/models.py`):
 a `name`, a `description`, and optionally the preset fields
 (`default_base_url`, `default_coder_model`, `default_planner_model`) that the
 cockpit applies when the connector is selected. The backend resolves every

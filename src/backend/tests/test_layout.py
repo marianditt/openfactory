@@ -20,7 +20,7 @@ from openfactory.layout import (
     load_layout,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 DEMO_FIXTURE = REPO_ROOT / "fixtures" / "demo-repo"
 
 

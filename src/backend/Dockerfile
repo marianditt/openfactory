@@ -23,7 +23,7 @@ LABEL openfactory.managed=true \
 
 WORKDIR /app
 COPY pyproject.toml ./
-COPY src ./src
+COPY openfactory ./openfactory
 RUN pip install .
 
 EXPOSE 8000

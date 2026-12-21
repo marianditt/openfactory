@@ -1,0 +1,21 @@
+# OpenFactory workspace layout manifest.
+#
+# The root `apps:` registry declares how this repository is laid out. The
+# physical source root is `src/`: every app declares `path: src/<app>` — the
+# directory that owns that app's source — and `tests:` — repo-relative globs
+# naming that app's test files. There is no language field: the globs encode
+# the toolchain's convention, so colocated tests and separate test roots are
+# equally valid.
+#
+# OpenFactory loads this contract before a run starts and fails loudly —
+# naming the app path and the offending glob — when a declared app's path
+# does not exist in the workspace, when a path under the source root is
+# mapped by no app, or when two declarations overlap. See
+# `fixtures/demo-repo/openfactory.yaml` for the schema commentary and
+# `src/backend/openfactory/layout.py` for the rules.
+apiVersion: openfactory/v1
+apps:
+  backend:
+    path: src/backend
+    tests:
+      - src/backend/tests/**

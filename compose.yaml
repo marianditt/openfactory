@@ -2,7 +2,7 @@ name: ${OPENFACTORY_PROJECT_NAME:-openfactory}
 
 services:
   backend:
-    build: ${OPENFACTORY_BACKEND_CONTEXT:-./backend}
+    build: ${OPENFACTORY_BACKEND_CONTEXT:-./src/backend}
     restart: unless-stopped
     env_file:
       - path: ./.openfactory/.env

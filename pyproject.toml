@@ -6,7 +6,7 @@ requires-python = ">=3.11"
 dependencies = ["openfactory"]
 
 [tool.uv.workspace]
-members = ["backend"]
+members = ["src/backend"]
 
 [tool.uv.sources]
 openfactory = { workspace = true }

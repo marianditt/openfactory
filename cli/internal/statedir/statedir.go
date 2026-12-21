@@ -35,7 +35,7 @@ type Resolved struct {
 
 // ErrNoCheckout is returned when dev mode is forced outside a checkout.
 var ErrNoCheckout = errors.New(
-	"--dev requires an OpenFactory source checkout (compose.yaml + backend/pyproject.toml)",
+	"--dev requires an OpenFactory source checkout (compose.yaml + src/backend/pyproject.toml)",
 )
 
 // IsCheckout reports whether dir looks like an OpenFactory source checkout.
@@ -44,7 +44,7 @@ func IsCheckout(dir string) bool {
 		return false
 	}
 	compose, err1 := os.Stat(filepath.Join(dir, "compose.yaml"))
-	backend, err2 := os.Stat(filepath.Join(dir, "backend", "pyproject.toml"))
+	backend, err2 := os.Stat(filepath.Join(dir, "src", "backend", "pyproject.toml"))
 	return err1 == nil && err2 == nil && !compose.IsDir() && !backend.IsDir()
 }
 
