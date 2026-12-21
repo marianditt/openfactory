@@ -28,9 +28,9 @@ happen before their interrupt, so resuming never repeats a commit or a push;
 fix rounds amend the one run commit. Providers that do not support pull
 requests stop after `tests`.
 
-The agent session itself lives on disk (see `agents.runtime`); the graph
-state carries only a small handle, so restarts, interrupts, and idle waits
-are harmless.
+The agent session itself lives on disk, one instance per (run, agent) (see
+`agents.runtime`); the graph state carries only small handles, so restarts,
+interrupts, and idle waits are harmless.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ from pathlib import Path
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from ..agents.base import AgentHandle, AgentRunner, ConflictReport
+from ..agents.base import IMPLEMENTER, AgentHandle, AgentRunner, ConflictReport
 from ..checks import PRECOMMIT, PREPUSH, GateRunner, resolve_checks
 from ..config import Settings
 from ..connectors.github import issue_number
@@ -162,10 +162,31 @@ def build_graph(deps: GraphDeps, checkpointer):
     def provider_for(state: RunState) -> RepoProvider:
         return get_repo_provider(settings, state.get("repo"))
 
-    def handle_of(state: RunState) -> AgentHandle:
-        return AgentHandle.from_dict(state.get("agent_handle")) or AgentHandle(
-            instance_id=state["run_id"], session_id=""
+    def handle_of(state: RunState, role: str = IMPLEMENTER) -> AgentHandle:
+        """The role's checkpointed handle, or a fresh one for its instance.
+
+        The role-keyed map is the source of truth; `agent_handle` keeps the
+        workflow owner's handle for checkpoints written before the map
+        existed, so an in-flight upgrade resumes unchanged.
+        """
+        handle = AgentHandle.from_dict((state.get("agent_handles") or {}).get(role))
+        if handle is None:
+            handle = AgentHandle.from_dict(state.get("agent_handle"))
+        return handle or AgentHandle(
+            instance_id=state["run_id"], session_id="", agent=role
         )
+
+    def handles_of(state: RunState) -> list[AgentHandle]:
+        """Every agent handle the checkpoint carries, deduplicated by role."""
+        found: dict[str, AgentHandle] = {}
+        for role, payload in (state.get("agent_handles") or {}).items():
+            handle = AgentHandle.from_dict(payload)
+            if handle is not None:
+                found[str(role)] = handle
+        legacy = AgentHandle.from_dict(state.get("agent_handle"))
+        if legacy is not None:
+            found.setdefault(legacy.agent or IMPLEMENTER, legacy)
+        return list(found.values())
 
     def guarded(name: str, fn):
         """Check cancellation on entry to every node, without a guard phase.
@@ -322,12 +343,24 @@ def build_graph(deps: GraphDeps, checkpointer):
         # same, since changing code after tests may invalidate earlier checks.
         return {
             "agent_handle": handle.to_dict(),
+            # Role-keyed: the implementer's session of this run, so a
+            # clarification answer resumes this same session after the
+            # pause — the handle must survive in the checkpoint.
+            "agent_handles": {
+                **(state.get("agent_handles") or {}),
+                IMPLEMENTER: handle.to_dict(),
+            },
             # The report was consumed by this send; the session keeps the
             # context even if the agent asks a question instead of fixing.
             "check_report": None,
             "check_stage": None,
             "summary": result.summary or result.text or "Change implemented",
             "question": result.question if result.status == "question" else None,
+            # Who asked: the clarify resume routes the answer back into the
+            # asking role's session. Today that is always the implementer;
+            # the field still names the role explicitly so the checkpointed
+            # state carries the routing a multi-role relay will need.
+            "question_agent": IMPLEMENTER if result.status == "question" else None,
         }
 
     async def _settle_base(
@@ -895,19 +928,19 @@ def build_graph(deps: GraphDeps, checkpointer):
     async def done(state: RunState) -> RunState:
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Finishing", {"phase": "done"})
-        # Success path: the graph itself closes the persistent session so the
-        # checkpointed workflow owns the cleanup. Failure and cancellation
-        # paths close it in the runner.
-        handle = AgentHandle.from_dict(state.get("agent_handle"))
-        if handle is not None:
+        # Success path: the graph itself closes every persistent session it
+        # checkpointed — each agent's instance of the run — so the workflow
+        # owns the cleanup. Failure and cancellation paths close in the
+        # runner; anything still left over is reconciled at startup.
+        for handle in handles_of(state):
             try:
                 await agent.close(handle)
             except Exception:  # noqa: BLE001 - never fail a finished run here
                 await emit(
                     run_id,
                     "log",
-                    "Could not close the agent session; the startup reconciler "
-                    "will clean it up.",
+                    f"Could not close the {handle.agent} agent session; the "
+                    "startup reconciler will clean it up.",
                     {"stream": "system"},
                 )
         await emit(run_id, "phase.finished", "Done", {"phase": "done"})

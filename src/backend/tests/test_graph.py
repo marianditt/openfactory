@@ -221,9 +221,10 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
     await store.init()
     bus = EventBus()
     recorder = EventRecorder(store, bus)
+    agent = FakeAgent(settings)
 
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(settings, store, recorder, FakeAgent(settings), checkpointer)
+        runner = GraphRunner(settings, store, recorder, agent, checkpointer)
 
         run = await store.create_run(RunCreate(task="Add a health check endpoint"))
         claimed = await store.claim_next()
@@ -239,6 +240,18 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         assert pending[0].body
         assert pending[0].kind.value == "agent_question"
 
+        # The checkpoint carries the routing across the pause: which role's
+        # session asked, and its handle under that role's key.
+        values = (
+            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
+        ).values
+        assert values["question"] == "Should I add a unit test for the new module?"
+        assert values["question_agent"] == "implementer"
+        keyed = values["agent_handles"]["implementer"]
+        assert keyed["session_id"] == f"ses_fake_{run.id}"
+        assert keyed["agent"] == "implementer"
+        assert values["agent_handle"] == keyed
+
         await store.answer_interrupt(run.id, pending[0].id, "Yes, add a test")
 
         resumed = await store.claim_next()
@@ -251,6 +264,17 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         assert finished.status is RunStatus.SUCCEEDED
         assert finished.commit_sha
         assert finished.summary
+
+        # The answer returned to the asking role's session: the same fake
+        # session took the task, asked, and took the answer — and the
+        # routing is spent once the round completes.
+        assert agent.opened == [run.id, run.id]
+        assert agent.sent_answers == [None, "Yes, add a test"]
+        assert agent.closed == [run.id]
+        values = (
+            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
+        ).values
+        assert values["question_agent"] is None
 
         workspace = settings.workspaces_dir / run.id
         diff, files = await FixtureRepoProvider(settings).diff(workspace)
@@ -836,6 +860,9 @@ async def test_cancel_interrupts_a_run_stuck_inside_a_node(settings: Settings) -
         assert cancelled.error == "cancelled by user"
         # The stuck send never finished, but the session was still closed.
         assert agent.closed == [run.id]
+        # The sweep followed: whatever instance the run opened, opened but
+        # never checkpointed, is gone with the run.
+        assert agent.closed_runs == [run.id]
         messages = [event.message for event in await store.list_events(run.id)]
         assert "Cancellation requested; stopping the run." in messages
 
@@ -878,6 +905,7 @@ async def test_cancel_wins_over_a_pending_question(settings: Settings) -> None:
         # parked in needs_input with a pending interrupt.
         assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
         assert agent.closed == [run.id]
+        assert agent.closed_runs == [run.id]
 
 
 # ── the gate's rebase onto the latest selected base ─────────────────────────

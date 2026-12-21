@@ -93,9 +93,10 @@ class Settings(BaseSettings):
         default=DATA_PATH / "gitdirs",
         validation_alias=AliasChoices("OPENFACTORY_GIT_DIRS_DIR", "git_dirs_dir"),
     )
-    # Persistent OpenCode sessions, one directory per run. Only the `session`
-    # subdirectory is ever mounted into a sandbox container; `meta.json` beside
-    # it (with the per-instance gateway key) stays backend-private.
+    # Persistent OpenCode sessions, one directory per (run, agent). Only the
+    # `session` subdirectory is ever mounted into a sandbox container;
+    # `meta.json` beside it (with the per-instance gateway key) stays
+    # backend-private.
     agents_dir: Path = Field(
         default=DATA_PATH / "agents",
         validation_alias=AliasChoices(
@@ -332,10 +333,11 @@ class Settings(BaseSettings):
     sandbox_virtual_keys: bool = True
     sandbox_virtual_key_ttl: str = "2h"
 
-    # Persistent agent sessions. One OpenCode session per run: each send starts a
-    # fresh sandbox container that mounts the per-run session directory and
-    # continues the same conversation, so restarts, interrupts, and idle waits
-    # are harmless. The per-instance token is revoked when the run closes.
+    # Persistent agent sessions. One OpenCode session per (run, agent): each
+    # send starts a fresh sandbox container that mounts that agent's session
+    # directory and continues the same conversation, so restarts, interrupts,
+    # and idle waits are harmless. The per-instance token is revoked when the
+    # agent's instance closes.
     agent_key_ttl: str = "24h"
     agent_rate_limit_retries: int = 2
     agent_rate_limit_backoff: int = 60

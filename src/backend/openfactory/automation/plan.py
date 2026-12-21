@@ -32,7 +32,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
-from ..agents.base import AgentHandle, AgentResult, AgentRunner
+from ..agents.base import PLANNER, AgentHandle, AgentResult, AgentRunner
 from ..config import Settings
 from ..connectors.issues import IssueTrackerError, get_issue_tracker
 from ..connectors.repos import get_repo_provider
@@ -143,10 +143,31 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
     async def emit(run_id: str, type: str, message: str | None = None, data: dict | None = None):
         return await recorder.emit(run_id, type, message=message, data=data or {})
 
-    def handle_of(state: RunState) -> AgentHandle:
-        return AgentHandle.from_dict(state.get("agent_handle")) or AgentHandle(
-            instance_id=state["run_id"], session_id=""
+    def handle_of(state: RunState, role: str = PLANNER) -> AgentHandle:
+        """The role's checkpointed handle, or a fresh one for its instance.
+
+        The role-keyed map is the source of truth; `agent_handle` keeps the
+        workflow owner's handle for checkpoints written before the map
+        existed, so an in-flight upgrade resumes unchanged.
+        """
+        handle = AgentHandle.from_dict((state.get("agent_handles") or {}).get(role))
+        if handle is None:
+            handle = AgentHandle.from_dict(state.get("agent_handle"))
+        return handle or AgentHandle(
+            instance_id=state["run_id"], session_id="", agent=role
         )
+
+    def handles_of(state: RunState) -> list[AgentHandle]:
+        """Every agent handle the checkpoint carries, deduplicated by role."""
+        found: dict[str, AgentHandle] = {}
+        for role, payload in (state.get("agent_handles") or {}).items():
+            handle = AgentHandle.from_dict(payload)
+            if handle is not None:
+                found[str(role)] = handle
+        legacy = AgentHandle.from_dict(state.get("agent_handle"))
+        if legacy is not None:
+            found.setdefault(legacy.agent or PLANNER, legacy)
+        return list(found.values())
 
     def guarded(name: str, fn):
         """Check cancellation on entry to every node, without a guard phase."""
@@ -227,10 +248,19 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
             )
             return {
                 "agent_handle": handle.to_dict(),
+                # Role-keyed: the planner's session of this run, so the
+                # human's answer resumes this same session after the pause.
+                "agent_handles": {
+                    **(state.get("agent_handles") or {}),
+                    PLANNER: handle.to_dict(),
+                },
                 # The answer was consumed by this round; the session keeps
                 # every earlier question and answer in context.
                 "answer": None,
                 "question": question,
+                # Who asked: the resume routes the answer back into the
+                # asking role's session.
+                "question_agent": PLANNER,
                 "plan_proposal": None,
             }
         if result.status != "done":
@@ -248,8 +278,13 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
         )
         return {
             "agent_handle": handle.to_dict(),
+            "agent_handles": {
+                **(state.get("agent_handles") or {}),
+                PLANNER: handle.to_dict(),
+            },
             "answer": None,
             "question": None,
+            "question_agent": None,
             "plan_proposal": proposal,
             # The goal title names the plan; it is the run's summary line.
             "summary": result.summary or result.goal_title or "Plan proposed",
@@ -400,19 +435,19 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
     async def done(state: RunState) -> RunState:
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Finishing", {"phase": "done"})
-        # Success path: the graph itself closes the persistent session so the
-        # checkpointed workflow owns the cleanup. Failure and cancellation
-        # paths close it in the runner.
-        handle = AgentHandle.from_dict(state.get("agent_handle"))
-        if handle is not None:
+        # Success path: the graph itself closes every persistent session it
+        # checkpointed — each agent's instance of the run — so the workflow
+        # owns the cleanup. Failure and cancellation paths close in the
+        # runner; anything still left over is reconciled at startup.
+        for handle in handles_of(state):
             try:
                 await planner.close(handle)
             except Exception:  # noqa: BLE001 - never fail a finished run here
                 await emit(
                     run_id,
                     "log",
-                    "Could not close the planner session; the startup reconciler "
-                    "will clean it up.",
+                    f"Could not close the {handle.agent} agent session; the "
+                    "startup reconciler will clean it up.",
                     {"stream": "system"},
                 )
         await emit(run_id, "phase.finished", "Done", {"phase": "done"})

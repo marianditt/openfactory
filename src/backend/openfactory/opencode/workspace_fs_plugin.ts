@@ -16,6 +16,7 @@ const RESERVED = new Set([
   ".git",
   ".opencode",
   ".openfactory",
+  "openfactory.yaml",
   "opencode.json",
   "opencode.jsonc",
   "AGENTS.md",
@@ -208,7 +209,11 @@ function policyMatcher(patterns) {
 }
 
 function makePolicy(scope) {
-  const allow = Array.isArray(scope.allow) && scope.allow.length ? scope.allow : ["**"]
+  // An empty allow array is meaningful — a role whose view grants nothing
+  // may touch nothing — so only a missing or non-array key widens to the
+  // default. Falling back on emptiness would invert the narrowest scope
+  // into the widest one.
+  const allow = Array.isArray(scope.allow) ? scope.allow : ["**"]
   const deny = [
     ...(Array.isArray(scope.deny) ? scope.deny : []),
     ...[...RESERVED].map((item) => `${item}/**`),
