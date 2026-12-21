@@ -58,7 +58,7 @@ ADRs 0009–0013.
 ## Milestone 2 — Extensibility & operations
 
 - Connector packages for Jira/AWS/Grafana (manifest-driven, entry points).
-- Agent/skill bundles; reviewer agent.
+- Agent/skill bundles; the reviewer agent (both delivered with Milestone 4's relay).
 - Metrics (duration, tokens, cost), richer status visualizations, run history.
 - Migrations, backup/restore, `doctor` diagnostics.
 - Optional worker split (separate process) and Postgres/Redis backends behind interfaces.
@@ -95,6 +95,70 @@ Acceptance criteria:
   surfaced in the cockpit with links back to the tracker.
 - [x] The implement workflow is unchanged by the second graph (regression test).
 - [ ] A real GitHub repository filing round-trip, verified from a clean machine.
+
+## Milestone 4 — The agent team and the manifest-driven layout *(implemented)*
+
+**Goal:** one task becomes one reviewed change through a relay of specialized agents — the
+drafter plans, the tester writes falsifying tests before any code exists, the implementer
+codes, the reviewer gates publication — over a workspace whose manifest declares, per app,
+where source lives and where tests live, so every role gets its own view.
+
+- The implement graph grew the relay nodes:
+  `prepare → draft → tester → code → commit → rebase → checks → tests → agent_review → publish → pr_review → merge → done`.
+  `draft` returns a validated **implementation plan** (goal; interfaces with signature,
+  behavioral contract, and location; testable acceptance criteria; ordered steps; known
+  bugs; optional guidance-only pseudo code). `tester` writes, from the plan alone and
+  before any implementation exists, the tests that would falsify a buggy implementation
+  of it. `agent_review` gates publication with a binary verdict — the original task or
+  issue is authoritative, the plan is context — and a rejection carries one actionable
+  section per relay agent (`drafter`, `tester`, `implementer`, the explicit `none` where
+  an agent has nothing to address), the relay re-entering only the selected agents in
+  fixed order (ADR 0026).
+- The root `openfactory.yaml` **`apps:` registry**: one entry per app, naming the
+  directory that owns its source and the repo-relative globs that name its tests.
+  `prepare` validates it before any agent sees the workspace, and the one
+  source/test classification drives every role view, every report filter, and the
+  bulk tool's scope (ADR 0027). This repository's own manifest declares the backend,
+  the CLI, and the cockpit.
+- Per-agent views and sessions: the read-only roles see the full tree; the implementer's
+  view omits every declared test path; the tester's carries the declared test paths
+  alone. Each role keeps its own persistent session per (run, agent), and a role-tagged
+  `clarify` interrupt routes every answer back to the asking agent's own session
+  (ADR 0028).
+- The factory-injected **`workspace_bulk_fs`** tool for the two writing roles:
+  workspace-relative bulk move/copy/delete/rename with glob/regex selectors, a
+  per-role path policy plus protected-path denies, whole-batch validation that fails
+  atomically — and no shell or extra runtime in the distroless agent image.
+- Skills became **factory-owned immutable constants**, shown read-only in the cockpit's
+  agent settings (superseding ADR 0015's operator-editable skills); the roster grew
+  per-agent model aliases (`factory/drafter`, `factory/tester`, `factory/reviewer`)
+  with the same per-agent model picker and preflight.
+- The escalation interrupt carries its failing loop's **`origin`** (`checks`, `tests`,
+  or `reviewer`); Continue behaves loop-like (count reset, relay re-runs, gates and
+  review re-run), and a run cancelled there can resume **verification only** — rebase,
+  gates, and agent review with no prompt to any agent, escalating again on the first
+  failure (ADR 0024).
+
+Acceptance criteria:
+- [x] The drafted plan reaches the tester's and the implementer's prompts; an unshaped
+  plan fails the run loudly.
+- [x] The tester writes tests before any implementation exists, only at the declared
+  paths, and its changes ride the run's single commit; an out-of-glob `changed_files`
+  entry fails the run by name.
+- [x] The implementer never sees a test path — not in its listing, not through its
+  tools, not in a gate report; the tester never sees a source path.
+- [x] A reviewer rejection re-runs only the statically selected agents and the feedback
+  is spent once the relay completes; the reviewer counts as a failed round on the
+  shared escalation counter.
+- [x] A missing or misdeclared `apps:` entry fails `prepare` with the app path and the
+  offending glob.
+- [x] Continue at escalation re-runs the same cycle with the count reset; a cancelled
+  run resumes for verification only and escalates again immediately on the first
+  failure.
+
+Also delivered: ADRs 0026–0028, the four fake relay agents for the test factory, and
+the cockpit's relay-aware phase graph (drafter/tester/agent_review nodes, per-asker
+clarify routing, escalation origins, read-only skill display).
 
 ## Non-goals (for now)
 

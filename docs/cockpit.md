@@ -79,7 +79,7 @@ task · issue · branch · sha
 [ pull request card ]                   ← implement runs: number, state, branch, merged sha, Open, Reject, Sync
 [ filed issues card ]                   ← plan runs: #number, title, plan-label chip, Open link
 [ attention card + answer form ]        ← only while pending, else omitted
-phase timeline (implement: prepare → … → merge → done; plan: prepare → interview → clarify → confirm → file → done)
+phase timeline (implement: prepare → draft → tester → code → commit → rebase → checks → tests → agent_review → publish → pr_review → merge → done; plan: prepare → interview → clarify → confirm → file → done)
 [ Stream | Changes ]                    ← segmented tabs
   stream: live SSE event log (filterable)
   changes: unified diff with per-file stats
@@ -148,14 +148,16 @@ Rules:
 - `RunList` — status dots, filters, a `needs you` chip, a `plan` chip for plan runs,
   relative timestamps.
 - `PhaseGraph` — the run pipeline as a mobile-first, single-column timeline: one
-  disclosure card per phase in workflow order (implement: prepare, code, clarify,
-  commit, rebase, checks, escalate, tests, publish, review, merge, done; plan:
+  disclosure card per phase in workflow order (implement: prepare, draft, tester,
+  code, clarify, commit, rebase, checks, escalation, tests, agent_review, publish,
+  pr_review, merge, done; plan:
   prepare, interview, clarify, confirm, file, done), each showing its icon, state
   as a visible word, and status line. The focused phase — active, waiting, or
   failed — opens by itself: its hint, current status and round, every visit with
   its messages, and, while the run can still proceed, each immediate transition as
-  `condition → target`; once the run has ended, the card says so instead of
-  implying transitions that will never fire. Any other card opens on demand with
+  `condition → target` — for a pending clarify, only the one edge `return_to`
+  names, so the card shows exactly where the answer goes; once the run has ended, the
+  card says so instead of implying transitions that will never fire. Any other card opens on demand with
   the same details, so nothing is hover-only and nothing is dropped on narrow
   screens. The page scrolls to the focused phase on load and on every phase
   change until the reader scrolls manually (wheel, touch, or a navigation key);
@@ -168,9 +170,16 @@ Rules:
   external link per issue. Plan runs only.
 - `LogStream` — SSE-backed, filterable, auto-scrolls only when pinned to the bottom.
 - `InterruptPanel` — typed interrupt cards: choice buttons for decisions (styled from the
-  payload's `destructive` list), a free-text answer for agent questions, and a PR link for
+  payload's `destructive` list), a free-text answer for the question kinds — a
+  role-tagged `clarify` names its asker ("Answer the tester…"), and a plan interview's
+  `agent_question` keeps the generic form — and a PR link for
   review; inbox cards link back to their run. The plan workflow's confirm decision rides
-  the same choice-buttons card (`File the issues` / `Keep refining`).
+  the same choice-buttons card (`File the issues` / `Keep refining`), and the
+  escalation decision's `Continue` / `Cancel` names the failing loop's `origin`.
+- `AgentsPage` — the five factory agents grouped by workflow (implement relay, plan),
+  each with its built-in skill shown read-only in a details block — there is no
+  operator-editable skill — and a model picker whose **Check & use** preflights the
+  choice before it is saved.
 - `DiffPanel` — custom unified-diff viewer with per-file stats and line numbers.
 
 ## Realtime

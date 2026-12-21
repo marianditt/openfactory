@@ -1,6 +1,9 @@
 # ADR 0015 — Per-agent settings and operator-editable skills
 
-- Status: Accepted
+- Status: Accepted; the operator-editable-skills half is superseded by
+  [ADR 0028](0028-per-agent-views-sessions-and-clarify-routing.md) — skills are now
+  factory-owned immutable constants, displayed read-only; per-agent model selection
+  survives and extends to the relay's roles
 - Date: 2026-12-12
 
 ## Context

@@ -66,7 +66,7 @@ so merging it closes the issue. `null` for prompt-dispatched runs and all plan r
 {
   "id": "int_...",
   "run_id": "run_...",
-  "kind": "agent_question|graph_decision|pr_review",
+  "kind": "agent_question|clarify|graph_decision|pr_review",
   "title": "string",
   "body": "string|null",
   "payload": { },
@@ -99,11 +99,13 @@ probe the conventional health path instead of the API prefix.
 
 ### `GET /api/config`
 Non-secret runtime info for the cockpit: active agent runtime, model connector, sandbox/repo
-status, legacy/global static-check settings, and derived factory readiness.
+status, the agent roster's names, legacy/global static-check settings, and derived factory
+readiness.
 ```json
 {
   "agent": "opencode",
   "agent_runtime": "opencode",
+  "version": "v1.2.3",
   "model": "claude-opus-5",
   "sandbox_enabled": true,
   "model_connector": "opencode-zen",
@@ -113,6 +115,7 @@ status, legacy/global static-check settings, and derived factory readiness.
   "github_configured": true,
   "pr_review": true,
   "virtual_keys": true,
+  "agents": ["implementer", "drafter", "tester", "reviewer", "planner"],
   "static_check_command": "",
   "checks_auto": false,
   "escalation_threshold": 3,
@@ -126,7 +129,10 @@ status, legacy/global static-check settings, and derived factory readiness.
 }
 ```
 
-`model` is the configured default coder alias target (legacy/global). Agent model selection is per-agent via `/api/agents`.
+`agents` is the roster's names only — the skills and per-agent models live on
+`/api/agents`. `model` is the implementer's effective model (the database choice if the
+operator switched one, else the connector default). Agent model selection is per-agent via
+`/api/agents`.
 Static checks are configured per repository via `/api/repo-checks` (discover/edit/save); the legacy
 `static_check_command`/`checks_auto` fields remain as fallback for repos with no saved check config.
 `ready` is true only when a repository and an agent runtime are both connected; `missing` names the
@@ -152,7 +158,8 @@ already connected. Returns the updated readiness; failures return `409`.
 Disconnect the repository and clear its token and default. Returns the updated readiness.
 
 ### `GET /api/agents`
-Every agent the factory runs: its resolved skill and its model choice. `available` is every id
+Every agent the factory runs: its built-in skill (shown read-only in the cockpit —
+there is no operator-editable skill file) and its model choice. `available` is every id
 the picker can offer — the connector's catalog (its live `/models` listing merged best-effort
 with OpenCode's published catalog, `https://models.opencode.ai`) plus the bindings in force, so
 a listing that lags or hides ids never narrows the choice. `current` is the effective model —
@@ -161,12 +168,27 @@ the database choice if the operator switched one, else the connector default.
 [
   {
     "name": "implementer",
-    "skill": "# OpenFactory coding-agent contract\n\nYou are the coding agent inside OpenFactory…",
+    "skill": "# OpenFactory implementer contract\n\nYou are the implementer inside OpenFactory…",
     "model": {
       "current": "kimi-k3",
       "default": "claude-opus-5",
       "available": ["claude-opus-5", "glm-5.3", "kimi-k3"]
     }
+  },
+  {
+    "name": "drafter",
+    "skill": "# OpenFactory drafter contract\n\nYou are the drafter inside OpenFactory…",
+    "model": { "current": "claude-opus-5", "default": "claude-opus-5", "available": ["…"] }
+  },
+  {
+    "name": "tester",
+    "skill": "# OpenFactory tester contract\n\nYou are the tester inside OpenFactory…",
+    "model": { "current": "claude-opus-5", "default": "claude-opus-5", "available": ["…"] }
+  },
+  {
+    "name": "reviewer",
+    "skill": "# OpenFactory reviewer contract\n\nYou are the reviewer inside OpenFactory…",
+    "model": { "current": "claude-opus-5", "default": "claude-opus-5", "available": ["…"] }
   },
   {
     "name": "planner",
@@ -179,9 +201,10 @@ the database choice if the operator switched one, else the connector default.
   }
 ]
 ```
-The implementer runs the `implement` workflow; the planner runs the `plan` workflow. Each
-rides its own gateway alias (`factory/coder`, `factory/planner`) and its own cheap-but-
-effective default model.
+The drafter, tester, implementer, and reviewer run the `implement` workflow as a relay;
+the planner runs the `plan` workflow's interview. Each rides its own gateway alias
+(`factory/coder` for the implementer, `factory/drafter`, `factory/tester`,
+`factory/reviewer`, `factory/planner`) behind its own default model, switchable per agent.
 
 ### `PUT /api/agents/{name}/model`
 Switch one agent's model. The choice is persisted in the database and used from the next run
@@ -288,9 +311,12 @@ Request:
 ```
 Response: `200` + updated `Interrupt`. `409` if not pending.
 
-`agent_question` interrupts take any free-text answer — it is consumed by the agent.
+The question kinds — `clarify` (implement runs: role-tagged, the payload's `agent`
+names who asked and `return_to` where the answer goes) and `agent_question` (plan
+interviews) — take any free-text answer; it is consumed by the asking agent.
 Decision interrupts (`pr_review`, `graph_decision`) take **only one of their listed
-`choices`** (exactly, e.g. `"Reject and close"`, or the plan confirm's `"File the issues"` /
+`choices`** (exactly, e.g. `"Reject and close"`, the escalation's `"Continue"` /
+`"Cancel"`, or the plan confirm's `"File the issues"` /
 `"Keep refining"`); anything else is refused with `409` and the interrupt stays pending.
 Free text is never parsed into a merge, close, fail, or file action.
 
@@ -363,11 +389,14 @@ escalation decision was answered **Cancel**. Response: `{"eligible": true|false}
 `404` unknown run.
 
 ### `POST /api/runs/{run_id}/resume-verification`
-Resume a run cancelled at escalation by re-running its gates — a manual action for the
+Resume a run cancelled at escalation by re-running its gates and its agent review — a
+manual action for the
 case where the checks or their infrastructure, not the change, were broken. The run
-rebases onto the latest base (picking up any fix) and runs checks and tests again,
-*without* returning to the agent and *without* resetting the failure count: a failing
-gate escalates again immediately; a passing one publishes as usual. `202` + `Run`
+rebases onto the latest base (picking up any fix) and runs checks, tests, and the
+agent review again,
+*without* returning to any agent and *without* resetting the failure count: a failing
+gate or a rejection escalates again immediately; a passing one publishes as usual.
+`202` + `Run`
 (requeued, status `queued`).
 
 `404` unknown run; `409` the run is not eligible (not cancelled, not an implement run,
@@ -430,8 +459,12 @@ Standard FastAPI status codes (400/404/409/503).
   (`Reject and close` — the choices the cockpit renders as danger buttons). The answer
   must be exactly one of the listed choices; the graph compares by equality, so prose
   can never merge or close a PR. Decision interrupts render as buttons only in the
-  cockpit — free text is reserved for `agent_question`, where the answer goes to the
-  agent.
+  cockpit — free text is reserved for the question kinds, `clarify` and
+  `agent_question`, where the answer goes to the asking agent's own session.
+- Implement runs pause on three shapes: a role-tagged `clarify` (payload `agent` +
+  `return_to`; the answer returns to the asking relay agent's session), the
+  escalation `graph_decision` (payload `origin` — `checks`, `tests`, or `reviewer` —
+  with `choices` `Continue` / `Cancel`, `Cancel` the destructive one), and `pr_review`.
 - Plan runs pause on the same two shapes: `agent_question` for interview questions and
   revision feedback, and a `graph_decision` whose `choices` are `File the issues` /
   `Keep refining` (nothing destructive). The `file` phase emits one `issue.created` per

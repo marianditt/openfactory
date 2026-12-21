@@ -8,7 +8,8 @@ OpenFactory, start with the [README](README.md).
 
 - Report bugs and request features (include reproduction steps).
 - Improve documentation, examples, and ADRs.
-- Add connectors, agents, skills, or tools.
+- Add connectors or tools; extend the factory's agent roster (its skills are
+  factory-owned contracts, so a new role is a source change, not a config drop).
 - Pick up items from the [roadmap](docs/roadmap.md).
 
 ## Prerequisites
@@ -33,11 +34,17 @@ a production configuration.
 src/backend/       Python control plane
   openfactory/
     api/            FastAPI routes + SSE
-    automation/     LangGraph graph, runner, state
-    agents/         production OpenCode agent runner
-    testing/        test-only deterministic agent, fixture provider, test-mode installer
-    connectors/     repo providers, model connectors, GitHub client, plugin loader
-    opencode/       bundle injection, NDJSON parsing, LiteLLM virtual keys
+    automation/     LangGraph graphs (implement relay, plan interview), runner, state
+    agents/         per-role OpenCode agent runner, prompts, persistent-session runtime
+    views.py        role-specific workspace projections built from the manifest
+    layout.py       the apps: layout contract — parsing, validation, classification
+    reports.py      gate reports reduced to the implementer's view (fail closed)
+    checks.py       the static-checks gate: specs, discovery, containerized runner
+    tokens.py       per-run gateway tokens (mint, scope, revoke)
+    proxy.py        the in-process model-gateway proxy
+    testing/        test-only fake relay + planner agents, fixture provider, installer
+    connectors/     repo providers, issue trackers, model connectors, plugin loader
+    opencode/       bundle injection (agents/skills/config/plugin), NDJSON parsing
     sandbox/        hardened Docker invocation
     manifest.py     manifest schema
     paths.py        canonical state locations for generated files
@@ -55,7 +62,7 @@ src/frontend/      React + TypeScript cockpit (pnpm project)
     pages/          Runs, Run detail, Inbox, Settings
     components/     nav, composer, phase graph, log stream, diff, interrupts, PR card
     hooks/          TanStack Query + SSE
-    lib/            API client, types, formatting
+    lib/            API client, types, pipeline specs, formatting
 docker/agent/         the minimal OpenCode agent sandbox image
 docker/checks/        the checks (gate) toolchain sandbox image
 fixtures/           Fixture repo used only by the test factory
@@ -169,10 +176,17 @@ in `src/backend/openfactory/connectors/models.py`, then select yours with
 
 ### Add agents, skills, or tools
 
-Agent definitions and skills are bundled into the job workspace per run (`.opencode/agents/`,
-`.opencode/skills/`); tools can be OpenCode built-ins, MCP servers, or plugins. Agents reference
-the stable alias `factory/coder`, so changing upstream models does not
-require touching prompts. See [`docs/opencode-integration.md`](docs/opencode-integration.md).
+Agents and skills are **factory-owned**: the five role definitions and their skills are
+constants in `src/backend/openfactory/opencode/bundle.py`, injected into every run
+workspace and displayed read-only in the cockpit. Extending the roster means changing
+the factory — a new role joins the relay's contracts (view, session, result protocol)
+rather than dropping a file into a workspace. Each agent rides a stable gateway alias
+(`factory/coder`, `factory/planner`, `factory/drafter`, `factory/tester`,
+`factory/reviewer`), so changing upstream models never touches prompts. The writing
+roles also get the factory-injected `workspace_bulk_fs` tool: workspace-relative bulk
+move/copy/delete/rename with glob/regex selectors, a per-role path policy, and
+whole-batch validation that fails atomically — see
+[`docs/opencode-integration.md`](docs/opencode-integration.md).
 
 ### Larger changes
 
@@ -186,8 +200,11 @@ decisions, and review steps must surface there as interrupts.
   backend. Run `make lint`.
 - **Go** — stdlib only in `src/cli/`; `gofmt` clean, `go vet` part of `make lint`.
 - **TypeScript** — strict mode; run `pnpm typecheck` (part of `make lint`).
-- **Security boundaries** — the sandbox is untrusted. Keep mounts workspace-only, pass secrets only
-  through the backend, and never hand the sandbox a GitHub token or the LiteLLM master key. See
+- **Security boundaries** — the sandbox is untrusted. Keep mounts workspace-only (each
+  role mounts exactly its own session directory), pass secrets only through the backend,
+  and never hand the sandbox a GitHub token or the provider credential. Keep the role
+  views intact: the implementer must never see a declared test path, the tester never a
+  source path, and gate reports reach the implementer only through the sanitizer. See
   [`docs/architecture.md#7-security-model`](docs/architecture.md#7-security-model).
 - **Generated/runtime files** — do not commit the state directory; it contains the generated
   manifest, secrets, Compose stack, gateway config, plugins, and databases, and is gitignored.

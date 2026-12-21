@@ -1,8 +1,9 @@
 # Models and connectors
 
-OpenFactory does not hardcode a model provider. Each agent asks for a stable alias
-(`factory/coder` for the implementer, `factory/planner` for the planner); a
-**model connector** decides what those aliases
+OpenFactory does not hardcode a model provider. Each agent asks for a stable alias —
+`factory/coder` for the implementer, `factory/planner` for the planner, and
+`factory/drafter`, `factory/tester`, `factory/reviewer` for the implement relay's other
+roles; a **model connector** decides what those aliases
 point at. This mirrors repository connectors: the connector is the
 source, the alias is the stable handle.
 
@@ -28,15 +29,15 @@ always refers to the provider side unless stated otherwise.
 ## Request path
 
 ```
-agent (factory/coder | factory/planner)
+agent (factory/coder | factory/planner | factory/drafter | factory/tester | factory/reviewer)
   → OpenCode custom provider "factory" (OpenAI-compatible, baseURL = the backend's gateway)
-  → gateway alias ("coder" | "planner")
+  → gateway alias ("coder" | "planner" | "drafter" | "tester" | "reviewer")
   → upstream model (e.g. OpenCode Console "claude-opus-5"; the planner rides a
     cheap-but-effective haiku/mini-class model such as "claude-haiku-5-5")
 ```
 
 Only the backend holds the upstream API key. The sandbox sees a backend URL and a
-short-lived gateway token (`OPENFACTORY_LLM_KEY`) scoped to both agents' aliases plus
+short-lived gateway token (`OPENFACTORY_LLM_KEY`) scoped to every agent alias plus
 the runtime-switching `switch/*` namespace, issued and revoked per agent session.
 The proxy validates the token, rewrites the alias to the concrete model, attaches the
 real credential (and the connector's session header), and streams the answer back.
@@ -47,9 +48,9 @@ cheaper one keeps plan runs frugal without touching prompts.
 
 | Connector | Upstream | Key | Aliases |
 | --- | --- | --- | --- |
-| `opencode-zen` (default) | OpenCode Console pay-as-you-go, `https://opencode.ai/inference/openai/v1` | required | `coder`, `planner` |
-| `opencode-go` | OpenCode Go, `https://opencode.ai/inference/go/openai/v1` (adds `x-opencode-session`) | required | `coder`, `planner` |
-| `openai-compatible` | any OpenAI-compatible endpoint (vLLM, OpenRouter, Ollama, internal gateway) | optional | `coder`, `planner` |
+| `opencode-zen` (default) | OpenCode Console pay-as-you-go, `https://opencode.ai/inference/openai/v1` | required | `coder`, `planner`, `drafter`, `tester`, `reviewer` |
+| `opencode-go` | OpenCode Go, `https://opencode.ai/inference/go/openai/v1` (adds `x-opencode-session`) | required | `coder`, `planner`, `drafter`, `tester`, `reviewer` |
+| `openai-compatible` | any OpenAI-compatible endpoint (vLLM, OpenRouter, Ollama, internal gateway) | optional | `coder`, `planner`, `drafter`, `tester`, `reviewer` |
 
 The cockpit's setup page is the primary way to choose: switching a connector applies that
 preset's endpoint and default models (`opencode-go` → the Go endpoint with `glm-5.3`; its
@@ -66,6 +67,9 @@ OPENFACTORY_MODEL_CONNECTOR=opencode-zen
 OPENFACTORY_ZEN_BASE_URL=https://opencode.ai/inference/openai/v1
 OPENFACTORY_ZEN_CODER_MODEL=claude-opus-5
 OPENFACTORY_ZEN_PLANNER_MODEL=claude-haiku-5-5
+OPENFACTORY_ZEN_DRAFTER_MODEL=claude-opus-5
+OPENFACTORY_ZEN_TESTER_MODEL=claude-opus-5
+OPENFACTORY_ZEN_REVIEWER_MODEL=claude-opus-5
 OPENCODE_API_KEY=...
 ```
 
@@ -75,6 +79,8 @@ For OpenCode Go, use the Go endpoint and Go model IDs with the same key:
 OPENFACTORY_MODEL_CONNECTOR=opencode-go
 OPENFACTORY_ZEN_BASE_URL=https://opencode.ai/inference/go/openai/v1
 OPENFACTORY_ZEN_CODER_MODEL=kimi-k3
+# the relay agents (drafter, tester, reviewer) follow the coder default;
+# override each with OPENFACTORY_ZEN_DRAFTER_MODEL / _TESTER_MODEL / _REVIEWER_MODEL
 OPENCODE_API_KEY=...
 ```
 
@@ -85,6 +91,10 @@ OPENFACTORY_MODEL_CONNECTOR=openai-compatible
 OPENFACTORY_OPENAI_BASE_URL=http://my-gateway/v1
 OPENFACTORY_OPENAI_CODER_MODEL=my-coder
 OPENFACTORY_OPENAI_PLANNER_MODEL=my-cheap-planner
+# optional: the relay agents follow the coder default unless each is set
+OPENFACTORY_OPENAI_DRAFTER_MODEL=my-coder
+OPENFACTORY_OPENAI_TESTER_MODEL=my-coder
+OPENFACTORY_OPENAI_REVIEWER_MODEL=my-coder
 OPENFACTORY_OPENAI_API_KEY=...
 ```
 
@@ -137,7 +147,7 @@ same way — no service restart is involved.
 - OpenCode Go uses the same personal API key with the
   `https://opencode.ai/inference/go/openai/v1` endpoint and **requires** an `x-opencode-session`
   header on every chat request. The `opencode-go` connector adds it automatically; runtime
-  connection and `openfactory doctor` send it during verification as well.
+  connection and the model preflights send it during verification as well.
 
 ## Connection verification
 
@@ -156,10 +166,13 @@ when you connect a runtime or repository:
 - **No key** — local OpenAI-compatible endpoints are verified without an API key. Hosted
   OpenCode connectors always require one; setup refuses to connect without it.
 
-`openfactory status` and `openfactory doctor` always print the concrete model behind the stable
-`factory/coder` alias (and verify the planner's alias binding with the same one-token gateway
-check), plus the connector that supplies it. The cockpit shows the same models in the
-top bar and Settings page.
+`openfactory status` prints the implementer's effective model (the operator's saved
+choice for the implementer or the connector default) plus the connector that supplies
+it; `openfactory doctor` checks the stack — Docker, the state directory, the generated
+files, backend reachability, and pending decisions — without touching model bindings.
+Per-agent bindings are proven where they are chosen: the cockpit's **Check & use**
+preflight sends one tiny completion through the gateway before any model switch is
+saved. The cockpit shows each agent's model in its agent settings.
 
 ## Adding a connector
 
