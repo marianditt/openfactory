@@ -40,6 +40,8 @@ AGENTS.md
 .opencode/agents/factory-implementer.md
 .opencode/agents/factory-planner.md
 .opencode/skills/openfactory/SKILL.md
+.opencode/plugins/workspace-fs/index.ts       # implementer/tester only
+.opencode/workspace-fs.scope.json             # implementer/tester only
 ```
 
 One workspace serves one run of one workflow, so the bundle's `default_agent` and skill
@@ -84,6 +86,38 @@ points at the same skill. The agent meets every fact exactly once.
 The `agents:` mapping is the per-agent root in settings — one entry per agent
 (the implementer and the planner today), ready for the reviewer agent of later
 workflows.
+
+### Workspace-scoped bulk filesystem tool
+
+Implementer (and, once registered, tester) bundles add a local OpenCode plugin at
+`.opencode/plugins/workspace-fs/index.ts`. OpenCode discovers it from the generated
+workspace; the distroless agent image needs no Node, shell, or additional runtime.
+It registers exactly one tool, `workspace_bulk_fs` (the `bulk_fs` tool in the
+`workspace` namespace), with no commands, MCP servers, network calls, or
+shell/exec path.
+
+The tool accepts `operation` (`move`, `copy`, `delete`, `rename`), `selectors`
+(glob including `**/*.*`, regex, or literal), an optional `selector_kind`, and a
+`destination` for mutating operations. It:
+
+- derives its root from the plugin's own OpenCode location — the workspace that
+  this factory run checked out — so it works in a job checkout and in dogfooding;
+- accepts only relative paths, rejecting absolute paths, `..`, and all symlinks
+  (one resolving outside the workspace is reported as an escape); factory-managed
+  paths (`.git/**`, `.opencode/**`, `opencode.json*`, `AGENTS.md`,
+  `.openfactory/**`) are always denied;
+- validates the **entire** batch (sources, destinations, collisions, policy) and
+  then applies it with rollback, so an invalid selector, missing file, escape, or
+  failed mutation leaves no partial changes and returns an informative reason;
+- enforces the role policy generated at `.opencode/workspace-fs.scope.json`.
+  Today the implementer may edit anywhere in the workspace except protected
+  paths; later manifest-driven views pass narrow allow/deny globs (tester: test
+  globs only; implementer: no test paths) through `write_bundle`'s
+  `workspace_tool_scope` argument. Planner and other read-only roles receive no
+  plugin at all, and the config denies the tool explicitly.
+
+This tool is only written into factory-run workspaces. It is not an operator
+config tool and is irrelevant to the session driving the factory.
 
 ### `opencode.json` (shape)
 
