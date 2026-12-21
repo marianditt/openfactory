@@ -71,6 +71,23 @@ GATE_CHOICES = [GATE_CONTINUE, GATE_CANCEL]
 GATE_DESTRUCTIVE = [GATE_CANCEL]
 
 
+class EscalationOrigin(StrEnum):
+    """Which failure loop reached the escalation threshold.
+
+    The implement workflow's escalation interrupt carries one of these as
+    `origin` — a gate's stage label, or the reviewer whose rejections
+    piled up — beside that loop's failure feedback, so the cockpit can
+    say what the human is deciding about. The field is deliberately
+    nothing like a clarify's `agent` / `return_to` routing: an
+    escalation parks the whole run on one Continue-or-Cancel decision,
+    never one role's session.
+    """
+
+    CHECKS = "checks"
+    TESTS = "tests"
+    REVIEWER = "reviewer"
+
+
 class RunCreate(BaseModel):
     """One dispatch: a typed task, or a selected GitHub issue.
 

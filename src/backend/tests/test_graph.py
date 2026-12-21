@@ -1308,6 +1308,314 @@ async def test_escalation_free_text_is_not_an_action(settings: Settings) -> None
         assert cancelled_run.status is RunStatus.CANCELLED
 
 
+async def test_gate_escalation_continue_synthesizes_the_implementer_relay(
+    settings: Settings,
+) -> None:
+    """Continue at a gate escalation re-runs the implementer alone, briefed.
+
+    The gate's loop is the implementer's to close, so the Continue round
+    carries a synthesized implementer-only section — the report already
+    reduced to the implementer's view, never the raw gate output — and it
+    rides the relay's own scoping: no fix prompt is sent, the round after
+    it is an ordinary fix round with the report back as its prompt, and
+    the failed-round count restarts from zero, so the next pause needs a
+    full fresh batch of failures.
+    """
+    settings.static_check_command = "make lint"
+    settings.escalation_threshold = 2
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    agent = FakeAgent(settings, ask=False)
+    gate = FakeGate(settings, fail_times=99)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(settings, store, recorder, agent, checkpointer, gate=gate)
+        run = await store.create_run(RunCreate(task="Outlast one decision"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+
+        # Two failures reach the threshold and pause for the human.
+        await runner.execute(claimed)
+        paused = await store.get_run(run.id)
+        assert paused is not None
+        assert paused.status is RunStatus.NEEDS_INPUT
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["graph_decision"]
+        # The decision names its origin beside the stage it always carried.
+        assert pending[0].payload["origin"] == "checks"
+        assert pending[0].payload["stage"] == "precommit"
+        assert "fake failure" in (pending[0].body or "")
+
+        await store.answer_interrupt(run.id, pending[0].id, "Continue")
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+
+        # The Continue round is the implementer's alone: no fix prompt —
+        # the report was consumed by the decision itself — and its relay
+        # section is the synthesized brief carrying the sanitized report,
+        # so the raw gate output never reaches the session.
+        assert [bool(report) for report in agent.sent_reports] == [
+            False,  # the first implementation round
+            True,  # the below-threshold fix round
+            False,  # the Continue round: the synthesized section, not a fix
+            True,  # the fresh batch's fix round
+        ]
+        assert [
+            section for section in agent.sent_feedback if section is not None
+        ] == [
+            "The human chose Continue at the checks escalation, after "
+            "the gate failed 2 time(s). Make the gate pass in this "
+            "round.\n\n"
+            'Check "static" failed.\nNo source finding survived the filter.'
+        ]
+        # The count restarted: the second pause arrived only after a full
+        # fresh batch of failures, not on the very next one.
+        assert gate.calls["precommit"] == 4
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["graph_decision"]
+        assert pending[0].payload["origin"] == "checks"
+        assert "fake failure" in (pending[0].body or "")
+
+        # The run can leave the loop the same way it always could.
+        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+        cancelled = await store.get_run(run.id)
+        assert cancelled is not None
+        assert cancelled.status is RunStatus.CANCELLED
+        assert await store.escalation_cancel_eligible(run.id) is True
+
+
+async def test_reviewer_escalation_continue_reuses_the_rejection_relay(
+    settings: Settings,
+) -> None:
+    """Continue at a reviewer escalation re-runs the verdict's own relay.
+
+    The rejection's sections are the failure feedback and their static
+    selection is what Continue re-runs — the implementer's own section,
+    untouched, never a synthesized gate brief. The decision's phase events
+    land under the agent review the rejections came from, and the relay
+    spends the feedback once before the reviewer judges again.
+    """
+    settings.escalation_threshold = 2
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    agent = FakeAgent(settings, ask=False)
+    reviewer = FakeReviewerAgent(
+        settings,
+        script=[
+            {"approved": False},  # below the threshold: the relay re-runs
+            {"approved": False},  # at the threshold: the human decides
+            {"approved": True},  # the Continue round passes the judgment
+        ],
+    )
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, reviewer=reviewer
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        paused = await store.get_run(run.id)
+        assert paused is not None
+        assert paused.status is RunStatus.NEEDS_INPUT
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["graph_decision"]
+        # The origin is the reviewer, and no gate stage rides along — the
+        # cockpit maps a stage to a gate, and this decision is not one.
+        assert pending[0].payload["origin"] == "reviewer"
+        assert "stage" not in pending[0].payload
+        # The question carries the rejections' own feedback sections.
+        assert "rejected the change 2 time(s)" in (pending[0].body or "")
+        assert "relay (implementer)" in (pending[0].body or "")
+        assert "Cover the report module's error behavior" in (pending[0].body or "")
+
+        await store.answer_interrupt(run.id, pending[0].id, "Continue")
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+        # The Continue round took the reviewer's own implementer section —
+        # one relay round below the threshold, one after the Continue —
+        # never a synthesized gate brief.
+        assert [
+            section for section in agent.sent_feedback if section is not None
+        ] == [
+            "Cover the report module's error behavior in the change.",
+            "Cover the report module's error behavior in the change.",
+        ]
+        # The decision's phase events land under the agent review the
+        # rejections came from, never a gate's phase, and name the origin.
+        events = await store.list_events(run.id)
+        decisions = [
+            event for event in events if event.message == "Waiting for a decision"
+        ]
+        assert decisions
+        assert all(
+            event.data.get("phase") == "agent_review"
+            and event.data.get("origin") == "reviewer"
+            for event in decisions
+        )
+        continued = [
+            event
+            for event in events
+            if event.message == "Continuing after repeated failures"
+        ]
+        assert continued
+        assert all(event.data.get("decision") == "Continue" for event in continued)
+
+
+async def test_reviewer_escalation_cancel_cancels_the_run(settings: Settings) -> None:
+    """Cancel at a reviewer escalation ends the run like a gate's does.
+
+    The same destructive choice, the same session sweep, the same
+    cancelled-at-escalation record — whatever the loop that reached the
+    threshold, the run keeps its Resume-verifications option.
+    """
+    settings.escalation_threshold = 1
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    agent = FakeAgent(settings, ask=False)
+    reviewer = FakeReviewerAgent(settings, script=[{"approved": False}])
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, reviewer=reviewer
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        paused = await store.get_run(run.id)
+        assert paused is not None
+        assert paused.status is RunStatus.NEEDS_INPUT
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["graph_decision"]
+        assert pending[0].payload["origin"] == "reviewer"
+
+        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+
+        cancelled = await store.get_run(run.id)
+        assert cancelled is not None
+        assert cancelled.status is RunStatus.CANCELLED
+        assert cancelled.error == "cancelled by user"
+        assert agent.closed == [run.id]
+        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
+        # The Resume-verifications option survives a reviewer origin too.
+        assert await store.escalation_cancel_eligible(run.id) is True
+
+
+async def test_verification_resume_reviewer_rejection_escalates_immediately(
+    settings: Settings,
+) -> None:
+    """A reviewer rejection after verification resume escalates directly.
+
+    The resume re-runs verification only — rebase, both gates, the
+    judgment — with the failed-round count kept, so a rejection that
+    arrives without any agent round is the run's next failed round past
+    the threshold: it lands on the reviewer's own escalation at once.
+    """
+    settings.static_check_command = "make lint"
+    settings.escalation_threshold = 1
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    agent = FakeAgent(settings, ask=False)
+    gate = FakeGate(settings, fail_times=1)  # fail once -> escalate
+    reviewer = FakeReviewerAgent(settings, script=[{"approved": False}])
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, gate=gate, reviewer=reviewer
+        )
+        run = await store.create_run(RunCreate(task="Resume past a rejection"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        # The gate failed once (threshold 1): pause, then cancel.
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["graph_decision"]
+        assert pending[0].payload["origin"] == "checks"
+        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+        assert (await store.get_run(run.id)).status is RunStatus.CANCELLED
+
+        # The base may have been fixed since: the gates pass now, but the
+        # kept count means the reviewer's rejection is past the threshold
+        # — and no agent round runs before the decision.
+        gate.fail_times = 0
+        opens_before = len(agent.opened)
+        await store.requeue_for_verification(run.id)
+        queued = await store.claim_next()
+        assert queued is not None
+        assert queued.resume_verify is True
+        await runner.execute(queued)
+
+        paused = await store.get_run(run.id)
+        assert paused is not None
+        assert paused.status is RunStatus.NEEDS_INPUT
+        assert len(agent.opened) == opens_before
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert len(pending) == 1
+        # The new decision names the loop that failed this time.
+        assert pending[0].payload["origin"] == "reviewer"
+        assert "stage" not in pending[0].payload
+
+
+async def test_one_rejection_below_the_threshold_never_asks(settings: Settings) -> None:
+    """A single rejection below the threshold relays without the human.
+
+    The reviewer's rejection counts as a failed round, but the threshold
+    is what bounds the loop: below it the relay re-runs at once and no
+    decision interrupt is ever created.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    agent = FakeAgent(settings, ask=False)
+    reviewer = FakeReviewerAgent(settings, script=[{"approved": False}])
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, reviewer=reviewer
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+    finished = await store.get_run(run.id)
+    assert finished is not None
+    assert finished.status is RunStatus.SUCCEEDED
+    assert all(
+        item.kind is not InterruptKind.GRAPH_DECISION
+        for item in await store.list_interrupts(run.id)
+    )
+
+
 async def test_failed_run_closes_the_session(settings: Settings) -> None:
     settings.ensure_dirs()
     store = Store(settings.db_path)
