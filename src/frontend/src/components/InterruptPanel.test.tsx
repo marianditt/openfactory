@@ -111,6 +111,33 @@ describe("InterruptPanel", () => {
     );
   });
 
+  it("answers a role-tagged clarification with free text, addressed to its asker", async () => {
+    // given a pending clarify from the drafter — no choice buttons, just
+    // the drafter's own question
+    renderPanel([
+      anInterrupt({
+        id: "int_clarify",
+        kind: "clarify",
+        title: "The drafter needs a clarification",
+        body: "Which module should the report live in?",
+        payload: { kind: "clarify", agent: "drafter", return_to: "draft" },
+      }),
+    ]);
+
+    // then the input says who the human is answering
+    const answer = screen.getByPlaceholderText("Answer the drafter…");
+    expect(screen.queryByRole("button", { name: /Continue|Cancel/ })).toBeNull();
+
+    // when the human answers the drafter directly
+    fireEvent.change(answer, { target: { value: "Target the demo module." } });
+    fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+
+    // then the free-text answer is posted to the run's interrupt
+    await waitFor(() =>
+      expect(respond).toHaveBeenCalledWith("run_1", "int_clarify", "Target the demo module."),
+    );
+  });
+
   it("answers a PR review only through its defined choices", async () => {
     // given a pending PR review
     renderPanel([aPrReview()]);

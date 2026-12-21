@@ -22,13 +22,19 @@ class RunState(TypedDict, total=False):
     # newer tip. Every later diff — the commit's, the API's — is computed from
     # the latest value.
     base_sha: str | None
-    # The pending clarification: which role's session asked it, the question
+    # Pending clarification: which role's session asked it, the question
     # itself, and the human's answer once given. An answer always returns to
     # the asking role's session — the same `send`, the same conversation —
     # so the checkpoint carries the routing across the pause.
     question: str | None
     answer: str | None
     question_agent: str | None
+    # The drafter's validated implementation plan (goal, interfaces,
+    # acceptance_criteria, steps, known_bugs, and optional guidance-only
+    # pseudo_code), validated whole by the `draft` node. It rides the
+    # checkpoint into the implementer's first-round prompt; the drafter's
+    # own Q&A never crosses roles with it.
+    implementation_plan: dict | None
     summary: str | None
     # Files the run changed, as of its latest commit. A gate rebase that
     # rewrites the run commit refreshes them against the moved base so the

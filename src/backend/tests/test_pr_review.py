@@ -108,7 +108,7 @@ async def given_a_run_awaiting_pr_review(
     assert claimed is not None
     await runner.execute(claimed)
     pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-    assert [item.kind.value for item in pending] == ["agent_question"]
+    assert [item.kind.value for item in pending] == ["clarify"]
     await store.answer_interrupt(run.id, pending[0].id, "Yes, add tests")
 
     resumed = await store.claim_next()

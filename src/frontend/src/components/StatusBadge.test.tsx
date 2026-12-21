@@ -40,6 +40,7 @@ describe("StatusDot", () => {
 describe("KindBadge", () => {
   it.each([
     ["agent_question", "Agent question"],
+    ["clarify", "Clarify"],
     ["graph_decision", "Decision"],
     ["pr_review", "PR review"],
   ] as [InterruptKind, string][])("labels a %s as %s", (kind, label) => {

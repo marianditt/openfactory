@@ -15,6 +15,7 @@ import logging
 from langgraph.types import Command
 
 from ..agents.base import (
+    DRAFTER,
     IMPLEMENTER,
     PLANNER,
     AgentHandle,
@@ -43,15 +44,19 @@ class GraphRunner:
         checkpointer,
         gate: GateRunner | None = None,
         planner: AgentRunner | None = None,
+        drafter: AgentRunner | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
         self.recorder = recorder
         self.agent = agent
-        # The planner runs the plan workflow; constructing it the same way as
-        # the implementer keeps both roles configurable (per-agent model
-        # override, test factory double) without a second wiring path.
+        # The planner runs the plan workflow; the drafter drafts the
+        # implementation plan the implement workflow codes against.
+        # Constructing them the same way as the implementer keeps every
+        # role configurable (per-agent model override, test factory
+        # double) without a second wiring path.
         self.planner = planner or get_agent_runner(settings, store=store, agent="planner")
+        self.drafter = drafter or get_agent_runner(settings, store=store, agent="drafter")
         self.gate = gate or get_gate_runner(settings)
         self.graphs: dict[RunWorkflow, object] = {}
         self.graph = build_graph(
@@ -60,6 +65,7 @@ class GraphRunner:
                 store=store,
                 recorder=recorder,
                 agent=agent,
+                drafter=self.drafter,
                 gate=self.gate,
             ),
             checkpointer,
@@ -326,10 +332,17 @@ class GraphRunner:
             )
         for role, handle in handles.items():
             try:
-                # The handle names its (run, agent) instance, so the owner's
-                # runner closes it whichever role it belongs to. Close is
-                # idempotent.
-                await owner.close(handle)
+                # Each role's session closes through its own runner — the
+                # handle names its (run, agent) instance, so any runner
+                # could do it, but keeping the close with the role keeps
+                # per-role bookkeeping honest. Close is idempotent; unknown
+                # roles (tampered or legacy state) fall back to the owner.
+                closer = {
+                    IMPLEMENTER: self.agent,
+                    PLANNER: self.planner,
+                    DRAFTER: self.drafter,
+                }.get(role, owner)
+                await closer.close(handle)
             except Exception:  # noqa: BLE001 - cleanup must not mask the failure
                 logger.warning(
                     "could not close the %s session for run %s",

@@ -40,10 +40,14 @@ function InterruptCard({
   // Deterministic decisions (`pr_review`, `graph_decision`) are answered with
   // one of their defined choices, rendered as buttons below — never free text,
   // which the backend refuses and could otherwise be read into an action.
-  // Free text is reserved for `agent_question`, where the answer is consumed
-  // by the agent rather than matched into an action.
-  const isAgentQuestion = interrupt.kind === "agent_question";
-  const choices = isAgentQuestion ? [] : stringsOf(interrupt, "choices");
+  // Free text is reserved for the question kinds — `agent_question` and the
+  // role-tagged `clarify` — where the answer is consumed by the asking agent's
+  // own session rather than matched into an action.
+  const isQuestion = interrupt.kind === "agent_question" || interrupt.kind === "clarify";
+  const choices = isQuestion ? [] : stringsOf(interrupt, "choices");
+  // A clarify names who asked: the answer returns to that role's session,
+  // so the input says who the human is talking to.
+  const asker = typeof interrupt.payload.agent === "string" ? interrupt.payload.agent : null;
   // The backend marks which choices are destructive; the styling is defined,
   // not guessed from the label text.
   const destructive = new Set(stringsOf(interrupt, "destructive"));
@@ -134,7 +138,7 @@ function InterruptCard({
         </div>
       )}
 
-      {isAgentQuestion && (
+      {isQuestion && (
         <div className="mt-2.5">
           <Textarea
             value={answer}
@@ -146,7 +150,7 @@ function InterruptCard({
               }
             }}
             rows={2}
-            placeholder="Answer the agent…"
+            placeholder={asker ? `Answer the ${asker}…` : "Answer the agent…"}
             className="border-midnight-600/60 bg-midnight-950/70 text-[12px]"
           />
           <div className="mt-2 flex items-center justify-between gap-2">

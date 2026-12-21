@@ -38,6 +38,18 @@ async def given_a_review_and_a_question(store: Store, run_id: str) -> tuple[str,
     return review.id, question.id
 
 
+async def given_a_pending_clarify(store: Store, run_id: str) -> str:
+    """A pending role-tagged clarify, as the implement workflow raises it."""
+    clarify = await store.create_interrupt(
+        run_id,
+        InterruptKind.CLARIFY,
+        "The drafter needs a clarification",
+        body="Which module should the report live in?",
+        payload={"kind": "clarify", "agent": "drafter", "return_to": "draft"},
+    )
+    return clarify.id
+
+
 async def test_a_decision_interrupt_refuses_free_text(
     api_stack, api_client
 ) -> None:
@@ -86,3 +98,26 @@ async def test_a_decision_interrupt_refuses_free_text(
         json={"response": "Yes — write it to stdout."},
     )
     assert free.status_code == 200
+
+
+async def test_a_clarify_keeps_free_text(api_stack, api_client) -> None:
+    """The role-tagged clarify is a question kind, not a decision.
+
+    Its answer is consumed by the asking agent's own session — routed by
+    the payload's `return_to` — so free text is the only honest response
+    form, exactly like the planner's `agent_question`.
+    """
+    store = api_stack.store
+    run = await store.create_run(RunCreate(task="Add pagination"))
+    clarify_id = await given_a_pending_clarify(store, run.id)
+
+    answered = await api_client.post(
+        f"/api/runs/{run.id}/interrupts/{clarify_id}/respond",
+        json={"response": "Target the demo module."},
+    )
+
+    assert answered.status_code == 200
+    clarify = await store.get_interrupt(clarify_id)
+    assert clarify is not None
+    assert clarify.status is InterruptStatus.ANSWERED
+    assert clarify.response == "Target the demo module."

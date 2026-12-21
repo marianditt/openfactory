@@ -1,6 +1,6 @@
 """The run graph.
 
-    prepare → code → commit → rebase → checks → tests → publish → review → merge → done
+    prepare → draft → code → commit → rebase → checks → tests → publish → review → merge → done
 
 A run begins one of three ways: a typed prompt, a verification-only resume
 of a run cancelled at escalation (ADR 0024), or a selected GitHub issue. In
@@ -10,27 +10,38 @@ task label, is the agent prompt; the published PR statically carries
 `Closes #<n>` so the merge closes the issue. That closing link is workflow
 behavior the agent cannot decide away.
 
-`code` may pause through `clarify` when the agent asks a question; that path
-goes straight back to code. The single run commit is rebased onto the latest
-selected base before both QA gates, so they judge the exact commit that will
-be published. A failing gate sends its report back into the same session and
-counts as a gate failure; once `escalation_threshold` failures are reached an
-`escalation` interrupt lets the human continue (resetting the count) or
-cancel. A run cancelled at that decision can later be resumed for
-verification only: the runner re-enters the checkpointed thread at `rebase`
-(as if `commit` had just finished) with the failure count kept, so the gates
-re-run against a possibly-fixed base and either publish or escalate again —
-never with another agent fix round. Rebase conflicts are resolved
-autonomously by the same session, are bounded by `checks_attempts`, and
-never escalate. Every node checks for
-cancellation on entry, so no separate guard phase is needed; side effects
-happen before their interrupt, so resuming never repeats a commit or a push;
-fix rounds amend the one run commit. Providers that do not support pull
-requests stop after `tests`.
+`draft` runs the read-only drafter first: it turns the task or issue text
+into a validated implementation plan — the interfaces, acceptance criteria,
+steps, known bugs, and optional guidance-only pseudo code the relay builds
+on — or asks the human one question at a time through `clarify`. A
+clarification answer returns to the asking role's own session, never to
+another agent as a fresh prompt, and the validated plan rides the
+checkpointed state into the implementer's prompt; the drafter's Q&A never
+crosses roles with it. An unshaped plan fails the run loudly: the result
+protocol is a contract, and a plan that drops a step silently is worse than
+a run that stops.
 
-The agent session itself lives on disk, one instance per (run, agent) (see
-`agents.runtime`); the graph state carries only small handles, so restarts,
-interrupts, and idle waits are harmless.
+`code` may also pause through `clarify` when the implementer asks a
+question; that answer goes straight back to the implementer's session. The
+single run commit is rebased onto the latest selected base before both QA
+gates, so they judge the exact commit that will be published. A failing
+gate sends its report back into the same session and counts as a gate
+failure; once `escalation_threshold` failures are reached an `escalation`
+interrupt lets the human continue (resetting the count) or cancel. A run
+cancelled at that decision can later be resumed for verification only: the
+runner re-enters the checkpointed thread at `rebase` (as if `commit` had
+just finished) with the failure count kept, so the gates re-run against a
+possibly-fixed base and either publish or escalate again — never with
+another agent fix round. Rebase conflicts are resolved autonomously by the
+same session, are bounded by `checks_attempts`, and never escalate. Every
+node checks for cancellation on entry, so no separate guard phase is
+needed; side effects happen before their interrupt, so resuming never
+repeats a commit or a push; fix rounds amend the one run commit.
+Providers that do not support pull requests stop after `tests`.
+
+The agent session itself lives on disk, one instance per (run, agent)
+(see `agents.runtime`); the graph state carries only small handles, so
+restarts, interrupts, and idle waits are harmless.
 """
 
 from __future__ import annotations
@@ -41,8 +52,16 @@ from pathlib import Path
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
+from pydantic import ValidationError
 
-from ..agents.base import IMPLEMENTER, AgentHandle, AgentRunner, ConflictReport
+from ..agents.base import (
+    DRAFTER,
+    IMPLEMENTER,
+    AgentHandle,
+    AgentResult,
+    AgentRunner,
+    ConflictReport,
+)
 from ..checks import PRECOMMIT, PREPUSH, GateRunner, resolve_checks
 from ..config import Settings
 from ..connectors.github import issue_number
@@ -60,6 +79,7 @@ from ..models import (
     GATE_CONTINUE,
     GATE_DESTRUCTIVE,
     CheckSpec,
+    ImplementationPlan,
 )
 from ..store import Store
 from .state import RunState
@@ -84,12 +104,30 @@ class RunCancelled(Exception):
     """Raised on node entry (or at escalation) when the user cancels a run."""
 
 
+def _validate_plan(result: AgentResult) -> dict | None:
+    """Keep only a shaped implementation plan; the result protocol is a contract.
+
+    The whole plan validates at once — the steps and criteria are one
+    contract, so a malformed step must not silently drop from the plan.
+    An unshaped plan returns `None` and the draft node fails the run
+    loudly rather than implementing against a plan with holes in it.
+    """
+    try:
+        plan = ImplementationPlan.model_validate(result.implementation_plan or {})
+    except ValidationError:
+        return None
+    return plan.model_dump()
+
+
 @dataclass
 class GraphDeps:
     settings: Settings
     store: Store
     recorder: EventRecorder
     agent: AgentRunner
+    # The read-only drafter whose plan the implementer codes against; one
+    # persistent session per (run, agent), like every role.
+    drafter: AgentRunner
     gate: GateRunner
 
 
@@ -154,6 +192,7 @@ def build_graph(deps: GraphDeps, checkpointer):
     store = deps.store
     recorder = deps.recorder
     agent = deps.agent
+    drafter = deps.drafter
     gate = deps.gate
 
     async def emit(run_id: str, type: str, message: str | None = None, data: dict | None = None):
@@ -265,17 +304,133 @@ def build_graph(deps: GraphDeps, checkpointer):
             "issue_text": issue_text,
         }
 
+    async def draft(state: RunState) -> RunState:
+        """One drafting round: a question, or the validated implementation plan.
+
+        The drafter is read-only — its session drafts the plan the relay
+        builds on and never writes a file. A question pauses through
+        `clarify` and the human's answer returns to this same session;
+        anything the drafter asked stays between it and the human. A done
+        round validates the whole plan at once: an unshaped plan fails the
+        run here, loudly, because a plan that silently drops a step is
+        worse than a run that stops.
+        """
+        run_id = state["run_id"]
+        await emit(run_id, "phase.started", "Drafting the plan", {"phase": "draft"})
+
+        async def agent_emit(*args, **kwargs):
+            return await emit(run_id, *args, **kwargs)
+
+        # The session persists across rounds; the handle rides the state.
+        handle = await drafter.open(run_id, emit=agent_emit)
+        result = None
+        for attempt in range(settings.agent_rate_limit_retries + 1):
+            result = await drafter.send(
+                handle,
+                task=state.get("issue_text") or state["task"],
+                answer=state.get("answer"),
+                check_report=None,
+                workspace=Path(state["workspace"]),
+                repo_context=state.get("repo_context") or "",
+                emit=agent_emit,
+                run_id=run_id,
+            )
+            if result.status != "rate_limited":
+                break
+            if attempt < settings.agent_rate_limit_retries:
+                wait = settings.agent_rate_limit_backoff * (attempt + 1)
+                await emit(
+                    run_id,
+                    "log",
+                    f"Rate limited; retrying in {wait}s",
+                    {"stream": "system", "phase": "draft", "retry": attempt + 1},
+                )
+                await asyncio.sleep(wait)
+        if result is not None and result.status == "rate_limited":
+            raise RuntimeError(
+                result.error or "the drafter stayed rate-limited; try again later"
+            )
+        if result.status == "error":
+            raise RuntimeError(result.error or "the drafter failed")
+        if result.status == "question":
+            question = result.question or result.text or "Could you clarify what you want?"
+            await emit(
+                run_id,
+                "phase.finished",
+                "Waiting for clarification",
+                {"phase": "draft", "status": "question"},
+            )
+            return {
+                "agent_handles": {
+                    **(state.get("agent_handles") or {}),
+                    DRAFTER: handle.to_dict(),
+                },
+                # The answer was consumed by this round; the session keeps
+                # every earlier question and answer in context.
+                "answer": None,
+                "question": question,
+                # Who asked: the clarify resume routes the answer back into
+                # the asking role's own session.
+                "question_agent": DRAFTER,
+                "implementation_plan": None,
+            }
+        if result.status != "done":
+            raise RuntimeError(f"the drafter returned an unknown status: {result.status}")
+
+        plan = _validate_plan(result)
+        if plan is None:
+            raise RuntimeError(
+                "the drafter returned no usable implementation plan; the "
+                "result protocol requires an implementation_plan with goal, "
+                "interfaces, acceptance_criteria, steps, and known_bugs "
+                f"(summary: {result.summary or result.text or 'none'})"
+            )
+        await emit(
+            run_id,
+            "phase.finished",
+            "Plan drafted",
+            {
+                "phase": "draft",
+                "status": "done",
+                "interfaces": len(plan["interfaces"]),
+                "steps": len(plan["steps"]),
+            },
+        )
+        return {
+            "agent_handles": {
+                **(state.get("agent_handles") or {}),
+                DRAFTER: handle.to_dict(),
+            },
+            "answer": None,
+            "question": None,
+            "question_agent": None,
+            "implementation_plan": plan,
+            # The plan's goal names what the run is doing.
+            "summary": result.summary or plan["goal"],
+        }
+
     async def clarify(state: RunState) -> RunState:
+        """Relay one role's question to the human, tagged for its return.
+
+        The payload names who asked (`agent`) and where the answer returns
+        (`return_to`), so the cockpit can say whose session the human is
+        talking to; the routing itself reads `question_agent`, which the
+        checkpoint carries across the pause.
+        """
         question = state.get("question")
         if not question:
             return {"answer": None}
         run_id = state["run_id"]
+        asker = str(state.get("question_agent") or IMPLEMENTER)
+        return_to = "draft" if asker == DRAFTER else "code"
         await emit(run_id, "phase.started", "Clarification needed", {"phase": "clarify"})
         answer = interrupt(
             {
-                "kind": "agent_question",
-                "title": "The agent needs a clarification",
+                "kind": "clarify",
+                "title": f"The {asker} needs a clarification",
                 "question": question,
+                "agent": asker,
+                "return_to": return_to,
             }
         )
         await emit(run_id, "phase.finished", "Clarified", {"phase": "clarify"})
@@ -300,6 +455,10 @@ def build_graph(deps: GraphDeps, checkpointer):
         # conflict rounds ignore the task in favor of their own report
         # prompts, so this stays the one place the entry point shows.
         prompt_task = state.get("issue_text") or state["task"]
+        # The drafter's validated plan reaches this session's first-round
+        # prompt — the implementer's own clarification rides in `answer`,
+        # and the drafter's Q&A never crosses roles with the plan.
+        implementation_plan = state.get("implementation_plan")
         result = None
         for attempt in range(settings.agent_rate_limit_retries + 1):
             result = await agent.send(
@@ -307,6 +466,7 @@ def build_graph(deps: GraphDeps, checkpointer):
                 task=prompt_task,
                 answer=state.get("answer"),
                 check_report=check_report,
+                implementation_plan=implementation_plan,
                 workspace=Path(state["workspace"]),
                 repo_context=state.get("repo_context") or "",
                 emit=agent_emit,
@@ -357,9 +517,8 @@ def build_graph(deps: GraphDeps, checkpointer):
             "summary": result.summary or result.text or "Change implemented",
             "question": result.question if result.status == "question" else None,
             # Who asked: the clarify resume routes the answer back into the
-            # asking role's session. Today that is always the implementer;
-            # the field still names the role explicitly so the checkpointed
-            # state carries the routing a multi-role relay will need.
+            # asking role's session — the drafter returns to `draft`, the
+            # implementer to `code`.
             "question_agent": IMPLEMENTER if result.status == "question" else None,
         }
 
@@ -929,12 +1088,14 @@ def build_graph(deps: GraphDeps, checkpointer):
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Finishing", {"phase": "done"})
         # Success path: the graph itself closes every persistent session it
-        # checkpointed — each agent's instance of the run — so the workflow
-        # owns the cleanup. Failure and cancellation paths close in the
-        # runner; anything still left over is reconciled at startup.
+        # checkpointed — each agent's instance of the run, through that
+        # agent's own runner — so the workflow owns the cleanup. Failure
+        # and cancellation paths close in the runner; anything still left
+        # over is reconciled at startup.
+        closers = {IMPLEMENTER: agent, DRAFTER: drafter}
         for handle in handles_of(state):
             try:
-                await agent.close(handle)
+                await closers.get(str(handle.agent or IMPLEMENTER), agent).close(handle)
             except Exception:  # noqa: BLE001 - never fail a finished run here
                 await emit(
                     run_id,
@@ -946,10 +1107,19 @@ def build_graph(deps: GraphDeps, checkpointer):
         await emit(run_id, "phase.finished", "Done", {"phase": "done"})
         return {}
 
+    def after_draft(state: RunState) -> str:
+        if state.get("question"):
+            return "clarify"
+        return "code"
+
     def after_code(state: RunState) -> str:
         if state.get("question"):
             return "clarify"
         return "commit"
+
+    def after_clarify(state: RunState) -> str:
+        """The answer returns to the asking role's own session."""
+        return "draft" if state.get("question_agent") == DRAFTER else "code"
 
     def after_gate(state: RunState, next_ok: str) -> str:
         if state.get("check_report"):
@@ -975,6 +1145,7 @@ def build_graph(deps: GraphDeps, checkpointer):
     # Every node checks cancellation on entry; there is no guard phase.
     for name, node in (
         ("prepare", prepare),
+        ("draft", draft),
         ("clarify", clarify),
         ("code", code),
         ("commit", commit),
@@ -990,12 +1161,18 @@ def build_graph(deps: GraphDeps, checkpointer):
         graph.add_node(name, guarded(name, node))
 
     graph.add_edge(START, "prepare")
-    graph.add_edge("prepare", "code")
+    graph.add_edge("prepare", "draft")
+    graph.add_conditional_edges(
+        "draft", after_draft, {"clarify": "clarify", "code": "code"}
+    )
     graph.add_conditional_edges(
         "code", after_code, {"clarify": "clarify", "commit": "commit"}
     )
-    # A clarification answer is context, not a failed gate: it never escalates.
-    graph.add_edge("clarify", "code")
+    # A clarification answer is context, not a failed gate: it never
+    # escalates, and it returns to whichever role's session asked.
+    graph.add_conditional_edges(
+        "clarify", after_clarify, {"draft": "draft", "code": "code"}
+    )
     graph.add_edge("commit", "rebase")
     graph.add_edge("rebase", "checks")
     graph.add_conditional_edges(

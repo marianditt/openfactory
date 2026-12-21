@@ -766,6 +766,10 @@ def parse_result(text: str) -> AgentResult:
     items = [item for item in items if isinstance(item, dict)]
     goal_title = payload.get("goal_title")
     plan = payload.get("plan")
+    # The drafter's structured plan rides through as-is; the draft node
+    # validates the whole plan at once — an unshaped plan fails the run
+    # there rather than silently dropping a step here.
+    implementation_plan = payload.get("implementation_plan")
     return AgentResult(
         status=str(payload.get("status", "done")),
         text=readable,
@@ -775,5 +779,8 @@ def parse_result(text: str) -> AgentResult:
         goal_title=goal_title.strip() if isinstance(goal_title, str) else None,
         plan=plan.strip() if isinstance(plan, str) else None,
         items=items,
+        implementation_plan=implementation_plan
+        if isinstance(implementation_plan, dict)
+        else None,
         error=payload.get("error"),
     )

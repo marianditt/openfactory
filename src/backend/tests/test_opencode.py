@@ -8,6 +8,7 @@ from openfactory.agents.base import AgentHandle, ConflictReport
 from openfactory.agents.opencode import (
     OpenCodeAgent,
     conflict_prompt,
+    draft_prompt,
     fix_prompt,
     implement_prompt,
 )
@@ -80,6 +81,39 @@ def test_parses_sentinel() -> None:
     assert result.question == "Which DB?"
 
 
+def test_parses_the_drafted_plan() -> None:
+    text = (
+        'OPENFACTORY_RESULT: {"status":"done","summary":"Drafted the plan",'
+        '"implementation_plan":{"goal":"Add a report module","interfaces":'
+        '[{"signature":"def describe() -> str","contract":"Returns a summary.",'
+        '"location":"src/demo/factory_report.py"}],'
+        '"acceptance_criteria":["describe() mentions OpenFactory"],'
+        '"steps":["Add the module"],"known_bugs":[]}}'
+    )
+    result = parse_result(text)
+    assert result.status == "done"
+    assert result.summary == "Drafted the plan"
+    # The plan rides through as-is; the draft node validates it whole.
+    plan = result.implementation_plan
+    assert plan is not None
+    assert plan["goal"] == "Add a report module"
+    assert plan["interfaces"][0]["location"] == "src/demo/factory_report.py"
+    assert plan["steps"] == ["Add the module"]
+    assert plan["known_bugs"] == []
+    # Omitted means omitted, not emptied.
+    assert "pseudo_code" not in plan
+
+
+def test_an_unshaped_drafted_plan_degrades_to_none() -> None:
+    # A non-object plan field is dropped here; the draft node fails the run
+    # loudly on the missing shape instead of implementing against it.
+    result = parse_result(
+        'OPENFACTORY_RESULT: {"status":"done","implementation_plan":"trust me"}'
+    )
+    assert result.status == "done"
+    assert result.implementation_plan is None
+
+
 def test_parses_fenced_json_fallback() -> None:
     text = 'Done.\n```json\n{"status":"done","summary":"ok","changed_files":["a.py"]}\n```'
     result = parse_result(text)
@@ -143,6 +177,70 @@ def test_plan_prompt_carries_the_interview_contract() -> None:
     second = plan_prompt("A reporting feature", "Target the demo area", "Files:\n- a.py")
     assert "Target the demo area" in second
     assert "continues an interview" in second
+
+
+def test_draft_prompt_carries_the_drafting_contract() -> None:
+    first = draft_prompt("A reporting feature", None, "Files:\n- a.py")
+    assert "A reporting feature" in first
+    assert "Draft the implementation plan" in first
+    assert "No answer yet" in first
+    assert "continues the session" in first
+    assert "OPENFACTORY_RESULT" in first
+    # The plan's shape lives in the drafter's skill, not here.
+    assert "implementation_plan" not in first
+
+    resumed = draft_prompt("A reporting feature", "Target the demo area", "Files:\n- a.py")
+    assert "Target the demo area" in resumed
+    assert "continues the session" in resumed
+
+
+def test_implement_prompt_carries_the_drafted_plan() -> None:
+    plan = {
+        "goal": "Add a report module",
+        "interfaces": [
+            {
+                "signature": "def describe() -> str",
+                "contract": "Returns a short summary; never raises.",
+                "location": "src/demo/factory_report.py",
+            }
+        ],
+        "acceptance_criteria": ["describe() mentions OpenFactory"],
+        "steps": ["Add the module", "Cover it with a test"],
+        "known_bugs": ["describe() drops the task context"],
+        "pseudo_code": "def describe(): return TASK",
+    }
+    # A single-line repo context, because `dedent` strips the template's
+    # indent only when every line shares it — a multi-line context keeps
+    # its continuation lines at column zero and the whole prompt stays
+    # indented, the pre-existing behavior of every prompt here.
+    prompt = implement_prompt("Add a report", None, "Files: a.py", plan)
+
+    # The whole validated plan rides the prompt, marked guidance-only where
+    # the implementer may deviate from it.
+    assert "<implementation_plan>" in prompt
+    assert "Goal: Add a report module" in prompt
+    assert "def describe() -> str (src/demo/factory_report.py)" in prompt
+    assert "contract: Returns a short summary; never raises." in prompt
+    assert "Acceptance criteria:" in prompt
+    assert "describe() mentions OpenFactory" in prompt
+    assert "Steps:" in prompt
+    assert "Known bugs to cover with regression tests:" in prompt
+    assert "describe() drops the task context" in prompt
+    assert "guidance only" in prompt
+    assert "def describe(): return TASK" in prompt
+    # The plan block dedents with the template: it never carries an indent
+    # of its own, and its content follows the prompt's own margin.
+    assert "        <implementation_plan>" not in prompt
+    assert "\nGoal: Add a report module\n" in prompt
+    assert "\ndef describe(): return TASK\n" in prompt
+    # The plan block sits between the task and the repository context.
+    assert prompt.index("<task>") < prompt.index("<implementation_plan>")
+    assert prompt.index("<implementation_plan>") < prompt.index("<repository_context>")
+
+    # A plan-less round is unchanged: no empty plan block appears.
+    plain = implement_prompt("Add a report", None, "Files:\n- a.py")
+    assert "<implementation_plan>" not in plain
+    assert "Focus on the implementation" in plain
 
 
 def test_conflict_prompt_carries_the_resolution_contract() -> None:
@@ -861,6 +959,95 @@ async def test_agent_send_planner_binds_the_operators_choice(tmp_path: Path) -> 
     models = config["providers"]["factory"]["models"]
     assert models["planner"]["modelID"] == "switch/haiku-cheap"
     assert models["coder"]["modelID"] == "coder"
+
+
+async def test_agent_send_drafter_uses_the_drafter_role(tmp_path: Path) -> None:
+    keys = _StubKeys()
+    done_stream = (
+        '{"type":"text","part":{"type":"text","text":"Drafted."}}\n'
+        'OPENFACTORY_RESULT: {"status":"done","summary":"Drafted the plan",'
+        '"implementation_plan":{"goal":"Add a report module","interfaces":[],'
+        '"acceptance_criteria":["describe() mentions OpenFactory"],'
+        '"steps":["Add the module"],"known_bugs":[]}}'
+    )
+    sandbox = _StubSandbox(
+        _settings(tmp_path),
+        [SandboxResult(0, done_stream + "\n", "", [])],
+    )
+    settings = _settings(tmp_path)
+    agent = OpenCodeAgent(settings, store=_StubStore(model=None), agent="drafter")
+    agent.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    handle = await agent.open("run_1", emit=_quiet)
+    result = await agent.send(
+        handle,
+        task="Add a report",
+        answer=None,
+        check_report=None,
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+    )
+    assert result.status == "done"
+    assert (result.implementation_plan or {})["goal"] == "Add a report module"
+
+    command = sandbox.calls[0]["command"]
+    assert "factory-drafter" in command
+    assert settings.drafter_model in command
+    prompt = command[-1]
+    assert "Draft the implementation plan" in prompt
+
+    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    assert config["default_agent"] == "factory-drafter"
+
+
+async def test_agent_send_embeds_the_drafted_plan_in_the_implementers_prompt(
+    tmp_path: Path,
+) -> None:
+    keys = _StubKeys()
+    done_stream = 'OPENFACTORY_RESULT: {"status":"done","summary":"ok"}'
+    sandbox = _StubSandbox(
+        _settings(tmp_path),
+        [SandboxResult(0, done_stream + "\n", "", [])],
+    )
+    settings = _settings(tmp_path)
+    agent = OpenCodeAgent(settings, store=_StubStore(model=None))
+    agent.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    handle = await agent.open("run_1", emit=_quiet)
+    await agent.send(
+        handle,
+        task="Add a report",
+        answer=None,
+        check_report=None,
+        implementation_plan={
+            "goal": "Add a report module",
+            "interfaces": [
+                {
+                    "signature": "def describe() -> str",
+                    "contract": "Returns a short summary; never raises.",
+                    "location": "src/demo/factory_report.py",
+                }
+            ],
+            "acceptance_criteria": ["describe() mentions OpenFactory"],
+            "steps": ["Add the module"],
+            "known_bugs": [],
+        },
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+    )
+
+    prompt = sandbox.calls[0]["command"][-1]
+    assert "<implementation_plan>" in prompt
+    assert "Goal: Add a report module" in prompt
+    assert "def describe() -> str (src/demo/factory_report.py)" in prompt
+    # The plan is the frame's only new content: the task keeps its own tag.
+    assert "<task>" in prompt
 
 
 # ── persistent-session runtime ────────────────────────────────────────────────

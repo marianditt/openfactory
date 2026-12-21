@@ -52,6 +52,7 @@ export function StatusDot({ status }: { status: RunStatus }) {
 
 const KIND: Record<InterruptKind, { label: string; tone: "warning" | "accent" | "info" }> = {
   agent_question: { label: "Agent question", tone: "warning" },
+  clarify: { label: "Clarify", tone: "warning" },
   graph_decision: { label: "Decision", tone: "accent" },
   pr_review: { label: "PR review", tone: "info" },
 };

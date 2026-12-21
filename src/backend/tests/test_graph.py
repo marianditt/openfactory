@@ -22,7 +22,8 @@ from openfactory.models import (
     RunStatus,
 )
 from openfactory.store import Store
-from openfactory.testing import FakeAgent, FakeGate, FixtureRepoProvider
+from openfactory.testing import FakeAgent, FakeDrafterAgent, FakeGate, FixtureRepoProvider
+from openfactory.testing.agents import DEFAULT_FAKE_PLAN
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -238,15 +239,21 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
         assert len(pending) == 1
         assert pending[0].body
-        assert pending[0].kind.value == "agent_question"
+        assert pending[0].kind.value == "clarify"
+        # The clarify payload routes the answer: who asked, and which node
+        # the answer returns to.
+        assert pending[0].payload["agent"] == "implementer"
+        assert pending[0].payload["return_to"] == "code"
 
         # The checkpoint carries the routing across the pause: which role's
-        # session asked, and its handle under that role's key.
+        # session asked, and its handle under that role's key. The drafter
+        # already finished, so the plan it drafted rides the checkpoint too.
         values = (
             await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
         ).values
         assert values["question"] == "Should I add a unit test for the new module?"
         assert values["question_agent"] == "implementer"
+        assert values["implementation_plan"]["goal"] == "Add a report module to the demo app"
         keyed = values["agent_handles"]["implementer"]
         assert keyed["session_id"] == f"ses_fake_{run.id}"
         assert keyed["agent"] == "implementer"
@@ -288,9 +295,174 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         assert "artifact.updated" in types
         phases = {event.data.get("phase") for event in events if event.type == "phase.started"}
         assert {
-            "prepare", "clarify", "code", "commit", "rebase", "checks", "tests",
+            "prepare", "draft", "clarify", "code", "commit", "rebase", "checks", "tests",
             "done",
         } <= phases
+
+
+async def test_the_drafted_plan_reaches_the_code_prompt(settings: Settings) -> None:
+    """A fake-driven run walks draft → code with the plan injected.
+
+    The drafter drafts the plan from the task; the validated plan rides the
+    checkpointed state into the implementer's prompt, while the task beside
+    it stays exactly what the human typed.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    drafter = FakeDrafterAgent(settings)
+    agent = FakeAgent(settings, ask=False)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, drafter=drafter
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+
+        # The drafter drafted once, from the task; the implementer then got
+        # the same task with the whole validated plan beside it.
+        assert drafter.sent_tasks == ["Add a health check endpoint"]
+        assert agent.sent_tasks == ["Add a health check endpoint"]
+        assert agent.sent_plans[0] == {**DEFAULT_FAKE_PLAN, "pseudo_code": None}
+        assert agent.sent_answers == [None]
+
+        # The run walked the relay in order: prepare, draft, code.
+        events = await store.list_events(run.id)
+        order = [
+            event.data.get("phase")
+            for event in events
+            if event.type == "phase.started"
+        ]
+        assert order[:3] == ["prepare", "draft", "code"]
+
+
+async def test_drafter_question_round_returns_to_draft(settings: Settings) -> None:
+    """A drafter question resumes the drafter's own session at `draft`.
+
+    The question pauses through clarify tagged with its routing — the
+    drafter asked, the answer returns to `draft` — and the resumed round
+    delivers the answer to the drafter's session alone: no other agent
+    receives the question or its answer, and the plan exists only once the
+    drafter is satisfied.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    drafter = FakeDrafterAgent(settings, ask=True)
+    agent = FakeAgent(settings, ask=False)
+    answer = "Cover it; the fixture's demo module is the target"
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, drafter=drafter
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        paused = await store.get_run(run.id)
+        assert paused is not None
+        assert paused.status is RunStatus.NEEDS_INPUT
+
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert len(pending) == 1
+        assert pending[0].kind.value == "clarify"
+        assert pending[0].payload["agent"] == "drafter"
+        assert pending[0].payload["return_to"] == "draft"
+
+        # The checkpoint carries the routing across the pause: the drafter
+        # asked, and no plan exists yet.
+        values = (
+            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
+        ).values
+        assert values["question_agent"] == "drafter"
+        assert values["implementation_plan"] is None
+        assert values["agent_handles"]["drafter"]["agent"] == "drafter"
+
+        await store.answer_interrupt(run.id, pending[0].id, answer)
+
+        resumed = await store.claim_next()
+        assert resumed is not None
+        assert resumed.resume is True
+        await runner.execute(resumed)
+
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+
+        # The answer returned to the asking role's own session: the same
+        # fake drafter session asked, then took the answer and drafted.
+        assert drafter.opened == [run.id, run.id]
+        assert drafter.sent_answers == [None, answer]
+        # The implementer never saw the drafter's Q&A: its single round
+        # carried the plan, not the answer.
+        assert agent.sent_answers == [None]
+        assert agent.sent_plans[0]["goal"] == "Add a report module to the demo app"
+
+        # The routing is spent and the plan is checkpointed once the
+        # drafting round completes.
+        values = (
+            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
+        ).values
+        assert values["question_agent"] is None
+        assert values["implementation_plan"]["goal"] == "Add a report module to the demo app"
+
+
+async def test_an_unshaped_drafter_plan_fails_the_run(settings: Settings) -> None:
+    """The result protocol is a contract: a plan without its shape — here,
+    no steps and no acceptance criteria — fails the run loudly at `draft`,
+    before any code round, instead of silently implementing against a plan
+    with holes in it."""
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    drafter = FakeDrafterAgent(
+        settings,
+        plan={
+            "goal": "Add a report module",
+            "interfaces": [],
+            "acceptance_criteria": [],
+            "steps": [],
+            "known_bugs": [],
+        },
+    )
+    agent = FakeAgent(settings, ask=False)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, drafter=drafter
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        failed = await store.get_run(run.id)
+        assert failed is not None
+        assert failed.status is RunStatus.FAILED
+        assert "no usable implementation plan" in (failed.error or "")
+
+        # The failure belongs to the drafting phase: no code round ran, no
+        # interrupt was left open, and nothing reached the implementer.
+        events = await store.list_events(run.id)
+        phases = {
+            event.data.get("phase") for event in events if event.type == "phase.started"
+        }
+        assert phases == {"prepare", "draft"}
+        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
+        assert agent.opened == []
+        assert agent.sent_plans == []
 
 
 async def test_prepare_enforces_the_layout_contract(settings: Settings) -> None:

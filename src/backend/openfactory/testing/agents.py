@@ -13,7 +13,15 @@ import asyncio
 import textwrap
 from pathlib import Path
 
-from ..agents.base import IMPLEMENTER, PLANNER, AgentHandle, AgentResult, ConflictReport, EmitFn
+from ..agents.base import (
+    DRAFTER,
+    IMPLEMENTER,
+    PLANNER,
+    AgentHandle,
+    AgentResult,
+    ConflictReport,
+    EmitFn,
+)
 from ..config import Settings
 
 
@@ -60,6 +68,8 @@ class FakeAgent:
         self.closed_runs: list[str] = []
         self.sent_reports: list[str | None] = []
         self.sent_answers: list[str | None] = []
+        self.sent_plans: list[dict | None] = []
+        self.sent_tasks: list[str] = []
         self.sent_conflicts: list[ConflictReport | None] = []
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
@@ -124,6 +134,7 @@ class FakeAgent:
         answer: str | None,
         check_report: str | None,
         conflict_report: ConflictReport | None = None,
+        implementation_plan: dict | None = None,
         workspace: Path,
         repo_context: str,
         emit: EmitFn,
@@ -131,6 +142,8 @@ class FakeAgent:
     ) -> AgentResult:
         self.sent_reports.append(check_report)
         self.sent_answers.append(answer)
+        self.sent_plans.append(implementation_plan)
+        self.sent_tasks.append(task)
         self.sent_conflicts.append(conflict_report)
         await self._log(emit, "Reading the repository and the task…")
         await self._log(emit, f"Repository context: {repo_context or 'empty'}")
@@ -278,13 +291,14 @@ class FakePlannerAgent:
         answer: str | None,
         check_report: str | None,
         conflict_report: ConflictReport | None = None,
+        implementation_plan: dict | None = None,
         workspace: Path,
         repo_context: str,
         emit: EmitFn,
         run_id: str = "",
     ) -> AgentResult:
         # Rebase conflicts are an implementer input; the planner accepts the
-        # contract argument but the plan workflow never sends one.
+        # contract arguments but the plan workflow never sends them.
         self.sent_answers.append(answer)
         await self._log(emit, "Reading the repository and the idea…")
         await self._log(emit, f"Repository context: {repo_context or 'empty'}")
@@ -322,4 +336,138 @@ class FakePlannerAgent:
                     ),
                 },
             ],
+        )
+
+
+# The shaped plan the fake drafter returns by default: the demo app's
+# report module, matching what the fake implementer writes and the fixture
+# repository's layout.
+DEFAULT_FAKE_PLAN = {
+    "goal": "Add a report module to the demo app",
+    "interfaces": [
+        {
+            "signature": "def describe() -> str",
+            "contract": (
+                "Returns a short human-readable summary of the change; "
+                "no side effects, never raises."
+            ),
+            "location": "src/demo/factory_report.py",
+        }
+    ],
+    "acceptance_criteria": [
+        "describe() mentions OpenFactory",
+        "the module has no import-time side effects",
+    ],
+    "steps": [
+        "Add src/demo/factory_report.py with describe()",
+        "Cover describe() with a test",
+    ],
+    "known_bugs": [],
+}
+
+
+class FakeDrafterAgent:
+    """Deterministic drafter for the test factory.
+
+    Follows the drafter's result protocol: optionally one question while no
+    answer has arrived, then a shaped implementation plan — the goal, the
+    interfaces, the acceptance criteria, the ordered steps, and the known
+    bugs to cover with regression tests. It never writes a file: the plan is
+    its only output, and a test can inject an unshaped `plan` to exercise
+    the draft node's loud validation failure.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        ask: bool = False,
+        plan: dict | None = None,
+        agent: str = DRAFTER,
+    ) -> None:
+        if not settings.testing:
+            raise RuntimeError(
+                "FakeDrafterAgent belongs to the test factory; set "
+                "Settings(testing=True) in tests instead of production "
+                "configuration."
+            )
+        self.settings = settings
+        self.ask = ask
+        self.plan = plan
+        self.agent = agent
+        # Observability for tests: what the graph actually sent.
+        self.opened: list[str] = []
+        self.closed: list[str] = []
+        self.closed_runs: list[str] = []
+        self.sent_tasks: list[str] = []
+        self.sent_answers: list[str | None] = []
+
+    async def _log(self, emit: EmitFn, message: str, **data) -> None:
+        await emit("log", message, {"stream": "agent", **data})
+        await asyncio.sleep(0.12)
+
+    async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
+        self.opened.append(run_id)
+        handle = AgentHandle(
+            instance_id=run_id, session_id=f"ses_fakedrafter_{run_id}", agent=self.agent
+        )
+        await self._log(emit, f"Fake drafter session opened: {handle.session_id}")
+        return handle
+
+    async def close(self, handle: AgentHandle, *, emit: EmitFn | None = None) -> None:
+        self.closed.append(handle.instance_id)
+        if emit is not None:
+            await self._log(emit, f"Fake drafter session closed: {handle.session_id}")
+
+    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:
+        """Close every agent session of the run; the fake records the sweep."""
+        self.closed_runs.append(run_id)
+
+    async def send(
+        self,
+        handle: AgentHandle,
+        *,
+        task: str,
+        answer: str | None,
+        check_report: str | None,
+        conflict_report: ConflictReport | None = None,
+        implementation_plan: dict | None = None,
+        workspace: Path,
+        repo_context: str,
+        emit: EmitFn,
+        run_id: str = "",
+    ) -> AgentResult:
+        # Fix rounds and plans are other roles' inputs; the drafter accepts
+        # the contract arguments but the draft node never sends them.
+        self.sent_tasks.append(task)
+        self.sent_answers.append(answer)
+        await self._log(emit, "Reading the repository and the task…")
+        await self._log(emit, f"Repository context: {repo_context or 'empty'}")
+
+        if self.ask and not answer:
+            await self._log(emit, "One thing is unclear before I can draft the plan.")
+            return AgentResult(
+                status="question",
+                text="Question: Should the plan cover the report module's error behavior?",
+                question="Should the plan cover the report module's error behavior?",
+            )
+
+        if answer:
+            await self._log(emit, f"Using your answer: {answer}")
+
+        if self.plan is not None:
+            # A test-injected plan, shaped or not; the draft node decides.
+            await self._log(emit, "Returning the injected plan.")
+            return AgentResult(
+                status="done",
+                text=f"Drafted the plan: {task.strip()}",
+                implementation_plan=self.plan,
+            )
+
+        await self._log(emit, "Drafting the plan…")
+        return AgentResult(
+            status="done",
+            text=f"Drafted the plan for: {task.strip()}",
+            summary="Drafted the implementation plan for the report module",
+            implementation_plan=dict(DEFAULT_FAKE_PLAN),
         )
