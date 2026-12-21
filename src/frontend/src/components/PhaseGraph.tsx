@@ -39,6 +39,7 @@ import {
 import { cn } from "../lib/cn";
 import {
   derivePipeline,
+  isEscalationPayload,
   nodeById,
   pipelineEvents,
   pipelineFor,
@@ -266,16 +267,16 @@ function phaseVisits(spec: PipelineSpec, events: RunEvent[]): Record<string, Pha
     }
 
     if (event.type === "interrupt.created") {
-      // The escalation pause keeps no phase events of its own: the gate's
-      // trailing "Waiting for a decision" pair is recorded under the gate's
-      // phase id, and the decision interrupt is what actually marks the
-      // pause. Give Escalate its own visit, from that interrupt.
+      // The escalation pause keeps no phase events of its own: the failing
+      // loop's trailing "Waiting for a decision" pair is recorded under
+      // that loop's phase id (a gate, or the agent review the reviewer
+      // rejected from), and the decision interrupt is what actually marks
+      // the pause. Give Escalate its own visit, from that interrupt.
       const note = recordOf(event.data.interrupt);
       if (!note) continue;
       const kind = typeof note.kind === "string" ? note.kind : "";
       const payload = recordOf(note.payload);
-      const stage = payload ? payload.stage : undefined;
-      if (kind !== "graph_decision" || typeof stage !== "string") continue;
+      if (kind !== "graph_decision" || !isEscalationPayload(payload)) continue;
       if (!("escalation" in visits)) continue;
       const id = typeof note.id === "string" ? note.id : String(note.id ?? event.id);
       const visit: PhaseVisit = {

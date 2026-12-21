@@ -41,13 +41,21 @@ it flags before it reaches the session. The
 single run commit is rebased onto the latest selected base before both QA
 gates, so they judge the exact commit that will be published. A failing
 gate sends its report back into the same session and counts as a gate
-failure; once `escalation_threshold` failures are reached an `escalation`
-interrupt lets the human continue (resetting the count) or cancel. A run
-cancelled at that decision can later be resumed for verification only: the
-runner re-enters the checkpointed thread at `rebase` (as if `commit` had
-just finished) with the failure count kept, so the gates re-run against a
-possibly-fixed base and either publish or escalate again — never with
-another agent fix round. Rebase conflicts are resolved autonomously by the
+failure; a reviewer rejection counts on the same counter, so one
+threshold bounds every failure loop. Once it is reached an `escalation`
+interrupt — carrying the loop's `origin` (a gate's stage label or the
+reviewer) and its failure feedback, nothing like a clarify's
+`agent`/`return_to` routing — lets the human continue or cancel.
+Continue behaves as if the human were not in the loop: the count resets
+and the rejection relay re-runs — the reviewer's own sections, or a
+synthesized implementer-only section for a gate, spent once the relay
+closes — then the amended commit moves through rebase → checks → tests →
+`agent_review` again. A run cancelled at that decision can later be
+resumed for verification only: the runner re-enters the checkpointed
+thread at `rebase` (as if `commit` had just finished) with the failure
+count kept, so the gates and the reviewer re-run against a
+possibly-fixed base and either publish or escalate again immediately —
+never with another agent fix round. Rebase conflicts are resolved autonomously by the
 same session, are bounded by `checks_attempts`, and never escalate. Every
 node checks for cancellation on entry, so no separate guard phase is
 needed; side effects happen before their interrupt, so resuming never
@@ -70,7 +78,9 @@ implementer-only rejection re-codes alone while a plan out of line with
 the prompt re-plans the whole relay. The amended single commit is
 rebased and both gates re-run before the reviewer judges again, and the
 feedback is spent once the relay completes at `code`. A rejection counts
-as a failed round on the same counter as the gates. Approval publishes;
+as a failed round on the same counter as the gates: below the threshold
+the relay re-runs at once, at it the run escalates and the human's
+Continue is what re-enters it. Approval publishes;
 providers that do not support pull requests stop there, with nothing to
 publish, and the human PR review that follows publishing is `pr_review`.
 
@@ -116,6 +126,7 @@ from ..models import (
     GATE_CONTINUE,
     GATE_DESTRUCTIVE,
     CheckSpec,
+    EscalationOrigin,
     ImplementationPlan,
 )
 from ..reports import sanitize_report
@@ -1376,53 +1387,129 @@ def build_graph(deps: GraphDeps, checkpointer):
         return updates
 
     async def escalation(state: RunState) -> RunState:
-        """A QA gate failed too many times: the human decides.
+        """A failure loop reached the threshold: the human decides.
 
-        The answer is one of the listed choices (buttons in the cockpit; the
-        respond API refuses anything else). An unrecognized value — only
-        possible through tampered or legacy state — falls through to the
+        The interrupt names its `origin` — the failing gate's stage label,
+        or the reviewer — and carries that loop's failure feedback: the
+        gate's report or the rejection's sections. That is deliberately
+        nothing like a clarify's routing: an escalation parks the whole
+        run on one decision, never one role's session. The answer is one
+        of the listed choices (buttons in the cockpit; the respond API
+        refuses anything else). An unrecognized value — only possible
+        through tampered or legacy state — falls through to the
         non-destructive branch and the human is asked again.
+
+        Continue behaves as if the human were not in the loop: the
+        failed-round count resets and the rejection relay re-runs
+        exactly as a below-threshold rejection's would, then the amended
+        commit moves through commit → rebase → checks → tests →
+        agent_review again. A reviewer origin reuses the reviewer's own
+        sections and their static selection, untouched; a gate origin
+        synthesizes the implementer-only feedback — the gate's loop is
+        the implementer's to close — carrying the report already reduced
+        to the implementer's view, so the round never depends on raw
+        gate output. Either way the feedback is scoped to this one
+        Continue: the relay spends it at `code`, and nothing downstream
+        re-consumes it. Cancel ends the run as cancelled at escalation,
+        which keeps it eligible to resume later for verification only.
         """
         run_id = state["run_id"]
-        stage = state.get("check_stage") or PRECOMMIT
-        phase = "checks" if stage == PRECOMMIT else "tests"
         report = state.get("check_report") or ""
+        sections = state.get("review_feedback") or None
         failures = state.get("gate_failures") or 0
-        await emit(
-            run_id,
-            "phase.started",
-            "Waiting for a decision",
-            {"phase": phase, "stage": stage},
-        )
-        answer = interrupt(
-            {
-                "kind": "graph_decision",
-                "title": "QA gate keeps failing",
-                "question": (
-                    f"The agent did not make the {phase} gate pass "
-                    f"{settings.escalation_threshold} time(s). Continue with "
-                    f"the same agent, or cancel the run?\n\n"
-                    f"{report.strip()[:_REPORT_IN_EVENT]}"
-                ),
-                "stage": stage,
-                "choices": list(GATE_CHOICES),
-                "destructive": list(GATE_DESTRUCTIVE),
-            }
-        )
+        payload: dict = {
+            "kind": "graph_decision",
+            "choices": list(GATE_CHOICES),
+            "destructive": list(GATE_DESTRUCTIVE),
+        }
+        if report or not sections:
+            # A failing gate reached the threshold; its report is the
+            # failure feedback. Legacy or tampered state without either
+            # lands here too, at the default gate, so the human still
+            # gets the decision.
+            stage = state.get("check_stage") or PRECOMMIT
+            origin = (
+                EscalationOrigin.TESTS if stage == PREPUSH else EscalationOrigin.CHECKS
+            )
+            phase = str(origin)
+            payload["title"] = "QA gate keeps failing"
+            payload["question"] = (
+                f"The agent did not make the {phase} gate pass "
+                f"{settings.escalation_threshold} time(s). Continue with "
+                f"the same agent, or cancel the run?\n\n"
+                f"{report.strip()[:_REPORT_IN_EVENT]}"
+            )
+            payload["origin"] = str(origin)
+            payload["stage"] = stage
+            started_data = {"phase": phase, "stage": stage, "origin": str(origin)}
+            cancel_detail = (
+                f"the gate failed {failures} time(s):\n"
+                f"{report.strip()[:_REPORT_IN_EVENT]}"
+            )
+        else:
+            # Repeated rejections reached the threshold; the sections are
+            # the failure feedback, and the relay they statically selected
+            # is what Continue re-runs.
+            origin = EscalationOrigin.REVIEWER
+            phase = "agent_review"
+            relay = list(state.get("relay_agents") or [IMPLEMENTER])
+            feedback = "\n\n".join(
+                f"{role}: {section}" for role, section in sections.items()
+            )
+            payload["title"] = "The reviewer keeps rejecting"
+            payload["question"] = (
+                f"The reviewer rejected the change {failures} time(s). "
+                f"Continue with the relay ({', '.join(relay)}), or cancel "
+                f"the run?\n\n{feedback[:_REPORT_IN_EVENT]}"
+            )
+            payload["origin"] = str(origin)
+            started_data = {"phase": phase, "origin": str(origin)}
+            cancel_detail = (
+                f"the reviewer rejected the change {failures} time(s):\n"
+                f"{feedback[:_REPORT_IN_EVENT]}"
+            )
+        await emit(run_id, "phase.started", "Waiting for a decision", started_data)
+        answer = interrupt(payload)
         if str(answer) == GATE_CANCEL:
             raise RunCancelled(
-                f"cancelled by user at the {phase} escalation: the gate failed "
-                f"{failures} time(s):\n{report.strip()[:_REPORT_IN_EVENT]}"
+                f"cancelled by user at the {phase} escalation: {cancel_detail}"
             )
         await emit(
             run_id,
             "phase.finished",
-            "Continuing after repeated gate failures",
-            {"phase": phase, "decision": GATE_CONTINUE},
+            "Continuing after repeated failures",
+            {"phase": phase, "decision": GATE_CONTINUE, "origin": str(origin)},
         )
-        # The report stays in state so the next code round sends it back into
-        # the session. Continue grants another full batch of failed rounds.
-        return {"gate_failures": 0}
+        if origin is EscalationOrigin.REVIEWER:
+            # The reviewer's own sections drive the relay, exactly as a
+            # below-threshold rejection's would; the count reset is the
+            # only difference Continue makes.
+            return {"gate_failures": 0}
+        sanitized = sanitize_report(report, Path(state["workspace"]))
+        synthesized = (
+            f"The human chose Continue at the {phase} escalation, after "
+            f"the gate failed {failures} time(s). Make the gate pass in "
+            f"this round.\n\n{sanitized.strip()[:_REPORT_IN_EVENT]}"
+        )
+        return {
+            "gate_failures": 0,
+            # The report is spent here, already reduced to the
+            # implementer's view: left in state it would ride the next
+            # code round as a fix prompt, which wins over the relay's
+            # recode round — and the human's Continue would silently
+            # behave as one more unsupervised fix round.
+            "check_report": None,
+            "check_stage": None,
+            # The gate's loop is the implementer's alone: the synthesized
+            # section keeps the relay's scoping and clearing, and its
+            # content is already reduced to the implementer's view.
+            "review_feedback": {
+                DRAFTER: "none",
+                TESTER: "none",
+                IMPLEMENTER: synthesized,
+            },
+            "relay_agents": [IMPLEMENTER],
+        }
 
     async def commit(state: RunState) -> RunState:
         run_id = state["run_id"]
@@ -1673,7 +1760,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         return after_gate(state, "agent_review")
 
     def after_agent_review(state: RunState) -> str:
-        """The verdict's three exits: ask, publish, or re-enter the relay."""
+        """The verdict's four exits: ask, publish, relay, or escalate."""
         if state.get("question"):
             return "clarify"
         if state.get("review_approved"):
@@ -1683,6 +1770,26 @@ def build_graph(deps: GraphDeps, checkpointer):
             # Nothing to publish: the approved work is the run's whole
             # deliverable, and the run ends here.
             return "done"
+        # A rejection counts on the gates' own counter, so the threshold
+        # bounds this loop exactly as it bounds a failing gate: below it
+        # the relay re-runs at once, at it the human decides first.
+        failures = state.get("gate_failures") or 0
+        if failures >= settings.escalation_threshold:
+            return "escalation"
+        remaining = state.get("relay_agents") or []
+        if remaining:
+            return RELAY_NODES.get(str(remaining[0]), "code")
+        # Only tampered or legacy state reaches here; the non-destructive
+        # fallback is the implementer's round, the relay's closer.
+        return "code"
+
+    def after_escalation(state: RunState) -> str:
+        """Continue re-enters the relay the origin selected.
+
+        A reviewer origin kept the rejection's own static selection; a
+        gate origin synthesized the implementer alone. Cancel never
+        routes — the node raised, and the runner ends the run.
+        """
         remaining = state.get("relay_agents") or []
         if remaining:
             return RELAY_NODES.get(str(remaining[0]), "code")
@@ -1753,10 +1860,12 @@ def build_graph(deps: GraphDeps, checkpointer):
             "agent_review": "agent_review",
         },
     )
-    # The verdict's three exits: a question through `clarify`, approval on
-    # to publication (or straight to `done` with nothing to publish), and
-    # a rejection back into the relay — the first statically selected
-    # agent's own node, the same nodes a clarification answer returns to.
+    # The verdict's four exits: a question through `clarify`, approval on
+    # to publication (or straight to `done` with nothing to publish), a
+    # rejection below the threshold back into the relay — the first
+    # statically selected agent's own node, the same nodes a
+    # clarification answer returns to — and a rejection at the threshold
+    # to the human's Continue-or-Cancel decision.
     graph.add_conditional_edges(
         "agent_review",
         after_agent_review,
@@ -1767,11 +1876,19 @@ def build_graph(deps: GraphDeps, checkpointer):
             "draft": "draft",
             "tester": "tester",
             "code": "code",
+            "escalation": "escalation",
         },
     )
-    # Continue resets the failure count; the report still goes back into the
-    # same session on the next code round. Cancel ends the run in the node.
-    graph.add_edge("escalation", "code")
+    # Continue resets the failed-round count and re-enters the relay the
+    # origin selected — the reviewer's own agents, or the implementer a
+    # gate synthesized the feedback for, the report folded into that
+    # section already reduced to the implementer's view. Cancel ends the
+    # run in the node, eligible to resume later for verification only.
+    graph.add_conditional_edges(
+        "escalation",
+        after_escalation,
+        {"draft": "draft", "tester": "tester", "code": "code"},
+    )
     graph.add_edge("publish", "pr_review")
     graph.add_conditional_edges(
         "pr_review", after_pr_review, {"merge": "merge", "done": "done"}

@@ -405,7 +405,9 @@ describe("PhaseGraph", () => {
       screen.getByRole("button", { name: /^Escalate — waiting/ }).getAttribute("aria-expanded"),
     ).toBe("true");
     expect(
-      screen.getByText("the gate keeps failing — continue at Code or cancel the run"),
+      screen.getByText(
+        "a gate or the reviewer keeps failing — continue the relay or cancel the run",
+      ),
     ).toBeTruthy();
     expect(screen.getByText("continue → Code")).toBeTruthy();
     // the escalation's visit is the question the human must answer
@@ -414,6 +416,52 @@ describe("PhaseGraph", () => {
     ).toBeTruthy();
     // the failing gate itself stays at its failure
     expect(screen.getByRole("button", { name: /^Checks — failed/ })).toBeTruthy();
+  });
+
+  it("parks a reviewer escalation on the escalate card with the rejection kept", () => {
+    renderGraph(
+      [
+        ...walkToCode(),
+        finished("code", "Implementation ready"),
+        started("commit", "Committing"),
+        finished("commit", "Committed"),
+        started("rebase", "Rebasing onto latest base"),
+        finished("rebase", "Rebased onto the latest base"),
+        started("checks", "Running checks checks (2)"),
+        finished("checks", "Checks passed", { passed: true }),
+        started("tests", "Running tests checks (3)"),
+        finished("tests", "Tests passed", { passed: true }),
+        started("agent_review", "Agent review"),
+        finished("agent_review", "Rejected — the relay re-runs: implementer", {
+          approved: false,
+        }),
+        started("agent_review", "Waiting for a decision"),
+        anEvent("interrupt.created", "The reviewer rejected the change 3 time(s)", {
+          interrupt: {
+            id: "int_3",
+            kind: "graph_decision",
+            payload: { origin: "reviewer", choices: ["Continue", "Cancel"] },
+          },
+        }),
+      ],
+      aRun({ status: "needs_input" }),
+    );
+
+    // the decision parks on the escalate card, not the reviewer's own —
+    // an escalation is the whole run's pause, never one role's session.
+    expect(
+      screen.getByRole("button", { name: /^Escalate — waiting/ }).getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(
+      screen.getByText("The reviewer rejected the change 3 time(s)"),
+    ).toBeTruthy();
+    // the reviewer's card keeps its own verdict, not the pause that
+    // followed it — the same state a below-threshold rejection shows.
+    const review = screen.getByRole("button", { name: /^Agent Review — done/ });
+    fireEvent.click(review);
+    expect(
+      screen.getByText("Agent review → Rejected — the relay re-runs: implementer"),
+    ).toBeTruthy();
   });
 
   it("ends a succeeded run without implying further transitions", () => {
@@ -551,6 +599,7 @@ describe("PhaseGraph", () => {
     expect(screen.getByText("rejected → re-plan → Draft")).toBeTruthy();
     expect(screen.getByText("rejected → retest → Tester")).toBeTruthy();
     expect(screen.getByText("rejected → recode → Code")).toBeTruthy();
+    expect(screen.getByText("rejected ×N → Escalate")).toBeTruthy();
     expect(screen.getByText("no pull requests → Done")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /^PR Review — pending/ }));

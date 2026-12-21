@@ -113,7 +113,7 @@ const IMPLEMENT: PipelineSpec = {
     {
       id: "escalation",
       label: "Escalate",
-      hint: "the gate keeps failing — continue at Code or cancel the run",
+      hint: "a gate or the reviewer keeps failing — continue the relay or cancel the run",
     },
     { id: "tests", label: "Tests", hint: "pre-push gate" },
     {
@@ -299,6 +299,18 @@ const IMPLEMENT: PipelineSpec = {
       condition: "fails ×N",
       labeled: true,
     },
+    // Repeated rejections reach the same decision the gates' repeated
+    // failures do: the reviewer's verdict counts on the gates' own
+    // counter, so the threshold bounds its loop exactly as it bounds
+    // a gate's.
+    {
+      id: "agent_review-escalation",
+      from: "agent_review",
+      to: "escalation",
+      kind: "curve",
+      condition: "rejected ×N",
+      labeled: true,
+    },
     {
       id: "escalation-code",
       from: "escalation",
@@ -470,6 +482,32 @@ function stringOf(data: Record<string, unknown>, key: string): string | null {
   return typeof value === "string" ? value : null;
 }
 
+/**
+ * Whether a `graph_decision` payload is the implement workflow's
+ * escalation. `origin` names it — a failing gate (`checks` | `tests`) or
+ * the reviewer whose rejections reached the threshold — while older
+ * records carry only the failing gate's `stage`. The plan workflow's
+ * confirm decision carries neither.
+ */
+export function isEscalationPayload(
+  payload: Record<string, unknown> | null | undefined,
+): boolean {
+  return typeof payload?.origin === "string" || typeof payload?.stage === "string";
+}
+
+// The nodes an escalation decision lands under: its phase events carry
+// the failing loop's phase id — a gate, or the agent review the reviewer
+// rejected from — so those nodes' own results must be kept apart from
+// the decision that pauses on top of them.
+const ESCALATABLE = new Set(["checks", "tests", "agent_review"]);
+
+/** The state a node's own finish record leaves it in. */
+function classifyFinish(record: PhaseEventRecord): PhaseState {
+  if (record.data.skipped === true) return "skipped";
+  if (record.data.passed === false) return "error";
+  return "done";
+}
+
 function isPipelineEvent(event: RunEvent): boolean {
   return (
     event.type === "phase.started" ||
@@ -494,7 +532,7 @@ function waitingTarget(
     return { id: "pr_review", meta: "approve · reject · leave open" };
   }
   if (note.kind === "graph_decision") {
-    if (typeof note.payload.stage === "string" && "escalation" in known) {
+    if (isEscalationPayload(note.payload) && "escalation" in known) {
       return { id: "escalation", meta: "continue or cancel" };
     }
     if ("confirm" in known) {
@@ -526,9 +564,10 @@ export function derivePipeline(
   const visits: { phase: string; at: number }[] = [];
   const started: Record<string, PhaseEventRecord> = {};
   // Any finish per phase — including escalation decisions, which land under
-  // the failing gate's phase id and supersede the escalation's own started.
+  // the failing loop's phase id (a gate, or the agent review the reviewer
+  // rejected from) and supersede the escalation's own started.
   const finished: Record<string, PhaseEventRecord> = {};
-  // The gates' own results, decisions excluded.
+  // The escalatable nodes' own results, decisions excluded.
   const gateResult: Record<string, PhaseEventRecord> = {};
   const counts: Record<string, number> = {};
   const interrupts: InterruptNote[] = [];
@@ -552,9 +591,9 @@ export function derivePipeline(
         visits.push({ phase, at: event.id });
       } else {
         finished[phase] = record;
-        const isGate = phase === "checks" || phase === "tests";
-        if (isGate && typeof event.data.decision !== "string") {
-          // A decision finish completes the Escalate pause, not the gate.
+        if (ESCALATABLE.has(phase) && typeof event.data.decision !== "string") {
+          // A decision finish completes the Escalate pause, not the
+          // failing node's own result.
           gateResult[phase] = record;
         }
       }
@@ -571,10 +610,11 @@ export function derivePipeline(
         note.payload && typeof note.payload === "object"
           ? (note.payload as Record<string, unknown>)
           : {};
-      const escalation = kind === "graph_decision" && typeof payload.stage === "string";
+      const escalation = kind === "graph_decision" && isEscalationPayload(payload);
       interrupts.push({ id, kind, payload, at: event.id, answeredAt: 0, response: null, escalation });
       // Escalation is a real graph node but emits its phase events under the
-      // failing gate's phase id; the decision interrupt is its own marker.
+      // failing loop's phase id — a gate's, or the agent review the
+      // reviewer rejected from; the decision interrupt is its own marker.
       if (escalation && "escalation" in phases) {
         visits.push({ phase: "escalation", at: event.id });
       }
@@ -599,10 +639,9 @@ export function derivePipeline(
     const id = node.id;
     const start = started[id];
     const lastFinish = finished[id];
-    // The gates keep their own outcome even when an escalation decision
-    // finishes under their phase id afterwards.
-    const isGate = id === "checks" || id === "tests";
-    const result = isGate ? gateResult[id] ?? lastFinish : lastFinish;
+    // The nodes an escalation can land on keep their own outcome even
+    // when a decision finish lands under their phase id afterwards.
+    const result = ESCALATABLE.has(id) ? gateResult[id] ?? lastFinish : lastFinish;
     if (start && (!lastFinish || lastFinish.at < start.at)) {
       const round = (counts[id] ?? 1) > 1 ? `round ${counts[id]} · ` : "";
       phases[id] = {
@@ -611,9 +650,7 @@ export function derivePipeline(
         meta: truncate(round + start.message, 34),
       };
     } else if (result) {
-      const state: PhaseState =
-        result.data.skipped === true ? "skipped" : result.data.passed === false ? "error" : "done";
-      phases[id] = { state, at: result.at, meta: truncate(result.message, 34) };
+      phases[id] = { state: classifyFinish(result), at: result.at, meta: truncate(result.message, 34) };
     }
   }
 
@@ -630,17 +667,26 @@ export function derivePipeline(
     const movedOn = visits.some(
       (visit) => visit.at > escalationNote.at && visit.phase !== "escalation",
     );
-    // The gate's trailing "Waiting for a decision" started belongs to the
-    // escalation pause, not to the gate itself: keep the gate at its failure.
-    const failingGate = () => {
-      const gate = escalationNote.payload.stage === "prepush" ? "tests" : "checks";
-      const gateFinish = finished[gate];
-      const gateStart = started[gate];
-      if (gateFinish && gateStart && gateFinish.at < gateStart.at && gate in phases) {
-        phases[gate] = {
-          state: "error",
-          at: gateFinish.at,
-          meta: truncate(gateFinish.message, 34),
+    // The failing loop's trailing "Waiting for a decision" started
+    // belongs to the escalation pause, not to the failing node itself:
+    // keep the node at its own outcome. `origin` names the loop; older
+    // records carry only the failing gate's `stage`.
+    const failingNode = () => {
+      const origin = escalationNote.payload.origin;
+      const node =
+        origin === "reviewer"
+          ? "agent_review"
+          : origin === "checks" || origin === "tests"
+            ? origin
+            : escalationNote.payload.stage === "prepush"
+              ? "tests"
+              : "checks";
+      const finish = gateResult[node] ?? finished[node];
+      if (finish && started[node] && finish.at < started[node].at && node in phases) {
+        phases[node] = {
+          state: classifyFinish(finish),
+          at: finish.at,
+          meta: truncate(finish.message, 34),
         };
       }
     };
@@ -649,7 +695,7 @@ export function derivePipeline(
       // overrides below; an unanswered escalation interrupt always means the
       // graph is waiting on this card, whatever a stale run status says.)
       phases.escalation = { state: "waiting", at: escalationNote.at, meta: "continue or cancel" };
-      failingGate();
+      failingNode();
     } else if (movedOn || escalationNote.response === "Continue") {
       phases.escalation = {
         state: "done",
@@ -658,7 +704,7 @@ export function derivePipeline(
       };
     } else if (escalationNote.answeredAt) {
       phases.escalation = { state: "cancelled", at: escalationNote.answeredAt, meta: "cancelled" };
-      failingGate();
+      failingNode();
     }
   }
 
