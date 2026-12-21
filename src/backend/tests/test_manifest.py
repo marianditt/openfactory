@@ -82,12 +82,13 @@ def test_a_flat_sandbox_section_upgrades_to_the_split_profiles(tmp_path: Path) -
     assert reloaded.sandbox.checks.network == "openfactory-gate"
 
 
-def test_agent_entries_roundtrip_and_backfill_the_planner(tmp_path: Path) -> None:
-    # given a default manifest: the implementer and the planner, one entry
-    # each. Skills are files under the state dir now; the manifest carries no
-    # skill bodies.
+def test_agent_entries_roundtrip_and_backfill_every_agent(tmp_path: Path) -> None:
+    # given a default manifest: one entry per factory agent. Skills are
+    # factory-owned built-ins now; the manifest carries no skill bodies and
+    # no skills directory exists anywhere.
+    every_agent = {"implementer", "planner", "drafter", "tester", "reviewer"}
     manifest = Manifest()
-    assert set(manifest.agents) == {"implementer", "planner"}
+    assert set(manifest.agents) == every_agent
 
     # when it roundtrips
     file = save_manifest(manifest, tmp_path / "openfactory.yaml")
@@ -96,14 +97,14 @@ def test_agent_entries_roundtrip_and_backfill_the_planner(tmp_path: Path) -> Non
     # then the agents are recorded without any skill body
     assert "agents:" in raw
     assert "skill:" not in raw
-    assert set(load_manifest(file).agents) == {"implementer", "planner"}
+    assert set(load_manifest(file).agents) == every_agent
 
-    # and a manifest written before the plan workflow loads with the
-    # planner's entry added
+    # and a manifest written before an agent existed loads with its entry
+    # backfilled, so the cockpit lists it
     legacy = save_manifest(
         Manifest(agents={"implementer": AgentConfig()}), tmp_path / "legacy.yaml"
     )
-    assert set(load_manifest(legacy).agents) == {"implementer", "planner"}
+    assert set(load_manifest(legacy).agents) == every_agent
 
     # while manifests written with per-agent skills ignore them
     with_skill = tmp_path / "with-skill.yaml"
@@ -115,4 +116,4 @@ def test_agent_entries_roundtrip_and_backfill_the_planner(tmp_path: Path) -> Non
         "      Old inline skill bodies are ignored.\n",
         encoding="utf-8",
     )
-    assert set(load_manifest(with_skill).agents) == {"implementer", "planner"}
+    assert set(load_manifest(with_skill).agents) == every_agent

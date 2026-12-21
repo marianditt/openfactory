@@ -16,8 +16,9 @@ const WORKFLOW_GROUPS: {
   {
     id: "implement",
     label: "Implement workflow",
-    description: "Turns a task into code changes, checks, and a pull request.",
-    agents: ["implementer"],
+    description:
+      "Turns a task into code changes, checks, and a pull request. The relay drives it: the drafter plans, the tester writes falsifying tests, the implementer codes, the reviewer gates.",
+    agents: ["drafter", "tester", "implementer", "reviewer"],
   },
   {
     id: "plan",
@@ -79,7 +80,7 @@ function AgentCard({ agent, ready }: { agent: AgentInfo; ready: boolean }) {
       <div className="flex items-center gap-2 border-b border-midnight-700/40 px-3 py-2">
         <Bot className="h-3.5 w-3.5 text-glow-soft/80" />
         <span className="font-mono text-[11px] text-ink">{agent.name}</span>
-        <span className="text-[10px] text-ink-faint">skill injected into workspace</span>
+        <span className="text-[10px] text-ink-faint">built-in skill · read-only</span>
       </div>
       <AgentModelPicker agent={agent} ready={ready} />
       <details className="border-t border-midnight-700/40">

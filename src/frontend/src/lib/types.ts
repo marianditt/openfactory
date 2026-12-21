@@ -164,6 +164,8 @@ export interface PublicConfig {
   missing: string[];
   runtime_connected: boolean;
   repo_connected: boolean;
+  // Every agent the factory runs, keyed by name.
+  agents: string[];
   runtimes: RuntimeOption[];
   model_connectors: ConnectorOption[];
 }

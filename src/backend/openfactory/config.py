@@ -13,7 +13,7 @@ from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .models import CheckSpec
-from .paths import DATA_PATH, ENV_NAME, ENV_PATH, PLUGINS_PATH, SKILLS_PATH, STATE_DIR
+from .paths import DATA_PATH, ENV_NAME, ENV_PATH, PLUGINS_PATH, STATE_DIR
 
 
 class Settings(BaseSettings):
@@ -176,16 +176,6 @@ class Settings(BaseSettings):
 
     # Local connector plugins (scaffolded by `openfactory add connector`).
     plugin_path: Path = PLUGINS_PATH
-    # Per-agent skills rendered from the manifest by `openfactory up`.
-    # `<skills_dir>/<agent>/SKILL.md` overrides the built-in default the
-    # bundle writer injects into every run workspace. Compose mounts this at
-    # /skills for the backend container.
-    skills_dir: Path = Field(
-        default=SKILLS_PATH,
-        validation_alias=AliasChoices(
-            "OPENFACTORY_SKILLS_DIR", "OPENFACTORY_AGENT_SKILLS_DIR", "skills_dir"
-        ),
-    )
 
     @field_validator("repo_connector")
     @classmethod
@@ -203,11 +193,17 @@ class Settings(BaseSettings):
         # which requires an API key.
         return "opencode-zen" if value == "opencode-free" else value
 
-    # Agent and model aliases. The implementer rides `factory/coder`; the
-    # planner — the interview-and-file-issues agent of the plan workflow —
-    # rides `factory/planner` behind a cheap-but-effective default model.
+    # Agent and model aliases. The implementer rides `factory/coder` (the
+    # historical alias); the planner — the interview-and-file-issues agent of
+    # the plan workflow — rides `factory/planner` behind a cheap-but-effective
+    # default model. The implement workflow's three relay agents — the
+    # drafter, the tester, and the reviewer — ride their own-name aliases
+    # behind coder-class default models, each switchable per agent at runtime.
     coder_model: str = "factory/coder"
     planner_model: str = "factory/planner"
+    drafter_model: str = "factory/drafter"
+    tester_model: str = "factory/tester"
+    reviewer_model: str = "factory/reviewer"
 
     # Models / connectors
     model_connector: str = "opencode-zen"
@@ -219,9 +215,18 @@ class Settings(BaseSettings):
     # effective there and keeps the workflow cheap. The operator can switch
     # it per agent (see `store.set_agent_model`) like the implementer's.
     zen_planner_model: str = "claude-haiku-5-5"
+    # The relay agents draft plans, write adversarial tests, and review
+    # changes — all coder-class judgment work, so they default to the
+    # coder's model and stay separately switchable per agent.
+    zen_drafter_model: str = "claude-opus-5"
+    zen_tester_model: str = "claude-opus-5"
+    zen_reviewer_model: str = "claude-opus-5"
     openai_base_url: str = "https://api.openai.com/v1"
     openai_coder_model: str = "gpt-4.1"
     openai_planner_model: str = "gpt-4.1-mini"
+    openai_drafter_model: str = "gpt-4.1"
+    openai_tester_model: str = "gpt-4.1"
+    openai_reviewer_model: str = "gpt-4.1"
 
     # Sandboxes — one profile per role.
     #
@@ -378,6 +383,69 @@ class Settings(BaseSettings):
         if self.uses_opencode_connector:
             return self.zen_planner_model
         return self.openai_planner_model
+
+    @property
+    def drafter_model_id(self) -> str:
+        """The concrete model id behind the drafter's `factory/drafter` alias."""
+        if self.uses_opencode_connector:
+            return self.zen_drafter_model
+        return self.openai_drafter_model
+
+    @property
+    def tester_model_id(self) -> str:
+        """The concrete model id behind the tester's `factory/tester` alias."""
+        if self.uses_opencode_connector:
+            return self.zen_tester_model
+        return self.openai_tester_model
+
+    @property
+    def reviewer_model_id(self) -> str:
+        """The concrete model id behind the reviewer's `factory/reviewer` alias."""
+        if self.uses_opencode_connector:
+            return self.zen_reviewer_model
+        return self.openai_reviewer_model
+
+    def model_alias_for(self, agent: str) -> str:
+        """The OpenCode model alias one factory agent's definition rides.
+
+        ``factory/<alias>`` names the gateway provider's per-agent entry, so
+        a definition never hardcodes a concrete upstream model: switching an
+        agent's model rewrites the binding, not the agent files.
+        """
+        aliases = {
+            "implementer": self.coder_model,
+            "planner": self.planner_model,
+            "drafter": self.drafter_model,
+            "tester": self.tester_model,
+            "reviewer": self.reviewer_model,
+        }
+        try:
+            return aliases[agent]
+        except KeyError:
+            raise ValueError(
+                f"unknown factory agent {agent!r} (choose from {sorted(aliases)})"
+            ) from None
+
+    def model_id_for(self, agent: str) -> str:
+        """The connector-default concrete model behind one agent's alias.
+
+        The operator's per-agent database choice (`store.set_agent_model`)
+        wins over this at run time; this is the preset the cockpit falls
+        back to and displays as each agent's default.
+        """
+        ids = {
+            "implementer": self.coder_model_id,
+            "planner": self.planner_model_id,
+            "drafter": self.drafter_model_id,
+            "tester": self.tester_model_id,
+            "reviewer": self.reviewer_model_id,
+        }
+        try:
+            return ids[agent]
+        except KeyError:
+            raise ValueError(
+                f"unknown factory agent {agent!r} (choose from {sorted(ids)})"
+            ) from None
 
     def host_workspace_for(self, local_workspace: Path) -> Path:
         """Map a container-side workspace path to the host path Docker must mount."""

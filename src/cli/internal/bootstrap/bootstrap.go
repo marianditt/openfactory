@@ -24,7 +24,6 @@ func tree(state string) []string {
 	dirs := []string{
 		state,
 		filepath.Join(state, "data"),
-		filepath.Join(state, "skills"),
 		filepath.Join(state, "openfactory_plugins"),
 	}
 	for _, child := range dataChildren {

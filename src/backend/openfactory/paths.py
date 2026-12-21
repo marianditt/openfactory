@@ -17,7 +17,4 @@ ENV_PATH = STATE_DIR / ENV_NAME
 COMPOSE_NAME = "compose.yaml"
 COMPOSE_PATH = STATE_DIR / COMPOSE_NAME
 PLUGINS_PATH = STATE_DIR / "openfactory_plugins"
-# Per-agent rendered skills. `openfactory up` writes each agent's skill
-# here from the manifest; the backend injects it into every run workspace.
-SKILLS_PATH = STATE_DIR / "skills"
 DATA_PATH = STATE_DIR / "data"

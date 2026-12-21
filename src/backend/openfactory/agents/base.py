@@ -121,9 +121,12 @@ class AgentRunner(Protocol):
 
 # The agents the factory runs, one per workflow role. The name is the key for
 # the per-agent model override (`agent_settings` in the database) and for the
-# operator-editable skill (`<skills_dir>/<name>/SKILL.md`).
+# built-in skill the bundle injects and the cockpit displays read-only.
 IMPLEMENTER = "implementer"
 PLANNER = "planner"
+DRAFTER = "drafter"
+TESTER = "tester"
+REVIEWER = "reviewer"
 
 
 def get_agent_runner(settings: Settings, store=None, *, agent: str = IMPLEMENTER) -> AgentRunner:

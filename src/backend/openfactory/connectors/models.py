@@ -3,9 +3,9 @@
 A connector is the "source of models" — exactly like a repo connector is the
 source of code. Swapping the connector changes where the backend's gateway
 proxy (``proxy.py``) forwards sandboxed requests, while the aliases OpenCode
-sees (`factory/coder`, `factory/planner`) stay stable. Each agent rides its
-own alias, so the implementer and the planner can sit on different upstream
-models.
+sees (`factory/coder`, `factory/planner`, `factory/drafter`,
+`factory/tester`, `factory/reviewer`) stay stable. Each agent rides its
+own alias, so every agent can sit on a different upstream model.
 
 Besides the stable aliases, every connector accepts a `switch/*` namespace
 that passes any concrete model id from the connector's catalog straight
@@ -46,9 +46,9 @@ def switch_model_id(model: str) -> str:
     return f"switch/{model}"
 
 
-# Virtual keys for agent sessions carry both stable aliases and the switch
-# namespace, so any model the operator picks for either agent stays reachable.
-KEY_MODELS = ["coder", "planner", SWITCH_MODEL]
+# Virtual keys for agent sessions carry every stable alias and the switch
+# namespace, so any model the operator picks for any agent stays reachable.
+KEY_MODELS = ["coder", "planner", "drafter", "tester", "reviewer", SWITCH_MODEL]
 
 
 # OpenCode publishes the catalog its own CLI pages through (`opencode
@@ -83,6 +83,8 @@ class OpenCodeZenConnector:
     description: str = "OpenCode Console pay-as-you-go (https://opencode.ai/inference)"
     # The preset the cockpit applies when this connector is selected: its
     # endpoint and default models per agent. `None` keeps the current values.
+    # The relay agents (drafter, tester, reviewer) follow the coder default;
+    # `switch_model_connector` applies it to each of them.
     default_base_url: str | None = "https://opencode.ai/inference/openai/v1"
     default_coder_model: str | None = "claude-opus-5"
     default_planner_model: str | None = "claude-haiku-5-5"

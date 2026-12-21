@@ -15,7 +15,12 @@ from pathlib import Path
 
 from ..config import Settings
 from ..connectors.models import switch_model_id
-from ..opencode.bundle import OPENCODE_AGENTS, parse_result, write_bundle
+from ..opencode.bundle import (
+    AGENT_MODEL_ALIASES,
+    OPENCODE_AGENTS,
+    parse_result,
+    write_bundle,
+)
 from ..sandbox import SandboxError
 from .base import AgentHandle, AgentResult, ConflictReport, EmitFn
 from .runtime import AgentRuntime, AgentRuntimeError, SendOutcome
@@ -152,7 +157,7 @@ class OpenCodeAgent:
         The operator's per-agent choice (database) wins over the connector
         default; it rides the gateway's `switch/` namespace so no gateway
         restart is needed. The OpenCode alias stays stable per agent
-        (`factory/coder`, `factory/planner`).
+        (`factory/coder`, `factory/planner`, `factory/drafter`, …).
         """
         if self.store is None:
             return None
@@ -196,14 +201,16 @@ class OpenCodeAgent:
         run_id: str = "",
     ) -> AgentResult:
         model_id = await self._model_id()
+        alias = AGENT_MODEL_ALIASES[self.agent]
         planner = self.agent == "planner"
-        if planner:
-            # The planner's alias binding; the coder entry keeps its default.
-            write_bundle(
-                workspace, self.settings, planner_model_id=model_id, agent="planner"
-            )
-        else:
-            write_bundle(workspace, self.settings, model_id=model_id)
+        # This agent's alias binding only: every other agent's entry keeps
+        # its default, so a switch never rewrites the whole picker.
+        write_bundle(
+            workspace,
+            self.settings,
+            model_bindings={alias: model_id} if model_id else None,
+            agent=self.agent,
+        )
         # The most specific input selects the prompt: a rebase conflict is
         # its own autonomous round, never a fix or a first implementation.
         if conflict_report:
@@ -216,7 +223,7 @@ class OpenCodeAgent:
             prompt = implement_prompt(task, answer, repo_context)
         command = self._command(
             OPENCODE_AGENTS[self.agent],
-            self.settings.planner_model if planner else self.settings.coder_model,
+            self.settings.model_alias_for(self.agent),
             handle.session_id,
             prompt,
         )
@@ -228,7 +235,7 @@ class OpenCodeAgent:
                 "command": " ".join(command[:-1]) + " <prompt>",
                 "fix_round": bool(check_report),
                 "conflict_round": bool(conflict_report),
-                "model": model_id or ("planner" if planner else "coder"),
+                "model": model_id or alias,
             },
         )
 

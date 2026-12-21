@@ -83,3 +83,45 @@ def test_the_generated_env_beats_the_legacy_root_env(
     # when the settings load with both files present
     # then the generated file wins
     assert Settings().db_path == Path("generated.db")
+
+
+def test_every_agent_rides_its_own_model_alias() -> None:
+    settings = Settings(_env_file=None)
+    # The implementer keeps the historical coder alias; every other agent
+    # rides its own name.
+    assert settings.model_alias_for("implementer") == "factory/coder"
+    assert settings.model_alias_for("planner") == "factory/planner"
+    assert settings.model_alias_for("drafter") == "factory/drafter"
+    assert settings.model_alias_for("tester") == "factory/tester"
+    assert settings.model_alias_for("reviewer") == "factory/reviewer"
+    # The relay agents default to the coder-class preset; the planner keeps
+    # its cheap interview default.
+    assert settings.drafter_model_id == settings.coder_model_id
+    assert settings.tester_model_id == settings.coder_model_id
+    assert settings.reviewer_model_id == settings.coder_model_id
+    assert settings.planner_model_id == "claude-haiku-5-5"
+    # Unknown agents are rejected loudly, never silently defaulted.
+    with pytest.raises(ValueError, match="unknown factory agent"):
+        settings.model_alias_for("builder")
+    with pytest.raises(ValueError, match="unknown factory agent"):
+        settings.model_id_for("builder")
+
+
+def test_relay_models_follow_the_connector_and_their_envs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # given per-agent env overrides
+    monkeypatch.setenv("OPENFACTORY_ZEN_DRAFTER_MODEL", "kimi-k3")
+    monkeypatch.setenv("OPENFACTORY_OPENAI_TESTER_MODEL", "gpt-4o")
+
+    # when the settings load on each connector
+    zen = Settings(_env_file=None)
+    assert zen.drafter_model_id == "kimi-k3"
+    assert zen.tester_model_id == "claude-opus-5"
+    compat = Settings(
+        _env_file=None, model_connector="openai-compatible"
+    )
+    assert compat.drafter_model_id == "gpt-4.1"
+    assert compat.tester_model_id == "gpt-4o"
+    assert compat.reviewer_model_id == "gpt-4.1"
+    assert compat.planner_model_id == "gpt-4.1-mini"

@@ -23,7 +23,6 @@ from .paths import (  # noqa: F401 - re-exported for callers of this module
     MANIFEST_NAME,
     MANIFEST_PATH,
     PLUGINS_PATH,
-    SKILLS_PATH,
     STATE_DIR,
     STATE_DIR_NAME,
 )
@@ -48,14 +47,26 @@ class ModelsConfig(BaseModel):
     connector: str = "opencode-zen"
     coder_alias: str = "factory/coder"
     planner_alias: str = "factory/planner"
+    drafter_alias: str = "factory/drafter"
+    tester_alias: str = "factory/tester"
+    reviewer_alias: str = "factory/reviewer"
     zen_base_url: str = "https://opencode.ai/inference/openai/v1"
     zen_coder_model: str = "claude-opus-5"
     # The planner interviews and drafts issues: a haiku/mini-class default is
     # effective there and keeps the plan workflow cheap.
     zen_planner_model: str = "claude-haiku-5-5"
+    # The relay agents draft plans, write adversarial tests, and review
+    # changes — all coder-class judgment work, so they default to the
+    # coder's model and stay separately switchable per agent.
+    zen_drafter_model: str = "claude-opus-5"
+    zen_tester_model: str = "claude-opus-5"
+    zen_reviewer_model: str = "claude-opus-5"
     openai_base_url: str = "https://api.openai.com/v1"
     openai_coder_model: str = "gpt-4.1"
     openai_planner_model: str = "gpt-4.1-mini"
+    openai_drafter_model: str = "gpt-4.1"
+    openai_tester_model: str = "gpt-4.1"
+    openai_reviewer_model: str = "gpt-4.1"
 
     @field_validator("connector")
     @classmethod
@@ -137,9 +148,10 @@ class ChecksConfig(BaseModel):
 class AgentConfig(BaseModel):
     """Subsettings for one agent the factory runs.
 
-    Per-agent skills live as files under `<state>/skills/<name>/SKILL.md`;
-    the backend seeds the defaults and an operator's edit always wins. More
-    per-agent knobs (model alias, prompts) will grow here as agents are added.
+    Skills are factory-owned built-ins: the bundle injects the agent's
+    complete skill and the cockpit displays it read-only, with no
+    operator-writable artifact anywhere. More per-agent knobs will grow here
+    as agents are added.
     """
 
 
@@ -155,12 +167,17 @@ class Manifest(BaseModel):
     repository: RepositoryConfig = Field(default_factory=RepositoryConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     checks: ChecksConfig = Field(default_factory=ChecksConfig)
-    # One subsetting per agent. Today: the implementer of the coding workflow
-    # and the planner of the plan workflow — each entry keeps its own knobs.
+    # One subsetting per agent. The implementer of the coding workflow, the
+    # planner of the plan workflow, and the implement workflow's three relay
+    # agents — the drafter, the tester, and the reviewer — each keep their
+    # own entry.
     agents: dict[str, AgentConfig] = Field(
         default_factory=lambda: {
             "implementer": AgentConfig(),
             "planner": AgentConfig(),
+            "drafter": AgentConfig(),
+            "tester": AgentConfig(),
+            "reviewer": AgentConfig(),
         }
     )
     plugins: PluginsConfig = Field(default_factory=PluginsConfig)
@@ -169,7 +186,7 @@ class Manifest(BaseModel):
     @classmethod
     def _upgrade_agent_names(cls, data: object) -> object:
         """Adopt manifests written before the builder→implementer rename, and
-        add the planner to manifests written before the plan workflow."""
+        backfill agents added by later workflows."""
         if not isinstance(data, dict):
             return data
         agents = data.get("agents")
@@ -178,11 +195,11 @@ class Manifest(BaseModel):
         upgraded = dict(agents)
         if "builder" in upgraded:
             upgraded.setdefault("implementer", upgraded.pop("builder"))
-        # A planner-less manifest still gets the planner's entry so the
-        # cockpit lists it. Old manifests may carry a `skill` key per agent;
-        # it is ignored (skills are files under the state dir now).
-        if "planner" not in upgraded:
-            upgraded["planner"] = {}
+        # A manifest written before an agent existed still gets its entry so
+        # the cockpit lists it. Old manifests may carry a `skill` key per
+        # agent; it is ignored (skills are factory-owned built-ins now).
+        for name in ("planner", "drafter", "tester", "reviewer"):
+            upgraded.setdefault(name, {})
         return {**data, "agents": upgraded}
 
 

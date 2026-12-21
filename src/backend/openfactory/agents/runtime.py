@@ -353,8 +353,9 @@ class AgentRuntime:
     # ── keys ────────────────────────────────────────────────────────────────
 
     async def _mint_key(self, instance_id: str) -> GatewayKey:
-        # Session tokens cover the stable `coder` alias and the switch namespace,
-        # so whatever model the operator picks for the agent stays reachable.
+        # Session tokens cover every agent's stable alias and the switch
+        # namespace, so whatever model the operator picks for any agent stays
+        # reachable.
         try:
             return await self.keys.issue(
                 instance_id,
