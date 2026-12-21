@@ -18,6 +18,7 @@ from ..agents.base import (
     DRAFTER,
     IMPLEMENTER,
     PLANNER,
+    REVIEWER,
     TESTER,
     AgentHandle,
     AgentRunner,
@@ -47,20 +48,23 @@ class GraphRunner:
         planner: AgentRunner | None = None,
         drafter: AgentRunner | None = None,
         tester: AgentRunner | None = None,
+        reviewer: AgentRunner | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
         self.recorder = recorder
         self.agent = agent
         # The planner runs the plan workflow; the drafter drafts the
-        # implementation plan and the tester writes the falsifying tests
-        # the implement workflow builds on. Constructing them the same way
+        # implementation plan, the tester writes the falsifying tests,
+        # and the reviewer judges the finished diff — the relay the
+        # implement workflow builds on. Constructing them the same way
         # as the implementer keeps every role configurable (per-agent
         # model override, test factory double) without a second wiring
         # path.
         self.planner = planner or get_agent_runner(settings, store=store, agent="planner")
         self.drafter = drafter or get_agent_runner(settings, store=store, agent="drafter")
         self.tester = tester or get_agent_runner(settings, store=store, agent="tester")
+        self.reviewer = reviewer or get_agent_runner(settings, store=store, agent="reviewer")
         self.gate = gate or get_gate_runner(settings)
         self.graphs: dict[RunWorkflow, object] = {}
         self.graph = build_graph(
@@ -71,6 +75,7 @@ class GraphRunner:
                 agent=agent,
                 drafter=self.drafter,
                 tester=self.tester,
+                reviewer=self.reviewer,
                 gate=self.gate,
             ),
             checkpointer,
@@ -347,6 +352,7 @@ class GraphRunner:
                     PLANNER: self.planner,
                     DRAFTER: self.drafter,
                     TESTER: self.tester,
+                    REVIEWER: self.reviewer,
                 }.get(role, owner)
                 await closer.close(handle)
             except Exception:  # noqa: BLE001 - cleanup must not mask the failure

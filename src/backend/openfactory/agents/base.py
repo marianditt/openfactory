@@ -120,6 +120,13 @@ class AgentResult:
     # draft node validates the whole plan at once — an unshaped plan fails
     # the run rather than silently dropping a step.
     implementation_plan: dict | None = None
+    # Reviewer sends only: the binary verdict and, on rejection, the
+    # structured feedback with one section per relay agent. The review
+    # node validates the whole verdict at once — a missing boolean, a
+    # missing section, or an all-"none" rejection fails the run rather
+    # than silently looping without content.
+    approved: bool | None = None
+    feedback: dict | None = None
     error: str | None = None
 
 
@@ -145,6 +152,16 @@ class AgentRunner(Protocol):
         # carries the plan; fix and conflict rounds keep their own report
         # prompts, and the plan-owning roles never receive one.
         implementation_plan: dict | None = None,
+        # The reviewer's rejection section addressed to this role, when a
+        # rejection's relay reaches it. The literal word "none" means the
+        # role runs because an earlier section was actionable, not because
+        # anything is addressed to it; None means this round is not a
+        # rejection relay round at all.
+        review_feedback: str | None = None,
+        # The run's diff against its base, when the send's role judges the
+        # change (the reviewer); the roles that build the change never
+        # receive one.
+        diff: str | None = None,
         workspace: Path,
         repo_context: str,
         emit: EmitFn,
@@ -169,7 +186,13 @@ def get_agent_runner(settings: Settings, store=None, *, agent: str = IMPLEMENTER
     # test explicitly enables the test factory. The store (optional) carries
     # runtime-editable per-agent settings such as the model override.
     if settings.testing:
-        from ..testing import FakeAgent, FakeDrafterAgent, FakePlannerAgent, FakeTesterAgent
+        from ..testing import (
+            FakeAgent,
+            FakeDrafterAgent,
+            FakePlannerAgent,
+            FakeReviewerAgent,
+            FakeTesterAgent,
+        )
 
         if agent == PLANNER:
             return FakePlannerAgent(settings)
@@ -177,6 +200,8 @@ def get_agent_runner(settings: Settings, store=None, *, agent: str = IMPLEMENTER
             return FakeDrafterAgent(settings)
         if agent == TESTER:
             return FakeTesterAgent(settings)
+        if agent == REVIEWER:
+            return FakeReviewerAgent(settings)
         return FakeAgent(settings, agent=agent)
 
     from .opencode import OpenCodeAgent

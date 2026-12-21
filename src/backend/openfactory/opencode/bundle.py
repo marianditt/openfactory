@@ -888,6 +888,12 @@ def parse_result(text: str) -> AgentResult:
     # validates the whole plan at once — an unshaped plan fails the run
     # there rather than silently dropping a step here.
     implementation_plan = payload.get("implementation_plan")
+    # The reviewer's verdict rides through typed: only a boolean `approved`
+    # and only a dict `feedback` survive. The review node validates the
+    # whole verdict at once — a missing boolean or a malformed rejection
+    # fails the run there rather than silently looping without content.
+    approved = payload.get("approved")
+    feedback = payload.get("feedback")
     return AgentResult(
         status=str(payload.get("status", "done")),
         text=readable,
@@ -900,5 +906,7 @@ def parse_result(text: str) -> AgentResult:
         implementation_plan=implementation_plan
         if isinstance(implementation_plan, dict)
         else None,
+        approved=approved if isinstance(approved, bool) else None,
+        feedback=feedback if isinstance(feedback, dict) else None,
         error=payload.get("error"),
     )

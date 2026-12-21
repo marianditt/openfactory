@@ -17,6 +17,7 @@ from ..agents.base import (
     DRAFTER,
     IMPLEMENTER,
     PLANNER,
+    REVIEWER,
     TESTER,
     AgentHandle,
     AgentResult,
@@ -73,6 +74,9 @@ class FakeAgent:
         self.sent_tasks: list[str] = []
         self.sent_contexts: list[str] = []
         self.sent_conflicts: list[ConflictReport | None] = []
+        # The reviewer's rejection section addressed to the implementer,
+        # when a rejection's relay reaches its round (None otherwise).
+        self.sent_feedback: list[str | None] = []
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
         await emit("log", message, {"stream": "agent", **data})
@@ -137,6 +141,8 @@ class FakeAgent:
         check_report: str | None,
         conflict_report: ConflictReport | None = None,
         implementation_plan: dict | None = None,
+        review_feedback: str | None = None,
+        diff: str | None = None,
         workspace: Path,
         repo_context: str,
         emit: EmitFn,
@@ -148,6 +154,7 @@ class FakeAgent:
         self.sent_tasks.append(task)
         self.sent_contexts.append(repo_context)
         self.sent_conflicts.append(conflict_report)
+        self.sent_feedback.append(review_feedback)
         await self._log(emit, "Reading the repository and the task…")
         await self._log(emit, f"Repository context: {repo_context or 'empty'}")
 
@@ -165,6 +172,19 @@ class FakeAgent:
                 status="done",
                 text="Fixed the checks.",
                 summary="Fixed the failing static checks",
+            )
+
+        if review_feedback is not None:
+            # A rejection's relay round: the reviewer's verdict is already
+            # in the session; the implementer redoes its deterministic
+            # change, exactly like the real agent re-codes. A `none`
+            # section means the change it must answer sits upstream.
+            await self._log(
+                emit,
+                "The reviewer rejected the change; re-coding my round."
+                if review_feedback.strip().lower() != "none"
+                else "The reviewer rejected the change; the relay upstream "
+                "changed, and I re-code my round against it.",
             )
 
         if self.ask and not answer:
@@ -279,13 +299,16 @@ class FakePlannerAgent:
         check_report: str | None,
         conflict_report: ConflictReport | None = None,
         implementation_plan: dict | None = None,
+        review_feedback: str | None = None,
+        diff: str | None = None,
         workspace: Path,
         repo_context: str,
         emit: EmitFn,
         run_id: str = "",
     ) -> AgentResult:
-        # Rebase conflicts are an implementer input; the planner accepts the
-        # contract arguments but the plan workflow never sends them.
+        # Rebase conflicts and rejection relays are other roles' inputs;
+        # the planner accepts the contract arguments but the plan
+        # workflow never sends them.
         self.sent_answers.append(answer)
         await self._log(emit, "Reading the repository and the idea…")
         await self._log(emit, f"Repository context: {repo_context or 'empty'}")
@@ -389,6 +412,9 @@ class FakeDrafterAgent:
         self.sent_tasks: list[str] = []
         self.sent_answers: list[str | None] = []
         self.sent_contexts: list[str] = []
+        # The reviewer's rejection section addressed to the drafter, when
+        # a rejection's relay reaches its round (None otherwise).
+        self.sent_feedback: list[str | None] = []
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
         await emit("log", message, {"stream": "agent", **data})
@@ -420,18 +446,33 @@ class FakeDrafterAgent:
         check_report: str | None,
         conflict_report: ConflictReport | None = None,
         implementation_plan: dict | None = None,
+        review_feedback: str | None = None,
+        diff: str | None = None,
         workspace: Path,
         repo_context: str,
         emit: EmitFn,
         run_id: str = "",
     ) -> AgentResult:
-        # Fix rounds and plans are other roles' inputs; the drafter accepts
-        # the contract arguments but the draft node never sends them.
+        # Fix rounds, conflicts, and plans are other roles' inputs; the
+        # drafter accepts the contract arguments but the draft node never
+        # sends them. A rejection's relay round arrives as this role's
+        # own feedback section.
         self.sent_tasks.append(task)
         self.sent_answers.append(answer)
         self.sent_contexts.append(repo_context)
+        self.sent_feedback.append(review_feedback)
         await self._log(emit, "Reading the repository and the task…")
         await self._log(emit, f"Repository context: {repo_context or 'empty'}")
+
+        if review_feedback is not None:
+            # A rejection's relay round: the reviewer judged the plan, and
+            # the drafter re-drafts it — its own section when one is
+            # addressed to it, in the same session that drafted before.
+            await self._log(
+                emit,
+                "The reviewer rejected the plan; re-drafting it against "
+                f"the task: {review_feedback.strip()[:120]}",
+            )
 
         if self.ask and not answer:
             await self._log(emit, "One thing is unclear before I can draft the plan.")
@@ -501,6 +542,9 @@ class FakeTesterAgent:
         self.sent_answers: list[str | None] = []
         self.sent_plans: list[dict | None] = []
         self.sent_contexts: list[str] = []
+        # The reviewer's rejection section addressed to the tester, when
+        # a rejection's relay reaches its round (None otherwise).
+        self.sent_feedback: list[str | None] = []
         # Whether any implementation existed when the tests were written:
         # the tester works from the plan alone, never from code.
         self.saw_source: list[bool] = []
@@ -535,6 +579,8 @@ class FakeTesterAgent:
         check_report: str | None,
         conflict_report: ConflictReport | None = None,
         implementation_plan: dict | None = None,
+        review_feedback: str | None = None,
+        diff: str | None = None,
         workspace: Path,
         repo_context: str,
         emit: EmitFn,
@@ -542,13 +588,25 @@ class FakeTesterAgent:
     ) -> AgentResult:
         # Fix rounds and conflicts are the implementer's inputs; the
         # tester accepts the contract arguments but its node never sends
-        # them.
+        # them. A rejection's relay round arrives as this role's own
+        # feedback section — the explicit `none` when the drafter's
+        # section is what re-selected the tester.
         self.sent_tasks.append(task)
         self.sent_answers.append(answer)
         self.sent_plans.append(implementation_plan)
         self.sent_contexts.append(repo_context)
+        self.sent_feedback.append(review_feedback)
         await self._log(emit, "Reading the declared test paths and the plan…")
         await self._log(emit, f"Repository context: {repo_context or 'empty'}")
+
+        if review_feedback is not None:
+            await self._log(
+                emit,
+                "The reviewer rejected the change; rewriting the tests."
+                if review_feedback.strip().lower() != "none"
+                else "The reviewer rejected the change; the plan changed "
+                "upstream, and I rewrite the tests against it.",
+            )
 
         if self.ask and not answer:
             await self._log(emit, "One thing is unclear before I can write the tests.")
@@ -602,4 +660,145 @@ class FakeTesterAgent:
             text="Wrote the falsifying tests.",
             summary="Wrote the tests that falsify a buggy report module",
             changed_files=changed,
+        )
+
+
+# The rejection a scripted round-trip returns when a test scripts a
+# rejection without naming its feedback: the minimal valid shape, an
+# instruction for the implementer alone.
+DEFAULT_FAKE_FEEDBACK = {
+    "drafter": "none",
+    "tester": "none",
+    "implementer": "Cover the report module's error behavior in the change.",
+}
+
+
+class FakeReviewerAgent:
+    """Deterministic reviewer for the test factory.
+
+    Follows the reviewer's result protocol: optionally one question
+    while no answer has arrived, then the binary verdict. It approves by
+    default; a test scripts verdicts through `script` — one step per
+    send, each `{"approved": True}`, `{"approved": False, "feedback":
+    {...}}`, or `{"question": "..."}` — and approval takes over once
+    the script runs out, so a two-step reject-then-approve round-trip
+    needs no loop bookkeeping. It never touches a file: the
+    verdict is its only output, and the review node validates the whole
+    rejection at once, so a test can inject an all-`none` or
+    missing-section feedback to exercise the loud validation failure.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        ask: bool = False,
+        script: list[dict] | None = None,
+        feedback: dict | None = None,
+        agent: str = REVIEWER,
+    ) -> None:
+        if not settings.testing:
+            raise RuntimeError(
+                "FakeReviewerAgent belongs to the test factory; set "
+                "Settings(testing=True) in tests instead of production "
+                "configuration."
+            )
+        self.settings = settings
+        self.ask = ask
+        self.script = list(script or [])
+        # The rejection shape a scripted rejection step uses when it names
+        # no feedback of its own.
+        self.feedback = feedback
+        self.agent = agent
+        # Observability for tests: what the graph actually sent.
+        self.opened: list[str] = []
+        self.closed: list[str] = []
+        self.closed_runs: list[str] = []
+        self.sent_tasks: list[str] = []
+        self.sent_answers: list[str | None] = []
+        self.sent_plans: list[dict | None] = []
+        self.sent_diffs: list[str | None] = []
+        self.sent_contexts: list[str] = []
+
+    async def _log(self, emit: EmitFn, message: str, **data) -> None:
+        await emit("log", message, {"stream": "agent", **data})
+        await asyncio.sleep(0.12)
+
+    async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
+        self.opened.append(run_id)
+        handle = AgentHandle(
+            instance_id=run_id, session_id=f"ses_fakereviewer_{run_id}", agent=self.agent
+        )
+        await self._log(emit, f"Fake reviewer session opened: {handle.session_id}")
+        return handle
+
+    async def close(self, handle: AgentHandle, *, emit: EmitFn | None = None) -> None:
+        self.closed.append(handle.instance_id)
+        if emit is not None:
+            await self._log(emit, f"Fake reviewer session closed: {handle.session_id}")
+
+    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:
+        """Close every agent session of the run; the fake records the sweep."""
+        self.closed_runs.append(run_id)
+
+    async def send(
+        self,
+        handle: AgentHandle,
+        *,
+        task: str,
+        answer: str | None,
+        check_report: str | None,
+        conflict_report: ConflictReport | None = None,
+        implementation_plan: dict | None = None,
+        review_feedback: str | None = None,
+        diff: str | None = None,
+        workspace: Path,
+        repo_context: str,
+        emit: EmitFn,
+        run_id: str = "",
+    ) -> AgentResult:
+        # Reports, conflicts, and rejection sections are the relay
+        # agents' inputs; the reviewer accepts the contract arguments but
+        # its node never sends them.
+        self.sent_tasks.append(task)
+        self.sent_answers.append(answer)
+        self.sent_plans.append(implementation_plan)
+        self.sent_diffs.append(diff)
+        self.sent_contexts.append(repo_context)
+        await self._log(emit, "Reading the change against the authoritative prompt…")
+        await self._log(emit, f"Repository context: {repo_context or 'empty'}")
+
+        if self.ask and not answer:
+            await self._log(emit, "One thing is unclear before I can judge the change.")
+            return AgentResult(
+                status="question",
+                text="Question: Should the verdict also weigh the fixture's own tests?",
+                question="Should the verdict also weigh the fixture's own tests?",
+            )
+
+        step = self.script.pop(0) if self.script else {"approved": True}
+        if step.get("question"):
+            question = str(step["question"])
+            await self._log(emit, f"Question: {question}")
+            return AgentResult(
+                status="question",
+                text=f"Question: {question}",
+                question=question,
+            )
+        if not step.get("approved", True):
+            feedback = step.get("feedback") or self.feedback or DEFAULT_FAKE_FEEDBACK
+            await self._log(emit, "Rejecting the change with structured feedback.")
+            return AgentResult(
+                status="done",
+                text="Rejected the change.",
+                summary="Rejected the change with reviewer feedback",
+                approved=False,
+                feedback=dict(feedback),
+            )
+        await self._log(emit, "Approving the change.")
+        return AgentResult(
+            status="done",
+            text="Approved the change.",
+            summary="Approved the change as production-ready",
+            approved=True,
         )

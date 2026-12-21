@@ -10,7 +10,13 @@ network, or real credentials.
 from __future__ import annotations
 
 from ..config import Settings
-from .agents import FakeAgent, FakeDrafterAgent, FakePlannerAgent, FakeTesterAgent
+from .agents import (
+    FakeAgent,
+    FakeDrafterAgent,
+    FakePlannerAgent,
+    FakeReviewerAgent,
+    FakeTesterAgent,
+)
 from .gate import FakeGate
 from .repos import FixtureRepoProvider
 from .trackers import FakeIssueTracker
@@ -21,6 +27,7 @@ __all__ = [
     "FakeGate",
     "FakeIssueTracker",
     "FakePlannerAgent",
+    "FakeReviewerAgent",
     "FakeTesterAgent",
     "FixtureRepoProvider",
     "install_test_factory",
