@@ -17,6 +17,7 @@ from ..agents.base import (
     DRAFTER,
     IMPLEMENTER,
     PLANNER,
+    TESTER,
     AgentHandle,
     AgentResult,
     ConflictReport,
@@ -458,4 +459,147 @@ class FakeDrafterAgent:
             text=f"Drafted the plan for: {task.strip()}",
             summary="Drafted the implementation plan for the report module",
             implementation_plan=dict(DEFAULT_FAKE_PLAN),
+        )
+
+
+class FakeTesterAgent:
+    """Deterministic tester for the test factory.
+
+    Follows the tester's result protocol: optionally one question while
+    no answer has arrived, then the falsifying tests written from the
+    plan alone — before any implementation exists. The fake's one test is
+    the plan's acceptance criterion turned against the code: a
+    ``tests/test_factory_report.py`` asserting ``describe()`` mentions
+    OpenFactory, which a buggy implementation of ``DEFAULT_FAKE_PLAN``
+    fails. A test can inject ``changed_files`` to exercise the tester
+    node's loud validation of paths outside the declared test globs.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        ask: bool = False,
+        changed_files: list[str] | None = None,
+        agent: str = TESTER,
+    ) -> None:
+        if not settings.testing:
+            raise RuntimeError(
+                "FakeTesterAgent belongs to the test factory; set "
+                "Settings(testing=True) in tests instead of production "
+                "configuration."
+            )
+        self.settings = settings
+        self.ask = ask
+        self.changed_files = changed_files
+        self.agent = agent
+        # Observability for tests: what the graph actually sent.
+        self.opened: list[str] = []
+        self.closed: list[str] = []
+        self.closed_runs: list[str] = []
+        self.sent_tasks: list[str] = []
+        self.sent_answers: list[str | None] = []
+        self.sent_plans: list[dict | None] = []
+        self.sent_contexts: list[str] = []
+        # Whether any implementation existed when the tests were written:
+        # the tester works from the plan alone, never from code.
+        self.saw_source: list[bool] = []
+
+    async def _log(self, emit: EmitFn, message: str, **data) -> None:
+        await emit("log", message, {"stream": "agent", **data})
+        await asyncio.sleep(0.12)
+
+    async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
+        self.opened.append(run_id)
+        handle = AgentHandle(
+            instance_id=run_id, session_id=f"ses_faketester_{run_id}", agent=self.agent
+        )
+        await self._log(emit, f"Fake tester session opened: {handle.session_id}")
+        return handle
+
+    async def close(self, handle: AgentHandle, *, emit: EmitFn | None = None) -> None:
+        self.closed.append(handle.instance_id)
+        if emit is not None:
+            await self._log(emit, f"Fake tester session closed: {handle.session_id}")
+
+    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:
+        """Close every agent session of the run; the fake records the sweep."""
+        self.closed_runs.append(run_id)
+
+    async def send(
+        self,
+        handle: AgentHandle,
+        *,
+        task: str,
+        answer: str | None,
+        check_report: str | None,
+        conflict_report: ConflictReport | None = None,
+        implementation_plan: dict | None = None,
+        workspace: Path,
+        repo_context: str,
+        emit: EmitFn,
+        run_id: str = "",
+    ) -> AgentResult:
+        # Fix rounds and conflicts are the implementer's inputs; the
+        # tester accepts the contract arguments but its node never sends
+        # them.
+        self.sent_tasks.append(task)
+        self.sent_answers.append(answer)
+        self.sent_plans.append(implementation_plan)
+        self.sent_contexts.append(repo_context)
+        await self._log(emit, "Reading the declared test paths and the plan…")
+        await self._log(emit, f"Repository context: {repo_context or 'empty'}")
+
+        if self.ask and not answer:
+            await self._log(emit, "One thing is unclear before I can write the tests.")
+            return AgentResult(
+                status="question",
+                text="Question: Should the tests import the module through its public package path?",
+                question="Should the tests import the module through its public package path?",
+            )
+
+        if answer:
+            await self._log(emit, f"Using your answer: {answer}")
+
+        # The tests are written from the plan alone: whatever the
+        # implementer will write does not exist yet, and this records it.
+        self.saw_source.append((workspace / "src" / "demo" / "factory_report.py").exists())
+        await self._log(emit, "Writing the falsifying tests…")
+        test = workspace / "tests" / "test_factory_report.py"
+        await self._log(emit, "Writing tests/test_factory_report.py")
+        test.parent.mkdir(parents=True, exist_ok=True)
+        test.write_text(
+            textwrap.dedent(
+                '''\
+                """The falsifying test the deterministic tester writes.
+
+                Drafted from the plan alone — no implementation exists yet —
+                it fails against any describe() that does not mention
+                OpenFactory.
+                """
+
+                from demo.factory_report import describe
+
+
+                def test_describe_mentions_openfactory() -> None:
+                    """The plan's acceptance criterion: describe() mentions OpenFactory."""
+                    assert "OpenFactory" in describe()
+                '''
+            ),
+            encoding="utf-8",
+        )
+
+        # The reported listing is the contract the tester node validates;
+        # a test can inject a rogue path to exercise the loud failure.
+        changed = (
+            list(self.changed_files)
+            if self.changed_files is not None
+            else ["tests/test_factory_report.py"]
+        )
+        await self._log(emit, "Tests ready.")
+        return AgentResult(
+            status="done",
+            text="Wrote the falsifying tests.",
+            summary="Wrote the tests that falsify a buggy report module",
+            changed_files=changed,
         )

@@ -81,6 +81,8 @@ function walkToCode(): RunEvent[] {
     finished("prepare", "Workspace ready"),
     started("draft", "Drafting the implementation plan"),
     finished("draft", "Plan drafted"),
+    started("tester", "Writing the tests"),
+    finished("tester", "Tests ready"),
     started("code", "Implementing"),
   ];
 }
@@ -126,6 +128,7 @@ describe("PhaseGraph", () => {
     expect(phaseLabels()).toEqual([
       "Prepare",
       "Draft",
+      "Tester",
       "Code",
       "Clarify",
       "Commit",
@@ -202,7 +205,7 @@ describe("PhaseGraph", () => {
       screen.getByRole("button", { name: /^Clarify — waiting/ }).getAttribute("aria-expanded"),
     ).toBe("true");
     expect(
-      screen.getByText("a question from the drafter or the coder — your answer returns to whoever asked"),
+      screen.getByText("a question from the drafter, the tester, or the coder — your answer returns to whoever asked"),
     ).toBeTruthy();
     expect(screen.getByText("waiting — waiting for your answer")).toBeTruthy();
     // the coder asked, so the card discloses the one return edge the
@@ -239,6 +242,39 @@ describe("PhaseGraph", () => {
     // the answer resumes the drafter's own session at Draft — the only
     // return edge the card discloses.
     expect(screen.getByText("answered → the drafter → Draft")).toBeTruthy();
+    expect(screen.queryByText("answered → the coder → Code")).toBeNull();
+  });
+
+  it("parks a tester's question with the answer returning to Tester", () => {
+    renderGraph(
+      [
+        started("prepare", "Preparing workspace"),
+        finished("prepare", "Workspace ready"),
+        started("draft", "Drafting the implementation plan"),
+        finished("draft", "Plan drafted"),
+        started("tester", "Writing the tests"),
+        anEvent("interrupt.created", "Should the tests import through the package?", {
+          interrupt: {
+            id: "int_5",
+            kind: "clarify",
+            title: "The tester needs a clarification",
+            payload: { agent: "tester", return_to: "tester" },
+          },
+        }),
+      ],
+      aRun({ status: "needs_input" }),
+    );
+
+    expect(
+      screen.getByRole("button", { name: /^Clarify — waiting/ }).getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(screen.getByText("waiting — waiting for your answer")).toBeTruthy();
+    // the testing round stays open while the human answers — the run
+    // parks on the question, mid-test, never past it.
+    expect(screen.getByRole("button", { name: /^Tester — running/ })).toBeTruthy();
+    // the answer resumes the tester's own session at Tester — the only
+    // return edge the card discloses.
+    expect(screen.getByText("answered → the tester → Tester")).toBeTruthy();
     expect(screen.queryByText("answered → the coder → Code")).toBeNull();
   });
 
@@ -333,7 +369,7 @@ describe("PhaseGraph", () => {
 
     // nothing is in progress, so no card opens itself and the page never moves
     const headers = within(screen.getByRole("list")).getAllByRole("button");
-    expect(headers).toHaveLength(13);
+    expect(headers).toHaveLength(14);
     expect(headers.every((button) => button.getAttribute("aria-expanded") === "false")).toBe(true);
     expect(scrollIntoView).not.toHaveBeenCalled();
 
@@ -421,8 +457,12 @@ describe("PhaseGraph", () => {
     renderGraph(walkToCode());
 
     fireEvent.click(screen.getByRole("button", { name: /^Draft — done/ }));
-    expect(screen.getByText("plan drafted → Code")).toBeTruthy();
+    expect(screen.getByText("plan drafted → Tester")).toBeTruthy();
     expect(screen.getByText("drafter asks → Clarify")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Tester — done/ }));
+    expect(screen.getByText("tests ready → Code")).toBeTruthy();
+    expect(screen.getByText("tester asks → Clarify")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /^Checks — pending/ }));
     expect(screen.getByText("checks pass → Tests")).toBeTruthy();

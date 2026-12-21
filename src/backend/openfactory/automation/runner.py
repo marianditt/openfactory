@@ -18,6 +18,7 @@ from ..agents.base import (
     DRAFTER,
     IMPLEMENTER,
     PLANNER,
+    TESTER,
     AgentHandle,
     AgentRunner,
     get_agent_runner,
@@ -45,18 +46,21 @@ class GraphRunner:
         gate: GateRunner | None = None,
         planner: AgentRunner | None = None,
         drafter: AgentRunner | None = None,
+        tester: AgentRunner | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
         self.recorder = recorder
         self.agent = agent
         # The planner runs the plan workflow; the drafter drafts the
-        # implementation plan the implement workflow codes against.
-        # Constructing them the same way as the implementer keeps every
-        # role configurable (per-agent model override, test factory
-        # double) without a second wiring path.
+        # implementation plan and the tester writes the falsifying tests
+        # the implement workflow builds on. Constructing them the same way
+        # as the implementer keeps every role configurable (per-agent
+        # model override, test factory double) without a second wiring
+        # path.
         self.planner = planner or get_agent_runner(settings, store=store, agent="planner")
         self.drafter = drafter or get_agent_runner(settings, store=store, agent="drafter")
+        self.tester = tester or get_agent_runner(settings, store=store, agent="tester")
         self.gate = gate or get_gate_runner(settings)
         self.graphs: dict[RunWorkflow, object] = {}
         self.graph = build_graph(
@@ -66,6 +70,7 @@ class GraphRunner:
                 recorder=recorder,
                 agent=agent,
                 drafter=self.drafter,
+                tester=self.tester,
                 gate=self.gate,
             ),
             checkpointer,
@@ -341,6 +346,7 @@ class GraphRunner:
                     IMPLEMENTER: self.agent,
                     PLANNER: self.planner,
                     DRAFTER: self.drafter,
+                    TESTER: self.tester,
                 }.get(role, owner)
                 await closer.close(handle)
             except Exception:  # noqa: BLE001 - cleanup must not mask the failure

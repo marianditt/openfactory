@@ -22,7 +22,13 @@ from openfactory.models import (
     RunStatus,
 )
 from openfactory.store import Store
-from openfactory.testing import FakeAgent, FakeDrafterAgent, FakeGate, FixtureRepoProvider
+from openfactory.testing import (
+    FakeAgent,
+    FakeDrafterAgent,
+    FakeGate,
+    FakeTesterAgent,
+    FixtureRepoProvider,
+)
 from openfactory.testing.agents import DEFAULT_FAKE_PLAN
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -286,10 +292,10 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         workspace = settings.workspaces_dir / run.id
         diff, files = await FixtureRepoProvider(settings).diff(workspace)
         assert "factory_report.py" in diff
-        # The fake implementer wrote only source: even an answer that says
-        # "add a test" changes no test path, and the tester's tests sit in
-        # the workspace exactly as the fixture left them.
-        assert "tests/test_factory_report.py" not in files
+        # The tester's falsifying test rides the same single commit as the
+        # implementer's source: it was written before any implementation
+        # existed, and the fixture's own test sits untouched beside it.
+        assert "tests/test_factory_report.py" in files
         assert (workspace / "tests" / "test_greeting.py").read_text(
             encoding="utf-8"
         ) == (
@@ -299,7 +305,9 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
             "def test_greet() -> None:\n"
             '    assert greet("factory") == "Hello, factory!"\n'
         )
-        assert not (workspace / "tests" / "test_factory_report.py").exists()
+        assert "OpenFactory" in (
+            workspace / "tests" / "test_factory_report.py"
+        ).read_text(encoding="utf-8")
 
         events = await store.list_events(run.id)
         types = [event.type for event in events]
@@ -308,17 +316,18 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         assert "artifact.updated" in types
         phases = {event.data.get("phase") for event in events if event.type == "phase.started"}
         assert {
-            "prepare", "draft", "clarify", "code", "commit", "rebase", "checks", "tests",
-            "done",
+            "prepare", "draft", "tester", "clarify", "code", "commit", "rebase", "checks",
+            "tests", "done",
         } <= phases
 
 
 async def test_the_drafted_plan_reaches_the_code_prompt(settings: Settings) -> None:
-    """A fake-driven run walks draft → code with the plan injected.
+    """A fake-driven run walks draft → tester → code with the plan injected.
 
     The drafter drafts the plan from the task; the validated plan rides the
     checkpointed state into the implementer's prompt, while the task beside
-    it stays exactly what the human typed.
+    it stays exactly what the human typed. The tester's round between them
+    carries the same plan — it is the relay's middle leg.
     """
     settings.ensure_dirs()
     store = Store(settings.db_path)
@@ -347,25 +356,26 @@ async def test_the_drafted_plan_reaches_the_code_prompt(settings: Settings) -> N
         assert agent.sent_plans[0] == {**DEFAULT_FAKE_PLAN, "pseudo_code": None}
         assert agent.sent_answers == [None]
 
-        # The run walked the relay in order: prepare, draft, code.
+        # The run walked the relay in order: prepare, draft, tester, code.
         events = await store.list_events(run.id)
         order = [
             event.data.get("phase")
             for event in events
             if event.type == "phase.started"
         ]
-        assert order[:3] == ["prepare", "draft", "code"]
+        assert order[:4] == ["prepare", "draft", "tester", "code"]
 
 
 async def test_the_implementer_never_sees_a_test_path(settings: Settings) -> None:
     """The information barrier, end to end on a fake-driven run.
 
-    The fixture declares `tests/**` and carries the tester's test file.
-    The implementer's rounds — first round, and every listing after —
-    carry the blind context: no test path appears in it, while the
-    drafter's round keeps the full one. The gates still run and pass,
-    and the tester's tests sit in the workspace exactly as the fixture
-    left them.
+    The fixture declares `tests/**` and carries a test file; the run's own
+    tester adds its falsifying test at the same declared path. The
+    implementer's rounds — first round, and every listing after — carry
+    the blind context: no test path appears in it, not even the one the
+    run's tester wrote, while the drafter's round keeps the full one.
+    The gates still run and pass, and both test files sit in the
+    workspace, exactly as their authors left them.
     """
     settings.static_check_command = "make lint"  # the gates really run
     settings.ensure_dirs()
@@ -394,19 +404,22 @@ async def test_the_implementer_never_sees_a_test_path(settings: Settings) -> Non
         assert len(drafter.sent_contexts) == 1
         assert "tests/test_greeting.py" in drafter.sent_contexts[0]
 
-        # No round of the implementer's ever names a test path. (The README
-        # is an ordinary file in its view and may mention the tests
-        # directory in prose — the barrier hides test paths, not the repo's
-        # own documentation.)
+        # No round of the implementer's ever names a test path — not the
+        # fixture's, not the run's own tester's. (The README is an
+        # ordinary file in its view and may mention the tests directory in
+        # prose — the barrier hides test paths, not the repo's own
+        # documentation.)
         assert agent.sent_contexts
         for context in agent.sent_contexts:
             assert "tests/test_greeting.py" not in context
             assert "test_greeting" not in context
+            assert "test_factory_report" not in context
         # The source it works on is all there.
         assert "src/demo/greeting.py" in agent.sent_contexts[0]
         assert "README.md" in agent.sent_contexts[0]
 
-        # The gates ran and passed, with the tester's tests intact.
+        # The gates ran and passed, with both authors' tests intact: the
+        # fixture's file untouched, the run's tester's file beside it.
         assert gate.calls.get("precommit") == 1
         workspace = settings.workspaces_dir / run.id
         assert (workspace / "tests" / "test_greeting.py").read_text(
@@ -419,8 +432,242 @@ async def test_the_implementer_never_sees_a_test_path(settings: Settings) -> Non
             '    assert greet("factory") == "Hello, factory!"\n'
         )
         assert sorted(path.name for path in (workspace / "tests").iterdir()) == [
-            "test_greeting.py"
+            "test_factory_report.py",
+            "test_greeting.py",
         ]
+
+
+async def test_the_tester_writes_tests_before_any_implementation(
+    settings: Settings,
+) -> None:
+    """The relay's testing round, end to end on a fake-driven run.
+
+    The tester runs after the drafter and before the implementer, works
+    from the drafter's plan alone, and writes its tests at a path the
+    manifest declares — before any implementation exists to test. The
+    test it writes falsifies a buggy implementation: it asserts the
+    plan's acceptance criterion, so code that does not meet the plan
+    fails against it.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    drafter = FakeDrafterAgent(settings)
+    tester = FakeTesterAgent(settings)
+    agent = FakeAgent(settings, ask=False)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, drafter=drafter, tester=tester
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+
+        # The relay in order: the plan is drafted, the tests are written
+        # from it, and only then does the implementer code.
+        events = await store.list_events(run.id)
+        order = [
+            event.data.get("phase")
+            for event in events
+            if event.type == "phase.started"
+        ]
+        assert order[:4] == ["prepare", "draft", "tester", "code"]
+
+        # The tester's one round carried the drafter's validated plan, and
+        # no implementation existed yet when it wrote the tests.
+        assert tester.sent_plans == [{**DEFAULT_FAKE_PLAN, "pseudo_code": None}]
+        assert tester.saw_source == [False]
+
+        # The tests sit at the manifest's declared path and assert the
+        # plan's acceptance criterion.
+        test = settings.workspaces_dir / run.id / "tests" / "test_factory_report.py"
+        assert "OpenFactory" in test.read_text(encoding="utf-8")
+
+
+async def test_the_tester_never_sees_a_source_path(settings: Settings) -> None:
+    """The tester's side of the information barrier, end to end.
+
+    Its frozen context is the manifest's declared test paths alone: the
+    fixture's test file is named in it, the scaffolded directory where
+    new tests may be created rides alongside, and no source path, no
+    README, and not the manifest that names the bounds ever crosses
+    into the tester's session.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    agent = FakeAgent(settings, ask=False)
+    tester = FakeTesterAgent(settings)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, tester=tester
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+
+        assert len(tester.sent_contexts) == 1
+        context = tester.sent_contexts[0]
+        # The declared test paths, and the scaffold to create new ones in.
+        assert "tests/test_greeting.py" in context
+        assert "- tests" in context
+        # Nothing else: no source, no README, not the manifest.
+        assert "src/demo" not in context
+        assert "README.md" not in context
+        assert "openfactory.yaml" not in context
+
+
+async def test_the_tester_changes_ride_the_single_commit(settings: Settings) -> None:
+    """One commit carries the tester's tests and the implementer's code.
+
+    The tests are workspace changes like any other: written before any
+    implementation exists, committed with it, and never split off into a
+    commit of their own.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    agent = FakeAgent(settings, ask=False)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(settings, store, recorder, agent, checkpointer)
+        run = await store.create_run(RunCreate(task="One commit for both"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+    finished = await store.get_run(run.id)
+    assert finished is not None
+    assert finished.status is RunStatus.SUCCEEDED
+    workspace = settings.workspaces_dir / run.id
+    assert _git("rev-list", "--count", f"{finished.base_sha}..HEAD", cwd=workspace) == "1"
+    _, files = await FixtureRepoProvider(settings).diff(workspace)
+    assert "tests/test_factory_report.py" in files
+    assert "src/demo/factory_report.py" in files
+
+
+async def test_tester_question_round_returns_to_the_tester(settings: Settings) -> None:
+    """A tester question resumes the tester's own session at `tester`.
+
+    The question pauses through the shared clarify tagged with its
+    routing — the tester asked, the answer returns to `tester` — and the
+    resumed round delivers the answer to the tester's session alone: no
+    other agent receives the question or its answer, and the tests are
+    written only once the tester is satisfied.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    tester = FakeTesterAgent(settings, ask=True)
+    agent = FakeAgent(settings, ask=False)
+    answer = "Import it through the public package path"
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, tester=tester
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        paused = await store.get_run(run.id)
+        assert paused is not None
+        assert paused.status is RunStatus.NEEDS_INPUT
+
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert len(pending) == 1
+        assert pending[0].kind.value == "clarify"
+        assert pending[0].payload["agent"] == "tester"
+        assert pending[0].payload["return_to"] == "tester"
+
+        # The checkpoint carries the routing across the pause: the tester
+        # asked, and no tests exist yet.
+        values = (
+            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
+        ).values
+        assert values["question_agent"] == "tester"
+        assert values["agent_handles"]["tester"]["agent"] == "tester"
+        workspace = settings.workspaces_dir / run.id
+        assert not (workspace / "tests" / "test_factory_report.py").exists()
+
+        await store.answer_interrupt(run.id, pending[0].id, answer)
+
+        resumed = await store.claim_next()
+        assert resumed is not None
+        assert resumed.resume is True
+        await runner.execute(resumed)
+
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+
+        # The answer returned to the asking role's session: the same fake
+        # tester session asked, then took the answer and wrote the tests.
+        assert tester.opened == [run.id, run.id]
+        assert tester.sent_answers == [None, answer]
+        assert (workspace / "tests" / "test_factory_report.py").exists()
+        # The implementer never saw the tester's Q&A: its single round
+        # carried the plan, not the answer.
+        assert agent.sent_answers == [None]
+
+
+async def test_tester_changes_outside_the_declared_globs_fail_the_run(
+    settings: Settings,
+) -> None:
+    """The declared test globs bound what the tester may change.
+
+    A done round that reports a path no declared glob names fails the
+    run loudly — naming the path and the declared globs — before any
+    code round runs.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+    rogue = FakeTesterAgent(settings, changed_files=["src/demo/rogue.py"])
+    agent = FakeAgent(settings, ask=False)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, tester=rogue
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        failed = await store.get_run(run.id)
+        assert failed is not None
+        assert failed.status is RunStatus.FAILED
+        assert "src/demo/rogue.py" in (failed.error or "")
+        assert "tests/**" in (failed.error or "")
+
+        # The failure belongs to the testing phase: no code round ran, and
+        # no interrupt was left open.
+        events = await store.list_events(run.id)
+        phases = {
+            event.data.get("phase") for event in events if event.type == "phase.started"
+        }
+        assert phases == {"prepare", "draft", "tester"}
+        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
+        assert agent.opened == []
 
 
 async def test_drafter_question_round_returns_to_draft(settings: Settings) -> None:
