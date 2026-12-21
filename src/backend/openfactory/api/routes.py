@@ -11,7 +11,6 @@ from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 
 from .. import __version__
-from ..agents.base import PLANNER
 from ..automation.graph import PR_REVIEW_CHOICES, PR_REVIEW_REJECT
 from ..automation.plan import PLAN_CHOICES
 from ..connectors.github import issue_number
@@ -56,7 +55,7 @@ from ..models import (
     SystemUpgradeRequest,
     SystemVersion,
 )
-from ..opencode.bundle import resolved_agent_skills
+from ..opencode.bundle import FACTORY_AGENT_SKILLS, resolved_agent_skills
 from ..runtimes import runtime_connected, runtime_options
 from ..setup import (
     SetupError,
@@ -138,7 +137,7 @@ async def _agent_public(
 ) -> AgentPublic:
     # Each agent rides its own gateway alias and default model; the operator's
     # database choice (if any) wins over the connector default.
-    default = settings.planner_model_id if name == PLANNER else settings.coder_model_id
+    default = settings.model_id_for(name)
     chosen = await store.get_agent_model(name) if store is not None else None
     current = chosen or default
     return AgentPublic(
@@ -175,7 +174,7 @@ async def list_agents(request: Request) -> list[AgentPublic]:
     models = await connector_models(settings)
     return [
         await _agent_public(name, skill, settings, store, models)
-        for name, skill in resolved_agent_skills(settings).items()
+        for name, skill in resolved_agent_skills().items()
     ]
 
 
@@ -201,7 +200,7 @@ async def set_agent_model(
             status_code=status.HTTP_409_CONFLICT,
             detail="Activate the factory in setup before changing agent models.",
         )
-    skills = resolved_agent_skills(settings)
+    skills = resolved_agent_skills()
     if name not in skills:
         raise HTTPException(status_code=404, detail=f"unknown agent {name!r}")
 
@@ -259,6 +258,7 @@ async def config(request: Request) -> PublicConfig:
         missing=readiness.missing,
         runtime_connected=readiness.runtime_connected,
         repo_connected=readiness.repo_connected,
+        agents=list(FACTORY_AGENT_SKILLS),
         runtimes=_runtime_options(settings),
         model_connectors=_connector_options(),
     )

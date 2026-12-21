@@ -148,16 +148,27 @@ async def test_switch_model_connector_applies_the_go_preset(
     assert settings.model_connector == "opencode-go"
     assert settings.zen_base_url == "https://opencode.ai/inference/go/openai/v1"
     assert settings.zen_coder_model == "glm-5.3"
+    # The relay agents are coder-class: they follow the preset's coder
+    # default so their aliases resolve on the new upstream.
+    assert settings.zen_drafter_model == "glm-5.3"
+    assert settings.zen_tester_model == "glm-5.3"
+    assert settings.zen_reviewer_model == "glm-5.3"
     env = (tmp_path / "state" / ".env").read_text(encoding="utf-8")
     assert "OPENFACTORY_MODEL_CONNECTOR=opencode-go" in env
     assert "OPENFACTORY_ZEN_BASE_URL=https://opencode.ai/inference/go/openai/v1" in env
     assert "OPENFACTORY_ZEN_CODER_MODEL=glm-5.3" in env
+    assert "OPENFACTORY_ZEN_DRAFTER_MODEL=glm-5.3" in env
+    assert "OPENFACTORY_ZEN_TESTER_MODEL=glm-5.3" in env
+    assert "OPENFACTORY_ZEN_REVIEWER_MODEL=glm-5.3" in env
     # The manifest follows, so the next `openfactory up` renders the same
     # preset instead of reverting the cockpit choice.
     manifest = load_manifest(manifest_path)
     assert manifest.models.connector == "opencode-go"
     assert manifest.models.zen_base_url == settings.zen_base_url
     assert manifest.models.zen_coder_model == "glm-5.3"
+    assert manifest.models.zen_drafter_model == "glm-5.3"
+    assert manifest.models.zen_tester_model == "glm-5.3"
+    assert manifest.models.zen_reviewer_model == "glm-5.3"
     # No sidecar gateway config exists anymore: the proxy resolves the preset
     # from the live settings, so nothing else is written to disk.
     assert not (tmp_path / "state" / "docker").exists()
@@ -165,8 +176,17 @@ async def test_switch_model_connector_applies_the_go_preset(
     assert stored[setup.KEY_MODEL_CONNECTOR] == "opencode-go"
     assert stored[setup.KEY_MODEL_BASE_URL] == settings.zen_base_url
     assert stored[setup.KEY_MODEL_CODER] == "glm-5.3"
-    # The opinionated single agent follows the new preset.
+    assert stored[setup.KEY_MODEL_DRAFTER] == "glm-5.3"
+    assert stored[setup.KEY_MODEL_TESTER] == "glm-5.3"
+    assert stored[setup.KEY_MODEL_REVIEWER] == "glm-5.3"
+    # Every agent follows the new preset so its alias resolves upstream; the
+    # planner follows the preset's own planner default, the relay agents the
+    # coder-class one.
     assert await store.get_agent_model("implementer") == "glm-5.3"
+    assert await store.get_agent_model("drafter") == "glm-5.3"
+    assert await store.get_agent_model("tester") == "glm-5.3"
+    assert await store.get_agent_model("reviewer") == "glm-5.3"
+    assert await store.get_agent_model("planner") == "glm-5.3"
     assert readiness.ready is False  # the runtime credential is still missing
 
 
@@ -188,8 +208,11 @@ async def test_switch_model_connector_keeps_custom_endpoint_values(
     env = (tmp_path / "state" / ".env").read_text(encoding="utf-8")
     assert "OPENFACTORY_MODEL_CONNECTOR=openai-compatible" in env
     assert "OPENFACTORY_ZEN_CODER_MODEL=" not in env
-    # No preset model means the implementer keeps its current model.
+    # No preset model means every agent keeps its current model.
     assert await store.get_agent_model("implementer") is None
+    assert await store.get_agent_model("drafter") is None
+    assert await store.get_agent_model("tester") is None
+    assert await store.get_agent_model("reviewer") is None
 
 
 async def test_switch_model_connector_rejects_an_unknown_connector(
@@ -292,14 +315,24 @@ async def test_hydrate_restores_a_switched_model_preset(tmp_path: Path) -> None:
             setup.KEY_MODEL_CONNECTOR: "opencode-go",
             setup.KEY_MODEL_BASE_URL: "https://opencode.ai/inference/go/openai/v1",
             setup.KEY_MODEL_CODER: "glm-5.3",
+            setup.KEY_MODEL_DRAFTER: "kimi-k3",
+            setup.KEY_MODEL_TESTER: "glm-5.3-flash",
+            setup.KEY_MODEL_REVIEWER: "glm-5.3",
         }
     )
 
     settings.model_connector = "opencode-zen"
     settings.zen_base_url = "https://opencode.ai/inference/openai/v1"
     settings.zen_coder_model = "claude-opus-5"
+    settings.zen_drafter_model = "claude-opus-5"
+    settings.zen_tester_model = "claude-opus-5"
+    settings.zen_reviewer_model = "claude-opus-5"
     await setup.hydrate_factory_settings(settings, store)
 
     assert settings.model_connector == "opencode-go"
     assert settings.zen_base_url == "https://opencode.ai/inference/go/openai/v1"
     assert settings.zen_coder_model == "glm-5.3"
+    # The relay agents' own rows restore their own presets, independently.
+    assert settings.zen_drafter_model == "kimi-k3"
+    assert settings.zen_tester_model == "glm-5.3-flash"
+    assert settings.zen_reviewer_model == "glm-5.3"

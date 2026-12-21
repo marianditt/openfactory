@@ -134,10 +134,50 @@ async def test_listing_the_agents_fetches_the_catalog_once(
 
     monkeypatch.setattr("openfactory.api.routes.connector_models", catalog)
 
-    # when both agents are listed in one request
+    # when every agent is listed in one request
     listed = await api_client.get("/api/agents")
 
     # then the connector's offer was fetched once and shared, not per agent
     assert listed.status_code == 200
-    assert len(listed.json()) == 2
+    assert {agent["name"] for agent in listed.json()} == {
+        "implementer",
+        "planner",
+        "drafter",
+        "tester",
+        "reviewer",
+    }
     assert calls == ["fetch"]
+
+
+async def test_every_agent_carries_its_own_default_model(
+    api_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each agent's card shows its own connector default — coder-class for
+    the relay agents, the cheap preset for the planner."""
+    async def catalog(*args: object, **kwargs: object) -> list[str]:
+        return []
+
+    monkeypatch.setattr("openfactory.api.routes.connector_models", catalog)
+
+    listed = await api_client.get("/api/agents")
+    assert listed.status_code == 200
+    by_name = {agent["name"]: agent["model"] for agent in listed.json()}
+    assert by_name["implementer"]["default"] == "claude-opus-5"
+    assert by_name["planner"]["default"] == "claude-haiku-5-5"
+    for name in ("drafter", "tester", "reviewer"):
+        assert by_name[name]["default"] == "claude-opus-5"
+        assert by_name[name]["current"] == "claude-opus-5"
+
+
+async def test_config_lists_every_agent(api_client) -> None:
+    """The config carries the roster behind `/api/agents` so a cockpit can
+    route to every agent without the heavier skill/model payload."""
+    config = await api_client.get("/api/config")
+    assert config.status_code == 200
+    assert set(config.json()["agents"]) == {
+        "implementer",
+        "planner",
+        "drafter",
+        "tester",
+        "reviewer",
+    }

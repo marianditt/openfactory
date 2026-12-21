@@ -27,7 +27,6 @@ from ..diagnostics import (
 )
 from ..events import EventBus, EventRecorder
 from ..models import HealthResponse
-from ..opencode.bundle import ensure_default_skill_files
 from ..proxy import router as gateway_proxy_router
 from ..readiness import RuntimeReadiness
 from ..setup import hydrate_factory_settings
@@ -46,9 +45,6 @@ async def lifespan(app: FastAPI):
     boot_id = uuid.uuid4().hex[:12]
     settings = get_settings()
     settings.ensure_dirs()
-    # Seed each agent's default skill file when missing so operators can see
-    # and edit it; the in-code default still backs runs until then.
-    ensure_default_skill_files(settings)
     load_plugins(settings)
     if settings.testing:
         # Explicit local test mode: register the fixture provider. Production

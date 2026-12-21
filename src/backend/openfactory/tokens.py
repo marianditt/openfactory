@@ -84,8 +84,8 @@ class TokenBroker:
         ``duration`` overrides the short default TTL, e.g. with
         ``settings.agent_key_ttl`` for tokens that live as long as a
         persistent agent session. ``models`` widens the scope (the stable
-        ``coder``/``planner`` aliases plus the ``switch/*`` namespace for
-        runtime model switching).
+        per-agent aliases plus the ``switch/*`` namespace for runtime model
+        switching).
         """
         if not self.enabled:
             return await self._issue_static()

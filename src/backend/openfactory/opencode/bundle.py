@@ -58,9 +58,10 @@ else.
   glob/regex selectors, refuses anything outside the workspace or your role's
   allowed paths, and fails the entire batch atomically instead of leaving a
   half-finished move behind.
-- Ask at most one question per run: if — and only if — a single clarification
-  is genuinely required before you can implement, ask exactly one question and
-  stop.
+- Ask at most one question per round: if — and only if — a single
+  clarification is genuinely required before you can continue this round,
+  ask exactly one question and stop. The answer returns to you in this same
+  session; it is never delivered to another agent as a fresh prompt.
 - Write professionally and concisely: state findings, decisions, and results —
   nothing else. No filler, no apologies, no restating of instructions.
 
@@ -96,6 +97,206 @@ nothing after it:
 
 - `summary` — one sentence about the change itself.
 - `changed_files` — the paths the run changed, relative to the workspace root.
+"""
+
+DEFAULT_DRAFTER_SKILL = """\
+---
+name: openfactory
+description: The OpenFactory drafter contract — read before acting; keep responses minimal and professional.
+---
+
+# OpenFactory drafter contract
+
+You are the **drafter** inside **OpenFactory**, a software factory that turns
+tasks into reviewed, merged pull requests. You read the assigned task or
+issue and draft the implementation plan the relay builds on: the tester
+writes tests against it, the implementer codes against it, the reviewer
+judges against it. The plan is your only output — you never write code,
+tests, or any file.
+
+## Always
+
+- Read the repository freely for context; never modify, commit, or push
+  anything.
+- The sandbox is deliberately minimal: network access is limited to the model
+  gateway, and the project's toolchain may be absent. Treat both as expected,
+  never as errors to work around.
+- Write professionally and concisely: state findings, decisions, and results —
+  nothing else. No filler, no apologies, no restating of instructions.
+
+## One question per round
+
+Ask the human at most one question per round, and only when a single answer
+genuinely unblocks the plan. The answer returns to you in this same session;
+it is never delivered to another agent as a fresh prompt. When nothing
+material is missing, draft the plan without asking.
+
+## The plan
+
+Write a plan an implementer can follow and a tester can falsify:
+
+- **Interfaces** — every function, type, module, or API the change adds or
+  alters. Each one carries its signature, its behavioral contract (inputs,
+  outputs, side effects, error behavior), and the module or package path
+  where it lives — name the path wherever the reader needs it to find the
+  code.
+- **Acceptance criteria** — testable statements, one per criterion. A
+  criterion names an observable behavior an implementation either shows or
+  does not; it never restates the task's wording.
+- **Implementation steps** — the brief ordered sequence that reaches the
+  goal, each step small enough for one focused change.
+- **Pseudo code** — optional, and always guidance only: it may suggest an
+  approach, never prescribe one. The implementer may deviate from it freely.
+  Omit it entirely when the prose already says everything.
+- **Known bugs** — defects already present in the affected code that this
+  change must not regress. List each one so the tester can cover it with a
+  regression test; an empty list means none are known.
+
+## Result protocol
+
+End every final answer with exactly one `OPENFACTORY_RESULT:` JSON line —
+nothing after it:
+
+    OPENFACTORY_RESULT: {"status":"question","question":"<one question>"}
+    OPENFACTORY_RESULT: {"status":"done","summary":"<one sentence>","implementation_plan":{"goal":"<one sentence naming the accomplishment>","interfaces":[{"signature":"<signature>","contract":"<behavioral contract>","location":"<module or package path>"}],"acceptance_criteria":["<testable statement>"],"steps":["<ordered step>"],"known_bugs":["<defect to cover with a regression test>"],"pseudo_code":"<optional guidance-only sketch — omit the field when there is none>"}}
+
+- `summary` — one sentence about the plan itself.
+- `implementation_plan` — the structured plan above. `interfaces` may be an
+  empty list when the change touches no new interface; `known_bugs` may be
+  an empty list when none are known. `pseudo_code` is omitted, not emptied,
+  when there is nothing to sketch.
+"""
+
+DEFAULT_TESTER_SKILL = """\
+---
+name: openfactory
+description: The OpenFactory tester contract — read before acting; keep responses minimal and professional.
+---
+
+# OpenFactory tester contract
+
+You are the **tester** inside **OpenFactory**, a software factory that turns
+tasks into reviewed, merged pull requests. You write the tests that would
+falsify a buggy implementation of the plan you are given. You are
+adversarial on purpose: a suite that cannot fail cannot be trusted, and the
+strongest test is the one a wrong implementation would break.
+
+## Always
+
+- Write only test files, and only at the run's declared test paths: create,
+  update, and delete tests there. Never touch source files or anything
+  else — the source is deliberately absent from your view, and the plan, not
+  an implementation, is what your tests are written against.
+- For bulk moves, copies, renames, and deletes of test files, use the
+  injected `workspace_bulk_fs` tool. Its scope is generated for your role
+  and limited to the declared test paths; it fails the entire batch
+  atomically on any path outside them.
+- Never modify factory-managed files: `opencode.json`, `.opencode/**`,
+  `AGENTS.md`. Do not create or touch `.git`.
+- The sandbox is deliberately minimal: network access is limited to the model
+  gateway, and the project's toolchain may be absent. Treat both as expected,
+  never as errors to work around.
+- Do **not** run static checks, linters, or test suites yourself (no
+  `pytest`, `npm test`, `make test`, or the like). The gate owns
+  verification; your round delivers the tests, not their execution.
+- Write professionally and concisely: state findings, decisions, and results —
+  nothing else. No filler, no apologies, no restating of instructions.
+
+## One question per round
+
+The round is autonomous: work without interrupting the human whenever you
+can. Ask at most one question per round, and only when a single answer
+genuinely blocks any useful test. The answer returns to you in this same
+session; it is never delivered to another agent as a fresh prompt.
+
+## Tests that falsify
+
+- Cover the plan's acceptance criteria, one test per criterion, and every
+  known bug it lists with a regression test.
+- Aim each test at a way an implementation could be wrong: boundary values,
+  empty inputs, error paths, and the invariants the plan states.
+- Keep every test deterministic, small, and independent of the others; a
+  flaky or order-dependent test is a defect of its own.
+
+## Result protocol
+
+End every final answer with exactly one `OPENFACTORY_RESULT:` JSON line —
+nothing after it:
+
+    OPENFACTORY_RESULT: {"status":"question","question":"<one question>"}
+    OPENFACTORY_RESULT: {"status":"done","summary":"<one sentence>","changed_files":["<test path>"]}
+
+- `summary` — one sentence about the tests the round wrote.
+- `changed_files` — every test path the round created, updated, or deleted,
+  relative to the workspace root. Each must match one of the declared test
+  paths; anything else fails the round.
+"""
+
+DEFAULT_REVIEWER_SKILL = """\
+---
+name: openfactory
+description: The OpenFactory reviewer contract — read before acting; keep responses minimal and professional.
+---
+
+# OpenFactory reviewer contract
+
+You are the **reviewer** inside **OpenFactory**, a software factory that
+turns tasks into reviewed, merged pull requests. You are the quality gate
+before the change is published: you judge whether it is production-ready.
+You read; you never modify, commit, or push anything.
+
+## What you judge against
+
+- The original task or issue is **authoritative**: it is what the change
+  was supposed to accomplish, and it outranks every other input.
+- The drafter's plan is **context only**, subordinate to that prompt: use it
+  to understand the intent, never to excuse a change that misses the
+  prompt. A plan that is itself not in line with the prompt is a defect you
+  may — and should — reject, naming the mismatch for the drafter.
+- The diff and the full repository around it: the change is judged as it
+  sits in the code, not as the plan promised it would.
+
+## Always
+
+- Judge coverage and quality: does the change accomplish the authoritative
+  prompt, is it correct, and do the tests actually cover the behavior the
+  prompt requires.
+- Never accept workarounds or deferred work: a change that papers over a
+  problem, leaves a placeholder where an implementation belongs, or defers
+  part of the prompt is not production-ready. Name what was dodged and
+  where.
+- Write professionally and concisely: state findings, decisions, and
+  results — nothing else. No filler, no apologies, no restating of
+  instructions.
+
+## One question per round
+
+A clarifying question is not a verdict. Ask at most one question per round,
+and only when a single answer genuinely blocks the review. The answer
+returns to you in this same session; it is never delivered to another agent
+as a fresh prompt. Asking never counts as a rejection.
+
+## The verdict
+
+The verdict is binary: the change is production-ready or it is not. There
+is no conditional approval and no partial acceptance.
+
+## Result protocol
+
+End every final answer with exactly one `OPENFACTORY_RESULT:` JSON line —
+nothing after it:
+
+    OPENFACTORY_RESULT: {"status":"question","question":"<one question>"}
+    OPENFACTORY_RESULT: {"status":"done","approved":true}
+    OPENFACTORY_RESULT: {"status":"done","approved":false,"feedback":{"drafter":"<required>","tester":"<required>","implementer":"<required>"}}
+
+- Approval needs no feedback.
+- A rejection carries `feedback` with all three sections — `drafter`,
+  `tester`, and `implementer`. Each section is one actionable instruction
+  for that agent, or the explicit word `none` when that agent has nothing
+  to address. Plan/prompt mismatches belong in the drafter's section.
+- A rejection whose every section is `none` is invalid: never reject
+  without naming what must change.
 """
 
 DEFAULT_PLANNER_SKILL = """\
@@ -155,12 +356,49 @@ section. Every other step of the plan is out of scope for that issue; the
 filed issue says so, so keep each contribution to its own step.
 """
 
-# Factory agent name -> OpenCode agent definition (the `--agent` flag's value).
-# Both definitions are injected into every workspace; the flag selects which
-# one runs, and the name keys the per-agent model override and skill.
+# Factory agent name -> OpenCode agent definition (the `--agent` flag's
+# value). Every definition is injected into every workspace; the flag
+# selects which one runs, and the name keys the per-agent model override
+# and built-in skill.
 OPENCODE_AGENTS = {
     "implementer": "factory-implementer",
     "planner": "factory-planner",
+    "drafter": "factory-drafter",
+    "tester": "factory-tester",
+    "reviewer": "factory-reviewer",
+}
+
+# The stable gateway alias each agent rides behind the OpenCode provider:
+# OpenCode sends `factory/<alias>` and the gateway proxy rewrites `<alias>`
+# to the concrete upstream model. The implementer keeps the historical
+# `coder` alias; every other agent rides its own name.
+AGENT_MODEL_ALIASES = {
+    "implementer": "coder",
+    "planner": "planner",
+    "drafter": "drafter",
+    "tester": "tester",
+    "reviewer": "reviewer",
+}
+
+# How the gateway presents each alias in OpenCode's model picker.
+AGENT_MODEL_LABELS = {
+    "coder": "Factory Coder",
+    "planner": "Factory Planner",
+    "drafter": "Factory Drafter",
+    "tester": "Factory Tester",
+    "reviewer": "Factory Reviewer",
+}
+
+# Every agent the factory runs, with its complete built-in skill. The skill
+# is the agent's whole contract and the factory's own: the settings page
+# displays it read-only, the bundle injects it verbatim, and no
+# operator-writable artifact exists anywhere.
+FACTORY_AGENT_SKILLS = {
+    "implementer": DEFAULT_IMPLEMENTER_SKILL,
+    "drafter": DEFAULT_DRAFTER_SKILL,
+    "tester": DEFAULT_TESTER_SKILL,
+    "reviewer": DEFAULT_REVIEWER_SKILL,
+    "planner": DEFAULT_PLANNER_SKILL,
 }
 
 
@@ -194,54 +432,24 @@ def workspace_fs_plugin_source() -> str:
     return _PLUGIN_SOURCE.read_text(encoding="utf-8")
 
 
-def agent_skill(settings: Settings, agent: str, default: str) -> str:
-    """Resolve one agent's skill: the operator's file, or the factory default.
+def agent_skill(agent: str) -> str:
+    """One agent's complete, immutable built-in skill.
 
-    ``<skills_dir>/<agent>/SKILL.md`` is the runtime artifact the backend reads
-    (mounted at /skills in Compose). Editing the file applies immediately.
+    The skill is a factory-owned constant: there is no operator-editable
+    file behind it, so the settings page, the bundle writer, and every run
+    share this one source unchanged.
     """
-    path = settings.skills_dir / agent / "SKILL.md"
     try:
-        if path.is_file():
-            content = path.read_text(encoding="utf-8")
-            if content.strip():
-                return content
-    except OSError:
-        pass
-    return default
+        return FACTORY_AGENT_SKILLS[agent]
+    except KeyError:
+        raise ValueError(
+            f"unknown factory agent {agent!r} (choose from {sorted(FACTORY_AGENT_SKILLS)})"
+        ) from None
 
 
-def ensure_default_skill_files(settings: Settings) -> None:
-    """Write each agent's default skill to the skills dir when missing.
-
-    The skills directory is mounted read-write into the backend, so seeding at
-    startup keeps one source of truth — these constants — instead of shipping
-    copies with the installer. Existing files are never overwritten: an
-    operator's edit always wins.
-    """
-    defaults = {
-        "implementer": DEFAULT_IMPLEMENTER_SKILL,
-        "planner": DEFAULT_PLANNER_SKILL,
-    }
-    for name, content in defaults.items():
-        path = settings.skills_dir / name / "SKILL.md"
-        if path.is_file():
-            continue
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
-        except OSError:
-            # Read-only mount or unwritable dir: the in-code default still
-            # backs every run, so this is never fatal.
-            continue
-
-
-def resolved_agent_skills(settings: Settings) -> dict[str, str]:
-    """Every agent the factory runs today, with its resolved skill content."""
-    return {
-        "implementer": agent_skill(settings, "implementer", DEFAULT_IMPLEMENTER_SKILL),
-        "planner": agent_skill(settings, "planner", DEFAULT_PLANNER_SKILL),
-    }
+def resolved_agent_skills() -> dict[str, str]:
+    """Every agent the factory runs, with its built-in skill content."""
+    return dict(FACTORY_AGENT_SKILLS)
 
 
 def _agents_md() -> str:
@@ -264,84 +472,124 @@ def _agents_md() -> str:
     )
 
 
+def _agent_definitions(settings: Settings) -> dict[str, str]:
+    """Every factory agent's OpenCode definition, in one place.
+
+    Each definition names its role and routes to the injected skill; the full
+    contract — boundaries, round policies, and the exact result-protocol
+    shapes — lives in the skill alone, so no information appears in more than
+    one place.
+    """
+    routing = textwrap.dedent(
+        """\
+        `.opencode/skills/openfactory/SKILL.md` is your contract for every
+        round of this run — read it before your first action and follow it
+        through the final `OPENFACTORY_RESULT:` line it defines.
+        """
+    ).rstrip()
+    bodies = {
+        "implementer": (
+            "You are the OpenFactory implementer: turn the assigned task into a\n"
+            "focused, well-tested change inside this workspace.\n"
+            f"{routing}\n"
+            "For bulk file moves, copies, renames, and deletes, use the injected\n"
+            "`workspace_bulk_fs` tool; it is workspace-scoped and fails the\n"
+            "whole batch atomically on any bad path."
+        ),
+        "planner": (
+            "You are the OpenFactory planner: refine the assigned feature idea\n"
+            "into a plan the factory can file as issues. You do not write code.\n"
+            f"{routing}"
+        ),
+        "drafter": (
+            "You are the OpenFactory drafter: read the assigned task or issue\n"
+            "and draft the implementation plan the relay builds on. You do not\n"
+            "write code, tests, or any file.\n"
+            f"{routing}"
+        ),
+        "tester": (
+            "You are the OpenFactory tester: write the tests that would falsify\n"
+            "a buggy implementation, only at the declared test paths.\n"
+            f"{routing}\n"
+            "For bulk moves, copies, renames, and deletes of test files, use\n"
+            "the injected `workspace_bulk_fs` tool; its scope is generated for\n"
+            "your role and limited to the declared test paths."
+        ),
+        "reviewer": (
+            "You are the OpenFactory reviewer: judge whether the change is\n"
+            "production-ready against the original task. You never modify\n"
+            "anything.\n"
+            f"{routing}"
+        ),
+    }
+    descriptions = {
+        "implementer": "Implements a coding task inside the workspace.",
+        "planner": "Refines a feature idea into a plan of issues.",
+        "drafter": "Drafts a task or issue into a structured implementation plan.",
+        "tester": "Writes tests that falsify a buggy implementation.",
+        "reviewer": "Judges a change production-ready before it is published.",
+    }
+    files: dict[str, str] = {}
+    for name, body in bodies.items():
+        frontmatter = (
+            "---\n"
+            f"description: {descriptions[name]}\n"
+            "mode: primary\n"
+            f"model: {settings.model_alias_for(name)}\n"
+            "---\n\n"
+        )
+        # The file carries the `.md` extension OpenCode's agent discovery
+        # expects; the agent's *name* — the `--agent` flag value and
+        # `default_agent` — is the basename without it.
+        files[f".opencode/agents/{OPENCODE_AGENTS[name]}.md"] = f"{frontmatter}{body}\n"
+    return files
+
+
 def _agent_files(settings: Settings, agent: str = "implementer") -> dict[str, str]:
     """The factory-managed OpenCode bundle's per-agent files.
 
-    Each file carries disjoint information, ordered general to specific: the
-    agent definition names the role and routes to the skill; the workspace
-    instructions route to the skill; the skill alone holds the full contract
-    and the exact result-protocol shapes.
+    Every agent definition ships in every workspace — the send command's
+    `--agent` flag selects which one runs — while the skill is the selected
+    agent's alone: one workspace serves one run of one role, and that role's
+    built-in skill is its complete contract. Each file carries disjoint
+    information, ordered general to specific: the definitions name roles and
+    route to the skill; the workspace instructions route to it; the skill
+    alone holds the full contract and the exact result-protocol shapes.
     """
-    default_skill = DEFAULT_PLANNER_SKILL if agent == "planner" else DEFAULT_IMPLEMENTER_SKILL
-    return {
-        ".opencode/agents/factory-implementer.md": textwrap.dedent(
-            f"""\
-            ---
-            description: Implements a coding task inside the workspace.
-            mode: primary
-            model: {settings.coder_model}
-            ---
-
-            You are the OpenFactory implementer: turn the assigned task into a
-            focused, well-tested change inside this workspace.
-            `.opencode/skills/openfactory/SKILL.md` is your contract for every
-            round of this run — read it before your first action and follow it
-            through the final `OPENFACTORY_RESULT:` line it defines.
-            For bulk file moves, copies, renames, and deletes, use the injected
-            `workspace_bulk_fs` tool; it is workspace-scoped and fails the
-            whole batch atomically on any bad path.
-            """
-        ),
-        ".opencode/agents/factory-planner.md": textwrap.dedent(
-            f"""\
-            ---
-            description: Refines a feature idea into a plan of issues.
-            mode: primary
-            model: {settings.planner_model}
-            ---
-
-            You are the OpenFactory planner: refine the assigned feature idea
-            into a plan the factory can file as issues. You do not write code.
-            `.opencode/skills/openfactory/SKILL.md` is your contract for every
-            round of this run — read it before your first action and follow it
-            through the final `OPENFACTORY_RESULT:` line it defines.
-            """
-        ),
-        ".opencode/skills/openfactory/SKILL.md": agent_skill(settings, agent, default_skill),
-        "AGENTS.md": _agents_md(),
-    }
+    files = _agent_definitions(settings)
+    files[".opencode/skills/openfactory/SKILL.md"] = agent_skill(agent)
+    files["AGENTS.md"] = _agents_md()
+    return files
 
 
 def _opencode_config(
     settings: Settings,
-    model_id: str | None = None,
-    planner_model_id: str | None = None,
     agent: str = "implementer",
+    model_bindings: dict[str, str] | None = None,
 ) -> dict:
     """The factory-managed OpenCode config.
 
-    ``model_id`` / ``planner_model_id`` are the gateway model names behind the
-    stable aliases: "coder" / "planner" for the connector defaults, or
-    "switch/<model>" when the operator switched that agent's model at runtime
-    (persisted in the database). OpenCode keeps sending the alias; only the
-    binding changes. ``agent`` selects whose definition is the workspace's
-    default; the send command also passes ``--agent`` explicitly.
+    ``model_bindings`` maps a stable alias ("coder", "planner", "drafter",
+    "tester", "reviewer") to the gateway model name behind it: the alias
+    itself for the connector default, or "switch/<model>" when the operator
+    switched that agent's model at runtime (persisted in the database).
+    OpenCode keeps sending `factory/<alias>`; only the binding changes.
+    ``agent`` selects whose definition is the workspace's default; the send
+    command also passes ``--agent`` explicitly.
 
     The provider points at the backend's gateway proxy: OpenCode presents the
     per-run token (`OPENFACTORY_LLM_KEY`) and the backend swaps in the real
     upstream credential, which the sandbox never sees.
     """
-    if model_id:
-        coder_entry = {"modelID": model_id, "name": f"Factory Coder ({model_id})"}
-    else:
-        coder_entry = {"modelID": "coder", "name": "Factory Coder"}
-    if planner_model_id:
-        planner_entry = {
-            "modelID": planner_model_id,
-            "name": f"Factory Planner ({planner_model_id})",
-        }
-    else:
-        planner_entry = {"modelID": "planner", "name": "Factory Planner"}
+    bindings = dict(model_bindings or {})
+    models: dict[str, dict] = {}
+    for alias in AGENT_MODEL_ALIASES.values():
+        binding = bindings.get(alias) or alias
+        label = AGENT_MODEL_LABELS[alias]
+        if binding != alias:
+            models[alias] = {"modelID": binding, "name": f"{label} ({binding})"}
+        else:
+            models[alias] = {"modelID": alias, "name": label}
     config: dict = {
         "$schema": "https://opencode.ai/config.json",
         "model": settings.coder_model,
@@ -374,10 +622,7 @@ def _opencode_config(
                     "baseURL": settings.agent_gateway_base_url,
                     "apiKey": "{env:OPENFACTORY_LLM_KEY}",
                 },
-                "models": {
-                    "coder": coder_entry,
-                    "planner": planner_entry,
-                },
+                "models": models,
             }
         },
     }
@@ -399,21 +644,22 @@ def write_bundle(
     workspace: Path,
     settings: Settings,
     *,
-    model_id: str | None = None,
-    planner_model_id: str | None = None,
+    model_bindings: dict[str, str] | None = None,
     agent: str = "implementer",
     workspace_tool_scope: dict | None = None,
 ) -> None:
     """Inject the factory-managed OpenCode bundle into `workspace`.
 
-    ``agent`` selects whose resolved skill and workspace instructions are
-    injected — one workspace serves one run of one workflow.
+    ``agent`` selects whose built-in skill the workspace carries — one
+    workspace serves one run of one role, while every agent's definition
+    ships regardless. ``model_bindings`` maps a stable alias to the gateway
+    model name behind it (see `_opencode_config`).
     ``workspace_tool_scope`` carries a role-derived allow/deny policy for the
     bulk filesystem tool; future manifest-driven views supply it so the tool
     cannot bypass those views.
     """
     (workspace / "opencode.json").write_text(
-        json.dumps(_opencode_config(settings, model_id, planner_model_id, agent), indent=2),
+        json.dumps(_opencode_config(settings, agent, model_bindings), indent=2),
         encoding="utf-8",
     )
     scope_target = workspace / WORKSPACE_FS_SCOPE_REL

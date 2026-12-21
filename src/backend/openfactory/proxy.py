@@ -2,11 +2,12 @@
 
 Every sandboxed agent call passes through here. The sandbox presents a
 per-run gateway token (``tokens.py``); this proxy validates it, rewrites the
-stable model aliases (``coder``/``planner``/``switch/*``) to the concrete
-upstream model, attaches the real provider credential and the connector's
-session header, and streams the response back. The provider key never
-crosses the sandbox boundary — the token is the only secret the sandbox
-holds, and it is only useful against this process.
+stable model aliases (``coder``/``planner``/``drafter``/``tester``/
+``reviewer``/``switch/*``) to the concrete upstream model, attaches the real
+provider credential and the connector's session header, and streams the
+response back. The provider key never crosses the sandbox boundary — the
+token is the only secret the sandbox holds, and it is only useful against
+this process.
 
 This replaces the previous LiteLLM sidecar: one fewer container, one fewer
 database, and no second proxy hop in front of the provider's own gateway.
@@ -92,6 +93,12 @@ def resolve_model(settings: Settings, model: str) -> str:
         return settings.coder_model_id
     if model == "planner":
         return settings.planner_model_id
+    if model == "drafter":
+        return settings.drafter_model_id
+    if model == "tester":
+        return settings.tester_model_id
+    if model == "reviewer":
+        return settings.reviewer_model_id
     if model.startswith("switch/"):
         return model[len("switch/") :]
     return model

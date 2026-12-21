@@ -401,5 +401,9 @@ class PublicConfig(BaseModel):
     missing: list[str] = Field(default_factory=list)
     runtime_connected: bool = False
     repo_connected: bool = False
+    # Every agent the factory runs, keyed by name: the roster behind
+    # `/api/agents`, so a cockpit can list and route to them without the
+    # heavier skill/model payload.
+    agents: list[str] = Field(default_factory=list)
     runtimes: list[RuntimeOption] = Field(default_factory=list)
     model_connectors: list[ConnectorOption] = Field(default_factory=list)

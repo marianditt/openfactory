@@ -337,5 +337,8 @@ def test_resolve_model_rewrites_aliases() -> None:
     settings = Settings(_env_file=None, testing=True)
     assert resolve_model(settings, "coder") == settings.coder_model_id
     assert resolve_model(settings, "planner") == settings.planner_model_id
+    assert resolve_model(settings, "drafter") == settings.drafter_model_id
+    assert resolve_model(settings, "tester") == settings.tester_model_id
+    assert resolve_model(settings, "reviewer") == settings.reviewer_model_id
     assert resolve_model(settings, "switch/kimi-k3") == "kimi-k3"
     assert resolve_model(settings, "glm-5.3") == "glm-5.3"

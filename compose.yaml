@@ -24,9 +24,6 @@ services:
       OPENFACTORY_AGENT_NETWORK: openfactory-agent
       OPENFACTORY_AGENT_GATEWAY_BASE_URL: http://backend:8000/gateway/v1
       OPENFACTORY_PLUGIN_PATH: /plugins
-      # Per-agent skills: the backend seeds the defaults here on startup and
-      # an operator's edit always wins.
-      OPENFACTORY_SKILLS_DIR: /skills
       # The generated state dir, mounted read-write so cockpit setup can persist
       # secrets back to the canonical .env file.
       OPENFACTORY_STATE_DIR: /state
@@ -41,7 +38,6 @@ services:
       - ./.openfactory:/state
       - ${PWD}:${PWD}:ro
       - ./.openfactory/openfactory_plugins:/plugins:ro
-      - ./.openfactory/skills:/skills
       - /var/run/docker.sock:/var/run/docker.sock
     ports:
       - "${OPENFACTORY_API_PORT:-8000}:8000"

@@ -19,8 +19,12 @@ from openfactory.agents.runtime import (
 )
 from openfactory.config import Settings
 from openfactory.opencode.bundle import (
+    DEFAULT_DRAFTER_SKILL,
     DEFAULT_IMPLEMENTER_SKILL,
     DEFAULT_PLANNER_SKILL,
+    DEFAULT_REVIEWER_SKILL,
+    DEFAULT_TESTER_SKILL,
+    FACTORY_AGENT_SKILLS,
     agent_skill,
     parse_result,
     workspace_fs_plugin_source,
@@ -229,31 +233,97 @@ def test_planner_skill_sets_the_planning_policy() -> None:
     assert "in-scope section" in skill
 
 
-def test_agent_skill_prefers_the_operator_file(tmp_path: Path) -> None:
-    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
-    assert (
-        agent_skill(settings, "implementer", DEFAULT_IMPLEMENTER_SKILL) == DEFAULT_IMPLEMENTER_SKILL
-    )
+def test_agent_skill_is_an_immutable_builtin() -> None:
+    """Every factory agent's skill is a built-in constant, resolved by name.
 
-    custom = tmp_path / "skills" / "implementer" / "SKILL.md"
-    custom.parent.mkdir(parents=True)
-    custom.write_text("# My own skill\n\nBe terse.\n", encoding="utf-8")
-    assert agent_skill(settings, "implementer", DEFAULT_IMPLEMENTER_SKILL) == (
-        "# My own skill\n\nBe terse.\n"
-    )
-
-    # An empty file falls back to the default rather than blanking the skill.
-    custom.write_text("   \n", encoding="utf-8")
-    assert (
-        agent_skill(settings, "implementer", DEFAULT_IMPLEMENTER_SKILL) == DEFAULT_IMPLEMENTER_SKILL
-    )
+    There is no operator-writable artifact behind it: the settings page, the
+    bundle writer, and every run share this one source unchanged.
+    """
+    for name, skill in FACTORY_AGENT_SKILLS.items():
+        assert agent_skill(name) == skill
+    # Unknown agents are rejected loudly, never silently defaulted.
+    with pytest.raises(ValueError, match="unknown factory agent"):
+        agent_skill("builder")
 
 
-def test_write_bundle_injects_the_resolved_skill(tmp_path: Path) -> None:
-    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
-    custom = tmp_path / "skills" / "implementer" / "SKILL.md"
-    custom.parent.mkdir(parents=True)
-    custom.write_text("# Operator skill\n\nNever run tests yourself.\n", encoding="utf-8")
+def test_every_factory_agent_has_a_self_contained_skill() -> None:
+    """Each skill carries its role's whole contract — boundaries, the
+    one-question-per-round policy, and the exact result-protocol shapes —
+    and never defers to another document or a no-op judgment of itself."""
+    skills = {
+        "implementer": DEFAULT_IMPLEMENTER_SKILL,
+        "drafter": DEFAULT_DRAFTER_SKILL,
+        "tester": DEFAULT_TESTER_SKILL,
+        "reviewer": DEFAULT_REVIEWER_SKILL,
+        "planner": DEFAULT_PLANNER_SKILL,
+    }
+    # Each skill names the role it binds its reader to.
+    role_names = {
+        "implementer": "coding agent",
+        "drafter": "drafter",
+        "tester": "tester",
+        "reviewer": "reviewer",
+        "planner": "planner",
+    }
+    for name, skill in skills.items():
+        assert role_names[name] in skill.lower()
+        assert "OPENFACTORY_RESULT:" in skill
+        assert "see the" not in skill
+        assert "agent definition" not in skill
+        # No skill asks whether to no-op, and none carries a self-judgment
+        # field: skipping decisions belong to the relay, not the agent.
+        assert "no-op" not in skill.lower()
+        assert "noop" not in skill.lower()
+
+
+def test_the_relay_skills_set_their_role_contracts() -> None:
+    drafter = " ".join(DEFAULT_DRAFTER_SKILL.split())
+    tester = " ".join(DEFAULT_TESTER_SKILL.split())
+    reviewer = " ".join(DEFAULT_REVIEWER_SKILL.split())
+
+    # The drafter plans: structured, falsifiable, never a file it writes.
+    assert "never write code, tests, or any file" in drafter
+    assert "one question per round" in drafter
+    assert "never delivered to another agent as a fresh prompt" in drafter
+    assert '"implementation_plan"' in drafter
+    assert '"acceptance_criteria"' in drafter
+    assert '"known_bugs"' in drafter
+    assert '"pseudo_code"' in drafter
+    assert "guidance only" in drafter
+
+    # The tester writes only declared test paths, aiming to falsify.
+    assert "only at the run's declared test paths" in tester
+    assert "workspace_bulk_fs" in tester
+    assert "limited to the declared test paths" in tester
+    assert "would falsify" in tester
+    assert "one question per round" in tester
+    assert '"changed_files"' in tester
+
+    # The reviewer: the prompt is authoritative, the plan context only, and
+    # the verdict is binary.
+    assert "authoritative" in reviewer
+    assert "context only" in reviewer
+    assert "may — and should — reject" in reviewer
+    assert "Never accept workarounds or deferred work" in reviewer
+    assert "one question per round" in reviewer
+    assert "not a verdict" in reviewer
+    assert '"approved"' in reviewer
+    assert '"drafter"' in reviewer
+    assert '"tester"' in reviewer
+    assert '"implementer"' in reviewer
+    assert "never reject without naming what must change" in reviewer
+
+
+def test_write_bundle_injects_the_builtin_skill_not_an_operator_file(
+    tmp_path: Path,
+) -> None:
+    """No operator-writable artifact exists behind a skill: even a file
+    planted where the old override machinery looked never changes what a
+    run sees — the bundle always carries the factory's built-in skill."""
+    settings = Settings(_env_file=None, state_dir=tmp_path / "state")
+    planted = tmp_path / "state" / "skills" / "implementer" / "SKILL.md"
+    planted.parent.mkdir(parents=True)
+    planted.write_text("# Operator skill\n\nNever run tests yourself.\n", encoding="utf-8")
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -262,7 +332,7 @@ def test_write_bundle_injects_the_resolved_skill(tmp_path: Path) -> None:
     injected = (workspace / ".opencode" / "skills" / "openfactory" / "SKILL.md").read_text(
         encoding="utf-8"
     )
-    assert injected == "# Operator skill\n\nNever run tests yourself.\n"
+    assert injected == DEFAULT_IMPLEMENTER_SKILL
     # The workspace instructions route to the skill — the one contract.
     agents_md = (workspace / "AGENTS.md").read_text(encoding="utf-8")
     assert ".opencode/skills/openfactory/SKILL.md" in agents_md
@@ -277,7 +347,7 @@ def test_the_bundle_has_one_source_per_fact(tmp_path: Path) -> None:
     """Policies and protocol shapes live in the skill alone; the agent
     definition and the workspace instructions only name the role and route to
     it, so the agent never meets the same information twice."""
-    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
+    settings = Settings(_env_file=None)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     write_bundle(workspace, settings)
@@ -310,16 +380,16 @@ def test_the_bundle_has_one_source_per_fact(tmp_path: Path) -> None:
 
 def test_write_bundle_binds_the_switched_model(tmp_path: Path) -> None:
 
-    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
+    settings = Settings(_env_file=None)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
 
     write_bundle(workspace, settings)
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
-    coder = config["providers"]["factory"]["models"]["coder"]
-    assert coder["modelID"] == "coder"
+    models = config["providers"]["factory"]["models"]
+    assert models["coder"]["modelID"] == "coder"
 
-    write_bundle(workspace, settings, model_id="switch/kimi-k3")
+    write_bundle(workspace, settings, model_bindings={"coder": "switch/kimi-k3"})
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
     coder = config["providers"]["factory"]["models"]["coder"]
     # The OpenCode alias stays `factory/coder`; only its binding moves to the
@@ -328,10 +398,48 @@ def test_write_bundle_binds_the_switched_model(tmp_path: Path) -> None:
     assert config["model"] == settings.coder_model
 
 
+def test_write_bundle_binds_only_the_switched_agents_alias(tmp_path: Path) -> None:
+    """A per-agent switch rewrites exactly one binding: every other agent's
+    entry keeps the stable alias, so a switch never reshapes the picker."""
+    settings = Settings(_env_file=None)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    write_bundle(
+        workspace,
+        settings,
+        model_bindings={"drafter": "switch/kimi-k3"},
+        agent="drafter",
+    )
+    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    models = config["providers"]["factory"]["models"]
+    assert models["drafter"]["modelID"] == "switch/kimi-k3"
+    for alias in ("coder", "planner", "tester", "reviewer"):
+        assert models[alias]["modelID"] == alias
+        assert models[alias]["name"] == f"Factory {alias.title()}"
+
+
+def test_write_bundle_lists_every_agent_in_the_picker(tmp_path: Path) -> None:
+    """The provider's model picker carries one entry per factory agent,
+    labeled and bound to the stable alias by default."""
+    settings = Settings(_env_file=None)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    write_bundle(workspace, settings)
+
+    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    models = config["providers"]["factory"]["models"]
+    assert set(models) == {"coder", "planner", "drafter", "tester", "reviewer"}
+    assert models["coder"]["name"] == "Factory Coder"
+    assert models["drafter"]["name"] == "Factory Drafter"
+    assert models["tester"]["name"] == "Factory Tester"
+    assert models["reviewer"]["name"] == "Factory Reviewer"
+
+
 def test_write_bundle_denies_shell_and_network_tools(tmp_path: Path) -> None:
     """The agent never gets a shell or web access; the gate owns checks, the
     backend owns git, and `--auto` never overrides a configured deny."""
-    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
+    settings = Settings(_env_file=None)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     write_bundle(workspace, settings)
@@ -356,7 +464,7 @@ def test_write_bundle_injects_the_workspace_fs_tool(tmp_path: Path) -> None:
     The tool is a factory-managed plugin in the workspace bundle — not part of
     the operator's own OpenCode config — and never adds shell or network access.
     """
-    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
+    settings = Settings(_env_file=None)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     write_bundle(workspace, settings)
@@ -393,7 +501,7 @@ def test_write_bundle_injects_the_workspace_fs_tool(tmp_path: Path) -> None:
 
 def test_workspace_fs_scope_override_cannot_unlock_protected_paths(tmp_path: Path) -> None:
     """Manifest/view code can narrow the tool, but never widen it to factory files."""
-    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
+    settings = Settings(_env_file=None)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     write_bundle(
@@ -434,11 +542,7 @@ def test_workspace_fs_plugin_guards_escapes_and_applies_atomically() -> None:
 
 
 def test_write_bundle_planner_agent(tmp_path: Path) -> None:
-    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
-    custom = tmp_path / "skills" / "planner" / "SKILL.md"
-    custom.parent.mkdir(parents=True)
-    custom.write_text("# Operator planner skill\n\nInterview well.\n", encoding="utf-8")
-
+    settings = Settings(_env_file=None)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     write_bundle(workspace, settings, agent="planner")
@@ -446,7 +550,7 @@ def test_write_bundle_planner_agent(tmp_path: Path) -> None:
     injected = (workspace / ".opencode" / "skills" / "openfactory" / "SKILL.md").read_text(
         encoding="utf-8"
     )
-    assert injected == "# Operator planner skill\n\nInterview well.\n"
+    assert injected == DEFAULT_PLANNER_SKILL
     agents_md = (workspace / "AGENTS.md").read_text(encoding="utf-8")
     assert ".opencode/skills/openfactory/SKILL.md" in agents_md
     planner_md = (workspace / ".opencode" / "agents" / "factory-planner.md").read_text(
@@ -468,12 +572,117 @@ def test_write_bundle_planner_agent(tmp_path: Path) -> None:
     ]
 
 
+def test_write_bundle_tester_agent(tmp_path: Path) -> None:
+    """The tester writes tests, so it carries the bulk tool — scoped to its
+    role — plus its own skill, while every definition still ships."""
+    settings = Settings(_env_file=None)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    write_bundle(workspace, settings, agent="tester")
+
+    injected = (workspace / ".opencode" / "skills" / "openfactory" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert injected == DEFAULT_TESTER_SKILL
+    tester_md = (workspace / ".opencode" / "agents" / "factory-tester.md").read_text(
+        encoding="utf-8"
+    )
+    assert f"model: {settings.tester_model}" in tester_md
+    assert "declared test paths" in tester_md
+    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    assert config["default_agent"] == "factory-tester"
+    assert config["providers"]["factory"]["models"]["tester"]["modelID"] == "tester"
+    # The tester may mutate files: the tool ships, scoped by role.
+    assert (workspace / ".opencode/plugins/workspace-fs/index.ts").exists()
+    scope = json.loads(
+        (workspace / ".opencode/workspace-fs.scope.json").read_text(encoding="utf-8")
+    )
+    assert scope["role"] == "tester"
+    assert scope["read_only"] is False
+    assert {"action": "workspace_bulk_fs", "resource": "*", "effect": "allow"} in config[
+        "permissions"
+    ]
+
+
+def test_write_bundle_read_only_relay_agents(tmp_path: Path) -> None:
+    """The drafter and the reviewer read and judge; their bundles carry their
+    own skills, no mutation tool, and an explicit tool deny."""
+    settings = Settings(_env_file=None)
+    for agent, skill, alias in (
+        ("drafter", DEFAULT_DRAFTER_SKILL, settings.drafter_model),
+        ("reviewer", DEFAULT_REVIEWER_SKILL, settings.reviewer_model),
+    ):
+        workspace = tmp_path / f"workspace-{agent}"
+        workspace.mkdir()
+        write_bundle(workspace, settings, agent=agent)
+
+        injected = (
+            workspace / ".opencode" / "skills" / "openfactory" / "SKILL.md"
+        ).read_text(encoding="utf-8")
+        assert injected == skill
+        definition = (
+            workspace / ".opencode" / "agents" / f"factory-{agent}.md"
+        ).read_text(encoding="utf-8")
+        assert f"model: {alias}" in definition
+        config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+        assert config["default_agent"] == f"factory-{agent}"
+        assert config["providers"]["factory"]["models"][agent]["modelID"] == agent
+        # Read-only roles: the mutation tool never ships, and its use is
+        # denied even if a model tries it anyway.
+        assert not (workspace / ".opencode/plugins/workspace-fs/index.ts").exists()
+        assert not (workspace / ".opencode/workspace-fs.scope.json").exists()
+        assert {"action": "workspace_bulk_fs", "resource": "*", "effect": "deny"} in config[
+            "permissions"
+        ]
+
+
+def test_write_bundle_ships_every_agent_definition(tmp_path: Path) -> None:
+    """Every agent's definition ships in every workspace — the send command's
+    `--agent` flag selects which one runs — while the skill is the selected
+    agent's alone."""
+    settings = Settings(_env_file=None)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    write_bundle(workspace, settings, agent="reviewer")
+
+    agents_dir = workspace / ".opencode" / "agents"
+    shipped = {path.name for path in agents_dir.iterdir()}
+    assert shipped == {
+        "factory-implementer.md",
+        "factory-planner.md",
+        "factory-drafter.md",
+        "factory-tester.md",
+        "factory-reviewer.md",
+    }
+    # Each definition rides its own alias.
+    implementer_md = (agents_dir / "factory-implementer.md").read_text(encoding="utf-8")
+    assert "model: factory/coder" in implementer_md
+    planner_md = (agents_dir / "factory-planner.md").read_text(encoding="utf-8")
+    assert "model: factory/planner" in planner_md
+    drafter_md = (agents_dir / "factory-drafter.md").read_text(encoding="utf-8")
+    assert "model: factory/drafter" in drafter_md
+    tester_md = (agents_dir / "factory-tester.md").read_text(encoding="utf-8")
+    assert "model: factory/tester" in tester_md
+    reviewer_md = (agents_dir / "factory-reviewer.md").read_text(encoding="utf-8")
+    assert "model: factory/reviewer" in reviewer_md
+    # And the workspace carries only the selected agent's skill.
+    injected = (workspace / ".opencode" / "skills" / "openfactory" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert injected == DEFAULT_REVIEWER_SKILL
+
+
 def test_write_bundle_binds_the_planners_switched_model(tmp_path: Path) -> None:
-    settings = Settings(_env_file=None, skills_dir=tmp_path / "skills")
+    settings = Settings(_env_file=None)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
 
-    write_bundle(workspace, settings, planner_model_id="switch/haiku-cheap", agent="planner")
+    write_bundle(
+        workspace,
+        settings,
+        model_bindings={"planner": "switch/haiku-cheap"},
+        agent="planner",
+    )
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
     models = config["providers"]["factory"]["models"]
     # Only the planner's binding moves; the coder alias is untouched.
@@ -514,8 +723,8 @@ async def test_agent_send_uses_the_operators_model_choice(tmp_path: Path) -> Non
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
     coder = config["providers"]["factory"]["models"]["coder"]
     assert coder["modelID"] == "switch/kimi-k3"
-    # And the session key covers both agents' aliases plus the switched model.
-    assert keys.issued[0][3] == ["coder", "planner", "switch/*"]
+    # And the session key covers every agent's alias plus the switched model.
+    assert keys.issued[0][3] == ["coder", "planner", "drafter", "tester", "reviewer", "switch/*"]
 
 
 async def test_agent_send_without_an_override_keeps_the_default(tmp_path: Path) -> None:
@@ -734,8 +943,8 @@ async def test_open_creates_the_instance_and_reattaches(tmp_path: Path) -> None:
     # Reattaching must not mint a second key.
     assert len(keys.issued) == 1
     assert keys.issued[0][2] == "24h"  # the per-instance TTL
-    # Session keys cover both agents' aliases and the runtime-switch namespace.
-    assert keys.issued[0][3] == ["coder", "planner", "switch/*"]
+    # Session keys cover every agent's alias and the runtime-switch namespace.
+    assert keys.issued[0][3] == ["coder", "planner", "drafter", "tester", "reviewer", "switch/*"]
 
 
 async def test_send_mounts_the_session_and_labels_the_container(tmp_path: Path) -> None:

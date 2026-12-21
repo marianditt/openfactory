@@ -46,12 +46,27 @@ KEY_MODEL_CONNECTOR = "model_connector"
 KEY_MODEL_BASE_URL = "zen_base_url"
 KEY_MODEL_CODER = "zen_coder_model"
 KEY_MODEL_PLANNER = "zen_planner_model"
+KEY_MODEL_DRAFTER = "zen_drafter_model"
+KEY_MODEL_TESTER = "zen_tester_model"
+KEY_MODEL_REVIEWER = "zen_reviewer_model"
 
 # The generated `.env` variable names the cockpit writes for the model preset.
 ENV_MODEL_CONNECTOR = "OPENFACTORY_MODEL_CONNECTOR"
 ENV_ZEN_BASE_URL = "OPENFACTORY_ZEN_BASE_URL"
 ENV_ZEN_CODER_MODEL = "OPENFACTORY_ZEN_CODER_MODEL"
 ENV_ZEN_PLANNER_MODEL = "OPENFACTORY_ZEN_PLANNER_MODEL"
+ENV_ZEN_DRAFTER_MODEL = "OPENFACTORY_ZEN_DRAFTER_MODEL"
+ENV_ZEN_TESTER_MODEL = "OPENFACTORY_ZEN_TESTER_MODEL"
+ENV_ZEN_REVIEWER_MODEL = "OPENFACTORY_ZEN_REVIEWER_MODEL"
+
+# The coder-class relay agents of the implement workflow: each rides its own
+# alias behind the preset's coder default and stays separately switchable.
+# The mapping carries each agent's settings/database key and `.env` name.
+CODER_CLASS_AGENTS = {
+    "drafter": (KEY_MODEL_DRAFTER, ENV_ZEN_DRAFTER_MODEL),
+    "tester": (KEY_MODEL_TESTER, ENV_ZEN_TESTER_MODEL),
+    "reviewer": (KEY_MODEL_REVIEWER, ENV_ZEN_REVIEWER_MODEL),
+}
 
 
 class SetupError(ValueError):
@@ -96,6 +111,9 @@ def _seed(settings: Settings) -> dict[str, str]:
         KEY_MODEL_BASE_URL: settings.zen_base_url,
         KEY_MODEL_CODER: settings.zen_coder_model,
         KEY_MODEL_PLANNER: settings.zen_planner_model,
+        KEY_MODEL_DRAFTER: settings.zen_drafter_model,
+        KEY_MODEL_TESTER: settings.zen_tester_model,
+        KEY_MODEL_REVIEWER: settings.zen_reviewer_model,
     }
 
 
@@ -124,6 +142,9 @@ async def hydrate_factory_settings(settings: Settings, store: Store) -> None:
         settings.zen_coder_model = stored[KEY_MODEL_CODER]
     if stored.get(KEY_MODEL_PLANNER):
         settings.zen_planner_model = stored[KEY_MODEL_PLANNER]
+    for model_key, _env_name in CODER_CLASS_AGENTS.values():
+        if stored.get(model_key):
+            setattr(settings, model_key, stored[model_key])
 
 
 def _update_env(path: Path, values: dict[str, str]) -> None:
@@ -230,6 +251,9 @@ def _update_manifest(settings: Settings) -> None:
     manifest.models.zen_base_url = settings.zen_base_url
     manifest.models.zen_coder_model = settings.zen_coder_model
     manifest.models.zen_planner_model = settings.zen_planner_model
+    manifest.models.zen_drafter_model = settings.zen_drafter_model
+    manifest.models.zen_tester_model = settings.zen_tester_model
+    manifest.models.zen_reviewer_model = settings.zen_reviewer_model
     save_manifest(manifest, path)
 
 
@@ -266,6 +290,14 @@ async def switch_model_connector(
         # The implementer follows the new preset's default model. The model
         # picker can change it (and preflights the choice live).
         await store.set_agent_model("implementer", connector.default_coder_model)
+        # The relay agents are coder-class work: they follow the preset's
+        # coder default so their aliases resolve on the new upstream, and
+        # stay separately switchable per agent afterwards.
+        for name, (model_key, env_name) in CODER_CLASS_AGENTS.items():
+            setattr(settings, model_key, connector.default_coder_model)
+            env_values[env_name] = connector.default_coder_model
+            db_values[model_key] = connector.default_coder_model
+            await store.set_agent_model(name, connector.default_coder_model)
     if connector.default_planner_model:
         settings.zen_planner_model = connector.default_planner_model
         env_values[ENV_ZEN_PLANNER_MODEL] = connector.default_planner_model

@@ -46,7 +46,7 @@ async def test_a_virtual_key_is_issued_scoped_and_revoked(tmp_path: Path) -> Non
 
 
 def test_session_keys_cover_every_agent_and_the_switch_namespace() -> None:
-    """One session key serves both agents' aliases, plus the namespace the
+    """One session key serves every agent's alias, plus the namespace the
     operator's model switch rides on."""
     assert switch_model_id("kimi-k3") == "switch/kimi-k3"
-    assert KEY_MODELS == ["coder", "planner", "switch/*"]
+    assert KEY_MODELS == ["coder", "planner", "drafter", "tester", "reviewer", "switch/*"]
