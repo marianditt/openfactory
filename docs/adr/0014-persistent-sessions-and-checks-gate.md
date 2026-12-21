@@ -1,6 +1,9 @@
 # ADR 0014 — Persistent agent sessions and the static-checks gate
 
-- Status: Accepted
+- Status: Accepted; the one-session-per-run half is superseded by
+  [ADR 0028](0028-per-agent-views-sessions-and-clarify-routing.md) — sessions are now
+  one per (run, agent), so relay roles never share a conversation; the gate's
+  mechanics are unchanged
 - Date: 2026-12-12
 
 ## Context
