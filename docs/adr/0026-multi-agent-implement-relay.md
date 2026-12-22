@@ -70,10 +70,13 @@ prepare → draft → tester → code → commit → rebase → checks → tests
 
 - **Rejections count on the gates' counter.** Gate failures and reviewer rejections
   share one failed-round counter, so the escalation decision is the single place the
-  human buys another cycle, whatever kept failing. The `escalation` interrupt names
-  the failing loop's `origin` — `checks`, `tests`, or `reviewer`. Continue is
-  loop-like: the count resets, a gate origin synthesizes implementer-only feedback
-  from the already-sanitized report, a reviewer origin reuses the reviewer's own
+  human buys another cycle, whatever kept failing. A failed `checks` or `tests` gate
+  loops back to the **drafter** with the report reduced to the implementer's view as
+  its relay section: the plan is revised, the tester rewrites its tests, and the
+  implementer re-codes — never an implementer fix round. The `escalation` interrupt
+  names the failing loop's `origin` — `checks`, `tests`, or `reviewer`. Continue is
+  loop-like: the count resets, a gate origin synthesizes drafter-led feedback from
+  the already-sanitized report, a reviewer origin reuses the reviewer's own
   sections, and the amended commit moves through rebase → checks → tests →
   `agent_review` again.
 

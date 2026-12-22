@@ -368,18 +368,19 @@ the Docker CLI with the compose plugin). Every gate round also gets a throwaway 
 - **precommit** (`checks` phase) runs on the rebased commit — lint, format, typecheck.
 - **prepush** (`tests` phase) runs after `checks` on the same commit — heavyweight suites.
 
-A fix round amends the single run commit, re-rebases and re-runs both gates. Every check runs
-(no early exit); failures are aggregated into a short report that is **reduced to the
-implementer's view** — the failing check names and at most the non-test source paths and
-lines they flag, fail closed — and sent back into the implementer's persistent session
-with fix instructions. Raw output, test paths, and test names never cross the barrier; the
+A failed gate loops back to the **drafter**, not the implementer: the relay re-runs
+drafter → tester → code and amends the single run commit, re-rebases and re-runs both gates.
+Every check runs (no early exit); failures are aggregated into a short report that is
+**reduced to the implementer's view** — the failing check names and at most the non-test
+source paths and lines they flag, fail closed — and folded into the drafter's relay section so
+the plan can be revised. Raw output, test paths, and test names never cross the barrier; the
 unsanitized report stays with the human and the event stream.
 
 Gate failures and reviewer rejections share one failed-round counter. After
 `OPENFACTORY_ESCALATION_THRESHOLD` failed rounds (default 3) the `escalation` node pauses on a
 `graph_decision` interrupt whose payload names the failing loop's `origin` — `checks`, `tests`,
 or `reviewer` — and offers **Continue** (resetting the count; a gate origin synthesizes
-implementer-only feedback from the already-sanitized report, a reviewer origin reuses the
+drafter-led relay feedback from the already-sanitized report, a reviewer origin reuses the
 reviewer's own sections) or **Cancel** (which ends the run as `cancelled`). Rebase conflicts go
 straight back to the agent and never count toward escalation.
 

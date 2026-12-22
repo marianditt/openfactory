@@ -888,21 +888,30 @@ async def test_prepare_enforces_the_layout_contract(settings: Settings) -> None:
         ]
 
 
-async def test_checks_failure_feeds_report_back_into_the_session(
+async def test_checks_failure_feeds_report_back_to_the_drafter(
     settings: Settings,
 ) -> None:
     settings.static_check_command = "make lint"
-    settings.escalation_threshold = 2  # authorize one fix round before escalating
+    settings.escalation_threshold = 2  # authorize one relay round before escalating
     settings.ensure_dirs()
     store = Store(settings.db_path)
     await store.init()
     recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
+    drafter = FakeDrafterAgent(settings)
+    tester = FakeTesterAgent(settings)
     gate = FakeGate(settings, fail_times=1)
 
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
         runner = GraphRunner(
-            settings, store, recorder, agent, checkpointer, gate=gate
+            settings,
+            store,
+            recorder,
+            agent,
+            checkpointer,
+            drafter=drafter,
+            tester=tester,
+            gate=gate,
         )
         run = await store.create_run(RunCreate(task="Add a lint-clean helper"))
         claimed = await store.claim_next()
@@ -913,14 +922,16 @@ async def test_checks_failure_feeds_report_back_into_the_session(
         assert finished is not None
         assert finished.status is RunStatus.SUCCEEDED
 
-        # The failing report went back through the same session as a fix
-        # round — sanitized to the implementer's view: the failure class
-        # survives, the raw gate output never reaches the session.
-        reports = [report for report in agent.sent_reports if report]
-        assert len(reports) == 1
-        assert reports[0].startswith('Check "static" failed.')
-        assert "fake failure #1" not in reports[0]
-        assert "No source finding survived the filter." in reports[0]
+        # The failing report went back to the drafter's own session as its
+        # relay section — sanitized to the implementer's view: the failure
+        # class survives, the raw gate output never reaches any session.
+        # The implementer never receives a fix prompt on this path.
+        assert agent.sent_reports == [None, None]
+        sections = [section for section in drafter.sent_feedback if section is not None]
+        assert len(sections) == 1
+        assert 'Check "static" failed.' in sections[0]
+        assert "fake failure #1" not in sections[0]
+        assert "No source finding survived the filter." in sections[0]
         # The full report stayed with the human-facing event stream.
         events = await store.list_events(run.id)
         published = [
@@ -932,9 +943,21 @@ async def test_checks_failure_feeds_report_back_into_the_session(
         ]
         assert published
         assert "fake failure #1" in published[0].data["report"]
-        # Every code entry reattaches the same instance/session.
+        # The failed gate looped back through drafter → tester → code,
+        # reattaching each role's own session.
+        assert drafter.opened == [run.id, run.id]
+        assert tester.opened == [run.id, run.id]
         assert agent.opened == [run.id, run.id]
         assert agent.closed == [run.id]
+        order = [
+            event.data["phase"]
+            for event in events
+            if event.type == "phase.started"
+        ]
+        assert order[:7] == [
+            "prepare", "draft", "tester", "code", "commit", "rebase", "checks",
+        ]
+        assert order[7:10] == ["draft", "tester", "code"]
 
         assert len(_gate_events(events, "checks")) == 2
         failed = [
@@ -979,19 +1002,20 @@ async def test_fix_rounds_amend_the_single_run_commit(settings: Settings) -> Non
     assert [event.data["amend"] for event in commits] == [False, True]
 
 
-async def test_checks_test_stage_fixes_before_push(settings: Settings) -> None:
+async def test_checks_test_stage_relays_before_publish(settings: Settings) -> None:
     settings.checks = [CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")]
-    settings.escalation_threshold = 2  # authorize one fix round before escalating
+    settings.escalation_threshold = 2  # authorize one relay round before escalating
     settings.ensure_dirs()
     store = Store(settings.db_path)
     await store.init()
     recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
+    drafter = FakeDrafterAgent(settings)
     gate = FakeGate(settings, fail_times=1)
 
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
         runner = GraphRunner(
-            settings, store, recorder, agent, checkpointer, gate=gate
+            settings, store, recorder, agent, checkpointer, drafter=drafter, gate=gate
         )
         run = await store.create_run(RunCreate(task="Add a tested helper"))
         claimed = await store.claim_next()
@@ -1002,15 +1026,16 @@ async def test_checks_test_stage_fixes_before_push(settings: Settings) -> None:
         assert finished is not None
         assert finished.status is RunStatus.SUCCEEDED
 
-        # One failed test round, one fix, then a passing test before done.
+        # One failed test round, one drafter-led relay, then a passing test.
         assert len(_gate_events(await store.list_events(run.id), "tests")) == 2
-        # The fix round reached the implementer sanitized: the failure
-        # class alone — the raw gate output never crosses the barrier.
-        reports = [report for report in agent.sent_reports if report]
-        assert len(reports) == 1
-        assert reports[0] == (
-            'Check "tests" failed.\nNo source finding survived the filter.'
-        )
+        # The reduced report reached the drafter's section; the implementer
+        # got no fix prompt — the raw gate output never crosses the barrier.
+        assert agent.sent_reports == [None, None]
+        sections = [section for section in drafter.sent_feedback if section is not None]
+        assert len(sections) == 1
+        assert 'Check "tests" failed.' in sections[0]
+        assert "No source finding survived the filter." in sections[0]
+        assert "fake failure #1" not in sections[0]
 
 
 async def test_checks_exhaustion_escalates_then_cancel_cancels(settings: Settings) -> None:
@@ -1071,7 +1096,7 @@ async def test_checks_exhaustion_escalates_then_cancel_cancels(settings: Setting
 async def test_three_unresolved_gate_failures_reach_the_default_threshold(
     settings: Settings,
 ) -> None:
-    """The unset threshold is 3: two failures authorize fix rounds, the third asks.
+    """The unset threshold is 3: two failures authorize relays, the third asks.
 
     The default is what production runs with, so it is pinned here: a single
     failing gate round must not escalate — only a third unresolved failure
@@ -1085,13 +1110,14 @@ async def test_three_unresolved_gate_failures_reach_the_default_threshold(
     await store.init()
     recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
+    drafter = FakeDrafterAgent(settings)
     gate = FakeGate(settings, fail_times=99)
 
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
         runner = GraphRunner(
-            settings, store, recorder, agent, checkpointer, gate=gate
+            settings, store, recorder, agent, checkpointer, drafter=drafter, gate=gate
         )
-        run = await store.create_run(RunCreate(task="Outlast the fix rounds"))
+        run = await store.create_run(RunCreate(task="Outlast the relay rounds"))
         claimed = await store.claim_next()
         assert claimed is not None
 
@@ -1105,18 +1131,19 @@ async def test_three_unresolved_gate_failures_reach_the_default_threshold(
         assert [item.kind.value for item in pending] == ["graph_decision"]
         assert "3 time(s)" in (pending[0].body or "")
         # The gate ran three failing rounds; only the first two reports went
-        # back into the session as authorized fix rounds.
+        # back to the drafter as authorized relay rounds.
         assert gate.calls["precommit"] == 3
-        # Both fix rounds reached the implementer sanitized — the failure
-        # class alone; the raw gate output, with its per-round numbering,
-        # stays with the human-facing decision instead.
-        reports = [report for report in agent.sent_reports if report]
-        assert len(reports) == 2
-        for report in reports:
-            assert report == (
-                'Check "static" failed.\nNo source finding survived the filter.'
-            )
-        assert "fake failure" not in "\n".join(reports)
+        # Both relays reached the drafter sanitized — the failure class
+        # alone; the raw gate output, with its per-round numbering, stays
+        # with the human-facing decision instead. The implementer got no
+        # fix prompt.
+        assert agent.sent_reports == [None, None, None]
+        sections = [section for section in drafter.sent_feedback if section is not None]
+        assert len(sections) == 2
+        for section in sections:
+            assert 'Check "static" failed.' in section
+            assert "No source finding survived the filter." in section
+        assert "fake failure" not in "\n".join(sections)
 
 
 async def test_continue_resets_the_gate_failure_count(settings: Settings) -> None:
@@ -1308,18 +1335,17 @@ async def test_escalation_free_text_is_not_an_action(settings: Settings) -> None
         assert cancelled_run.status is RunStatus.CANCELLED
 
 
-async def test_gate_escalation_continue_synthesizes_the_implementer_relay(
+async def test_gate_escalation_continue_synthesizes_the_drafter_relay(
     settings: Settings,
 ) -> None:
-    """Continue at a gate escalation re-runs the implementer alone, briefed.
+    """Continue at a gate escalation re-runs the drafter-led relay, briefed.
 
-    The gate's loop is the implementer's to close, so the Continue round
-    carries a synthesized implementer-only section — the report already
-    reduced to the implementer's view, never the raw gate output — and it
-    rides the relay's own scoping: no fix prompt is sent, the round after
-    it is an ordinary fix round with the report back as its prompt, and
-    the failed-round count restarts from zero, so the next pause needs a
-    full fresh batch of failures.
+    The gate's loop is the drafter's to close, so the Continue round
+    carries a synthesized drafter section — the report already reduced to
+    the implementer's view, never the raw gate output — and it rides the
+    relay's own scoping: no fix prompt is sent, and the failed-round count
+    restarts from zero, so the next pause needs a full fresh batch of
+    failures.
     """
     settings.static_check_command = "make lint"
     settings.escalation_threshold = 2
@@ -1328,10 +1354,13 @@ async def test_gate_escalation_continue_synthesizes_the_implementer_relay(
     await store.init()
     recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
+    drafter = FakeDrafterAgent(settings)
     gate = FakeGate(settings, fail_times=99)
 
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(settings, store, recorder, agent, checkpointer, gate=gate)
+        runner = GraphRunner(
+            settings, store, recorder, agent, checkpointer, drafter=drafter, gate=gate
+        )
         run = await store.create_run(RunCreate(task="Outlast one decision"))
         claimed = await store.claim_next()
         assert claimed is not None
@@ -1353,24 +1382,21 @@ async def test_gate_escalation_continue_synthesizes_the_implementer_relay(
         assert resumed is not None
         await runner.execute(resumed)
 
-        # The Continue round is the implementer's alone: no fix prompt —
-        # the report was consumed by the decision itself — and its relay
-        # section is the synthesized brief carrying the sanitized report,
-        # so the raw gate output never reaches the session.
-        assert [bool(report) for report in agent.sent_reports] == [
-            False,  # the first implementation round
-            True,  # the below-threshold fix round
-            False,  # the Continue round: the synthesized section, not a fix
-            True,  # the fresh batch's fix round
-        ]
-        assert [
-            section for section in agent.sent_feedback if section is not None
-        ] == [
+        # No fix prompt ever reaches the implementer: every gate failure
+        # is briefed into the drafter's relay section, including the
+        # synthesized Continue section carrying the sanitized report.
+        assert agent.sent_reports == [None, None, None, None]
+        sections = [section for section in drafter.sent_feedback if section is not None]
+        assert len(sections) == 3
+        assert "fake failure" not in "\n".join(sections)
+        assert sections[1] == (
             "The human chose Continue at the checks escalation, after "
-            "the gate failed 2 time(s). Make the gate pass in this "
-            "round.\n\n"
+            "the gate failed 2 time(s). Revise the plan so the "
+            "gate can pass in this round.\n\n"
             'Check "static" failed.\nNo source finding survived the filter.'
-        ]
+        )
+        assert 'Check "static" failed.' in sections[0]
+        assert 'Check "static" failed.' in sections[2]
         # The count restarted: the second pause arrived only after a full
         # fresh batch of failures, not on the very next one.
         assert gate.calls["precommit"] == 4

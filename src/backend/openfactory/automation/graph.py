@@ -40,17 +40,18 @@ gate report, which is reduced to the failure class and the source paths
 it flags before it reaches the session. The
 single run commit is rebased onto the latest selected base before both QA
 gates, so they judge the exact commit that will be published. A failing
-gate sends its report back into the same session and counts as a gate
-failure; a reviewer rejection counts on the same counter, so one
-threshold bounds every failure loop. Once it is reached an `escalation`
-interrupt — carrying the loop's `origin` (a gate's stage label or the
-reviewer) and its failure feedback, nothing like a clarify's
-`agent`/`return_to` routing — lets the human continue or cancel.
-Continue behaves as if the human were not in the loop: the count resets
-and the rejection relay re-runs — the reviewer's own sections, or a
-synthesized implementer-only section for a gate, spent once the relay
-closes — then the amended commit moves through rebase → checks → tests →
-`agent_review` again. A run cancelled at that decision can later be
+gate counts as a gate failure and loops back to the drafter so the plan
+can be revised before the relay re-runs (drafter → tester → implementer);
+a reviewer rejection counts on the same counter, so one threshold bounds
+every failure loop. Once it is reached an `escalation` interrupt —
+carrying the loop's `origin` (a gate's stage label or the reviewer) and
+its failure feedback, nothing like a clarify's `agent`/`return_to`
+routing — lets the human continue or cancel. Continue behaves as if the
+human were not in the loop: the count resets and the rejection relay
+re-runs — the reviewer's own sections, or a synthesized drafter-led
+relay for a gate, spent once the relay closes — then the amended commit
+moves through rebase → checks → tests → `agent_review` again. A run
+cancelled at that decision can later be
 resumed for verification only: the runner re-enters the checkpointed
 thread at `rebase` (as if `commit` had just finished) with the failure
 count kept, so the gates and the reviewer re-run against a
@@ -59,7 +60,7 @@ never with another agent fix round. Rebase conflicts are resolved autonomously b
 same session, are bounded by `checks_attempts`, and never escalate. Every
 node checks for cancellation on entry, so no separate guard phase is
 needed; side effects happen before their interrupt, so resuming never
-repeats a commit or a push; fix rounds amend the one run commit.
+repeats a commit or a push; failure-loop relays amend the one run commit.
 
 `agent_review` runs once both gates have passed: the read-only reviewer,
 with the full repository view, judges the run's whole diff against the
@@ -504,17 +505,18 @@ def build_graph(deps: GraphDeps, checkpointer):
         anything the drafter asked stays between it and the human. A done
         round validates the whole plan at once: an unshaped plan fails the
         run here, loudly, because a plan that silently drops a step is
-        worse than a run that stops. A rejection's relay re-enters this
-        same session with the reviewer's drafter section — a plan out of
-        line with the authoritative prompt is re-drafted against the same
-        task — and the re-validated plan rides the state into the relay's
-        downstream rounds.
+        worse than a run that stops. A rejection's relay or a failed QA
+        gate re-enters this same session with its drafter section — a plan
+        out of line with the authoritative prompt or the failing gate is
+        re-drafted against the same task — and the re-validated plan rides
+        the state into the relay's downstream rounds. The gate's report is
+        consumed here, so it never reaches the implementer as a fix prompt.
         """
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Drafting the plan", {"phase": "draft"})
-        # A rejection's relay round reaches this node only when the
-        # reviewer's feedback selected the drafter; the section is the
-        # round's whole input, never a fresh prompt from another role.
+        # A relay round reaches this node only when the reviewer's feedback
+        # or a failing gate selected the drafter; the section is the round's
+        # whole input, never a fresh prompt from another role.
         section = relay_section(state, DRAFTER)
 
         async def agent_emit(*args, **kwargs):
@@ -573,6 +575,11 @@ def build_graph(deps: GraphDeps, checkpointer):
                 # the asking role's own session.
                 "question_agent": DRAFTER,
                 "implementation_plan": None,
+                # A gate's report was folded into the drafter's section;
+                # consuming it here keeps it out of the implementer's fix
+                # prompt when this relay reaches `code`.
+                "check_report": None,
+                "check_stage": None,
             }
         if result.status != "done":
             raise RuntimeError(f"the drafter returned an unknown status: {result.status}")
@@ -605,6 +612,11 @@ def build_graph(deps: GraphDeps, checkpointer):
             "question": None,
             "question_agent": None,
             "implementation_plan": plan,
+            # A gate's report was folded into the drafter's section;
+            # consuming it here keeps it out of the implementer's fix
+            # prompt when this relay reaches `code`.
+            "check_report": None,
+            "check_stage": None,
             # The plan's goal names what the run is doing.
             "summary": result.summary or plan["goal"],
         }
@@ -848,8 +860,9 @@ def build_graph(deps: GraphDeps, checkpointer):
             else "Waiting for clarification",
             {"phase": "code", "status": result.status},
         )
-        # A fresh round commits and then runs both gates; a fix round does the
-        # same, since changing code after tests may invalidate earlier checks.
+        # A fresh round commits and then runs both gates; a failure-loop
+        # relay does the same, since changing code after tests may
+        # invalidate earlier checks.
         updates: RunState = {
             "agent_handle": handle.to_dict(),
             # Role-keyed: the implementer's session of this run, so a
@@ -1060,7 +1073,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         return updates
 
     async def _gate(state: RunState, phase: str, stage: str) -> RunState:
-        """Run one QA gate; on failure count it and authorize a fix round.
+        """Run one QA gate; on failure count it and authorize a drafter-led relay.
 
         Both gates run after the single post-commit rebase, so the work has
         already moved onto the latest base before any check executes. Stages
@@ -1167,6 +1180,17 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "report": report[:_REPORT_IN_EVENT],
             },
         )
+        # A failing gate loops back to the drafter so the plan can be
+        # revised before the relay re-runs (drafter → tester → implementer).
+        # The reduced report is folded into the drafter's section; the
+        # implementer never receives it as a fix prompt. The unsanitized
+        # report stays in state for the human's escalation decision.
+        sanitized = sanitize_report(report, workspace)
+        feedback = (
+            f"The {label} gate failed. Revise the implementation plan so "
+            f"the gate can pass in this round.\n\n"
+            f"{sanitized.strip()[:_REPORT_IN_EVENT]}"
+        )
         return {
             **updates,
             "check_report": report,
@@ -1175,6 +1199,12 @@ def build_graph(deps: GraphDeps, checkpointer):
             "check_stage": stage,
             "gate_failures": failures,
             "agent_handle": handle.to_dict(),
+            "review_feedback": {
+                DRAFTER: feedback,
+                TESTER: "none",
+                IMPLEMENTER: "none",
+            },
+            "relay_agents": [DRAFTER, TESTER, IMPLEMENTER],
         }
 
     async def checks(state: RunState) -> RunState:
@@ -1405,16 +1435,18 @@ def build_graph(deps: GraphDeps, checkpointer):
         commit moves through commit → rebase → checks → tests →
         agent_review again. A reviewer origin reuses the reviewer's own
         sections and their static selection, untouched; a gate origin
-        synthesizes the implementer-only feedback — the gate's loop is
-        the implementer's to close — carrying the report already reduced
-        to the implementer's view, so the round never depends on raw
-        gate output. Either way the feedback is scoped to this one
-        Continue: the relay spends it at `code`, and nothing downstream
-        re-consumes it. Cancel ends the run as cancelled at escalation,
-        which keeps it eligible to resume later for verification only.
+        synthesizes the drafter-led feedback — the gate's loop is the
+        drafter's to close — carrying the report already reduced to the
+        implementer's view, so the round never depends on raw gate
+        output. Either way the feedback is scoped to this one Continue:
+        the relay spends it at `draft` for a gate or at the reviewer's
+        selected role, and nothing downstream re-consumes it. Cancel ends
+        the run as cancelled at escalation, which keeps it eligible to
+        resume later for verification only.
         """
         run_id = state["run_id"]
         report = state.get("check_report") or ""
+        stage_of_failure = state.get("check_stage")
         sections = state.get("review_feedback") or None
         failures = state.get("gate_failures") or 0
         payload: dict = {
@@ -1422,12 +1454,12 @@ def build_graph(deps: GraphDeps, checkpointer):
             "choices": list(GATE_CHOICES),
             "destructive": list(GATE_DESTRUCTIVE),
         }
-        if report or not sections:
+        if stage_of_failure or report or not sections:
             # A failing gate reached the threshold; its report is the
             # failure feedback. Legacy or tampered state without either
             # lands here too, at the default gate, so the human still
             # gets the decision.
-            stage = state.get("check_stage") or PRECOMMIT
+            stage = stage_of_failure or PRECOMMIT
             origin = (
                 EscalationOrigin.TESTS if stage == PREPUSH else EscalationOrigin.CHECKS
             )
@@ -1436,7 +1468,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             payload["question"] = (
                 f"The agent did not make the {phase} gate pass "
                 f"{settings.escalation_threshold} time(s). Continue with "
-                f"the same agent, or cancel the run?\n\n"
+                f"the drafter-led relay, or cancel the run?\n\n"
                 f"{report.strip()[:_REPORT_IN_EVENT]}"
             )
             payload["origin"] = str(origin)
@@ -1488,27 +1520,25 @@ def build_graph(deps: GraphDeps, checkpointer):
         sanitized = sanitize_report(report, Path(state["workspace"]))
         synthesized = (
             f"The human chose Continue at the {phase} escalation, after "
-            f"the gate failed {failures} time(s). Make the gate pass in "
-            f"this round.\n\n{sanitized.strip()[:_REPORT_IN_EVENT]}"
+            f"the gate failed {failures} time(s). Revise the plan so the "
+            f"gate can pass in this round.\n\n{sanitized.strip()[:_REPORT_IN_EVENT]}"
         )
         return {
             "gate_failures": 0,
             # The report is spent here, already reduced to the
-            # implementer's view: left in state it would ride the next
-            # code round as a fix prompt, which wins over the relay's
-            # recode round — and the human's Continue would silently
-            # behave as one more unsupervised fix round.
+            # implementer's view and folded into the drafter's section:
+            # left in state it would ride the next code round as a fix
+            # prompt instead of going through the drafter-led relay.
             "check_report": None,
             "check_stage": None,
-            # The gate's loop is the implementer's alone: the synthesized
-            # section keeps the relay's scoping and clearing, and its
-            # content is already reduced to the implementer's view.
+            # Gate failures loop back to the drafter so the plan can be
+            # revised before the relay re-runs.
             "review_feedback": {
-                DRAFTER: "none",
+                DRAFTER: synthesized,
                 TESTER: "none",
-                IMPLEMENTER: synthesized,
+                IMPLEMENTER: "none",
             },
-            "relay_agents": [IMPLEMENTER],
+            "relay_agents": [DRAFTER, TESTER, IMPLEMENTER],
         }
 
     async def commit(state: RunState) -> RunState:
@@ -1747,7 +1777,9 @@ def build_graph(deps: GraphDeps, checkpointer):
             failures = state.get("gate_failures") or 0
             if failures >= settings.escalation_threshold:
                 return "escalation"
-            return "code"
+            # A failed gate loops back to the drafter so the plan can be
+            # revised before the implementer makes another attempt.
+            return "draft"
         return next_ok
 
     def after_checks(state: RunState) -> str:
@@ -1787,7 +1819,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         """Continue re-enters the relay the origin selected.
 
         A reviewer origin kept the rejection's own static selection; a
-        gate origin synthesized the implementer alone. Cancel never
+        gate origin synthesized the drafter-led relay. Cancel never
         routes — the node raised, and the runner ends the run.
         """
         remaining = state.get("relay_agents") or []
@@ -1849,12 +1881,13 @@ def build_graph(deps: GraphDeps, checkpointer):
     graph.add_conditional_edges(
         "checks",
         after_checks,
-        {"code": "code", "escalation": "escalation", "tests": "tests"},
+        {"draft": "draft", "code": "code", "escalation": "escalation", "tests": "tests"},
     )
     graph.add_conditional_edges(
         "tests",
         after_tests,
         {
+            "draft": "draft",
             "code": "code",
             "escalation": "escalation",
             "agent_review": "agent_review",
@@ -1880,10 +1913,11 @@ def build_graph(deps: GraphDeps, checkpointer):
         },
     )
     # Continue resets the failed-round count and re-enters the relay the
-    # origin selected — the reviewer's own agents, or the implementer a
-    # gate synthesized the feedback for, the report folded into that
-    # section already reduced to the implementer's view. Cancel ends the
-    # run in the node, eligible to resume later for verification only.
+    # origin selected — the reviewer's own agents, or the drafter-led
+    # relay a gate synthesized feedback for, the report folded into the
+    # drafter's section already reduced to the implementer's view. Cancel
+    # ends the run in the node, eligible to resume later for verification
+    # only.
     graph.add_conditional_edges(
         "escalation",
         after_escalation,

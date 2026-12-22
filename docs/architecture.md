@@ -199,8 +199,8 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    session — the same send, the same conversation — and the answer appears only in that agent's
    next prompt. A clarify never escalates and never counts as a failed round.
 10. `commit` records branch/sha and diff. The first round creates the run's single
-    commit — the tester's and the implementer's files in one commit; every fix round amends it,
-    so the published branch always shows one commit.
+    commit — the tester's and the implementer's files in one commit; every failure-loop relay
+    amends it, so the published branch always shows one commit.
 11. `rebase` moves that commit onto the latest selected base before either gate.
     If conflicts occur, the stopped rebase is left in place and the same implementer session resolves
     conflicted files (no git commands/questions); automation stages/continues the rebase. This repeats
@@ -213,15 +213,16 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       static strategies such as `npm run test/lint/typecheck`, `pytest`, `ruff`, `make lint/test`).
       The repo's saved checks for the stage run in the gate container. Failures increment a
       failed-round counter (since the run began or the human last chose Continue). A failing
-      report is sent back into the implementer's session as a fix prompt — reduced first to the
+      report loops back to the drafter's session as its relay section — reduced first to the
       implementer's view: the failing checks and at most the non-test source paths and lines
-      they flag. Raw output, test paths, and test names never cross, and the filter fails
-      closed; the unsanitized report stays with the human and the event stream.
+      they flag — so the plan is revised before the tester and the implementer re-run. Raw
+      output, test paths, and test names never cross, and the filter fails closed; the
+      unsanitized report stays with the human and the event stream.
     - When the counter reaches `OPENFACTORY_ESCALATION_THRESHOLD` (default 3), an `escalation`
       node raises a `graph_decision` interrupt carrying the loop's `origin` — `checks`, `tests`,
       or `reviewer` — and that loop's failure feedback, offering **Continue** or **Cancel**.
       Continue behaves as if the human were not in the loop: the count resets and the relay
-      re-runs (a gate origin synthesizes implementer-only feedback from the already-sanitized
+      re-runs (a gate origin synthesizes drafter-led feedback from the already-sanitized
       report; a reviewer origin reuses the reviewer's own sections and their static selection),
       then the amended commit moves through rebase → checks → tests → agent_review again.
       Cancel ends the run as `cancelled`, not `failed`.

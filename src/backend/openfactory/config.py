@@ -128,9 +128,9 @@ class Settings(BaseSettings):
     checks_auto: bool = False
     # Failed checks/tests rounds before the human is asked to continue or
     # cancel. The default lets a gate fail three times before asking: the
-    # first two failures go back to the agent as fix rounds, and only a third
-    # unresolved failure escalates. Rebase conflicts are bounded separately
-    # and never escalate.
+    # first two failures loop back to the drafter as relay rounds, and only
+    # a third unresolved failure escalates. Rebase conflicts are bounded
+    # separately and never escalate.
     escalation_threshold: int = Field(default=3, ge=1)
     # Retry bound for autonomous rebase-conflict resolution sends. A conflict
     # goes straight back to the same agent; it never counts as a gate failure
