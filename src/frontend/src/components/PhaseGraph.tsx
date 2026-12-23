@@ -32,6 +32,7 @@ import {
   ListTodo,
   LocateFixed,
   MessageSquareDot,
+  Route,
   ShieldAlert,
   ShieldCheck,
   type LucideIcon,
@@ -39,7 +40,6 @@ import {
 import { cn } from "../lib/cn";
 import {
   derivePipeline,
-  isEscalationPayload,
   nodeById,
   pipelineEvents,
   pipelineFor,
@@ -54,16 +54,17 @@ import type { Run, RunEvent } from "../lib/types";
 
 const ICONS: Record<string, LucideIcon> = {
   prepare: ClipboardList,
+  orchestrator: Route,
   interview: ListTodo,
   clarify: MessageSquareDot,
-  code: Code2,
+  implementer: Code2,
   commit: GitCommitHorizontal,
   rebase: GitBranch,
   checks: ShieldCheck,
   escalation: ShieldAlert,
   tests: FlaskConical,
   // The agent reviewer: a bot judges the diff before anything publishes.
-  agent_review: Bot,
+  reviewer: Bot,
   publish: GitPullRequestArrow,
   // The human's review of the pull request, after the agent's own.
   pr_review: Eye,
@@ -222,10 +223,6 @@ interface PhaseVisit {
   finished: string;
 }
 
-function recordOf(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
-}
-
 /**
  * Every phase's visits with their messages, folded from the same events
  * `derivePipeline` reads. Repeated phases keep a row per round; nothing
@@ -238,8 +235,6 @@ function phaseVisits(spec: PipelineSpec, events: RunEvent[]): Record<string, Pha
     visits[node.id] = [];
     open[node.id] = [];
   }
-  const escalationByInterrupt = new Map<string, PhaseVisit>();
-
   for (const event of events) {
     if (event.type === "phase.started" || event.type === "phase.finished") {
       const phase = typeof event.data.phase === "string" ? event.data.phase : "";
@@ -267,36 +262,24 @@ function phaseVisits(spec: PipelineSpec, events: RunEvent[]): Record<string, Pha
     }
 
     if (event.type === "interrupt.created") {
-      // The escalation pause keeps no phase events of its own: the failing
-      // loop's trailing "Waiting for a decision" pair is recorded under
-      // that loop's phase id (a gate, or the agent review the reviewer
-      // rejected from), and the decision interrupt is what actually marks
-      // the pause. Give Escalate its own visit, from that interrupt.
+      // The escalation's own phase events frame the pause; the decision
+      // interrupt carries the question the human must answer, so the open
+      // escalation visit shows that question instead of the framing line.
       const note = recordOf(event.data.interrupt);
       if (!note) continue;
       const kind = typeof note.kind === "string" ? note.kind : "";
-      const payload = recordOf(note.payload);
-      if (kind !== "graph_decision" || !isEscalationPayload(payload)) continue;
-      if (!("escalation" in visits)) continue;
-      const id = typeof note.id === "string" ? note.id : String(note.id ?? event.id);
-      const visit: PhaseVisit = {
-        round: visits.escalation.length + 1,
-        started: event.message ?? "",
-        finished: "",
-      };
-      visits.escalation.push(visit);
-      open.escalation.push(visit);
-      escalationByInterrupt.set(id, visit);
+      if (kind !== "escalation" || !("escalation" in visits)) continue;
+      const openVisit = open.escalation[open.escalation.length - 1];
+      if (openVisit && event.message) openVisit.started = event.message;
       continue;
-    }
-
-    if (event.type === "interrupt.answered") {
-      const id = typeof event.data.interrupt_id === "string" ? event.data.interrupt_id : "";
-      const visit = escalationByInterrupt.get(id);
-      if (visit) visit.finished = event.message ?? "";
     }
   }
   return visits;
+}
+
+/** A raw event payload as a record, for the defensive reads below. */
+function recordOf(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
 }
 
 function visitText(visit: PhaseVisit): string {

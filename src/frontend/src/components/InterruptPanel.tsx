@@ -2,13 +2,11 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import {
   ArrowUpRight,
-  ChevronDown,
   CircleCheck,
   GitPullRequest,
   Loader2,
   MessageSquareDot,
   Send,
-  Sparkles,
 } from "lucide-react";
 import type { Interrupt } from "../lib/types";
 import { useRespond } from "../hooks/useRuns";
@@ -18,8 +16,17 @@ import { KindBadge } from "./StatusBadge";
 import { Button } from "./ui/button";
 import { Textarea } from "./ui/input";
 
+/**
+ * One field of an interrupt's payload, read defensively. The payload is
+ * typed per kind, but rows written by an older backend can carry older
+ * shapes — the card reads what is there and never assumes.
+ */
+function fieldOf(interrupt: Interrupt, key: string): unknown {
+  return (interrupt.payload as unknown as Record<string, unknown>)[key];
+}
+
 function stringsOf(interrupt: Interrupt, key: string): string[] {
-  const raw = interrupt.payload[key];
+  const raw = fieldOf(interrupt, key);
   return Array.isArray(raw) ? raw.map(String) : [];
 }
 
@@ -31,23 +38,27 @@ function InterruptCard({
   showRunLink?: boolean;
 }) {
   const [answer, setAnswer] = useState("");
-  const [showPlan, setShowPlan] = useState(false);
   const respond = useRespond(interrupt.run_id);
-  const plan = typeof interrupt.payload.plan === "string" ? interrupt.payload.plan : null;
-  const prUrl = typeof interrupt.payload.pr_url === "string" ? interrupt.payload.pr_url : null;
-  const prNumber =
-    typeof interrupt.payload.pr_number === "number" ? interrupt.payload.pr_number : null;
-  // Deterministic decisions (`pr_review`, `graph_decision`) are answered with
-  // one of their defined choices, rendered as buttons below — never free text,
-  // which the backend refuses and could otherwise be read into an action.
-  // Free text is reserved for the question kinds — `agent_question` and the
-  // role-tagged `clarify` — where the answer is consumed by the asking agent's
-  // own session rather than matched into an action.
+  const prUrl = typeof fieldOf(interrupt, "pr_url") === "string"
+    ? (fieldOf(interrupt, "pr_url") as string)
+    : null;
+  const prNumber = typeof fieldOf(interrupt, "pr_number") === "number"
+    ? (fieldOf(interrupt, "pr_number") as number)
+    : null;
+  // Deterministic decisions (`pr_review`, `escalation`, `plan_confirm`) are
+  // answered with one of their defined choices, rendered as buttons below —
+  // never free text, which the backend refuses and could otherwise be read
+  // into an action. Free text is reserved for the question kinds —
+  // `agent_question` and the role-tagged `clarify` — where the answer is
+  // consumed by the asking agent's own session rather than matched into an
+  // action.
   const isQuestion = interrupt.kind === "agent_question" || interrupt.kind === "clarify";
   const choices = isQuestion ? [] : stringsOf(interrupt, "choices");
   // A clarify names who asked: the answer returns to that role's session,
   // so the input says who the human is talking to.
-  const asker = typeof interrupt.payload.agent === "string" ? interrupt.payload.agent : null;
+  const asker = typeof fieldOf(interrupt, "agent") === "string"
+    ? (fieldOf(interrupt, "agent") as string)
+    : null;
   // The backend marks which choices are destructive; the styling is defined,
   // not guessed from the label text.
   const destructive = new Set(stringsOf(interrupt, "destructive"));
@@ -101,25 +112,6 @@ function InterruptCard({
           {prNumber ? `PR #${prNumber}` : "pull request"}
           <ArrowUpRight className="h-3 w-3" />
         </a>
-      )}
-
-      {plan && (
-        <div className="mt-2">
-          <button
-            type="button"
-            onClick={() => setShowPlan((value) => !value)}
-            className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-ink-faint transition hover:text-ink-muted"
-          >
-            <Sparkles className="h-3 w-3" />
-            proposed plan
-            <ChevronDown className={cn("h-3 w-3 transition", showPlan && "rotate-180")} />
-          </button>
-          {showPlan && (
-            <pre className="mt-1.5 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg border border-midnight-700/60 bg-midnight-950/70 p-2.5 font-mono text-[10.5px] leading-relaxed text-ink-muted">
-              {plan}
-            </pre>
-          )}
-        </div>
       )}
 
       {choices.length > 0 && (

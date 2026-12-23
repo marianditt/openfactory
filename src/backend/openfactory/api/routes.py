@@ -78,7 +78,7 @@ def _state(request: Request):
 @router.get("/health", response_model=HealthResponse)
 async def health(request: Request) -> HealthResponse:
     settings = _state(request).settings
-    model = settings.coder_model_id
+    model = settings.implementer_model_id
     store = getattr(_state(request), "store", None)
     if store is not None:
         # The implementer's effective model: the operator's database choice,
@@ -241,7 +241,7 @@ async def config(request: Request) -> PublicConfig:
         agent="test" if settings.testing else settings.agent_runtime,
         agent_runtime=settings.agent_runtime,
         version=__version__,
-        model=settings.coder_model_id,
+        model=settings.implementer_model_id,
         sandbox_enabled=not settings.testing,
         model_connector=settings.model_connector,
         model_requires_key=connector_requires_key(settings.model_connector),
@@ -250,10 +250,7 @@ async def config(request: Request) -> PublicConfig:
         github_configured=bool(settings.github_token),
         pr_review=settings.pr_review,
         virtual_keys=settings.sandbox_virtual_keys,
-        static_check_command=settings.static_check_command,
-        checks_auto=settings.checks_auto,
-        escalation_threshold=settings.escalation_threshold,
-        checks_attempts=settings.checks_attempts,
+        attempts=settings.attempts,
         ready=readiness.ready,
         missing=readiness.missing,
         runtime_connected=readiness.runtime_connected,
@@ -613,7 +610,11 @@ async def list_interrupts(
 # text is reserved for the question kinds — `agent_question` and the
 # role-tagged `clarify` — where the answer is consumed by the asking agent
 # rather than interpreted as an action.
-_DECISION_KINDS = (InterruptKind.PR_REVIEW, InterruptKind.GRAPH_DECISION)
+_DECISION_KINDS = (
+    InterruptKind.PR_REVIEW,
+    InterruptKind.ESCALATION,
+    InterruptKind.PLAN_CONFIRM,
+)
 
 
 def _allowed_choices(interrupt: Interrupt) -> list[str]:
@@ -621,13 +622,12 @@ def _allowed_choices(interrupt: Interrupt) -> list[str]:
     raw = interrupt.payload.get("choices")
     if isinstance(raw, list) and raw:
         return [str(item) for item in raw]
-    # Legacy or tampered rows: fall back to the choices the graphs define.
+    # Tampered rows: fall back to the choices the graphs define for the kind.
     if interrupt.kind is InterruptKind.PR_REVIEW:
         return PR_REVIEW_CHOICES
-    if interrupt.kind is InterruptKind.GRAPH_DECISION:
-        # Both the checks gate and the plan confirm ride this kind.
-        return GATE_CHOICES + PLAN_CHOICES
-    return []
+    if interrupt.kind is InterruptKind.ESCALATION:
+        return GATE_CHOICES
+    return PLAN_CHOICES
 
 
 @router.post(

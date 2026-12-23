@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from openfactory.agents.base import DRAFTER, IMPLEMENTER, PLANNER, REVIEWER, TESTER
+from openfactory.agents.base import AgentRole
 from openfactory.layout import Layout, LayoutError, load_layout, parse_layout
 from openfactory.paths import MANIFEST_NAME
 from openfactory.views import (
@@ -64,7 +64,7 @@ def _workspace(tmp_path: Path) -> tuple[Path, Layout]:
 def test_every_role_gets_the_view_the_manifest_grants(tmp_path: Path) -> None:
     root, layout = _workspace(tmp_path)
 
-    tester = role_view(TESTER, layout)
+    tester = role_view(AgentRole.TESTER, layout)
     assert tester.read_only is False
     assert tester.include == ("tests/**", "src/demo/**/*_test.go")
     assert tester.deny == ()
@@ -72,7 +72,7 @@ def test_every_role_gets_the_view_the_manifest_grants(tmp_path: Path) -> None:
 
     # The implementer's information barrier: the whole workspace minus
     # every declared test path — the same globs that bound the tester.
-    implementer = role_view(IMPLEMENTER, layout)
+    implementer = role_view(AgentRole.IMPLEMENTER, layout)
     assert implementer.read_only is False
     assert implementer.include == ("**",)
     assert implementer.deny == ("tests/**", "src/demo/**/*_test.go")
@@ -91,7 +91,7 @@ def test_every_role_gets_the_view_the_manifest_grants(tmp_path: Path) -> None:
         assert view.include == ("**",)
         assert view.deny == ()
 
-    for role in (PLANNER, DRAFTER, REVIEWER):
+    for role in (AgentRole.PLANNER, AgentRole.ORCHESTRATOR, AgentRole.REVIEWER):
         view = role_view(role, layout)
         assert view.is_full()
         assert view.read_only is True
@@ -104,12 +104,12 @@ def test_projected_paths_are_exactly_the_declared_ones(tmp_path: Path) -> None:
     root, layout = _workspace(tmp_path)
 
     # The tester sees its tests — and nothing else: no source, no readme.
-    assert projected_paths(root, layout, TESTER) == [
+    assert projected_paths(root, layout, AgentRole.TESTER) == [
         "tests/test_app.py",
         "tests/unit/test_util.py",
     ]
     # The colocated glob owns its bounds even though it owns no file yet.
-    tester = role_view(TESTER, layout)
+    tester = role_view(AgentRole.TESTER, layout)
     assert tester.owns("src/demo/new_test.go") == "src/demo/**/*_test.go"
     assert tester.owns("src/demo/app.py") is None
     assert tester.owns("README.md") is None
@@ -119,7 +119,7 @@ def test_projected_paths_are_exactly_the_declared_ones(tmp_path: Path) -> None:
     # readme stays — the barrier hides tests, not the repo. The manifest
     # crosses neither: it names the very globs the view hides, so the
     # contract itself stays out of the content listing.
-    blind = projected_paths(root, layout, IMPLEMENTER)
+    blind = projected_paths(root, layout, AgentRole.IMPLEMENTER)
     assert "README.md" in blind
     assert "src/demo/app.py" in blind
     assert MANIFEST_NAME not in blind
@@ -131,7 +131,7 @@ def test_project_materializes_the_tester_view(tmp_path: Path) -> None:
     root, layout = _workspace(tmp_path)
     target = tmp_path / "views" / "tester"
 
-    projection = project(root, layout, TESTER, target)
+    projection = project(root, layout, AgentRole.TESTER, target)
 
     assert projection.full is False
     assert projection.view == target
@@ -162,7 +162,7 @@ def test_full_views_project_the_workspace_itself(tmp_path: Path) -> None:
 
     # The read-only roles keep the unprojected workspace; the implementer
     # no longer does — its view hides the tests, so it materializes.
-    for role in (PLANNER, DRAFTER, REVIEWER):
+    for role in (AgentRole.PLANNER, AgentRole.ORCHESTRATOR, AgentRole.REVIEWER):
         projection = project(root, layout, role, tmp_path / "unused")
         assert projection.full is True
         assert projection.view == root
@@ -181,7 +181,7 @@ def test_project_materializes_the_implementer_view(tmp_path: Path) -> None:
     root, layout = _workspace(tmp_path)
     target = tmp_path / "views" / "implementer"
 
-    projection = project(root, layout, IMPLEMENTER, target)
+    projection = project(root, layout, AgentRole.IMPLEMENTER, target)
 
     assert projection.full is False
     assert projection.view == target
@@ -204,7 +204,7 @@ def test_copy_back_rejects_a_test_path_from_the_implementer(tmp_path: Path) -> N
     the tester's tests exactly as they were.
     """
     root, layout = _workspace(tmp_path)
-    projection = project(root, layout, IMPLEMENTER, tmp_path / "views" / "implementer")
+    projection = project(root, layout, AgentRole.IMPLEMENTER, tmp_path / "views" / "implementer")
 
     (projection.view / "src" / "demo" / "app.py").write_text("APP = 2\n", encoding="utf-8")
     smuggled = projection.view / "tests" / "test_app.py"
@@ -222,7 +222,7 @@ def test_copy_back_rejects_a_test_path_from_the_implementer(tmp_path: Path) -> N
 
 def test_copy_back_merges_only_owned_changes(tmp_path: Path) -> None:
     root, layout = _workspace(tmp_path)
-    projection = project(root, layout, TESTER, tmp_path / "views" / "tester")
+    projection = project(root, layout, AgentRole.TESTER, tmp_path / "views" / "tester")
 
     # The round's written changes: one file edited, one file added, one
     # file deleted — every one of them at a declared test path.
@@ -249,7 +249,7 @@ def test_copy_back_merges_only_owned_changes(tmp_path: Path) -> None:
 
 def test_copy_back_fails_closed_on_a_path_outside_the_view(tmp_path: Path) -> None:
     root, layout = _workspace(tmp_path)
-    projection = project(root, layout, TESTER, tmp_path / "views" / "tester")
+    projection = project(root, layout, AgentRole.TESTER, tmp_path / "views" / "tester")
 
     # A change smuggled outside the view — the whole merge is refused, and
     # the legitimate change beside it never lands either: nothing is applied.
@@ -271,7 +271,7 @@ def test_copy_back_fails_closed_on_a_path_outside_the_view(tmp_path: Path) -> No
 
 def test_copy_back_never_crosses_factory_files(tmp_path: Path) -> None:
     root, layout = _workspace(tmp_path)
-    projection = project(root, layout, TESTER, tmp_path / "views" / "tester")
+    projection = project(root, layout, AgentRole.TESTER, tmp_path / "views" / "tester")
 
     # The factory's own furniture inside a view — the bundle the next send
     # rewrites, the manifest that names the bounds — is never a role change.
@@ -292,21 +292,21 @@ def test_workspace_scope_is_the_view_in_tool_form(tmp_path: Path) -> None:
     root, layout = _workspace(tmp_path)
 
     # The tool's bounds are the same declared globs the projection carries.
-    assert workspace_scope(TESTER, layout) == {
-        "role": TESTER,
+    assert workspace_scope(AgentRole.TESTER, layout) == {
+        "role": AgentRole.TESTER,
         "read_only": False,
         "allow": ["tests/**", "src/demo/**/*_test.go"],
         "deny": [],
     }
     # The implementer's bulk selectors meet the same barrier: the full
     # allow, minus every declared test path.
-    assert workspace_scope(IMPLEMENTER, layout) == {
-        "role": IMPLEMENTER,
+    assert workspace_scope(AgentRole.IMPLEMENTER, layout) == {
+        "role": AgentRole.IMPLEMENTER,
         "read_only": False,
         "allow": ["**"],
         "deny": ["tests/**", "src/demo/**/*_test.go"],
     }
-    for role in (PLANNER, DRAFTER, REVIEWER):
+    for role in (AgentRole.PLANNER, AgentRole.ORCHESTRATOR, AgentRole.REVIEWER):
         assert workspace_scope(role, layout)["read_only"] is True
 
 
@@ -324,19 +324,19 @@ def test_a_view_that_grants_nothing_grants_the_tool_nothing(tmp_path: Path) -> N
         encoding="utf-8",
     )
     no_tests = load_layout(root)
-    assert workspace_scope(TESTER, no_tests)["allow"] == []
+    assert workspace_scope(AgentRole.TESTER, no_tests)["allow"] == []
 
     bare = tmp_path / "bare"
     bare.mkdir()
     assert parse_layout(bare) == Layout(apps=())
-    assert workspace_scope(TESTER, Layout(apps=()))["allow"] == []
+    assert workspace_scope(AgentRole.TESTER, Layout(apps=()))["allow"] == []
 
 
 def test_project_refuses_to_nest_inside_the_workspace(tmp_path: Path) -> None:
     root, layout = _workspace(tmp_path)
 
     with pytest.raises(ViewError, match="outside the workspace"):
-        project(root, layout, TESTER, root / "views" / "tester")
+        project(root, layout, AgentRole.TESTER, root / "views" / "tester")
 
 
 def test_is_factory_path_names_the_factory_owned_paths() -> None:
@@ -358,7 +358,7 @@ def test_the_projection_is_rebuilt_from_scratch(tmp_path: Path) -> None:
     target.mkdir(parents=True)
     (target / "stale.txt").write_text("from an earlier round\n", encoding="utf-8")
 
-    projection = project(root, layout, TESTER, target)
+    projection = project(root, layout, AgentRole.TESTER, target)
 
     assert not (target / "stale.txt").exists()
     assert projection.content == ("tests/test_app.py", "tests/unit/test_util.py")
@@ -382,7 +382,7 @@ def test_parse_layout_reads_the_registry_without_judging_the_tree(
     assert parsed == layout
     with pytest.raises(LayoutError):
         load_layout(root)
-    assert projected_paths(root, parsed, TESTER) == [
+    assert projected_paths(root, parsed, AgentRole.TESTER) == [
         "tests/test_app.py",
         "tests/unit/test_util.py",
     ]

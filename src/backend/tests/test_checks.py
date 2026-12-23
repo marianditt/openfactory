@@ -70,30 +70,58 @@ def test_no_checks_configured_means_no_gate(tmp_path: Path) -> None:
     assert resolve_checks(settings, tmp_path, PREPUSH) == []
 
 
-def test_static_command_becomes_a_named_precommit_check(tmp_path: Path) -> None:
-    settings = _settings(tmp_path, static_check_command="make lint")
-    specs = resolve_checks(settings, tmp_path, PRECOMMIT)
-    assert [spec.name for spec in specs] == ["static"]
-    assert specs[0].command == "make lint"
-    # The simple command only gates commits, not the push.
-    assert resolve_checks(settings, tmp_path, PREPUSH) == []
-
-
-def test_manual_checks_override_discovery_by_name(tmp_path: Path) -> None:
-    (tmp_path / "ruff.toml").write_text("line-length = 100\n", encoding="utf-8")
+def test_saved_repo_checks_are_the_whole_gate(tmp_path: Path) -> None:
+    """A repository's saved checks win over the settings entries entirely."""
     settings = _settings(
         tmp_path,
-        checks_auto=True,
-        checks=[CheckSpec(name="ruff-lint", command="./run-lint.sh")],
+        checks=[CheckSpec(name="lint", command="ruff check .")],
     )
+    repo_checks = [CheckSpec(name="saved", command="make lint")]
+    specs = resolve_checks(settings, tmp_path, PRECOMMIT, repo_checks=repo_checks)
+    assert [spec.name for spec in specs] == ["saved"]
+    # An explicitly empty saved list is an explicit choice: nothing runs.
+    assert resolve_checks(settings, tmp_path, PRECOMMIT, repo_checks=[]) == []
 
-    specs = resolve_checks(settings, tmp_path, PRECOMMIT)
 
-    by_name = {spec.name: spec for spec in specs}
+def test_manifest_checks_run_without_saved_repo_checks(tmp_path: Path) -> None:
+    """With no saved repository config, the manifest entries are the gate."""
+    settings = _settings(
+        tmp_path,
+        checks=[
+            CheckSpec(name="lint", command="ruff check ."),
+            CheckSpec(name="tests", command="pytest -q", stage=PREPUSH),
+        ],
+    )
+    assert [spec.name for spec in resolve_checks(settings, tmp_path, PRECOMMIT)] == [
+        "lint"
+    ]
+    assert [spec.name for spec in resolve_checks(settings, tmp_path, PREPUSH)] == [
+        "tests"
+    ]
+
+
+def test_discovered_repo_checks_merge_behind_saved_ones_by_name(
+    tmp_path: Path,
+) -> None:
+    """Per-repo discovery is what the cockpit saves; the merge is by name."""
+    (tmp_path / "ruff.toml").write_text("line-length = 100\n", encoding="utf-8")
+    discovered = [
+        spec for spec in discover_checks(tmp_path) if spec.stage == PRECOMMIT
+    ]
+    saved = [CheckSpec(name="ruff-lint", command="./run-lint.sh")]
+
+    merged = saved + [spec for spec in discovered if spec.name != "ruff-lint"]
+    settings = _settings(tmp_path)
+
+    by_name = {spec.name: spec for spec in merged}
     # The human's correction wins over the discovered command…
     assert by_name["ruff-lint"].command == "./run-lint.sh"
     # …while the rest of the discovery is kept.
     assert by_name["ruff-format"].command == "ruff format --check ."
+    # And the merged list is exactly what the gate would run once saved.
+    assert [
+        spec.name for spec in resolve_checks(settings, tmp_path, PRECOMMIT, repo_checks=merged)
+    ] == ["ruff-lint", "ruff-format"]
 
 
 def test_stage_split_keeps_heavy_checks_off_every_round(tmp_path: Path) -> None:

@@ -45,26 +45,27 @@ class RuntimeConfig(BaseModel):
 
 class ModelsConfig(BaseModel):
     connector: str = "opencode-zen"
-    coder_alias: str = "factory/coder"
+    implementer_alias: str = "factory/implementer"
     planner_alias: str = "factory/planner"
-    drafter_alias: str = "factory/drafter"
+    orchestrator_alias: str = "factory/orchestrator"
     tester_alias: str = "factory/tester"
     reviewer_alias: str = "factory/reviewer"
     zen_base_url: str = "https://opencode.ai/inference/openai/v1"
-    zen_coder_model: str = "claude-opus-5"
-    # The planner interviews and drafts issues: a haiku/mini-class default is
-    # effective there and keeps the plan workflow cheap.
+    zen_implementer_model: str = "claude-opus-5"
+    # The planner interviews and drafts issues, and the orchestrator routes
+    # and relays: haiku/mini-class defaults are effective there and keep
+    # those workflows cheap.
     zen_planner_model: str = "claude-haiku-5-5"
-    # The relay agents draft plans, write adversarial tests, and review
-    # changes — all coder-class judgment work, so they default to the
-    # coder's model and stay separately switchable per agent.
-    zen_drafter_model: str = "claude-opus-5"
+    zen_orchestrator_model: str = "claude-haiku-5-5"
+    # The tester and the reviewer write adversarial tests and judge changes —
+    # judgment work, so they default to the implementer's model and stay
+    # separately switchable per agent.
     zen_tester_model: str = "claude-opus-5"
     zen_reviewer_model: str = "claude-opus-5"
     openai_base_url: str = "https://api.openai.com/v1"
-    openai_coder_model: str = "gpt-4.1"
+    openai_implementer_model: str = "gpt-4.1"
     openai_planner_model: str = "gpt-4.1-mini"
-    openai_drafter_model: str = "gpt-4.1"
+    openai_orchestrator_model: str = "gpt-4.1-mini"
     openai_tester_model: str = "gpt-4.1"
     openai_reviewer_model: str = "gpt-4.1"
 
@@ -169,13 +170,13 @@ class Manifest(BaseModel):
     checks: ChecksConfig = Field(default_factory=ChecksConfig)
     # One subsetting per agent. The implementer of the coding workflow, the
     # planner of the plan workflow, and the implement workflow's three relay
-    # agents — the drafter, the tester, and the reviewer — each keep their
-    # own entry.
+    # agents — the orchestrator, the tester, and the reviewer — each keep
+    # their own entry.
     agents: dict[str, AgentConfig] = Field(
         default_factory=lambda: {
             "implementer": AgentConfig(),
             "planner": AgentConfig(),
-            "drafter": AgentConfig(),
+            "orchestrator": AgentConfig(),
             "tester": AgentConfig(),
             "reviewer": AgentConfig(),
         }
@@ -198,7 +199,7 @@ class Manifest(BaseModel):
         # A manifest written before an agent existed still gets its entry so
         # the cockpit lists it. Old manifests may carry a `skill` key per
         # agent; it is ignored (skills are factory-owned built-ins now).
-        for name in ("planner", "drafter", "tester", "reviewer"):
+        for name in ("planner", "orchestrator", "tester", "reviewer"):
             upgraded.setdefault(name, {})
         return {**data, "agents": upgraded}
 

@@ -79,7 +79,7 @@ task · issue · branch · sha
 [ pull request card ]                   ← implement runs: number, state, branch, merged sha, Open, Reject, Sync
 [ filed issues card ]                   ← plan runs: #number, title, plan-label chip, Open link
 [ attention card + answer form ]        ← only while pending, else omitted
-phase timeline (implement: prepare → draft → tester → code → commit → rebase → checks → tests → agent_review → publish → pr_review → merge → done; plan: prepare → interview → clarify → confirm → file → done)
+phase timeline (implement: prepare → orchestrator → tester → orchestrator → implementer → commit → rebase → checks → tests → reviewer → publish → pr_review → merge → done; plan: prepare → interview → clarify → confirm → file → done)
 [ Stream | Changes ]                    ← segmented tabs
   stream: live SSE event log (filterable)
   changes: unified diff with per-file stats
@@ -148,8 +148,8 @@ Rules:
 - `RunList` — status dots, filters, a `needs you` chip, a `plan` chip for plan runs,
   relative timestamps.
 - `PhaseGraph` — the run pipeline as a mobile-first, single-column timeline: one
-  disclosure card per phase in workflow order (implement: prepare, draft, tester,
-  code, clarify, commit, rebase, checks, escalation, tests, agent_review, publish,
+  disclosure card per phase in workflow order (implement: prepare, orchestrator, tester,
+  implementer, clarify, commit, rebase, checks, escalation, tests, reviewer, publish,
   pr_review, merge, done; plan:
   prepare, interview, clarify, confirm, file, done), each showing its icon, state
   as a visible word, and status line. The focused phase — active, waiting, or
@@ -175,7 +175,8 @@ Rules:
   `agent_question` keeps the generic form — and a PR link for
   review; inbox cards link back to their run. The plan workflow's confirm decision rides
   the same choice-buttons card (`File the issues` / `Keep refining`), and the
-  escalation decision's `Continue` / `Cancel` names the failing loop's `origin`.
+  escalation decision's `Continue` / `Cancel` names the failing loop's `origin`, and
+  the plan workflow's confirm decision is its own `plan_confirm` kind.
 - `AgentsPage` — the five factory agents grouped by workflow (implement relay, plan),
   each with its built-in skill shown read-only in a details block — there is no
   operator-editable skill — and a model picker whose **Check & use** preflights the

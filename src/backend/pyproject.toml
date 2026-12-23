@@ -2,7 +2,7 @@
 name = "openfactory"
 version = "0.1.0"
 description = "OpenFactory — an operating system for agentic software development"
-requires-python = ">=3.11"
+requires-python = ">=3.13"
 license = { text = "MIT" }
 dependencies = [
   "fastapi>=0.115",
@@ -32,14 +32,14 @@ packages = ["openfactory"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-# The async fixtures in tests/conftest.py are function-scoped; pin the loop
-# scope so pytest-asyncio's future default cannot change their behavior.
+# The async fixtures in tests/conftest.py are function-scoped, so the loop
+# scope is pinned to match them exactly.
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py313"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]

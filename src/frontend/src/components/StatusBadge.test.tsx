@@ -41,7 +41,8 @@ describe("KindBadge", () => {
   it.each([
     ["agent_question", "Agent question"],
     ["clarify", "Clarify"],
-    ["graph_decision", "Decision"],
+    ["escalation", "Escalation"],
+    ["plan_confirm", "Plan decision"],
     ["pr_review", "PR review"],
   ] as [InterruptKind, string][])("labels a %s as %s", (kind, label) => {
     render(<KindBadge kind={kind} />);

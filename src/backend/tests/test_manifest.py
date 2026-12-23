@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from openfactory import paths
 from openfactory.manifest import AgentConfig, Manifest, load_manifest, save_manifest
 
 
@@ -35,8 +36,9 @@ def test_the_plugin_path_defaults_under_the_state_dir(
     # given a machine with no plugin path override
     monkeypatch.delenv("OPENFACTORY_PLUGIN_PATH", raising=False)
 
-    # then the manifest's plugins live under the state directory
-    assert Manifest().plugins.path == ".openfactory/openfactory_plugins"
+    # then the manifest's plugins live under the project root's state
+    # directory, wherever in the tree the process was started from
+    assert Manifest().plugins.path == str(paths.PLUGINS_PATH)
 
 
 def test_a_flat_sandbox_section_upgrades_to_the_split_profiles(tmp_path: Path) -> None:
@@ -86,7 +88,7 @@ def test_agent_entries_roundtrip_and_backfill_every_agent(tmp_path: Path) -> Non
     # given a default manifest: one entry per factory agent. Skills are
     # factory-owned built-ins now; the manifest carries no skill bodies and
     # no skills directory exists anywhere.
-    every_agent = {"implementer", "planner", "drafter", "tester", "reviewer"}
+    every_agent = {"implementer", "planner", "orchestrator", "tester", "reviewer"}
     manifest = Manifest()
     assert set(manifest.agents) == every_agent
 

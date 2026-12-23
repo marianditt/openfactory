@@ -9,10 +9,50 @@ export type RunStatus =
 export type RunWorkflow = "implement" | "plan";
 
 // A role-tagged clarification: the payload names which agent asked
-// (`agent`) and where its answer returns (`return_to`). The implement
-// workflow rides this kind; the plan workflow keeps `agent_question`.
-export type InterruptKind = "agent_question" | "clarify" | "graph_decision" | "pr_review";
+// (`agent`) and where its answer returns (`return_to`) — the same value,
+// since every agent node is named for its role. The implement workflow
+// rides this kind; the plan workflow's single-agent interview keeps
+// `agent_question`. Decisions are their own kinds — `escalation`
+// (Continue/Cancel) and `plan_confirm` (file or refine) — never one
+// overloaded graph decision.
+export type InterruptKind =
+  | "agent_question"
+  | "clarify"
+  | "escalation"
+  | "plan_confirm"
+  | "pr_review";
 export type InterruptStatus = "pending" | "answered" | "cancelled";
+
+/** The payload of a role-tagged clarify interrupt. */
+export interface ClarifyPayload {
+  agent: string;
+  return_to: string;
+}
+
+/** The plan workflow's interview question: everything rides the title/body. */
+export type AgentQuestionPayload = Record<string, never>;
+
+/** The payload of the implement workflow's escalation decision. */
+export interface EscalationPayload {
+  /** Which failure loop reached the attempt bound. */
+  origin: "checks" | "tests" | "reviewer" | "conflicts";
+  choices: string[];
+  destructive: string[];
+}
+
+/** The payload of the plan workflow's file-or-refine decision. */
+export interface PlanConfirmPayload {
+  choices: string[];
+  destructive: string[];
+}
+
+/** The payload of the human's pull-request review decision. */
+export interface PrReviewPayload {
+  pr_url: string | null;
+  pr_number: number | null;
+  choices: string[];
+  destructive: string[];
+}
 
 export interface IssueLink {
   title: string;
@@ -76,7 +116,16 @@ export interface Interrupt {
   kind: InterruptKind;
   title: string;
   body: string | null;
-  payload: Record<string, unknown>;
+  // Discriminated by `kind`: AgentQuestionPayload, ClarifyPayload,
+  // EscalationPayload, PlanConfirmPayload, or PrReviewPayload. Components
+  // read payload fields defensively, so a row written by an older backend
+  // can never break the card.
+  payload:
+    | AgentQuestionPayload
+    | ClarifyPayload
+    | EscalationPayload
+    | PlanConfirmPayload
+    | PrReviewPayload;
   status: InterruptStatus;
   response: string | null;
   created_at: string;
@@ -159,10 +208,8 @@ export interface PublicConfig {
   github_configured: boolean;
   pr_review: boolean;
   virtual_keys: boolean;
-  static_check_command: string;
-  checks_auto: boolean;
-  escalation_threshold: number;
-  checks_attempts: number;
+  // Bound on automatic failure/retry loops; a clarify never counts.
+  attempts: number;
   ready: boolean;
   missing: string[];
   runtime_connected: boolean;

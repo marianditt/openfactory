@@ -1,6 +1,6 @@
 # ADR 0026 — The four-agent implement relay, with information barriers
 
-- Status: Accepted
+- Status: Superseded by ADR 0029 (orchestrator routing and brief relay), which ADR 0030 then rebuilt without compatibility shims
 - Date: 2026-12-21
 
 ## Context

@@ -98,22 +98,27 @@ Acceptance criteria:
 
 ## Milestone 4 — The agent team and the manifest-driven layout *(implemented)*
 
-**Goal:** one task becomes one reviewed change through a relay of specialized agents — the
-drafter plans, the tester writes falsifying tests before any code exists, the implementer
-codes, the reviewer gates publication — over a workspace whose manifest declares, per app,
-where source lives and where tests live, so every role gets its own view.
+**Goal:** one task becomes one reviewed change through a relay of specialized agents — a
+read-only orchestrator routes and relays briefs, the tester writes falsifying tests before
+any code exists, the implementer codes, the reviewer gates publication — over a workspace
+whose manifest declares, per app, where source lives and where tests live, so every role
+gets its own view.
 
 - The implement graph grew the relay nodes:
-  `prepare → draft → tester → code → commit → rebase → checks → tests → agent_review → publish → pr_review → merge → done`.
-  `draft` returns a validated **implementation plan** (goal; interfaces with signature,
-  behavioral contract, and location; testable acceptance criteria; ordered steps; known
-  bugs; optional guidance-only pseudo code). `tester` writes, from the plan alone and
-  before any implementation exists, the tests that would falsify a buggy implementation
-  of it. `agent_review` gates publication with a binary verdict — the original task or
-  issue is authoritative, the plan is context — and a rejection carries one actionable
-  section per relay agent (`drafter`, `tester`, `implementer`, the explicit `none` where
-  an agent has nothing to address), the relay re-entering only the selected agents in
-  fixed order (ADR 0026).
+  `prepare → orchestrator → tester → orchestrator → implementer → commit → rebase → checks → tests → reviewer → publish → pr_review → merge → done`.
+  `orchestrator` is the single entry point for the task or issue, failed gates, reviewer
+  rejections, and rebase-conflict reports; the read-only **orchestrator** returns a
+  validated `DelegateDecision` (`role`: `tester` or `implementer`, plus a non-empty
+  `brief`) and relays a focused brief to that delegate alone (ADR 0029, superseding
+  ADR 0026's drafted implementation plan). `tester` writes, from the orchestrator's brief
+  alone and before any implementation exists, the tests that would falsify a buggy
+  implementation of it. `reviewer` gates publication with a binary verdict against
+  the authoritative task or issue, and a rejection carries one actionable section per
+  delegate (`tester`, `implementer`, the explicit `none` where a delegate has nothing to
+  address); every rejection re-enters `orchestrator`, which decides the next round. A
+  stopped rebase sends the raw conflict report to `orchestrator`, which delegates
+  resolution to the tester, the implementer, or both and asks a human only when the
+  delegation is unclear.
 - The root `openfactory.yaml` **`apps:` registry**: one entry per app, naming the
   directory that owns its source and the repo-relative globs that name its tests.
   `prepare` validates it before any agent sees the workspace, and the one
@@ -131,34 +136,35 @@ where source lives and where tests live, so every role gets its own view.
   atomically — and no shell or extra runtime in the distroless agent image.
 - Skills became **factory-owned immutable constants**, shown read-only in the cockpit's
   agent settings (superseding ADR 0015's operator-editable skills); the roster grew
-  per-agent model aliases (`factory/drafter`, `factory/tester`, `factory/reviewer`)
+  per-agent model aliases (`factory/orchestrator`, `factory/tester`, `factory/reviewer`)
   with the same per-agent model picker and preflight.
 - The escalation interrupt carries its failing loop's **`origin`** (`checks`, `tests`,
-  or `reviewer`); Continue behaves loop-like (count reset, relay re-runs, gates and
-  review re-run), and a run cancelled there can resume **verification only** — rebase,
-  gates, and agent review with no prompt to any agent, escalating again on the first
-  failure (ADR 0024).
+  `reviewer`, or `conflicts`); Continue behaves loop-like (count reset, relay re-runs,
+  gates and review re-run), and a run cancelled there can resume **verification only** —
+  rebase, gates, and agent review with no prompt to any agent, escalating again on the
+  first failure (ADR 0024).
 
 Acceptance criteria:
-- [x] The drafted plan reaches the tester's and the implementer's prompts; an unshaped
-  plan fails the run loudly.
+- [x] The orchestrator's delegate decisions and briefs reach the tester's and the
+  implementer's prompts; an unshaped decision, a blank brief, or an implementer brief
+  naming a declared test path fails the run loudly.
 - [x] The tester writes tests before any implementation exists, only at the declared
   paths, and its changes ride the run's single commit; an out-of-glob `changed_files`
   entry fails the run by name.
 - [x] The implementer never sees a test path — not in its listing, not through its
   tools, not in a gate report; the tester never sees a source path.
-- [x] A reviewer rejection re-runs only the statically selected agents and the feedback
-  is spent once the relay completes; the reviewer counts as a failed round on the
-  shared escalation counter.
+- [x] A reviewer rejection re-enters the orchestrator, which delegates the next round;
+  the feedback is spent once the relay completes and the rejection counts as one
+  attempt on the shared `OPENFACTORY_ATTEMPTS` counter.
 - [x] A missing or misdeclared `apps:` entry fails `prepare` with the app path and the
   offending glob.
 - [x] Continue at escalation re-runs the same cycle with the count reset; a cancelled
   run resumes for verification only and escalates again immediately on the first
   failure.
 
-Also delivered: ADRs 0026–0028, the four fake relay agents for the test factory, and
-the cockpit's relay-aware phase graph (drafter/tester/agent_review nodes, per-asker
-clarify routing, escalation origins, read-only skill display).
+Also delivered: ADRs 0026–0029 (0029 supersedes 0026), the four fake relay agents for
+the test factory, and the cockpit's relay-aware phase graph (orchestrator/tester/reviewer
+nodes, per-asker clarify routing, escalation origins, read-only skill display).
 
 ## Non-goals (for now)
 

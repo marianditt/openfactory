@@ -27,19 +27,19 @@ def connector_settings(**overrides: object) -> Settings:
     return Settings(_env_file=None, **overrides)
 
 
-def test_the_coder_alias_resolves_to_the_preset_default() -> None:
-    """The coder alias maps to the preset default; switching rides switch/*."""
-    # given the Go preset with a known coder model
-    settings = connector_settings(zen_coder_model="glm-5.3")
+def test_the_implementer_alias_resolves_to_the_preset_default() -> None:
+    """The implementer alias maps to the preset default; switching rides switch/*."""
+    # given the Go preset with a known implementer model
+    settings = connector_settings(zen_implementer_model="glm-5.3")
     connector = get_model_connector("opencode-go")
 
     # then selecting the Go preset applies its endpoint and default models
     assert connector.default_base_url == "https://opencode.ai/inference/go/openai/v1"
-    assert connector.default_coder_model == "glm-5.3"
+    assert connector.default_implementer_model == "glm-5.3"
 
     # and when the preset's default is applied, aliases resolve per connector
-    settings.zen_coder_model = connector.default_coder_model
-    assert resolve_model(settings, "coder") == "glm-5.3"
+    settings.zen_implementer_model = connector.default_implementer_model
+    assert resolve_model(settings, "implementer") == "glm-5.3"
     assert resolve_model(settings, "switch/kimi-k3") == "kimi-k3"
 
 
@@ -355,7 +355,7 @@ def test_the_go_connector_targets_inference_with_a_session_header() -> None:
     settings = connector_settings(
         model_connector="opencode-go",
         zen_base_url="https://opencode.ai/inference/go/openai/v1",
-        zen_coder_model="kimi-k3",
+        zen_implementer_model="kimi-k3",
     )
 
     # when the upstream is resolved
@@ -375,7 +375,7 @@ def test_the_zen_connector_targets_console_inference() -> None:
     settings = connector_settings(
         model_connector="opencode-zen",
         zen_base_url="https://opencode.ai/inference/openai/v1",
-        zen_coder_model="claude-opus-5",
+        zen_implementer_model="claude-opus-5",
     )
 
     # when the upstream is resolved

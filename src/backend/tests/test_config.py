@@ -1,5 +1,4 @@
-"""Settings resolution: container-path aliases, state-dir defaults, and
-which .env file wins when both a legacy and a generated one exist.
+"""Settings resolution: container-path aliases and the state-dir defaults.
 """
 
 from __future__ import annotations
@@ -8,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from openfactory import paths
 from openfactory.config import Settings
 
 
@@ -59,47 +59,51 @@ def test_defaults_live_under_the_state_dir(monkeypatch: pytest.MonkeyPatch) -> N
     # when the settings load
     settings = Settings(_env_file=None)
 
-    # then every generated path sits under the state directory
-    assert str(settings.db_path) == ".openfactory/data/openfactory.db"
-    assert str(settings.workspaces_dir) == ".openfactory/data/workspaces"
-    assert str(settings.mirrors_dir) == ".openfactory/data/mirrors"
-    assert str(settings.plugin_path) == ".openfactory/openfactory_plugins"
+    # then every generated path sits under the project root's state
+    # directory — wherever in the tree the process was started from
+    assert settings.db_path == paths.DATA_PATH / "openfactory.db"
+    assert settings.workspaces_dir == paths.DATA_PATH / "workspaces"
+    assert settings.mirrors_dir == paths.DATA_PATH / "mirrors"
+    assert settings.plugin_path == paths.PLUGINS_PATH
 
 
-def test_the_generated_env_beats_the_legacy_root_env(
+def test_only_the_state_dirs_env_is_read(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # given a legacy .env at the root and the generated one under the
-    # state directory
+    # given a checkout with a stray root .env and the generated one under
+    # the state directory
     for name in ("OPENFACTORY_DB_PATH", "OPENFACTORY_DB"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / ".env").write_text("OPENFACTORY_DB_PATH=legacy.db\n", encoding="utf-8")
-    (tmp_path / ".openfactory").mkdir()
-    (tmp_path / ".openfactory" / ".env").write_text(
+    (tmp_path / ".env").write_text("OPENFACTORY_DB_PATH=stray.db\n", encoding="utf-8")
+    generated = tmp_path / ".openfactory"
+    generated.mkdir()
+    (generated / ".env").write_text(
         "OPENFACTORY_DB_PATH=generated.db\n", encoding="utf-8"
     )
 
-    # when the settings load with both files present
-    # then the generated file wins
-    assert Settings().db_path == Path("generated.db")
+    # when the settings load from the generated file
+    # then it is read, and a stray root .env is never even consulted
+    assert Settings(_env_file=generated / ".env").db_path == Path("generated.db")
+    env_files = list(Settings.model_config["env_file"])
+    assert env_files == [str(paths.ENV_PATH), "/state/.env"]
+    assert all(Path(entry).parent.name == paths.STATE_DIR_NAME for entry in env_files[:1])
 
 
 def test_every_agent_rides_its_own_model_alias() -> None:
     settings = Settings(_env_file=None)
-    # The implementer keeps the historical coder alias; every other agent
+    # Every agent rides its own-name alias; nothing keeps a historical
     # rides its own name.
-    assert settings.model_alias_for("implementer") == "factory/coder"
+    assert settings.model_alias_for("implementer") == "factory/implementer"
     assert settings.model_alias_for("planner") == "factory/planner"
-    assert settings.model_alias_for("drafter") == "factory/drafter"
+    assert settings.model_alias_for("orchestrator") == "factory/orchestrator"
     assert settings.model_alias_for("tester") == "factory/tester"
     assert settings.model_alias_for("reviewer") == "factory/reviewer"
-    # The relay agents default to the coder-class preset; the planner keeps
-    # its cheap interview default.
-    assert settings.drafter_model_id == settings.coder_model_id
-    assert settings.tester_model_id == settings.coder_model_id
-    assert settings.reviewer_model_id == settings.coder_model_id
+    # The tester and the reviewer default to the judgment-class preset; the
+    # planner and the orchestrator keep their cheap defaults.
+    assert settings.tester_model_id == settings.implementer_model_id
+    assert settings.reviewer_model_id == settings.implementer_model_id
     assert settings.planner_model_id == "claude-haiku-5-5"
+    assert settings.orchestrator_model_id == "claude-haiku-5-5"
     # Unknown agents are rejected loudly, never silently defaulted.
     with pytest.raises(ValueError, match="unknown factory agent"):
         settings.model_alias_for("builder")
@@ -111,17 +115,17 @@ def test_relay_models_follow_the_connector_and_their_envs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # given per-agent env overrides
-    monkeypatch.setenv("OPENFACTORY_ZEN_DRAFTER_MODEL", "kimi-k3")
+    monkeypatch.setenv("OPENFACTORY_ZEN_ORCHESTRATOR_MODEL", "kimi-k3")
     monkeypatch.setenv("OPENFACTORY_OPENAI_TESTER_MODEL", "gpt-4o")
 
     # when the settings load on each connector
     zen = Settings(_env_file=None)
-    assert zen.drafter_model_id == "kimi-k3"
+    assert zen.orchestrator_model_id == "kimi-k3"
     assert zen.tester_model_id == "claude-opus-5"
     compat = Settings(
         _env_file=None, model_connector="openai-compatible"
     )
-    assert compat.drafter_model_id == "gpt-4.1"
+    assert compat.orchestrator_model_id == "gpt-4.1-mini"
     assert compat.tester_model_id == "gpt-4o"
     assert compat.reviewer_model_id == "gpt-4.1"
     assert compat.planner_model_id == "gpt-4.1-mini"

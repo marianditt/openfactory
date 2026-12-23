@@ -1,6 +1,6 @@
 """The run graph.
 
-    prepare → draft → tester → code → commit → rebase → checks → tests → agent_review → publish → pr_review → merge → done
+    prepare → orchestrator → tester → orchestrator → implementer → commit → rebase → checks → tests → reviewer → publish → pr_review → merge → done
 
 A run begins one of three ways: a typed prompt, a verification-only resume
 of a run cancelled at escalation (ADR 0024), or a selected GitHub issue. In
@@ -10,89 +10,83 @@ task label, is the agent prompt; the published PR statically carries
 `Closes #<n>` so the merge closes the issue. That closing link is workflow
 behavior the agent cannot decide away.
 
-`draft` runs the read-only drafter first: it turns the task or issue text
-into a validated implementation plan — the interfaces, acceptance criteria,
-steps, known bugs, and optional guidance-only pseudo code the relay builds
-on — or asks the human one question at a time through `clarify`. A
-clarification answer returns to the asking role's own session, never to
-another agent as a fresh prompt, and the validated plan rides the
-checkpointed state into the implementer's prompt; the drafter's Q&A never
-crosses roles with it. An unshaped plan fails the run loudly: the result
-protocol is a contract, and a plan that drops a step silently is worse than
-a run that stops.
+`orchestrator` is the single entry point for every round: the initial task
+or issue, reviewer feedback, failed checks/tests, and rebase conflicts all
+arrive here first. It runs the read-only orchestrator, which routes and
+relays only — it never authors architecture, acceptance criteria, code, or
+tests. A done round carries a validated `DelegateDecision` (one of
+`tester` or `implementer`, with a non-empty brief), validated whole so an
+unshaped decision fails the run loudly instead of routing without content.
+A brief bound for the implementer that names a declared test path also
+fails the run loudly. A question pauses through `clarify` and the human's
+answer returns to the orchestrator's own session; only one question per
+round is allowed.
 
-`tester` runs next, from the plan alone: it writes the tests that would
-falsify a buggy implementation of the drafter's plan — before any
-implementation exists. Its view is the layout manifest's declared test
-paths and nothing else, so no source crosses into its session, and its
+Every agent node is named for the role that runs it — `orchestrator`,
+`tester`, `implementer`, `reviewer` — so the phase ids in the event
+stream, the clarify routing, and the roster are one vocabulary. The
+decision selects which delegate runs next in the graph (`tester` →
+`orchestrator` → `implementer`), enforcing TDD: the tester is called
+before the implementer on the initial flow. Each delegate's `send`
+receives only the orchestrator's brief — raw gate reports, reviewer
+feedback, and conflict reports never cross into a delegate's session.
+`tester` writes the tests that would falsify a buggy implementation of
+that brief — before any implementation exists — at the paths the layout
+manifest declares as tests. Its view is the declared test paths and
+nothing else, so no source crosses into its session, and its
 `changed_files` are validated against the same declared globs — a path
-outside them fails the run loudly, naming the path. It may ask the human
-one question at a time through the shared `clarify`, and the answer
-returns to its own session. The tests it writes ride the run's single
-commit like any other workspace change.
+outside them fails the run loudly, naming the path. `implementer` works
+behind the information barrier: every test path the layout manifest
+declares is outside its view — excluded from its repository listing,
+denied to its tools, and never named by a brief or a gate report, which
+reaches only the orchestrator, the human, and the event stream. Both
+delegate views are frozen at `prepare`.
 
-`code` may also pause through `clarify` when the implementer asks a
-question; that answer goes straight back to the implementer's session.
-The implementer works behind the information barrier: every test path
-the workspace's layout manifest declares is outside its view — excluded
-from its repository listing, denied to its tools, and never named by a
-gate report, which is reduced to the failure class and the source paths
-it flags before it reaches the session. The
-single run commit is rebased onto the latest selected base before both QA
-gates, so they judge the exact commit that will be published. A failing
-gate counts as a gate failure and loops back to the drafter so the plan
-can be revised before the relay re-runs (drafter → tester → implementer);
-a reviewer rejection counts on the same counter, so one threshold bounds
-every failure loop. Once it is reached an `escalation` interrupt —
-carrying the loop's `origin` (a gate's stage label or the reviewer) and
-its failure feedback, nothing like a clarify's `agent`/`return_to`
-routing — lets the human continue or cancel. Continue behaves as if the
-human were not in the loop: the count resets and the rejection relay
-re-runs — the reviewer's own sections, or a synthesized drafter-led
-relay for a gate, spent once the relay closes — then the amended commit
-moves through rebase → checks → tests → `agent_review` again. A run
-cancelled at that decision can later be
-resumed for verification only: the runner re-enters the checkpointed
-thread at `rebase` (as if `commit` had just finished) with the failure
-count kept, so the gates and the reviewer re-run against a
-possibly-fixed base and either publish or escalate again immediately —
-never with another agent fix round. Rebase conflicts are resolved autonomously by the
-same session, are bounded by `checks_attempts`, and never escalate. Every
-node checks for cancellation on entry, so no separate guard phase is
-needed; side effects happen before their interrupt, so resuming never
-repeats a commit or a push; failure-loop relays amend the one run commit.
+The single run commit is rebased onto the latest selected base before both
+QA gates, so they judge the exact commit that will be published. A
+stopped rebase sends its conflict report to `orchestrator`, which
+delegates resolution to the tester, the implementer, or both in sequence,
+asking a human only when the delegation is unclear. Every automatic
+loop-back — a conflicted rebase, a failed checks gate, a failed tests
+gate, or a reviewer rejection — counts as one attempt on the same
+`attempts` counter; a `clarify` never counts. Once `attempts` is reached
+the `escalation` node — a real phase with its own events — raises an
+interrupt carrying the loop's `origin` (a gate's stage label, the
+reviewer, or the conflicts) and its failure feedback, deliberately nothing
+like a clarify's `agent`/`return_to` routing, and lets the human continue
+or cancel. Continue resets the count and re-enters `orchestrator`, which
+re-delegates from its own session's context; then the amended commit moves
+through rebase → checks → tests → reviewer again. A run cancelled at that
+decision can later be resumed for verification only: the runner re-enters
+the checkpointed thread at `rebase` (as if `commit` had just finished)
+with the attempt count kept, so the gates and the reviewer re-run against
+a possibly-fixed base and either publish or escalate again immediately —
+never with another agent fix round. Every node checks for cancellation on
+entry, so no separate guard phase is needed; side effects happen before
+their interrupt, so resuming never repeats a commit or a push;
+failure-loop rounds amend the one run commit.
 
-`agent_review` runs once both gates have passed: the read-only reviewer,
-with the full repository view, judges the run's whole diff against the
-task or issue that asked for it — the authoritative prompt — with the
-drafter's plan along as context only, never as an excuse for a change
-that misses the prompt. Its verdict is binary. A question pauses through
-the shared `clarify` and the answer returns to the reviewer's own
-session; asking is never a rejection. A rejection carries structured
-feedback, one actionable section per relay agent (`drafter`, `tester`,
-`implementer`) with the explicit `none` where an agent has nothing to
-address — and an all-`none` rejection, or a verdict without its shape,
-fails the run loudly instead of looping without content. The relay
-re-enters only the statically selected agents, in order: an agent runs
-when its own section or any earlier one is actionable, so an
-implementer-only rejection re-codes alone while a plan out of line with
-the prompt re-plans the whole relay. The amended single commit is
-rebased and both gates re-run before the reviewer judges again, and the
-feedback is spent once the relay completes at `code`. A rejection counts
-as a failed round on the same counter as the gates: below the threshold
-the relay re-runs at once, at it the run escalates and the human's
-Continue is what re-enters it. Approval publishes;
-providers that do not support pull requests stop there, with nothing to
-publish, and the human PR review that follows publishing is `pr_review`.
+`reviewer` runs once both gates have passed: the read-only reviewer, with
+the full repository view, judges the run's whole diff against the task or
+issue that asked for it — the authoritative prompt, alone. Its verdict is
+binary. A question pauses through the shared `clarify` and the answer
+returns to the reviewer's own session; asking is never a rejection. A
+rejection validates whole — a `tester` and an `implementer` section, each
+non-empty, not all `none` — and fails the run loudly otherwise. An
+unshaped verdict or an all-`none` rejection is a loop without content, so
+it stops rather than spinning. Approval publishes; providers that do not
+support pull requests stop there, with nothing to publish, and the human
+PR review that follows publishing is `pr_review`.
 
 The agent session itself lives on disk, one instance per (run, agent)
-(see `agents.runtime`); the graph state carries only small handles, so
-restarts, interrupts, and idle waits are harmless.
+(see `agents.runtime`); the graph state carries only small typed handles,
+so restarts, interrupts, and idle waits are harmless.
 """
 
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -101,13 +95,15 @@ from langgraph.types import interrupt
 from pydantic import ValidationError
 
 from ..agents.base import (
-    DRAFTER,
-    IMPLEMENTER,
-    REVIEWER,
-    TESTER,
+    AgentDone,
+    AgentFailure,
     AgentHandle,
+    AgentQuestion,
     AgentResult,
+    AgentResultDone,
+    AgentRole,
     AgentRunner,
+    AgentSend,
     ConflictReport,
 )
 from ..checks import PRECOMMIT, PREPUSH, GateRunner, resolve_checks
@@ -116,11 +112,6 @@ from ..connectors.github import issue_number
 from ..connectors.repos import RebaseResult, RepoProvider, get_repo_provider
 from ..events import EventRecorder
 from ..layout import Layout, glob_matches, load_layout, parse_layout
-
-# The escalation gate choices live in `models`: the store recognizes a run
-# cancelled at escalation by them, so they are domain constants, not graph
-# locals. PR review's choices stay here — only the graph and the API share
-# them.
 from ..models import (
     GATE_CANCEL,
     GATE_CHOICES,
@@ -128,9 +119,7 @@ from ..models import (
     GATE_DESTRUCTIVE,
     CheckSpec,
     EscalationOrigin,
-    ImplementationPlan,
 )
-from ..reports import sanitize_report
 from ..store import Store
 from ..views import projected_paths, role_view
 from .state import RunState
@@ -148,10 +137,7 @@ PR_REVIEW_CHOICES = [PR_REVIEW_APPROVE, PR_REVIEW_REJECT, PR_REVIEW_LEAVE_OPEN]
 # exactly these as danger buttons — it never guesses from the label text.
 PR_REVIEW_DESTRUCTIVE = [PR_REVIEW_REJECT]
 
-# A rejection's relay re-enters the selected agents' own nodes, in relay
-# order: the same node ids a clarification answer returns each role to, so
-# a relay round and its resume share one routing table.
-RELAY_NODES = {DRAFTER: "draft", TESTER: "tester", IMPLEMENTER: "code"}
+_PATH_TOKEN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./\-]*")
 
 _REPORT_IN_EVENT = 2000
 
@@ -160,72 +146,92 @@ class RunCancelled(Exception):
     """Raised on node entry (or at escalation) when the user cancels a run."""
 
 
-def _validate_plan(result: AgentResult) -> dict | None:
-    """Keep only a shaped implementation plan; the result protocol is a contract.
+def _protocol_breach(result: AgentDone, detail: str = "") -> RuntimeError:
+    """A role-specific loud error for a missing or malformed done payload."""
+    payload = result.payload
+    summary = (
+        payload.summary
+        if isinstance(payload, AgentResultDone)
+        else str(payload.get("summary") or "")
+    ) or result.text or "none"
+    if result.agent == AgentRole.ORCHESTRATOR:
+        lead = "the orchestrator returned no usable delegate decision"
+        contract = (
+            "the result protocol requires delegate with role 'tester' or "
+            "'implementer' and a non-empty brief"
+        )
+    elif result.agent == AgentRole.REVIEWER:
+        lead = "the reviewer returned no usable verdict"
+        contract = (
+            "the result protocol requires approved true or false and, on a "
+            "rejection, feedback with a 'tester' and an 'implementer' "
+            "section (the explicit word none when a role has nothing to "
+            "address; at least one section must be actionable)"
+        )
+    elif result.agent == AgentRole.PLANNER:
+        lead = "the planner returned no usable plan proposal"
+        contract = "the result protocol requires goal_title, plan, and shaped items"
+    else:
+        lead = f"the {result.agent} returned no typed done payload"
+        contract = "the result protocol requires a shaped OPENFACTORY_RESULT line"
+    suffix = f" {detail}" if detail else ""
+    return RuntimeError(f"{lead}; {contract} (summary: {summary}){suffix}")
 
-    The whole plan validates at once — the steps and criteria are one
-    contract, so a malformed step must not silently drop from the plan.
-    An unshaped plan returns `None` and the draft node fails the run
-    loudly rather than implementing against a plan with holes in it.
+
+def _validate_done(result: AgentDone) -> AgentResultDone:
+    """The role's typed done payload; any missing or malformed shape fails loudly.
+
+    The payload is the model the parser built — except in the one place a
+    raw shape is allowed to survive: the test factory's `malformed_result`
+    deliberately bypasses the constructor so the graph's loud validation can
+    be exercised against exactly the malformed wire data a real model could
+    emit.
     """
-    try:
-        plan = ImplementationPlan.model_validate(result.implementation_plan or {})
-    except ValidationError:
+    payload = result.payload
+    if isinstance(payload, dict):
+        try:
+            payload = AgentResultDone.model_validate(payload)
+        except ValidationError as exc:
+            raise _protocol_breach(result, str(exc)) from exc
+    if payload.agent != result.agent:
+        raise _protocol_breach(result)
+    if not payload.completed():
+        raise _protocol_breach(result)
+    return payload
+
+
+def _raise_failure(role: str, failure: AgentFailure) -> None:
+    """A failed or rate-limited round ends the run with its own message."""
+    if failure.status == "rate_limited":
+        raise RuntimeError(failure.error or f"the {role} stayed rate-limited; try again later")
+    raise RuntimeError(failure.error or f"the {role} failed")
+
+
+def _implementer_brief_test_path(brief: str, workspace: Path) -> str | None:
+    """The declared test path an implementer brief names, if any.
+
+    The orchestrator may read the whole repository and knows the declared
+    test paths, but the implementer's view hides them all: relaying a brief
+    that names one would leak a path the implementer must not see or touch.
+    Every path-like token in the brief is checked against the implementer's
+    role view, and so is the literal prefix of every declared test glob.
+    """
+    view = role_view(AgentRole.IMPLEMENTER, parse_layout(workspace))
+    if not view.deny:
         return None
-    return plan.model_dump()
-
-
-def _validate_review(result: AgentResult) -> dict:
-    """The rejection's feedback, all three sections present and shaped.
-
-    Like the drafter's plan, the reviewer's rejection validates whole:
-    every relay agent has a section, every section is a non-empty string,
-    and the explicit `none` is how an agent with nothing to address says
-    so. A rejection whose every section is `none` fails the run loudly —
-    a rejection that names nothing to change is a loop without content,
-    which is worse than a run that stops.
-    """
-    if not isinstance(result.feedback, dict):
-        raise RuntimeError(
-            "the reviewer rejected the change without shaped feedback; "
-            "the result protocol requires feedback with a 'drafter', a "
-            "'tester', and an 'implementer' section "
-            f"(summary: {result.summary or result.text or 'none'})"
-        )
-    sections: dict[str, str] = {}
-    for role in (DRAFTER, TESTER, IMPLEMENTER):
-        section = result.feedback.get(role)
-        if not isinstance(section, str) or not section.strip():
-            raise RuntimeError(
-                "the reviewer's feedback must carry a non-empty "
-                f"'{role}' section — the explicit word none when that "
-                "agent has nothing to address"
-            )
-        sections[role] = section.strip()
-    if all(section.lower() == "none" for section in sections.values()):
-        raise RuntimeError(
-            "the reviewer's rejection is invalid: every feedback section "
-            "is none. Never reject without naming what must change."
-        )
-    return sections
-
-
-def _relay_order(sections: dict) -> list[str]:
-    """The agents a rejection's relay owes a round, statically selected.
-
-    An agent runs when its own section is actionable or any earlier
-    agent's is: the implementer always closes a valid rejection (it
-    re-codes against whatever moved upstream), while agents past the
-    last actionable section never re-enter — their work was not what the
-    reviewer rejected.
-    """
-    selected: list[str] = []
-    actionable = False
-    for role in (DRAFTER, TESTER, IMPLEMENTER):
-        actionable = actionable or sections[role].lower() != "none"
-        if actionable:
-            selected.append(role)
-    return selected
+    for token in _PATH_TOKEN.findall(brief):
+        candidate = token.strip("./")
+        if "/" not in candidate and not candidate.endswith(
+            (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".test", ".spec")
+        ):
+            continue
+        if view.owns(candidate) is None:
+            return candidate
+    for glob in view.deny:
+        literal = glob.split("*", 1)[0].rstrip("/")
+        if len(literal) >= 3 and literal in brief:
+            return literal
+    return None
 
 
 @dataclass
@@ -234,17 +240,17 @@ class GraphDeps:
     store: Store
     recorder: EventRecorder
     agent: AgentRunner
-    # The read-only drafter whose plan the implementer codes against; one
-    # persistent session per (run, agent), like every role.
-    drafter: AgentRunner
-    # The tester whose falsifying tests are written from the drafter's
-    # plan, before any implementation exists; one persistent session per
+    # The read-only orchestrator whose validated decisions and briefs drive
+    # every round; one persistent session per (run, agent), like every role.
+    orchestrator: AgentRunner
+    # The tester whose falsifying tests are written from the orchestrator's
+    # brief, before any implementation exists; one persistent session per
     # (run, agent), like every role.
     tester: AgentRunner
     # The read-only reviewer that judges the run's diff against the
     # authoritative prompt once both gates pass, and whose structured
-    # rejections re-enter the relay; one persistent session per (run,
-    # agent), like every role.
+    # rejections re-enter the orchestrator; one persistent session per
+    # (run, agent), like every role.
     reviewer: AgentRunner
     gate: GateRunner
 
@@ -285,8 +291,8 @@ def _tester_context(workspace: Path, layout: Layout) -> str:
     are anchored under are named alongside, so the tester can create
     new tests where they are declared even where none exist yet.
     """
-    view = role_view(TESTER, layout)
-    files = projected_paths(workspace, layout, TESTER)
+    view = role_view(AgentRole.TESTER, layout)
+    files = projected_paths(workspace, layout, AgentRole.TESTER)
     listing = "\n".join(files) or "(no test files exist yet — write the first ones)"
     parts = [f"Files:\n{listing}"]
     if view.scaffold:
@@ -319,9 +325,9 @@ async def _load_repo_checks(
 ) -> tuple[list[CheckSpec] | None, str]:
     """Load a repo's saved checks and its optional gate setup command.
 
-    `None` checks means there is no saved config, so the legacy settings and
-    discovery fallback applies. An explicit (possibly empty) saved config wins.
-    Setup is shared by both gate stages and by the rebase that precedes them.
+    `None` checks means there is no saved config, so the settings fallback
+    applies. An explicit (possibly empty) saved config wins. Setup is
+    shared by both gate stages and by the rebase that precedes them.
     """
     if not repo_ref:
         return None, ""
@@ -340,80 +346,28 @@ def build_graph(deps: GraphDeps, checkpointer):
     settings = deps.settings
     store = deps.store
     recorder = deps.recorder
-    agent = deps.agent
-    drafter = deps.drafter
-    tester = deps.tester
-    reviewer = deps.reviewer
-    gate = deps.gate
 
     async def emit(run_id: str, type: str, message: str | None = None, data: dict | None = None):
         return await recorder.emit(run_id, type, message=message, data=data or {})
 
-    def relay_section(state: RunState, role: str) -> str | None:
-        """This role's rejection section, when the relay reaches its round.
-
-        The head of `relay_agents` names whose round this is; a role never
-        entered any other way. The section rides through as the reviewer
-        wrote it — including the explicit `none`, which tells the role's
-        prompt that nothing is addressed to it and the change sits
-        upstream — and `None` means the round is not a rejection relay
-        round at all.
-        """
-        remaining = state.get("relay_agents") or []
-        if not remaining or str(remaining[0]) != role:
-            return None
-        return str((state.get("review_feedback") or {}).get(role) or "none")
-
-    def pop_relay(state: RunState, updates: RunState) -> RunState:
-        """Spend this role's relay slot once its round completes.
-
-        The head this node was entered on is gone; the routers read what
-        is left to send the next statically selected agent its round.
-        The implementer closes every valid rejection, so the relay's
-        feedback is spent with the last slot: nothing downstream may
-        re-consume it.
-        """
-        updates["relay_agents"] = list((state.get("relay_agents") or [])[1:])
-        if not updates["relay_agents"]:
-            updates["review_feedback"] = None
-        return updates
-
     def provider_for(state: RunState) -> RepoProvider:
         return get_repo_provider(settings, state.get("repo"))
 
-    def handle_of(state: RunState, role: str = IMPLEMENTER) -> AgentHandle:
-        """The role's checkpointed handle, or a fresh one for its instance.
-
-        The role-keyed map is the source of truth; `agent_handle` keeps the
-        workflow owner's handle for checkpoints written before the map
-        existed, so an in-flight upgrade resumes unchanged.
-        """
-        handle = AgentHandle.from_dict((state.get("agent_handles") or {}).get(role))
-        if handle is None:
-            handle = AgentHandle.from_dict(state.get("agent_handle"))
-        return handle or AgentHandle(
-            instance_id=state["run_id"], session_id="", agent=role
-        )
+    def handle_of(state: RunState, role: AgentRole = AgentRole.IMPLEMENTER) -> AgentHandle:
+        """The role's checkpointed handle, or a fresh one for its instance."""
+        handle = (state.get("agent_handles") or {}).get(str(role))
+        return handle or AgentHandle(instance_id=state["run_id"], agent=role)
 
     def handles_of(state: RunState) -> list[AgentHandle]:
         """Every agent handle the checkpoint carries, deduplicated by role."""
-        found: dict[str, AgentHandle] = {}
-        for role, payload in (state.get("agent_handles") or {}).items():
-            handle = AgentHandle.from_dict(payload)
-            if handle is not None:
-                found[str(role)] = handle
-        legacy = AgentHandle.from_dict(state.get("agent_handle"))
-        if legacy is not None:
-            found.setdefault(legacy.agent or IMPLEMENTER, legacy)
-        return list(found.values())
+        return list({str(role): handle for role, handle in (state.get("agent_handles") or {}).items()}.values())
+
+    def with_handle(state: RunState, role: AgentRole, handle: AgentHandle) -> dict[str, AgentHandle]:
+        """The role-keyed handle map with one role's handle refreshed."""
+        return {**(state.get("agent_handles") or {}), str(role): handle}
 
     def guarded(name: str, fn):
-        """Check cancellation on entry to every node, without a guard phase.
-
-        The runner's watcher still covers a request arriving mid-node; this
-        wrapper covers every phase boundary, including the first one, so a
-        claimed run with a pending cancel never touches the workspace.
-        """
+        """Check cancellation on entry to every node, without a guard phase."""
         async def node(state: RunState) -> RunState:
             if await store.is_cancel_requested(state["run_id"]):
                 raise RunCancelled(f"cancelled by user before {name}")
@@ -421,6 +375,29 @@ def build_graph(deps: GraphDeps, checkpointer):
 
         node.__name__ = name
         return node
+
+    async def _send_with_retries(
+        runner: AgentRunner,
+        handle: AgentHandle,
+        emit_fn,
+        *,
+        phase: str,
+        request: AgentSend,
+    ) -> AgentResult:
+        result = None
+        for attempt in range(settings.agent_rate_limit_retries + 1):
+            result = await runner.send(handle, request=request, emit=emit_fn)
+            if not isinstance(result, AgentFailure) or result.status != "rate_limited":
+                break
+            if attempt < settings.agent_rate_limit_retries:
+                wait = settings.agent_rate_limit_backoff * (attempt + 1)
+                await emit_fn(
+                    "log",
+                    f"Rate limited; retrying in {wait}s",
+                    {"stream": "system", "phase": phase, "retry": attempt + 1},
+                )
+                await asyncio.sleep(wait)
+        return result
 
     async def prepare(state: RunState) -> RunState:
         run_id = state["run_id"]
@@ -463,13 +440,13 @@ def build_graph(deps: GraphDeps, checkpointer):
         # test paths alone. The full listing stays with the read-only
         # roles that keep the full view, and all three are frozen here —
         # one pass, one contract.
-        hidden = role_view(IMPLEMENTER, layout).deny
+        hidden = role_view(AgentRole.IMPLEMENTER, layout).deny
         blind_context = _repo_context(workspace, hidden) if hidden else context
         tester_context = _tester_context(workspace, layout)
         # The issue entry point: the workflow — never the agent — pulls the
         # selected issue with the backend-owned token, and the content becomes
-        # the agent prompt (see `code`). Only text crosses toward the session,
-        # and a provider that cannot resolve the reference fails the run here
+        # the agent prompt. Only text crosses toward the session, and a
+        # provider that cannot resolve the reference fails the run here
         # instead of silently downgrading it to the short task label.
         issue_text = None
         if state.get("issue"):
@@ -496,200 +473,139 @@ def build_graph(deps: GraphDeps, checkpointer):
             "issue_text": issue_text,
         }
 
-    async def draft(state: RunState) -> RunState:
-        """One drafting round: a question, or the validated implementation plan.
+    async def orchestrator(state: RunState) -> RunState:
+        """One orchestrator round: a question, or a validated delegate decision.
 
-        The drafter is read-only — its session drafts the plan the relay
-        builds on and never writes a file. A question pauses through
-        `clarify` and the human's answer returns to this same session;
-        anything the drafter asked stays between it and the human. A done
-        round validates the whole plan at once: an unshaped plan fails the
-        run here, loudly, because a plan that silently drops a step is
-        worse than a run that stops. A rejection's relay or a failed QA
-        gate re-enters this same session with its drafter section — a plan
-        out of line with the authoritative prompt or the failing gate is
-        re-drafted against the same task — and the re-validated plan rides
-        the state into the relay's downstream rounds. The gate's report is
-        consumed here, so it never reaches the implementer as a fix prompt.
+        Every failure loop and every entry point arrives here: the initial
+        task, a failed gate's raw report, a reviewer's rejection sections,
+        or a stopped rebase's conflict report. The orchestrator alone sees
+        those raw reports; on a done round the validated brief replaces them
+        in state, so only the brief crosses into the chosen delegate's
+        session. An unshaped decision, or an implementer brief naming a
+        declared test path, fails the run loudly.
         """
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Drafting the plan", {"phase": "draft"})
-        # A relay round reaches this node only when the reviewer's feedback
-        # or a failing gate selected the drafter; the section is the round's
-        # whole input, never a fresh prompt from another role.
-        section = relay_section(state, DRAFTER)
+        await emit(run_id, "phase.started", "Routing the round", {"phase": "orchestrator"})
 
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
 
-        # The session persists across rounds; the handle rides the state.
-        handle = await drafter.open(run_id, emit=agent_emit)
-        result = None
-        for attempt in range(settings.agent_rate_limit_retries + 1):
-            result = await drafter.send(
-                handle,
+        handle = await deps.orchestrator.open(run_id, emit=agent_emit)
+        feedback = state.get("review_feedback")
+        result = await _send_with_retries(
+            deps.orchestrator,
+            handle,
+            agent_emit,
+            phase="orchestrator",
+            request=AgentSend(
                 task=state.get("issue_text") or state["task"],
                 answer=state.get("answer"),
-                check_report=None,
-                review_feedback=section,
+                check_report=state.get("check_report"),
+                conflict_report=state.get("conflict_report"),
+                review_feedback=feedback.render() if feedback else None,
                 workspace=Path(state["workspace"]),
                 repo_context=state.get("repo_context") or "",
-                emit=agent_emit,
                 run_id=run_id,
-            )
-            if result.status != "rate_limited":
-                break
-            if attempt < settings.agent_rate_limit_retries:
-                wait = settings.agent_rate_limit_backoff * (attempt + 1)
-                await emit(
-                    run_id,
-                    "log",
-                    f"Rate limited; retrying in {wait}s",
-                    {"stream": "system", "phase": "draft", "retry": attempt + 1},
-                )
-                await asyncio.sleep(wait)
-        if result is not None and result.status == "rate_limited":
-            raise RuntimeError(
-                result.error or "the drafter stayed rate-limited; try again later"
-            )
-        if result.status == "error":
-            raise RuntimeError(result.error or "the drafter failed")
-        if result.status == "question":
-            question = result.question or result.text or "Could you clarify what you want?"
+            ),
+        )
+        handles = with_handle(state, AgentRole.ORCHESTRATOR, handle)
+        if isinstance(result, AgentFailure):
+            _raise_failure("orchestrator", result)
+        if isinstance(result, AgentQuestion):
             await emit(
                 run_id,
                 "phase.finished",
                 "Waiting for clarification",
-                {"phase": "draft", "status": "question"},
+                {"phase": "orchestrator", "status": "question"},
             )
             return {
-                "agent_handles": {
-                    **(state.get("agent_handles") or {}),
-                    DRAFTER: handle.to_dict(),
-                },
-                # The answer was consumed by this round; the session keeps
-                # every earlier question and answer in context.
+                "agent_handles": handles,
                 "answer": None,
-                "question": question,
-                # Who asked: the clarify resume routes the answer back into
-                # the asking role's own session.
-                "question_agent": DRAFTER,
-                "implementation_plan": None,
-                # A gate's report was folded into the drafter's section;
-                # consuming it here keeps it out of the implementer's fix
-                # prompt when this relay reaches `code`.
-                "check_report": None,
-                "check_stage": None,
+                "question": result.question,
+                "question_agent": str(AgentRole.ORCHESTRATOR),
+                "delegate": None,
+                "brief": None,
             }
-        if result.status != "done":
-            raise RuntimeError(f"the drafter returned an unknown status: {result.status}")
 
-        plan = _validate_plan(result)
-        if plan is None:
-            raise RuntimeError(
-                "the drafter returned no usable implementation plan; the "
-                "result protocol requires an implementation_plan with goal, "
-                "interfaces, acceptance_criteria, steps, and known_bugs "
-                f"(summary: {result.summary or result.text or 'none'})"
+        decision = _validate_done(result).delegate
+        assert decision is not None
+        if decision.role == AgentRole.IMPLEMENTER:
+            offender = _implementer_brief_test_path(
+                decision.brief, Path(state["workspace"])
             )
+            if offender:
+                raise RuntimeError(
+                    "the orchestrator's implementer brief named a declared "
+                    f"test path ({offender}); declared test paths are outside "
+                    "the implementer's view and must never be relayed to it"
+                )
         await emit(
             run_id,
             "phase.finished",
-            "Plan drafted",
+            "Routed to " + decision.role,
             {
-                "phase": "draft",
+                "phase": "orchestrator",
                 "status": "done",
-                "interfaces": len(plan["interfaces"]),
-                "steps": len(plan["steps"]),
+                "delegate": decision.role,
+                "brief": decision.brief,
             },
         )
-        updates: RunState = {
-            "agent_handles": {
-                **(state.get("agent_handles") or {}),
-                DRAFTER: handle.to_dict(),
-            },
+        return {
+            "agent_handles": handles,
             "answer": None,
             "question": None,
             "question_agent": None,
-            "implementation_plan": plan,
-            # A gate's report was folded into the drafter's section;
-            # consuming it here keeps it out of the implementer's fix
-            # prompt when this relay reaches `code`.
+            "delegate": decision,
+            "brief": decision.brief,
+            # The raw reports were consumed by this round; the session keeps
+            # the conversation, and only the brief rides into the delegate.
             "check_report": None,
             "check_stage": None,
-            # The plan's goal names what the run is doing.
-            "summary": result.summary or plan["goal"],
+            "review_feedback": None,
+            # `conflict_report` stays in state through the delegate's
+            # resolution round: `after_implementer` / `after_tester` use it to
+            # route back to `rebase`, which continues the stopped rebase and
+            # clears it. Delegates never receive the report — only the brief.
+            "summary": result.payload.summary or state.get("summary") or state["task"],
         }
-        if section is not None:
-            # The relay's drafter round is complete: the next statically
-            # selected agent is owed its round, and the plan it re-drafted
-            # rides the state into those rounds.
-            pop_relay(state, updates)
-        return updates
 
     async def write_tests(state: RunState) -> RunState:
         """One testing round: a question, or the falsifying tests.
 
-        The tester writes the tests that would falsify a buggy
-        implementation of the drafter's plan — before any implementation
-        exists, from the plan alone, at the paths the layout manifest
-        declares as tests. Its context is frozen at `prepare` and carries
-        only those paths, so the plan is the one input the round works
-        from. A question pauses through `clarify` and the human's answer
-        returns to this same session; anything the tester asked stays
-        between it and the human. A done round validates every changed
-        path against the declared test globs — a path outside them fails
-        the run loudly, naming it — and the tests ride the run's single
-        commit like any other workspace change. A rejection's relay
-        re-enters this same session with the reviewer's tester section,
-        or — when the section is `none` — with the drafter's re-validated
-        plan, and the tests are rewritten against whichever moved.
+        The tester writes the tests that would falsify a buggy implementation
+        of the orchestrator's brief — before any implementation exists, from
+        that brief alone, at the paths the layout manifest declares as tests.
+        Its context is frozen at `prepare` and carries only those paths.
+        A question pauses through `clarify` and the human's answer returns to
+        this same session. A done round validates every changed path against
+        the declared test globs — a path outside them fails the run loudly,
+        naming it — and the tests ride the run's single commit.
         """
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Writing the tests", {"phase": "tester"})
-        # A rejection's relay round reaches this node only when the
-        # reviewer's feedback selected the tester; the section is the
-        # round's whole input, never a fresh prompt from another role.
-        section = relay_section(state, TESTER)
 
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
 
-        # The session persists across rounds; the handle rides the state.
-        handle = await tester.open(run_id, emit=agent_emit)
-        result = None
-        for attempt in range(settings.agent_rate_limit_retries + 1):
-            result = await tester.send(
-                handle,
+        handle = await deps.tester.open(run_id, emit=agent_emit)
+        result = await _send_with_retries(
+            deps.tester,
+            handle,
+            agent_emit,
+            phase="tester",
+            request=AgentSend(
                 task=state.get("issue_text") or state["task"],
                 answer=state.get("answer"),
-                check_report=None,
-                implementation_plan=state.get("implementation_plan"),
-                review_feedback=section,
+                brief=state.get("brief"),
                 workspace=Path(state["workspace"]),
                 repo_context=state.get("repo_context_tests") or "",
-                emit=agent_emit,
                 run_id=run_id,
-            )
-            if result.status != "rate_limited":
-                break
-            if attempt < settings.agent_rate_limit_retries:
-                wait = settings.agent_rate_limit_backoff * (attempt + 1)
-                await emit(
-                    run_id,
-                    "log",
-                    f"Rate limited; retrying in {wait}s",
-                    {"stream": "system", "phase": "tester", "retry": attempt + 1},
-                )
-                await asyncio.sleep(wait)
-        if result is not None and result.status == "rate_limited":
-            raise RuntimeError(
-                result.error or "the tester stayed rate-limited; try again later"
-            )
-        if result.status == "error":
-            raise RuntimeError(result.error or "the tester failed")
-        if result.status == "question":
-            question = result.question or result.text or "Could you clarify what you want?"
+            ),
+        )
+        if isinstance(result, AgentFailure):
+            _raise_failure("tester", result)
+        handles = with_handle(state, AgentRole.TESTER, handle)
+        if isinstance(result, AgentQuestion):
             await emit(
                 run_id,
                 "phase.finished",
@@ -697,28 +613,20 @@ def build_graph(deps: GraphDeps, checkpointer):
                 {"phase": "tester", "status": "question"},
             )
             return {
-                "agent_handles": {
-                    **(state.get("agent_handles") or {}),
-                    TESTER: handle.to_dict(),
-                },
-                # The answer was consumed by this round; the session keeps
-                # every earlier question and answer in context.
+                "agent_handles": handles,
                 "answer": None,
-                "question": question,
-                # Who asked: the clarify resume routes the answer back into
-                # the asking role's own session.
-                "question_agent": TESTER,
+                "question": result.question,
+                "question_agent": str(AgentRole.TESTER),
             }
-        if result.status != "done":
-            raise RuntimeError(f"the tester returned an unknown status: {result.status}")
 
         # Parse-only, never the full validation: `prepare` already judged
         # the tree, and this re-read happens mid-run, while the run
         # itself is changing the tree. The declared test globs decide
         # what the tester may report — anything outside them fails the
         # run loudly, naming the path and the declared globs.
-        view = role_view(TESTER, parse_layout(Path(state["workspace"])))
-        offenders = [path for path in result.changed_files if view.owns(path) is None]
+        done = _validate_done(result)
+        view = role_view(AgentRole.TESTER, parse_layout(Path(state["workspace"])))
+        offenders = [path for path in done.changed_files if view.owns(path) is None]
         if offenders:
             declared = ", ".join(view.include) or "none declared"
             raise RuntimeError(
@@ -730,45 +638,31 @@ def build_graph(deps: GraphDeps, checkpointer):
             run_id,
             "phase.finished",
             "Tests ready",
-            {"phase": "tester", "status": "done", "tests": list(result.changed_files)},
+            {"phase": "tester", "status": "done", "tests": list(done.changed_files)},
         )
-        updates: RunState = {
-            "agent_handles": {
-                **(state.get("agent_handles") or {}),
-                TESTER: handle.to_dict(),
-            },
+        return {
+            "agent_handles": handles,
             "answer": None,
             "question": None,
             "question_agent": None,
+            "brief": None,
+            "delegate": None,
         }
-        if section is not None:
-            # The relay's tester round is complete: the next statically
-            # selected agent is owed its round against the tests as they
-            # now stand.
-            pop_relay(state, updates)
-        return updates
 
     async def clarify(state: RunState) -> RunState:
         """Relay one role's question to the human, tagged for its return.
 
         The payload names who asked (`agent`) and where the answer returns
-        (`return_to`), so the cockpit can say whose session the human is
-        talking to; the routing itself reads `question_agent`, which the
-        checkpoint carries across the pause.
+        (`return_to`) — the same value, since every agent node is named for
+        its role — so the cockpit can say whose session the human is talking
+        to; the routing itself reads `question_agent`, which the checkpoint
+        carries across the pause.
         """
         question = state.get("question")
         if not question:
             return {"answer": None}
         run_id = state["run_id"]
-        asker = str(state.get("question_agent") or IMPLEMENTER)
-        if asker == DRAFTER:
-            return_to = "draft"
-        elif asker == TESTER:
-            return_to = "tester"
-        elif asker == REVIEWER:
-            return_to = "agent_review"
-        else:
-            return_to = "code"
+        asker = str(state.get("question_agent") or AgentRole.IMPLEMENTER)
         await emit(run_id, "phase.started", "Clarification needed", {"phase": "clarify"})
         answer = interrupt(
             {
@@ -776,246 +670,156 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "title": f"The {asker} needs a clarification",
                 "question": question,
                 "agent": asker,
-                "return_to": return_to,
+                "return_to": asker,
             }
         )
         await emit(run_id, "phase.finished", "Clarified", {"phase": "clarify"})
         return {"answer": str(answer)}
 
-    async def code(state: RunState) -> RunState:
+    async def implementer(state: RunState) -> RunState:
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Implementing", {"phase": "code"})
-        # A rejection's relay round reaches this node only when the
-        # reviewer's feedback selected the implementer — which every valid
-        # rejection does, as its closer: the section is the round's own
-        # input, or the `none` that frames the upstream change for it.
-        section = relay_section(state, IMPLEMENTER)
+        await emit(run_id, "phase.started", "Implementing", {"phase": "implementer"})
 
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
 
-        # Open (or reattach to) the run's persistent session; the per-rebase
-        # conflict counter rides with the handle across restarts.
-        previous = handle_of(state)
-        handle = await agent.open(run_id, emit=agent_emit)
-        handle.attempts = previous.attempts
-
-        check_report = state.get("check_report")
-        if check_report:
-            # The implementer never sees the raw gate report — a check's
-            # output can quote the tester's tests. It is reduced to the
-            # failure class and the source paths it names, fail closed;
-            # the unsanitized report stays with the human (escalation)
-            # and the event stream, never with this session.
-            check_report = sanitize_report(check_report, Path(state["workspace"]))
-        # An issue-driven run prompts the session with the content the
-        # workflow pulled; a typed task keeps its own wording. Fix and
-        # conflict rounds ignore the task in favor of their own report
-        # prompts, so this stays the one place the entry point shows.
-        prompt_task = state.get("issue_text") or state["task"]
-        # The drafter's validated plan reaches this session's first-round
-        # prompt — the implementer's own clarification rides in `answer`,
-        # and the drafter's Q&A never crosses roles with the plan. A
-        # rejection's relay round carries the plan as it now stands: the
-        # relay's drafter may have re-drafted it upstream.
-        implementation_plan = state.get("implementation_plan")
-        result = None
-        for attempt in range(settings.agent_rate_limit_retries + 1):
-            result = await agent.send(
-                handle,
-                task=prompt_task,
+        handle = await deps.agent.open(run_id, emit=agent_emit)
+        result = await _send_with_retries(
+            deps.agent,
+            handle,
+            agent_emit,
+            phase="implementer",
+            request=AgentSend(
+                task=state.get("issue_text") or state["task"],
                 answer=state.get("answer"),
-                check_report=check_report,
-                implementation_plan=implementation_plan,
-                review_feedback=section,
+                brief=state.get("brief"),
                 workspace=Path(state["workspace"]),
                 repo_context=state.get("repo_context_blind") or "",
-                emit=agent_emit,
                 run_id=run_id,
-            )
-            if result.status != "rate_limited":
-                break
-            if attempt < settings.agent_rate_limit_retries:
-                wait = settings.agent_rate_limit_backoff * (attempt + 1)
-                await emit(
-                    run_id,
-                    "log",
-                    f"Rate limited; retrying in {wait}s",
-                    {"stream": "system", "retry": attempt + 1},
-                )
-                await asyncio.sleep(wait)
-        if result is not None and result.status == "rate_limited":
-            raise RuntimeError(
-                result.error or "the implementer stayed rate-limited; try again later"
-            )
-        if result.status == "error":
-            raise RuntimeError(result.error or "the implementer failed")
-        if result.status == "question" and not result.question:
-            result.question = "Could you clarify what you want?"
+            ),
+        )
+        if isinstance(result, AgentFailure):
+            _raise_failure("implementer", result)
+        question = (
+            result.question
+            if isinstance(result, AgentQuestion)
+            else None
+        )
         await emit(
             run_id,
             "phase.finished",
-            "Implementation ready"
-            if result.status != "question"
-            else "Waiting for clarification",
-            {"phase": "code", "status": result.status},
-        )
-        # A fresh round commits and then runs both gates; a failure-loop
-        # relay does the same, since changing code after tests may
-        # invalidate earlier checks.
-        updates: RunState = {
-            "agent_handle": handle.to_dict(),
-            # Role-keyed: the implementer's session of this run, so a
-            # clarification answer resumes this same session after the
-            # pause — the handle must survive in the checkpoint.
-            "agent_handles": {
-                **(state.get("agent_handles") or {}),
-                IMPLEMENTER: handle.to_dict(),
+            "Implementation ready" if question is None else "Waiting for clarification",
+            {
+                "phase": "implementer",
+                "status": "question" if question else "done",
             },
-            # The report was consumed by this send; the session keeps the
-            # context even if the agent asks a question instead of fixing.
-            "check_report": None,
-            "check_stage": None,
-            "summary": result.summary or result.text or "Change implemented",
-            "question": result.question if result.status == "question" else None,
-            # Who asked: the clarify resume routes the answer back into the
-            # asking role's session — the drafter returns to `draft`, the
-            # implementer to `code`.
-            "question_agent": IMPLEMENTER if result.status == "question" else None,
+        )
+        return {
+            "agent_handles": with_handle(state, AgentRole.IMPLEMENTER, handle),
+            "summary": result.payload.summary if isinstance(result, AgentDone) else result.text or "Change implemented",
+            "question": question,
+            "question_agent": str(AgentRole.IMPLEMENTER) if question else None,
+            "brief": None,
+            "delegate": None,
         }
-        if section is not None and result.status != "question":
-            # The relay closes here — the implementer is every valid
-            # rejection's last selected agent — so the rejection's
-            # feedback is spent and the amended commit moves on to the
-            # rebase and both gates before the reviewer judges again.
-            pop_relay(state, updates)
-        return updates
 
-    async def _settle_base(
-        state: RunState, provider: RepoProvider, phase: str
-    ) -> tuple[RebaseResult, AgentHandle]:
-        """Complete the move onto the latest selected base, without the human.
+    def _conflict_report_of(result: RebaseResult) -> ConflictReport:
+        return ConflictReport(
+            base_branch=result.base_branch,
+            base_sha=result.base_sha,
+            head_sha=result.head_sha,
+            conflicts=list(result.conflicts),
+            output=result.output,
+        )
 
-        The provider refreshes its mirror and replays the run branch onto the
-        base here — once after commit, before either gate runs — so both gates
-        judge the exact work that will be published, never a half-moved
-        workspace. A conflict is resolved through the persistent
-        implementer session: the stopped rebase is reported to it as the
-        round's input, its file edits are staged, and the rebase is continued
-        — repeating while the move reports new conflicts, bounded by
-        `checks_attempts` sends per rebase. Conflicts never count as gate
-        failures and never escalate. A question, an agent error, or an
-        exhausted bound fails the run with the latest report; the cockpit is
-        never interrupted mid-move, and no check runs before the move lands.
+    async def rebase(state: RunState) -> RunState:
+        """Move the one run commit onto the latest base before both gates.
 
-        Returns the settled `RebaseResult` and the (possibly reattached)
-        session handle.
+        Runs immediately after `commit`. With no checks configured at either
+        stage there is nothing to judge, so the move is skipped entirely. A
+        stopped rebase hands its typed conflict report to `orchestrator`,
+        which delegates resolution to the tester, the implementer, or both;
+        each resolution round returns here to continue the rebase. A conflict
+        is one automatic attempt on the shared `attempts` counter.
         """
         run_id = state["run_id"]
         workspace = Path(state["workspace"])
-        repo = state.get("repo")
+        phase = "rebase"
+        repo_checks, _ = await _load_repo_checks(store, state.get("repo"))
+        precommit_specs = resolve_checks(settings, workspace, PRECOMMIT, repo_checks=repo_checks)
+        prepush_specs = resolve_checks(settings, workspace, PREPUSH, repo_checks=repo_checks)
+        if not precommit_specs and not prepush_specs:
+            await emit(
+                run_id, "phase.started", "Rebase skipped", {"phase": phase, "skipped": True}
+            )
+            await emit(
+                run_id,
+                "phase.finished",
+                "No checks configured",
+                {"phase": phase, "skipped": True},
+            )
+            return {}
 
-        async def agent_emit(*args, **kwargs):
-            return await emit(run_id, *args, **kwargs)
-
-        result = await provider.rebase(workspace, repo)
-        if result.status != "conflict":
-            return result, handle_of(state)
-
-        previous = handle_of(state)
-        handle = previous
-        for send in range(1, settings.checks_attempts + 1):
+        provider = provider_for(state)
+        pending = state.get("conflict_report")
+        report = (
+            await provider.continue_rebase(workspace, state.get("repo"))
+            if pending
+            else await provider.rebase(workspace, state.get("repo"))
+        )
+        if report.status == "conflict":
+            attempts = (state.get("attempts") or 0) + 1
             await emit(
                 run_id,
                 "log",
-                f"The rebase onto {result.base_branch or 'the latest base'} "
-                f"stopped with {len(result.conflicts)} conflict(s); the "
-                f"implementer resolves them (round {send} of "
-                f"{settings.checks_attempts}).",
+                f"The rebase onto {report.base_branch or 'the latest base'} "
+                f"stopped with {len(report.conflicts)} conflict(s); the "
+                f"orchestrator delegates the resolution (attempt {attempts} of "
+                f"{settings.attempts}).",
                 {
                     "stream": "system",
                     "phase": phase,
-                    "conflicts": list(result.conflicts),
-                    "round": send,
+                    "conflicts": list(report.conflicts),
+                    "attempt": attempts,
                 },
             )
-            # Reattach the persistent implementer. The conflict bound is its
-            # own, per rebase; the failed-gate count is untouched.
-            handle = await agent.open(run_id, emit=agent_emit)
-            handle.attempts = previous.attempts
-            report = ConflictReport(
-                base_branch=result.base_branch,
-                base_sha=result.base_sha,
-                head_sha=result.head_sha,
-                conflicts=list(result.conflicts),
-                output=result.output,
+            return {
+                "conflict_report": _conflict_report_of(report),
+                "attempts": attempts,
+            }
+
+        updates = await _persist_move(state, provider, report, phase)
+        updates["conflict_report"] = None
+        if pending:
+            await emit(
+                run_id,
+                "log",
+                "The rebase conflicts were resolved; the run branch now "
+                "sits on the latest base.",
+                {"stream": "system", "phase": phase},
             )
-            outcome = None
-            for attempt in range(settings.agent_rate_limit_retries + 1):
-                outcome = await agent.send(
-                    handle,
-                    task=state["task"],
-                    answer=None,
-                    check_report=None,
-                    conflict_report=report,
-                    workspace=workspace,
-                    # The conflict round is the implementer's too: its
-                    # listing carries no test path either.
-                    repo_context=state.get("repo_context_blind") or "",
-                    emit=agent_emit,
-                    run_id=run_id,
-                )
-                if outcome.status != "rate_limited":
-                    break
-                if attempt < settings.agent_rate_limit_retries:
-                    wait = settings.agent_rate_limit_backoff * (attempt + 1)
-                    await emit(
-                        run_id,
-                        "log",
-                        f"Rate limited; retrying in {wait}s",
-                        {"stream": "system", "phase": phase, "retry": attempt + 1},
-                    )
-                    await asyncio.sleep(wait)
-            latest = result.output.strip()[:_REPORT_IN_EVENT]
-            if outcome is not None and outcome.status == "rate_limited":
-                raise RuntimeError(
-                    outcome.error
-                    or "the implementer stayed rate-limited while resolving the "
-                    "rebase conflicts; try again later"
-                )
-            if outcome.status == "question":
-                raise RuntimeError(
-                    "the implementer asked a question during a rebase conflict "
-                    "round; conflict rounds are autonomous, so the run fails "
-                    f"instead of pausing for an answer: {outcome.question or outcome.text}"
-                    f"\n\n{latest}"
-                )
-            if outcome.status == "error":
-                raise RuntimeError(
-                    (outcome.error or "the implementer failed to resolve the rebase conflicts")
-                    + f"\n\n{latest}"
-                )
-            if outcome.status != "done":
-                raise RuntimeError(
-                    "the implementer returned an unknown status during a rebase "
-                    f"conflict round: {outcome.status}"
-                )
-            result = await provider.continue_rebase(workspace, repo)
-            if result.status != "conflict":
-                await emit(
-                    run_id,
-                    "log",
-                    "The rebase conflicts were resolved; the run branch now "
-                    "sits on the latest base.",
-                    {"stream": "system", "phase": phase},
-                )
-                return result, handle
-        raise RuntimeError(
-            "the rebase onto the latest base could not be completed within "
-            f"{settings.checks_attempts} conflict-resolution attempt(s) by the "
-            "implementer; the stopped rebase is left in the workspace with both "
-            f"sides of every conflict:\n{result.output.strip()[:_REPORT_IN_EVENT]}"
+        else:
+            await emit(
+                run_id, "phase.started", "Rebasing onto latest base", {"phase": phase}
+            )
+        if report.status == "noop":
+            message = "Already on the latest base"
+        elif report.status == "complete":
+            message = "Rebased onto the latest base"
+        else:
+            message = f"Rebase finished ({report.status})"
+        await emit(
+            run_id,
+            "phase.finished",
+            message,
+            {
+                "phase": phase,
+                "status": report.status,
+                "base_sha": (updates.get("base_sha") or state.get("base_sha")),
+                "head_sha": report.head_sha,
+            },
         )
+        return updates
 
     async def _persist_move(
         state: RunState, provider: RepoProvider, result: RebaseResult, phase: str
@@ -1049,9 +853,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         if rewritten:
             updates["commit_sha"] = head
             store_fields["commit_sha"] = head
-            _, files = await provider.diff(
-                workspace, base or old_base
-            )
+            _, files = await provider.diff(workspace, base or old_base)
             updates["changed_files"] = files
         await store.update_run(run_id, **store_fields)
         if base_moved:
@@ -1073,7 +875,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         return updates
 
     async def _gate(state: RunState, phase: str, stage: str) -> RunState:
-        """Run one QA gate; on failure count it and authorize a drafter-led relay.
+        """Run one QA gate; on failure count it and loop back to orchestrator.
 
         Both gates run after the single post-commit rebase, so the work has
         already moved onto the latest base before any check executes. Stages
@@ -1082,9 +884,6 @@ def build_graph(deps: GraphDeps, checkpointer):
         """
         run_id = state["run_id"]
         workspace = Path(state["workspace"])
-        # Repo-scoped checks take precedence: run only checks configured for
-        # this repository (manual or discovered-then-saved). A repo with an
-        # explicit (possibly empty) saved config uses that config.
         repo_checks, setup_command = await _load_repo_checks(store, state.get("repo"))
         specs = resolve_checks(settings, workspace, stage, repo_checks=repo_checks)
         if not specs:
@@ -1097,16 +896,11 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "No checks configured",
                 {"phase": phase, "skipped": True},
             )
-            return {
-                "check_report": None,
-                "check_stage": None,
-                "agent_handle": handle_of(state).to_dict(),
-            }
+            return {"check_report": None, "check_stage": None}
 
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
 
-        handle = handle_of(state)
         updates: RunState = {}
         provider = provider_for(state)
 
@@ -1120,7 +914,6 @@ def build_graph(deps: GraphDeps, checkpointer):
         if has_uncommitted is not None:
             dirty = await has_uncommitted(workspace)
         else:
-            # Conservative fallback for custom providers: do not skip checks.
             dirty = True
         if not committed and not dirty:
             await emit(
@@ -1129,12 +922,7 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "No repo changes; checks skipped",
                 {"phase": phase, "skipped": True, "reason": "repo_not_touched"},
             )
-            return {
-                **updates,
-                "check_report": None,
-                "check_stage": None,
-                "agent_handle": handle.to_dict(),
-            }
+            return {**updates, "check_report": None, "check_stage": None}
 
         label = "checks" if stage == PRECOMMIT else "tests"
         await emit(
@@ -1144,7 +932,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             {"phase": phase, "checks": [spec.name for spec in specs], "stage": stage},
         )
 
-        outcome = await gate.run(
+        outcome = await deps.gate.run(
             workspace,
             specs,
             run_id=run_id,
@@ -1158,16 +946,11 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "Checks passed",
                 {"phase": phase, "passed": True, "failed": []},
             )
-            return {
-                **updates,
-                "check_report": None,
-                "check_stage": None,
-                "agent_handle": handle.to_dict(),
-            }
+            return {**updates, "check_report": None, "check_stage": None}
 
         report = outcome.report
         failed = [result.name for result in outcome.failures]
-        failures = (state.get("gate_failures") or 0) + 1
+        attempts = (state.get("attempts") or 0) + 1
         await emit(
             run_id,
             "phase.finished",
@@ -1176,35 +959,20 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "phase": phase,
                 "passed": False,
                 "failed": failed,
-                "gate_failures": failures,
+                "attempts": attempts,
                 "report": report[:_REPORT_IN_EVENT],
             },
         )
-        # A failing gate loops back to the drafter so the plan can be
-        # revised before the relay re-runs (drafter → tester → implementer).
-        # The reduced report is folded into the drafter's section; the
-        # implementer never receives it as a fix prompt. The unsanitized
-        # report stays in state for the human's escalation decision.
-        sanitized = sanitize_report(report, workspace)
-        feedback = (
-            f"The {label} gate failed. Revise the implementation plan so "
-            f"the gate can pass in this round.\n\n"
-            f"{sanitized.strip()[:_REPORT_IN_EVENT]}"
-        )
+        # A failing gate loops back to the orchestrator with its raw report;
+        # only the orchestrator, the human's escalation decision, and the
+        # event stream see it. No synthesized feedback or static relay.
         return {
             **updates,
             "check_report": report,
-            # The stage, not the phase name: escalation uses it to show the
-            # failing gate's label in its question and in the event stream.
+            # The stage, not the phase name: escalation uses it to name the
+            # failing gate in its origin.
             "check_stage": stage,
-            "gate_failures": failures,
-            "agent_handle": handle.to_dict(),
-            "review_feedback": {
-                DRAFTER: feedback,
-                TESTER: "none",
-                IMPLEMENTER: "none",
-            },
-            "relay_agents": [DRAFTER, TESTER, IMPLEMENTER],
+            "attempts": attempts,
         }
 
     async def checks(state: RunState) -> RunState:
@@ -1213,338 +981,214 @@ def build_graph(deps: GraphDeps, checkpointer):
     async def tests(state: RunState) -> RunState:
         return await _gate(state, "tests", PREPUSH)
 
-    async def agent_review(state: RunState) -> RunState:
+    async def reviewer(state: RunState) -> RunState:
         """One reviewer round: a question, or the binary verdict.
 
         The reviewer is read-only, with the full repository view, and
-        judges the run's diff against the authoritative prompt — the
-        drafter's plan rides along as context only, never as an excuse. A
-        question pauses through `clarify` and the answer returns to this
-        same session; asking is never a rejection. A done round is binary:
-        approval publishes, and a rejection validates whole — every relay
-        agent's section present, at least one actionable — before it
-        re-enters the relay at the first agent the feedback statically
-        selects, counting as a failed round on the gates' own counter.
-        An unshaped verdict fails the run loudly: the result protocol is
-        a contract, and a verdict that silently loops without content is
-        worse than a run that stops.
+        judges the run's diff against the authoritative prompt — the task
+        or issue alone, with no brief or report in its session. A question
+        pauses through `clarify` and the answer returns to this same session;
+        asking is never a rejection. A done round is binary: approval
+        publishes, and a rejection validates whole — both delegate sections
+        present, at least one actionable — before re-entering `orchestrator`,
+        counting as one attempt on the shared counter. An unshaped verdict
+        fails the run loudly.
         """
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Agent review", {"phase": "agent_review"})
+        await emit(run_id, "phase.started", "Agent review", {"phase": "reviewer"})
 
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
 
-        # The session persists across rounds — its own rejection and any
-        # clarification ride its context — and the handle rides the state.
-        handle = await reviewer.open(run_id, emit=agent_emit)
-        # The judged artifact: the run's diff as it sits on the moved base,
-        # the same diff the commit recorded and the API serves.
+        handle = await deps.reviewer.open(run_id, emit=agent_emit)
         diff, _files = await provider_for(state).diff(
             Path(state["workspace"]), state.get("base_sha")
         )
-        result = None
-        for attempt in range(settings.agent_rate_limit_retries + 1):
-            result = await reviewer.send(
-                handle,
+        result = await _send_with_retries(
+            deps.reviewer,
+            handle,
+            agent_emit,
+            phase="reviewer",
+            request=AgentSend(
                 task=state.get("issue_text") or state["task"],
                 answer=state.get("answer"),
-                check_report=None,
-                implementation_plan=state.get("implementation_plan"),
                 diff=diff,
                 workspace=Path(state["workspace"]),
-                # The read-only roles keep the full view: the reviewer
-                # sees every path, tests included, exactly as the gates
-                # judged them.
                 repo_context=state.get("repo_context") or "",
-                emit=agent_emit,
                 run_id=run_id,
-            )
-            if result.status != "rate_limited":
-                break
-            if attempt < settings.agent_rate_limit_retries:
-                wait = settings.agent_rate_limit_backoff * (attempt + 1)
-                await emit(
-                    run_id,
-                    "log",
-                    f"Rate limited; retrying in {wait}s",
-                    {"stream": "system", "phase": "agent_review", "retry": attempt + 1},
-                )
-                await asyncio.sleep(wait)
-        if result is not None and result.status == "rate_limited":
-            raise RuntimeError(
-                result.error or "the reviewer stayed rate-limited; try again later"
-            )
-        if result.status == "error":
-            raise RuntimeError(result.error or "the reviewer failed")
-        if result.status == "question":
-            question = result.question or result.text or "Could you clarify what you want?"
+            ),
+        )
+        if isinstance(result, AgentFailure):
+            _raise_failure("reviewer", result)
+        handles = with_handle(state, AgentRole.REVIEWER, handle)
+        if isinstance(result, AgentQuestion):
             await emit(
                 run_id,
                 "phase.finished",
                 "Waiting for clarification",
-                {"phase": "agent_review", "status": "question"},
+                {"phase": "reviewer", "status": "question"},
             )
             return {
-                "agent_handles": {
-                    **(state.get("agent_handles") or {}),
-                    REVIEWER: handle.to_dict(),
-                },
-                # The answer was consumed by this round; the session keeps
-                # every earlier question and answer in context.
+                "agent_handles": handles,
                 "answer": None,
-                "question": question,
-                # Who asked: the clarify resume routes the answer back into
-                # the asking role's own session.
-                "question_agent": REVIEWER,
+                "question": result.question,
+                "question_agent": str(AgentRole.REVIEWER),
             }
-        if result.status != "done":
-            raise RuntimeError(f"the reviewer returned an unknown status: {result.status}")
 
-        if not isinstance(result.approved, bool):
+        done = _validate_done(result)
+        if done.approved is None:
             raise RuntimeError(
                 "the reviewer returned no usable verdict; the result "
                 "protocol requires approved true or false "
-                f"(summary: {result.summary or result.text or 'none'})"
+                f"(summary: {result.payload.summary or result.text or 'none'})"
             )
-        if result.approved:
+        if done.approved:
             await emit(
                 run_id,
                 "phase.finished",
                 "Approved",
-                {"phase": "agent_review", "approved": True},
+                {"phase": "reviewer", "approved": True},
             )
             return {
-                "agent_handles": {
-                    **(state.get("agent_handles") or {}),
-                    REVIEWER: handle.to_dict(),
-                },
+                "agent_handles": handles,
                 "answer": None,
                 "question": None,
                 "question_agent": None,
                 "review_approved": True,
-                # Nothing of any earlier rejection survives an approval:
-                # the relay completed and its feedback was spent.
                 "review_feedback": None,
-                "relay_agents": [],
             }
 
-        sections = _validate_review(result)
-        relay = _relay_order(sections)
-        failures = (state.get("gate_failures") or 0) + 1
+        feedback = done.feedback
+        if feedback is None:
+            raise RuntimeError(
+                "the reviewer rejected the change without shaped feedback; "
+                "the result protocol requires feedback with a 'tester' and an "
+                "'implementer' section "
+                f"(summary: {result.payload.summary or result.text or 'none'})"
+            )
+        attempts = (state.get("attempts") or 0) + 1
         await emit(
             run_id,
             "phase.finished",
-            "Rejected — the relay re-runs: " + ", ".join(relay),
+            "Rejected — the orchestrator decides the relay",
             {
-                "phase": "agent_review",
+                "phase": "reviewer",
                 "approved": False,
-                "feedback": sections,
-                "relay": relay,
-                "gate_failures": failures,
+                "feedback": feedback.model_dump(),
+                "attempts": attempts,
             },
         )
         return {
-            "agent_handles": {
-                **(state.get("agent_handles") or {}),
-                REVIEWER: handle.to_dict(),
-            },
+            "agent_handles": handles,
             "answer": None,
             "question": None,
             "question_agent": None,
             "review_approved": False,
-            "review_feedback": sections,
-            "relay_agents": relay,
-            # A rejection is a failed round on the same counter as the
-            # gates: the amend-and-retry loop it starts is the one the
-            # escalation threshold bounds.
-            "gate_failures": failures,
+            "review_feedback": feedback,
+            # A rejection is one automatic attempt on the same counter as
+            # the gates and rebase conflicts; the escalation bound covers all.
+            "attempts": attempts,
         }
 
-    async def rebase(state: RunState) -> RunState:
-        """Move the one run commit onto the latest base before both gates.
-
-        Runs immediately after `commit`. With no checks configured at either
-        stage there is nothing to judge, so the move is skipped entirely.
-        """
-        run_id = state["run_id"]
-        workspace = Path(state["workspace"])
-        phase = "rebase"
-
-        repo_checks, _ = await _load_repo_checks(store, state.get("repo"))
-        precommit_specs = resolve_checks(settings, workspace, PRECOMMIT, repo_checks=repo_checks)
-        prepush_specs = resolve_checks(settings, workspace, PREPUSH, repo_checks=repo_checks)
-        if not precommit_specs and not prepush_specs:
-            await emit(
-                run_id, "phase.started", "Rebase skipped", {"phase": phase, "skipped": True}
-            )
-            await emit(
-                run_id,
-                "phase.finished",
-                "No checks configured",
-                {"phase": phase, "skipped": True},
-            )
-            return {"agent_handle": handle_of(state).to_dict()}
-
-        await emit(
-            run_id,
-            "phase.started",
-            "Rebasing onto latest base",
-            {"phase": phase},
-        )
-        provider = provider_for(state)
-        settled, handle = await _settle_base(state, provider, phase)
-        updates = await _persist_move(state, provider, settled, phase)
-
-        if settled.status == "noop":
-            message = "Already on the latest base"
-        elif settled.status == "complete":
-            message = "Rebased onto the latest base"
-        else:
-            message = f"Rebase finished ({settled.status})"
-        await emit(
-            run_id,
-            "phase.finished",
-            message,
-            {
-                "phase": phase,
-                "status": settled.status,
-                "base_sha": (updates.get("base_sha") or state.get("base_sha")),
-                "head_sha": settled.head_sha,
-            },
-        )
-        updates["agent_handle"] = handle.to_dict()
-        return updates
-
     async def escalation(state: RunState) -> RunState:
-        """A failure loop reached the threshold: the human decides.
+        """A failure loop reached the attempt bound: the human decides.
 
-        The interrupt names its `origin` — the failing gate's stage label,
-        or the reviewer — and carries that loop's failure feedback: the
-        gate's report or the rejection's sections. That is deliberately
-        nothing like a clarify's routing: an escalation parks the whole
-        run on one decision, never one role's session. The answer is one
-        of the listed choices (buttons in the cockpit; the respond API
-        refuses anything else). An unrecognized value — only possible
-        through tampered or legacy state — falls through to the
-        non-destructive branch and the human is asked again.
+        The node is a real phase with its own events, and its interrupt
+        names its `origin` — the failing gate's stage label, the reviewer,
+        or the rebase conflicts — carrying that loop's failure feedback:
+        the gate's report, the rejection's sections, or the conflict
+        report. That is deliberately nothing like a clarify's routing: an
+        escalation parks the whole run on one decision, never one role's
+        session. The answer is one of the listed choices (buttons in the
+        cockpit; the respond API refuses anything else).
 
-        Continue behaves as if the human were not in the loop: the
-        failed-round count resets and the rejection relay re-runs
-        exactly as a below-threshold rejection's would, then the amended
-        commit moves through commit → rebase → checks → tests →
-        agent_review again. A reviewer origin reuses the reviewer's own
-        sections and their static selection, untouched; a gate origin
-        synthesizes the drafter-led feedback — the gate's loop is the
-        drafter's to close — carrying the report already reduced to the
-        implementer's view, so the round never depends on raw gate
-        output. Either way the feedback is scoped to this one Continue:
-        the relay spends it at `draft` for a gate or at the reviewer's
-        selected role, and nothing downstream re-consumes it. Cancel ends
-        the run as cancelled at escalation, which keeps it eligible to
-        resume later for verification only.
+        Continue behaves as if the human were not in the loop: the attempt
+        count resets and `orchestrator` re-runs with the same failure
+        context, just as a below-bound loop would, then the amended commit
+        moves through rebase → checks → tests → reviewer again. No feedback
+        is synthesized and no relay is statically selected: the orchestrator
+        decides. Cancel ends the run as cancelled at escalation, which keeps
+        it eligible to resume later for verification only.
         """
         run_id = state["run_id"]
         report = state.get("check_report") or ""
         stage_of_failure = state.get("check_stage")
-        sections = state.get("review_feedback") or None
-        failures = state.get("gate_failures") or 0
+        feedback = state.get("review_feedback")
+        attempts = state.get("attempts") or 0
         payload: dict = {
-            "kind": "graph_decision",
+            "kind": "escalation",
             "choices": list(GATE_CHOICES),
             "destructive": list(GATE_DESTRUCTIVE),
         }
-        if stage_of_failure or report or not sections:
-            # A failing gate reached the threshold; its report is the
-            # failure feedback. Legacy or tampered state without either
-            # lands here too, at the default gate, so the human still
-            # gets the decision.
+        conflict = state.get("conflict_report")
+        if conflict is not None and not stage_of_failure and not report and feedback is None:
+            origin = EscalationOrigin.CONFLICTS
+            paths = ", ".join(conflict.conflicts) or "(none reported)"
+            payload["title"] = "Rebase conflicts keep recurring"
+            payload["question"] = (
+                f"The rebase stopped with conflicts {attempts} attempt(s). "
+                "Continue with the orchestrator, or cancel the run?\n\n"
+                f"Conflicted paths: {paths}\n\n"
+                f"{conflict.output.strip()[:_REPORT_IN_EVENT]}"
+            )
+            cancel_detail = (
+                f"the rebase conflicted {attempts} time(s):\n"
+                f"{conflict.output.strip()[:_REPORT_IN_EVENT]}"
+            )
+        elif stage_of_failure or report or feedback is None:
             stage = stage_of_failure or PRECOMMIT
             origin = (
                 EscalationOrigin.TESTS if stage == PREPUSH else EscalationOrigin.CHECKS
             )
-            phase = str(origin)
             payload["title"] = "QA gate keeps failing"
             payload["question"] = (
-                f"The agent did not make the {phase} gate pass "
-                f"{settings.escalation_threshold} time(s). Continue with "
-                f"the drafter-led relay, or cancel the run?\n\n"
+                f"The agent did not make the {origin} gate pass "
+                f"{attempts} attempt(s). Continue with the "
+                "orchestrator, or cancel the run?\n\n"
                 f"{report.strip()[:_REPORT_IN_EVENT]}"
             )
-            payload["origin"] = str(origin)
-            payload["stage"] = stage
-            started_data = {"phase": phase, "stage": stage, "origin": str(origin)}
             cancel_detail = (
-                f"the gate failed {failures} time(s):\n"
+                f"the gate failed {attempts} time(s):\n"
                 f"{report.strip()[:_REPORT_IN_EVENT]}"
             )
         else:
-            # Repeated rejections reached the threshold; the sections are
-            # the failure feedback, and the relay they statically selected
-            # is what Continue re-runs.
             origin = EscalationOrigin.REVIEWER
-            phase = "agent_review"
-            relay = list(state.get("relay_agents") or [IMPLEMENTER])
-            feedback = "\n\n".join(
-                f"{role}: {section}" for role, section in sections.items()
-            )
+            sections = feedback.render()
             payload["title"] = "The reviewer keeps rejecting"
             payload["question"] = (
-                f"The reviewer rejected the change {failures} time(s). "
-                f"Continue with the relay ({', '.join(relay)}), or cancel "
-                f"the run?\n\n{feedback[:_REPORT_IN_EVENT]}"
+                f"The reviewer rejected the change {attempts} time(s). "
+                "Continue with the orchestrator, or cancel the run?\n\n"
+                f"{sections[:_REPORT_IN_EVENT]}"
             )
-            payload["origin"] = str(origin)
-            started_data = {"phase": phase, "origin": str(origin)}
             cancel_detail = (
-                f"the reviewer rejected the change {failures} time(s):\n"
-                f"{feedback[:_REPORT_IN_EVENT]}"
+                f"the reviewer rejected the change {attempts} time(s):\n"
+                f"{sections[:_REPORT_IN_EVENT]}"
             )
-        await emit(run_id, "phase.started", "Waiting for a decision", started_data)
+        payload["origin"] = str(origin)
+        await emit(
+            run_id,
+            "phase.started",
+            "Waiting for a decision",
+            {"phase": "escalation", "origin": str(origin)},
+        )
         answer = interrupt(payload)
         if str(answer) == GATE_CANCEL:
             raise RunCancelled(
-                f"cancelled by user at the {phase} escalation: {cancel_detail}"
+                f"cancelled by user at the {origin} escalation: {cancel_detail}"
             )
         await emit(
             run_id,
             "phase.finished",
             "Continuing after repeated failures",
-            {"phase": phase, "decision": GATE_CONTINUE, "origin": str(origin)},
+            {"phase": "escalation", "decision": GATE_CONTINUE, "origin": str(origin)},
         )
-        if origin is EscalationOrigin.REVIEWER:
-            # The reviewer's own sections drive the relay, exactly as a
-            # below-threshold rejection's would; the count reset is the
-            # only difference Continue makes.
-            return {"gate_failures": 0}
-        sanitized = sanitize_report(report, Path(state["workspace"]))
-        synthesized = (
-            f"The human chose Continue at the {phase} escalation, after "
-            f"the gate failed {failures} time(s). Revise the plan so the "
-            f"gate can pass in this round.\n\n{sanitized.strip()[:_REPORT_IN_EVENT]}"
-        )
-        return {
-            "gate_failures": 0,
-            # The report is spent here, already reduced to the
-            # implementer's view and folded into the drafter's section:
-            # left in state it would ride the next code round as a fix
-            # prompt instead of going through the drafter-led relay.
-            "check_report": None,
-            "check_stage": None,
-            # Gate failures loop back to the drafter so the plan can be
-            # revised before the relay re-runs.
-            "review_feedback": {
-                DRAFTER: synthesized,
-                TESTER: "none",
-                IMPLEMENTER: "none",
-            },
-            "relay_agents": [DRAFTER, TESTER, IMPLEMENTER],
-        }
+        # The orchestrator re-delegates from its own session's context; the
+        # failure feedback stays in state for this one Continue and is spent
+        # when `orchestrator` consumes it.
+        return {"attempts": 0}
 
     async def commit(state: RunState) -> RunState:
         run_id = state["run_id"]
-        # The run owns a single commit. The first round creates it; every fix
-        # round amends it, so the published branch always shows one commit.
         amend = bool(state.get("commit_sha"))
         await emit(
             run_id,
@@ -1652,10 +1296,6 @@ def build_graph(deps: GraphDeps, checkpointer):
             return {}
         run_id = state["run_id"]
         provider = provider_for(state)
-        # The decision is one of the defined PR review choices — buttons in
-        # the cockpit; the respond API refuses free text. An unrecognized
-        # value (tampered or legacy state only) falls through to the
-        # non-destructive branch: the PR is left open, never merged or closed.
         decision = str(state.get("review_decision") or "")
         if decision == PR_REVIEW_REJECT:
             await emit(run_id, "phase.started", f"Closing PR #{number}", {"phase": "merge"})
@@ -1703,20 +1343,15 @@ def build_graph(deps: GraphDeps, checkpointer):
     async def done(state: RunState) -> RunState:
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Finishing", {"phase": "done"})
-        # Success path: the graph itself closes every persistent session it
-        # checkpointed — each agent's instance of the run, through that
-        # agent's own runner — so the workflow owns the cleanup. Failure
-        # and cancellation paths close in the runner; anything still left
-        # over is reconciled at startup.
         closers = {
-            IMPLEMENTER: agent,
-            DRAFTER: drafter,
-            TESTER: tester,
-            REVIEWER: reviewer,
+            AgentRole.IMPLEMENTER: deps.agent,
+            AgentRole.ORCHESTRATOR: deps.orchestrator,
+            AgentRole.TESTER: deps.tester,
+            AgentRole.REVIEWER: deps.reviewer,
         }
         for handle in handles_of(state):
             try:
-                await closers.get(str(handle.agent or IMPLEMENTER), agent).close(handle)
+                await closers.get(handle.agent, deps.agent).close(handle)
             except Exception:  # noqa: BLE001 - never fail a finished run here
                 await emit(
                     run_id,
@@ -1728,123 +1363,89 @@ def build_graph(deps: GraphDeps, checkpointer):
         await emit(run_id, "phase.finished", "Done", {"phase": "done"})
         return {}
 
-    def _relay_next(state: RunState, otherwise: str) -> str:
-        """A rejection's relay continues with the next selected agent.
-
-        Each relay node pops its own entry when its round completes, so
-        the head here is the next agent the rejection still owes a round;
-        an empty list means the relay is over and the normal path resumes.
-        """
-        remaining = state.get("relay_agents") or []
-        if remaining:
-            return RELAY_NODES.get(str(remaining[0]), otherwise)
-        return otherwise
-
-    def after_draft(state: RunState) -> str:
+    def after_orchestrator(state: RunState) -> str:
         if state.get("question"):
             return "clarify"
-        # A relay round out of `draft` may owe the tester nothing — the
-        # reviewer's feedback can skip straight to the implementer.
-        return _relay_next(state, "tester")
+        decision = state.get("delegate")
+        if decision is not None and decision.role == AgentRole.TESTER:
+            return "tester"
+        return "implementer"
 
     def after_tester(state: RunState) -> str:
         if state.get("question"):
             return "clarify"
-        return _relay_next(state, "code")
+        # A conflict resolution round continues the rebase; the normal TDD
+        # flow returns to the orchestrator so it can delegate to the
+        # implementer with its own brief.
+        return "rebase" if state.get("conflict_report") else "orchestrator"
 
-    def after_code(state: RunState) -> str:
+    def after_implementer(state: RunState) -> str:
         if state.get("question"):
             return "clarify"
-        # The implementer closes every valid rejection, so a relay round
-        # out of `code` always resumes the normal path; the branch stays
-        # for the same reason the pop does — the state, not the node,
-        # owns the relay's order.
-        return _relay_next(state, "commit")
+        return "rebase" if state.get("conflict_report") else "commit"
 
     def after_clarify(state: RunState) -> str:
-        """The answer returns to the asking role's own session."""
-        asker = state.get("question_agent")
-        if asker == DRAFTER:
-            return "draft"
-        if asker == TESTER:
-            return "tester"
-        if asker == REVIEWER:
-            return "agent_review"
-        return "code"
+        """The answer returns to the asking role's own node."""
+        return str(state.get("question_agent") or AgentRole.IMPLEMENTER)
 
     def after_gate(state: RunState, next_ok: str) -> str:
         if state.get("check_report"):
-            failures = state.get("gate_failures") or 0
-            if failures >= settings.escalation_threshold:
+            if (state.get("attempts") or 0) >= settings.attempts:
                 return "escalation"
-            # A failed gate loops back to the drafter so the plan can be
-            # revised before the implementer makes another attempt.
-            return "draft"
+            # A failed gate loops back to the orchestrator with its report.
+            return "orchestrator"
         return next_ok
 
     def after_checks(state: RunState) -> str:
         return after_gate(state, "tests")
 
     def after_tests(state: RunState) -> str:
-        # Both gates passed: the reviewer judges every run here, whether
-        # or not a pull request will follow — the verdict gates the work,
-        # not the publication.
-        return after_gate(state, "agent_review")
+        return after_gate(state, "reviewer")
 
-    def after_agent_review(state: RunState) -> str:
-        """The verdict's four exits: ask, publish, relay, or escalate."""
+    def after_reviewer(state: RunState) -> str:
+        """The verdict's exits: ask, publish, orchestrator, or escalate."""
         if state.get("question"):
             return "clarify"
         if state.get("review_approved"):
             provider = provider_for(state)
             if provider.supports_pull_requests and state.get("repo"):
                 return "publish"
-            # Nothing to publish: the approved work is the run's whole
-            # deliverable, and the run ends here.
             return "done"
-        # A rejection counts on the gates' own counter, so the threshold
-        # bounds this loop exactly as it bounds a failing gate: below it
-        # the relay re-runs at once, at it the human decides first.
-        failures = state.get("gate_failures") or 0
-        if failures >= settings.escalation_threshold:
+        if (state.get("attempts") or 0) >= settings.attempts:
             return "escalation"
-        remaining = state.get("relay_agents") or []
-        if remaining:
-            return RELAY_NODES.get(str(remaining[0]), "code")
-        # Only tampered or legacy state reaches here; the non-destructive
-        # fallback is the implementer's round, the relay's closer.
-        return "code"
+        return "orchestrator"
 
     def after_escalation(state: RunState) -> str:
-        """Continue re-enters the relay the origin selected.
+        """Continue re-enters the orchestrator; Cancel raised in the node."""
+        return "orchestrator"
 
-        A reviewer origin kept the rejection's own static selection; a
-        gate origin synthesized the drafter-led relay. Cancel never
-        routes — the node raised, and the runner ends the run.
+    def after_rebase(state: RunState) -> str:
+        """A stopped rebase goes to the orchestrator; a landed one to checks.
+
+        Every conflict is an automatic attempt: once `attempts` is reached,
+        the human decides via `escalation` instead of another delegate round.
         """
-        remaining = state.get("relay_agents") or []
-        if remaining:
-            return RELAY_NODES.get(str(remaining[0]), "code")
-        # Only tampered or legacy state reaches here; the non-destructive
-        # fallback is the implementer's round, the relay's closer.
-        return "code"
+        if state.get("conflict_report"):
+            if (state.get("attempts") or 0) >= settings.attempts:
+                return "escalation"
+            return "orchestrator"
+        return "checks"
 
     def after_pr_review(state: RunState) -> str:
         return "merge" if state.get("pr_number") else "done"
 
     graph = StateGraph(RunState)
-    # Every node checks cancellation on entry; there is no guard phase.
     for name, node in (
         ("prepare", prepare),
-        ("draft", draft),
+        ("orchestrator", orchestrator),
         ("tester", write_tests),
         ("clarify", clarify),
-        ("code", code),
+        ("implementer", implementer),
         ("commit", commit),
         ("rebase", rebase),
         ("checks", checks),
         ("tests", tests),
-        ("agent_review", agent_review),
+        ("reviewer", reviewer),
         ("escalation", escalation),
         ("publish", publish),
         ("pr_review", pr_review),
@@ -1854,74 +1455,65 @@ def build_graph(deps: GraphDeps, checkpointer):
         graph.add_node(name, guarded(name, node))
 
     graph.add_edge(START, "prepare")
-    graph.add_edge("prepare", "draft")
+    graph.add_edge("prepare", "orchestrator")
     graph.add_conditional_edges(
-        "draft", after_draft, {"clarify": "clarify", "tester": "tester", "code": "code"}
+        "orchestrator",
+        after_orchestrator,
+        {"clarify": "clarify", "tester": "tester", "implementer": "implementer"},
     )
     graph.add_conditional_edges(
-        "tester", after_tester, {"clarify": "clarify", "code": "code"}
+        "tester",
+        after_tester,
+        {"clarify": "clarify", "rebase": "rebase", "orchestrator": "orchestrator"},
     )
     graph.add_conditional_edges(
-        "code", after_code, {"clarify": "clarify", "commit": "commit"}
+        "implementer",
+        after_implementer,
+        {"clarify": "clarify", "rebase": "rebase", "commit": "commit"},
     )
-    # A clarification answer is context, not a failed gate: it never
-    # escalates, and it returns to whichever role's session asked.
     graph.add_conditional_edges(
         "clarify",
         after_clarify,
         {
-            "draft": "draft",
+            "orchestrator": "orchestrator",
             "tester": "tester",
-            "code": "code",
-            "agent_review": "agent_review",
+            "implementer": "implementer",
+            "reviewer": "reviewer",
         },
     )
     graph.add_edge("commit", "rebase")
-    graph.add_edge("rebase", "checks")
+    graph.add_conditional_edges(
+        "rebase",
+        after_rebase,
+        {"orchestrator": "orchestrator", "escalation": "escalation", "checks": "checks"},
+    )
     graph.add_conditional_edges(
         "checks",
         after_checks,
-        {"draft": "draft", "code": "code", "escalation": "escalation", "tests": "tests"},
+        {"orchestrator": "orchestrator", "escalation": "escalation", "tests": "tests"},
     )
     graph.add_conditional_edges(
         "tests",
         after_tests,
         {
-            "draft": "draft",
-            "code": "code",
+            "orchestrator": "orchestrator",
             "escalation": "escalation",
-            "agent_review": "agent_review",
+            "reviewer": "reviewer",
         },
     )
-    # The verdict's four exits: a question through `clarify`, approval on
-    # to publication (or straight to `done` with nothing to publish), a
-    # rejection below the threshold back into the relay — the first
-    # statically selected agent's own node, the same nodes a
-    # clarification answer returns to — and a rejection at the threshold
-    # to the human's Continue-or-Cancel decision.
     graph.add_conditional_edges(
-        "agent_review",
-        after_agent_review,
+        "reviewer",
+        after_reviewer,
         {
             "clarify": "clarify",
             "publish": "publish",
             "done": "done",
-            "draft": "draft",
-            "tester": "tester",
-            "code": "code",
+            "orchestrator": "orchestrator",
             "escalation": "escalation",
         },
     )
-    # Continue resets the failed-round count and re-enters the relay the
-    # origin selected — the reviewer's own agents, or the drafter-led
-    # relay a gate synthesized feedback for, the report folded into the
-    # drafter's section already reduced to the implementer's view. Cancel
-    # ends the run in the node, eligible to resume later for verification
-    # only.
     graph.add_conditional_edges(
-        "escalation",
-        after_escalation,
-        {"draft": "draft", "tester": "tester", "code": "code"},
+        "escalation", after_escalation, {"orchestrator": "orchestrator"}
     )
     graph.add_edge("publish", "pr_review")
     graph.add_conditional_edges(

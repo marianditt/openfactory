@@ -19,20 +19,13 @@ from .paths import DATA_PATH, ENV_NAME, ENV_PATH, PLUGINS_PATH, STATE_DIR
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="OPENFACTORY_",
-        # `.openfactory/.env` is the canonical generated config and wins over a
-        # legacy root `.env`. Parent-directory entries support running from
-        # src/backend/ (two levels below the repo root); loading them first
-        # keeps the nearest canonical file on top.
+        # The canonical generated config is the state directory's `.env`,
+        # anchored to the project root — one file, no cwd-dependent
+        # fallbacks. The backend container mounts the same file at /state
+        # so cockpit-driven setup can write secrets back to it. Missing
+        # files are ignored by pydantic.
         env_file=(
-            "../../.env",
-            f"../../{ENV_PATH}",
-            "../.env",
-            f"../{ENV_PATH}",
-            ".env",
             str(ENV_PATH),
-            # The backend container mounts the generated state directory at
-            # /state so cockpit-driven setup can write secrets back to the
-            # canonical .env file. Missing files are ignored by pydantic.
             "/state/.env",
         ),
         env_file_encoding="utf-8",
@@ -106,7 +99,10 @@ class Settings(BaseSettings):
     # Test factory only. Production code never reads this flag; test agents and
     # providers refuse to construct unless it is enabled explicitly.
     testing: bool = False
-    fixture_repo: Path = Path("./fixtures/demo-repo")
+    # The local template repository the fixture provider copies from. Anchored
+    # to the source checkout (cwd-independent), because it ships with the
+    # tree, not with the working directory a server happens to start in.
+    fixture_repo: Path = Path(__file__).resolve().parents[3] / "fixtures" / "demo-repo"
 
     # Repository connectors
     repo_connector: str = "github"
@@ -116,26 +112,17 @@ class Settings(BaseSettings):
     # GitHub is the only built-in tracker; plugins can register Jira/Azure
     # style connectors under their own name and select them here.
     issue_tracker: str = "github"
-    # Static checks run in a gate container before committing and pushing.
-    # The simple single-command input; empty means "not set". When neither
-    # this nor `checks` nor discovery yields anything, no checks are executed.
-    static_check_command: str = ""
     # Named checks for multi-language repos (lint, format, typecheck, tests…).
-    # Entries override auto-discovered checks with the same name.
+    # Per-repository saved checks (the cockpit) take precedence; with none
+    # saved, these entries are the whole gate.
     checks: list[CheckSpec] = Field(default_factory=list)
-    # Best-effort per-repository check discovery (ruff, make targets, npm
-    # scripts, pytest). Explicitly configured checks always win by name.
-    checks_auto: bool = False
-    # Failed checks/tests rounds before the human is asked to continue or
-    # cancel. The default lets a gate fail three times before asking: the
-    # first two failures loop back to the drafter as relay rounds, and only
-    # a third unresolved failure escalates. Rebase conflicts are bounded
-    # separately and never escalate.
-    escalation_threshold: int = Field(default=3, ge=1)
-    # Retry bound for autonomous rebase-conflict resolution sends. A conflict
-    # goes straight back to the same agent; it never counts as a gate failure
-    # and never triggers escalation.
-    checks_attempts: int = Field(default=1, ge=1)
+    # Bound on automatic retry attempts before the human is asked to continue
+    # or cancel. Every automatic loop-back counts: a failed checks gate, a
+    # failed tests gate, a reviewer rejection, or a rebase that stops with
+    # conflicts N times. A clarifying question never counts and never
+    # escalates. The default of 3 lets the factory retry twice, then asks on
+    # the third attempt; each human Continue resets the count.
+    attempts: int = Field(default=3, ge=1)
     # Pre-commit safety limits. The gate runs on a throwaway workspace copy,
     # so these catch what the implementing agent itself leaves behind: a
     # commit that would sweep an unreasonable number of files or an
@@ -194,15 +181,17 @@ class Settings(BaseSettings):
         # which requires an API key.
         return "opencode-zen" if value == "opencode-free" else value
 
-    # Agent and model aliases. The implementer rides `factory/coder` (the
-    # historical alias); the planner — the interview-and-file-issues agent of
-    # the plan workflow — rides `factory/planner` behind a cheap-but-effective
-    # default model. The implement workflow's three relay agents — the
-    # drafter, the tester, and the reviewer — ride their own-name aliases
-    # behind coder-class default models, each switchable per agent at runtime.
-    coder_model: str = "factory/coder"
+    # Agent and model aliases. Every agent rides `factory/<its own name>`,
+    # so the roster, the gateway aliases, and the graph's agent nodes are one
+    # vocabulary. The planner — the interview-and-file-issues agent of the
+    # plan workflow — and the orchestrator — the implement workflow's
+    # routing-and-relaying entry point — default to cheap-but-effective
+    # haiku/mini-class models; the tester and the reviewer do judgment work
+    # and default to the implementer's model. Each is switchable per agent
+    # at runtime.
+    implementer_model: str = "factory/implementer"
     planner_model: str = "factory/planner"
-    drafter_model: str = "factory/drafter"
+    orchestrator_model: str = "factory/orchestrator"
     tester_model: str = "factory/tester"
     reviewer_model: str = "factory/reviewer"
 
@@ -211,21 +200,22 @@ class Settings(BaseSettings):
     # Console pay-as-you-go serves OpenAI chat completions under /openai/v1;
     # the backend's proxy appends /chat/completions to this base.
     zen_base_url: str = "https://opencode.ai/inference/openai/v1"
-    zen_coder_model: str = "claude-opus-5"
-    # The planner interviews and drafts issues: a haiku/mini-class model is
-    # effective there and keeps the workflow cheap. The operator can switch
-    # it per agent (see `store.set_agent_model`) like the implementer's.
+    zen_implementer_model: str = "claude-opus-5"
+    # The planner interviews and drafts issues, and the orchestrator routes
+    # and relays: haiku/mini-class models are effective there and keep both
+    # workflows cheap. The operator can switch them per agent (see
+    # `store.set_agent_model`) like the implementer's.
     zen_planner_model: str = "claude-haiku-5-5"
-    # The relay agents draft plans, write adversarial tests, and review
-    # changes — all coder-class judgment work, so they default to the
-    # coder's model and stay separately switchable per agent.
-    zen_drafter_model: str = "claude-opus-5"
+    zen_orchestrator_model: str = "claude-haiku-5-5"
+    # The tester and the reviewer write adversarial tests and review changes
+    # — judgment work, so they default to the implementer's model and stay
+    # separately switchable per agent.
     zen_tester_model: str = "claude-opus-5"
     zen_reviewer_model: str = "claude-opus-5"
     openai_base_url: str = "https://api.openai.com/v1"
-    openai_coder_model: str = "gpt-4.1"
+    openai_implementer_model: str = "gpt-4.1"
     openai_planner_model: str = "gpt-4.1-mini"
-    openai_drafter_model: str = "gpt-4.1"
+    openai_orchestrator_model: str = "gpt-4.1-mini"
     openai_tester_model: str = "gpt-4.1"
     openai_reviewer_model: str = "gpt-4.1"
 
@@ -373,11 +363,11 @@ class Settings(BaseSettings):
         return self.model_connector in {"opencode-zen", "opencode-go"}
 
     @property
-    def coder_model_id(self) -> str:
+    def implementer_model_id(self) -> str:
         """The concrete model id the agent will run, not the gateway alias."""
         if self.uses_opencode_connector:
-            return self.zen_coder_model
-        return self.openai_coder_model
+            return self.zen_implementer_model
+        return self.openai_implementer_model
 
     @property
     def planner_model_id(self) -> str:
@@ -387,11 +377,11 @@ class Settings(BaseSettings):
         return self.openai_planner_model
 
     @property
-    def drafter_model_id(self) -> str:
-        """The concrete model id behind the drafter's `factory/drafter` alias."""
+    def orchestrator_model_id(self) -> str:
+        """The concrete model id behind the orchestrator's `factory/orchestrator` alias."""
         if self.uses_opencode_connector:
-            return self.zen_drafter_model
-        return self.openai_drafter_model
+            return self.zen_orchestrator_model
+        return self.openai_orchestrator_model
 
     @property
     def tester_model_id(self) -> str:
@@ -415,9 +405,9 @@ class Settings(BaseSettings):
         agent's model rewrites the binding, not the agent files.
         """
         aliases = {
-            "implementer": self.coder_model,
+            "implementer": self.implementer_model,
             "planner": self.planner_model,
-            "drafter": self.drafter_model,
+            "orchestrator": self.orchestrator_model,
             "tester": self.tester_model,
             "reviewer": self.reviewer_model,
         }
@@ -436,9 +426,9 @@ class Settings(BaseSettings):
         back to and displays as each agent's default.
         """
         ids = {
-            "implementer": self.coder_model_id,
+            "implementer": self.implementer_model_id,
             "planner": self.planner_model_id,
-            "drafter": self.drafter_model_id,
+            "orchestrator": self.orchestrator_model_id,
             "tester": self.tester_model_id,
             "reviewer": self.reviewer_model_id,
         }

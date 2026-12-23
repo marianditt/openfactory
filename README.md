@@ -4,18 +4,18 @@
 
 OpenFactory turns a task or issue into reviewed code — or a feature idea into a plan of
 small, well-scoped issues. You describe the work in the **cockpit**; a pipeline runs a
-team of agents in an isolated workspace — a drafter plans the change, a tester writes
-the tests that would falsify it, an implementer codes it, and a reviewer judges the
-result before anything publishes — and brings it back as a diff and a pull request for
-you to review, or as a set of issues filed on your tracker, one per planned step and
-all sharing the plan's label.
+team of agents in an isolated workspace — a read-only orchestrator routes each round and
+relays per-role briefs, a tester writes the tests that would falsify the change, an
+implementer codes it, and a reviewer judges the result before anything publishes — and
+brings it back as a diff and a pull request for you to review, or as a set of issues
+filed on your tracker, one per planned step and all sharing the plan's label.
 
 Every question any agent has, and every decision that needs approval, comes back to the
 cockpit — so you stay in control without babysitting a terminal.
 
 > **Status:** Milestone 4 — GitHub pull requests, review/merge, cockpit-driven setup, the
-> plan workflow (idea in, a labeled plan of issues out), and the four-agent implement
-> relay over a manifest-driven workspace layout. See the
+> plan workflow (idea in, a labeled plan of issues out), and the orchestrator-routed
+> implement relay over a manifest-driven workspace layout. See the
 > [roadmap](docs/roadmap.md).
 
 ## How it works
@@ -24,23 +24,29 @@ cockpit — so you stay in control without babysitting a terminal.
    resolve, or a feature idea to plan.
 2. **OpenFactory runs it as a relay** — in an isolated workspace, one commit for the
    whole run:
-   - the **drafter** reads the task or issue and drafts a structured implementation
-     plan (read-only — it never writes);
-   - the **tester** writes, from the plan alone and before any code exists, the tests
-     that would falsify a buggy implementation of it — and never sees the source;
-   - the **implementer** codes the plan — and never sees a test path, so the tests
-     that judge its work are written without it;
+   - the **orchestrator** is the read-only entry point for every round: it reads the
+     task or issue, failed gate reports, reviewer feedback, and rebase-conflict reports,
+     decides which delegate acts next, and relays a focused brief (it never writes
+     code, tests, or a plan);
+   - the **tester** writes, from the orchestrator's brief alone and before any code
+     exists, the tests that would falsify a buggy implementation — and never sees
+     the source;
+   - the **implementer** codes from its own brief — and never sees a test path, so
+     the tests that judge its work are written without it;
    - the change lands as the run's single commit, is rebased onto the latest base,
      and passes both static-check gates;
-   - the **reviewer** judges the diff against the task that asked for it; its
+   - the **reviewer** judges the diff against the authoritative task or issue; its
      approval is what publishes.
 
-   Each role works behind an information barrier derived from the repository's own
-   `openfactory.yaml` (`apps:` registry) — the one place that declares, per app,
-   where source lives and which globs name its tests. A plan run, by contrast,
-   interviews you first: the planner asks about anything unclear, proposes a plan —
-   a labeled group of issues, one per step — and files them only after you confirm
-   it.
+   When checks fail, the reviewer rejects, or a rebase conflicts, the raw report goes
+   back to the orchestrator, which delegates the next round to the tester, the
+   implementer, or both in sequence; if the delegation is unclear on a conflict, it
+   asks you. Each role works behind an information barrier derived from the
+   repository's own `openfactory.yaml` (`apps:` registry) — the one place that
+   declares, per app, where source lives and which globs name its tests. A plan run,
+   by contrast, interviews you first: the planner asks about anything unclear,
+   proposes a plan — a labeled group of issues, one per step — and files them only
+   after you confirm it.
 3. **You review the result** — inspect the diff, answer any agent's question (the
    card says who asked, and your answer returns to that agent), and approve, reject,
    or leave the pull request open; or read the issues the planner filed and follow
@@ -133,7 +139,7 @@ Inbox until you respond.
 
 Use **Settings > Connectors** in the cockpit to connect a repository; for GitHub, provide the token there. You can
 switch the repository at any time. Static checks are configured per repository there (discover or edit commands).
-The factory owns its agents — the drafter, tester, implementer, and reviewer of the implement
+The factory owns its agents — the orchestrator, tester, implementer, and reviewer of the implement
 workflow, plus the planner of the plan workflow. You cannot add agents or edit their skills
 (each skill is a factory-owned contract, shown read-only in Settings > Agents), but you pick
 each agent's model there.

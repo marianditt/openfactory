@@ -92,20 +92,20 @@ const IMPLEMENT: PipelineSpec = {
   nodes: [
     { id: "prepare", label: "Prepare", hint: "clone the repo, gather context" },
     {
-      id: "draft",
-      label: "Draft",
-      hint: "the drafter plans the change — read-only",
+      id: "orchestrator",
+      label: "Orchestrator",
+      hint: "the orchestrator routes every round and relays briefs — read-only",
     },
     {
       id: "tester",
       label: "Tester",
-      hint: "the tester writes tests to falsify the plan — before any code",
+      hint: "the tester writes falsifying tests from the relayed brief — before any code",
     },
-    { id: "code", label: "Code", hint: "the agent implements the plan" },
+    { id: "implementer", label: "Implementer", hint: "the implementer works from the relayed brief" },
     {
       id: "clarify",
       label: "Clarify",
-      hint: "a question from the drafter, the tester, the coder, or the reviewer — your answer returns to whoever asked",
+      hint: "a question from the orchestrator, the tester, the implementer, or the reviewer — your answer returns to whoever asked",
     },
     { id: "commit", label: "Commit", hint: "one commit for the whole run" },
     { id: "rebase", label: "Rebase", hint: "move it onto the latest base" },
@@ -117,8 +117,8 @@ const IMPLEMENT: PipelineSpec = {
     },
     { id: "tests", label: "Tests", hint: "pre-push gate" },
     {
-      id: "agent_review",
-      label: "Agent Review",
+      id: "reviewer",
+      label: "Reviewer",
       hint: "the reviewer judges the diff against the prompt — approval publishes",
     },
     { id: "publish", label: "Publish", hint: "open the pull request" },
@@ -136,15 +136,15 @@ const IMPLEMENT: PipelineSpec = {
   ],
   rows: [
     { id: "prepare" },
-    { id: "draft" },
+    { id: "orchestrator" },
     { id: "tester" },
-    { id: "code", side: "clarify" },
+    { id: "implementer", side: "clarify" },
     { id: "commit" },
     { id: "rebase" },
     { id: "checks" },
     { id: null, side: "escalation" },
     { id: "tests" },
-    { id: "agent_review" },
+    { id: "reviewer" },
     { id: "publish" },
     { id: "pr_review" },
     { id: "merge" },
@@ -152,24 +152,17 @@ const IMPLEMENT: PipelineSpec = {
   ],
   edges: [
     // The happy path, spine top to bottom.
-    { id: "prepare-draft", from: "prepare", to: "draft", kind: "rail" },
+    { id: "prepare-orchestrator", from: "prepare", to: "orchestrator", kind: "rail" },
     {
-      id: "draft-tester",
-      from: "draft",
+      id: "orchestrator-tester",
+      from: "orchestrator",
       to: "tester",
       kind: "rail",
-      condition: "plan drafted",
+      condition: "delegates to tester",
     },
     {
-      id: "tester-code",
-      from: "tester",
-      to: "code",
-      kind: "rail",
-      condition: "tests ready",
-    },
-    {
-      id: "code-commit",
-      from: "code",
+      id: "implementer-commit",
+      from: "implementer",
       to: "commit",
       kind: "rail",
       condition: "no open question",
@@ -184,15 +177,15 @@ const IMPLEMENT: PipelineSpec = {
       condition: "checks pass",
     },
     {
-      id: "tests-agent_review",
+      id: "tests-reviewer",
       from: "tests",
-      to: "agent_review",
+      to: "reviewer",
       kind: "rail",
       condition: "tests pass",
     },
     {
-      id: "agent_review-publish",
-      from: "agent_review",
+      id: "reviewer-publish",
+      from: "reviewer",
       to: "publish",
       kind: "rail",
       condition: "approved",
@@ -211,19 +204,37 @@ const IMPLEMENT: PipelineSpec = {
     },
     { id: "merge-done", from: "merge", to: "done", kind: "rail" },
     // Every other transition, drawn through the gutter.
+    // TDD: the tester's round returns to the orchestrator, which then
+    // delegates the implementation with its own brief.
     {
-      id: "draft-clarify",
-      from: "draft",
-      to: "clarify",
+      id: "tester-orchestrator",
+      from: "tester",
+      to: "orchestrator",
       kind: "curve",
-      condition: "drafter asks",
+      condition: "tests ready",
+      labeled: true,
     },
     {
-      id: "clarify-draft",
-      from: "clarify",
-      to: "draft",
+      id: "orchestrator-implementer",
+      from: "orchestrator",
+      to: "implementer",
       kind: "curve",
-      condition: "answered → the drafter",
+      condition: "delegates to implementer",
+      labeled: true,
+    },
+    {
+      id: "orchestrator-clarify",
+      from: "orchestrator",
+      to: "clarify",
+      kind: "curve",
+      condition: "orchestrator asks",
+    },
+    {
+      id: "clarify-orchestrator",
+      from: "clarify",
+      to: "orchestrator",
+      kind: "curve",
+      condition: "answered → the orchestrator",
     },
     {
       id: "tester-clarify",
@@ -240,47 +251,82 @@ const IMPLEMENT: PipelineSpec = {
       condition: "answered → the tester",
     },
     {
-      id: "code-clarify",
-      from: "code",
+      id: "implementer-clarify",
+      from: "implementer",
       to: "clarify",
       kind: "curve",
-      condition: "coder asks",
+      condition: "implementer asks",
     },
     {
-      id: "clarify-code",
+      id: "clarify-implementer",
       from: "clarify",
-      to: "code",
+      to: "implementer",
       kind: "curve",
-      condition: "answered → the coder",
+      condition: "answered → the implementer",
     },
     {
-      id: "agent_review-clarify",
-      from: "agent_review",
+      id: "reviewer-clarify",
+      from: "reviewer",
       to: "clarify",
       kind: "curve",
       condition: "reviewer asks",
     },
     {
-      id: "clarify-agent_review",
+      id: "clarify-reviewer",
       from: "clarify",
-      to: "agent_review",
+      to: "reviewer",
       kind: "curve",
       condition: "answered → the reviewer",
     },
+    // A conflict or failed gate reaches the orchestrator, which chooses
+    // the delegate for the next round; a delegate resolving the conflict
+    // continues the rebase.
     {
-      id: "checks-code",
-      from: "checks",
-      to: "code",
+      id: "rebase-orchestrator",
+      from: "rebase",
+      to: "orchestrator",
       kind: "curve",
-      condition: "fails → fix round",
+      condition: "conflict → route back",
       labeled: true,
     },
     {
-      id: "tests-code",
-      from: "tests",
-      to: "code",
+      id: "tester-rebase",
+      from: "tester",
+      to: "rebase",
       kind: "curve",
-      condition: "fails → fix round",
+      condition: "conflict → continue rebase",
+      labeled: true,
+    },
+    {
+      id: "implementer-rebase",
+      from: "implementer",
+      to: "rebase",
+      kind: "curve",
+      condition: "conflict → continue rebase",
+      labeled: true,
+    },
+    {
+      id: "checks-orchestrator",
+      from: "checks",
+      to: "orchestrator",
+      kind: "curve",
+      condition: "fails → route back",
+      labeled: true,
+    },
+    {
+      id: "tests-orchestrator",
+      from: "tests",
+      to: "orchestrator",
+      kind: "curve",
+      condition: "fails → route back",
+      labeled: true,
+    },
+    {
+      id: "rebase-escalation",
+      from: "rebase",
+      to: "escalation",
+      kind: "curve",
+      condition: "conflicts ×N",
       labeled: true,
     },
     {
@@ -300,54 +346,36 @@ const IMPLEMENT: PipelineSpec = {
       labeled: true,
     },
     // Repeated rejections reach the same decision the gates' repeated
-    // failures do: the reviewer's verdict counts on the gates' own
-    // counter, so the threshold bounds its loop exactly as it bounds
-    // a gate's.
+    // failures and rebase conflicts do: every automatic loop-back counts
+    // on one `attempts` counter, so one threshold bounds them all.
     {
-      id: "agent_review-escalation",
-      from: "agent_review",
+      id: "reviewer-escalation",
+      from: "reviewer",
       to: "escalation",
       kind: "curve",
       condition: "rejected ×N",
       labeled: true,
     },
     {
-      id: "escalation-code",
+      id: "escalation-orchestrator",
       from: "escalation",
-      to: "code",
+      to: "orchestrator",
       kind: "curve",
       condition: "continue",
     },
-    // A rejection re-enters only the agents its feedback selected, at their
-    // own nodes — the same nodes a clarification answer returns each role
-    // to. The rail edges between them carry the rest of the relay.
+    // A rejection loops back to the orchestrator, which decides which
+    // delegate — tester, implementer, or both — addresses it.
     {
-      id: "agent_review-draft",
-      from: "agent_review",
-      to: "draft",
+      id: "reviewer-orchestrator",
+      from: "reviewer",
+      to: "orchestrator",
       kind: "curve",
-      condition: "rejected → re-plan",
+      condition: "rejected → route back",
       labeled: true,
     },
     {
-      id: "agent_review-tester",
-      from: "agent_review",
-      to: "tester",
-      kind: "curve",
-      condition: "rejected → retest",
-      labeled: true,
-    },
-    {
-      id: "agent_review-code",
-      from: "agent_review",
-      to: "code",
-      kind: "curve",
-      condition: "rejected → recode",
-      labeled: true,
-    },
-    {
-      id: "agent_review-done",
-      from: "agent_review",
+      id: "reviewer-done",
+      from: "reviewer",
       to: "done",
       kind: "curve",
       condition: "no pull requests",
@@ -482,25 +510,6 @@ function stringOf(data: Record<string, unknown>, key: string): string | null {
   return typeof value === "string" ? value : null;
 }
 
-/**
- * Whether a `graph_decision` payload is the implement workflow's
- * escalation. `origin` names it — a failing gate (`checks` | `tests`) or
- * the reviewer whose rejections reached the threshold — while older
- * records carry only the failing gate's `stage`. The plan workflow's
- * confirm decision carries neither.
- */
-export function isEscalationPayload(
-  payload: Record<string, unknown> | null | undefined,
-): boolean {
-  return typeof payload?.origin === "string" || typeof payload?.stage === "string";
-}
-
-// The nodes an escalation decision lands under: its phase events carry
-// the failing loop's phase id — a gate, or the agent review the reviewer
-// rejected from — so those nodes' own results must be kept apart from
-// the decision that pauses on top of them.
-const ESCALATABLE = new Set(["checks", "tests", "agent_review"]);
-
 /** The state a node's own finish record leaves it in. */
 function classifyFinish(record: PhaseEventRecord): PhaseState {
   if (record.data.skipped === true) return "skipped";
@@ -531,13 +540,11 @@ function waitingTarget(
   if (note.kind === "pr_review" && "pr_review" in known) {
     return { id: "pr_review", meta: "approve · reject · leave open" };
   }
-  if (note.kind === "graph_decision") {
-    if (isEscalationPayload(note.payload) && "escalation" in known) {
-      return { id: "escalation", meta: "continue or cancel" };
-    }
-    if ("confirm" in known) {
-      return { id: "confirm", meta: "file the issues or refine" };
-    }
+  if (note.kind === "escalation" && "escalation" in known) {
+    return { id: "escalation", meta: "continue or cancel" };
+  }
+  if (note.kind === "plan_confirm" && "confirm" in known) {
+    return { id: "confirm", meta: "file the issues or refine" };
   }
   return null;
 }
@@ -563,12 +570,8 @@ export function derivePipeline(
 
   const visits: { phase: string; at: number }[] = [];
   const started: Record<string, PhaseEventRecord> = {};
-  // Any finish per phase — including escalation decisions, which land under
-  // the failing loop's phase id (a gate, or the agent review the reviewer
-  // rejected from) and supersede the escalation's own started.
+  // Any finish per phase.
   const finished: Record<string, PhaseEventRecord> = {};
-  // The escalatable nodes' own results, decisions excluded.
-  const gateResult: Record<string, PhaseEventRecord> = {};
   const counts: Record<string, number> = {};
   const interrupts: InterruptNote[] = [];
   let latest = 0;
@@ -591,11 +594,6 @@ export function derivePipeline(
         visits.push({ phase, at: event.id });
       } else {
         finished[phase] = record;
-        if (ESCALATABLE.has(phase) && typeof event.data.decision !== "string") {
-          // A decision finish completes the Escalate pause, not the
-          // failing node's own result.
-          gateResult[phase] = record;
-        }
       }
       continue;
     }
@@ -610,14 +608,10 @@ export function derivePipeline(
         note.payload && typeof note.payload === "object"
           ? (note.payload as Record<string, unknown>)
           : {};
-      const escalation = kind === "graph_decision" && isEscalationPayload(payload);
+      // The interrupt kinds are closed: the escalation and the plan confirm
+      // are their own kinds, never sniffed out of a payload.
+      const escalation = kind === "escalation";
       interrupts.push({ id, kind, payload, at: event.id, answeredAt: 0, response: null, escalation });
-      // Escalation is a real graph node but emits its phase events under the
-      // failing loop's phase id — a gate's, or the agent review the
-      // reviewer rejected from; the decision interrupt is its own marker.
-      if (escalation && "escalation" in phases) {
-        visits.push({ phase: "escalation", at: event.id });
-      }
       continue;
     }
 
@@ -639,9 +633,6 @@ export function derivePipeline(
     const id = node.id;
     const start = started[id];
     const lastFinish = finished[id];
-    // The nodes an escalation can land on keep their own outcome even
-    // when a decision finish lands under their phase id afterwards.
-    const result = ESCALATABLE.has(id) ? gateResult[id] ?? lastFinish : lastFinish;
     if (start && (!lastFinish || lastFinish.at < start.at)) {
       const round = (counts[id] ?? 1) > 1 ? `round ${counts[id]} · ` : "";
       phases[id] = {
@@ -649,8 +640,12 @@ export function derivePipeline(
         at: start.at,
         meta: truncate(round + start.message, 34),
       };
-    } else if (result) {
-      phases[id] = { state: classifyFinish(result), at: result.at, meta: truncate(result.message, 34) };
+    } else if (lastFinish) {
+      phases[id] = {
+        state: classifyFinish(lastFinish),
+        at: lastFinish.at,
+        meta: truncate(lastFinish.message, 34),
+      };
     }
   }
 
@@ -659,53 +654,6 @@ export function derivePipeline(
   for (let index = 1; index < visits.length; index++) {
     const key = `${visits[index - 1].phase}-${visits[index].phase}`;
     if (key in edges) edges[key] = visits[index].at;
-  }
-
-  // Escalation: its interrupt is the pause, and what follows tells the outcome.
-  const escalationNote = [...interrupts].reverse().find((note) => note.escalation);
-  if (escalationNote && "escalation" in phases) {
-    const movedOn = visits.some(
-      (visit) => visit.at > escalationNote.at && visit.phase !== "escalation",
-    );
-    // The failing loop's trailing "Waiting for a decision" started
-    // belongs to the escalation pause, not to the failing node itself:
-    // keep the node at its own outcome. `origin` names the loop; older
-    // records carry only the failing gate's `stage`.
-    const failingNode = () => {
-      const origin = escalationNote.payload.origin;
-      const node =
-        origin === "reviewer"
-          ? "agent_review"
-          : origin === "checks" || origin === "tests"
-            ? origin
-            : escalationNote.payload.stage === "prepush"
-              ? "tests"
-              : "checks";
-      const finish = gateResult[node] ?? finished[node];
-      if (finish && started[node] && finish.at < started[node].at && node in phases) {
-        phases[node] = {
-          state: classifyFinish(finish),
-          at: finish.at,
-          meta: truncate(finish.message, 34),
-        };
-      }
-    };
-    if (!escalationNote.answeredAt && !escalationNote.response) {
-      // Parked. (A run stopped while parked is converted by the status
-      // overrides below; an unanswered escalation interrupt always means the
-      // graph is waiting on this card, whatever a stale run status says.)
-      phases.escalation = { state: "waiting", at: escalationNote.at, meta: "continue or cancel" };
-      failingNode();
-    } else if (movedOn || escalationNote.response === "Continue") {
-      phases.escalation = {
-        state: "done",
-        at: escalationNote.answeredAt || escalationNote.at,
-        meta: "continued",
-      };
-    } else if (escalationNote.answeredAt) {
-      phases.escalation = { state: "cancelled", at: escalationNote.answeredAt, meta: "cancelled" };
-      failingNode();
-    }
   }
 
   // A pending interrupt parks the run on its node.

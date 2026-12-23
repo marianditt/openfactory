@@ -81,10 +81,10 @@ async def given_a_run_cancelled_at_escalation(store: Store) -> Run:
     )
     interrupt = await store.create_interrupt(
         escalation.id,
-        InterruptKind.GRAPH_DECISION,
+        InterruptKind.ESCALATION,
         "QA gate keeps failing",
-        body="The agent did not make the checks gate pass 1 time(s).",
-        payload={"kind": "graph_decision", "choices": ["Continue", "Cancel"]},
+        body="The agent did not make the checks gate pass 1 attempt(s).",
+        payload={"kind": "escalation", "choices": ["Continue", "Cancel"]},
     )
     await store.answer_interrupt(escalation.id, interrupt.id, "Cancel")
     claimed = await store.claim_next()

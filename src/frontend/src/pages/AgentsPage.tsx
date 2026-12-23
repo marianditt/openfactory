@@ -17,8 +17,8 @@ const WORKFLOW_GROUPS: {
     id: "implement",
     label: "Implement workflow",
     description:
-      "Turns a task into code changes, checks, and a pull request. The relay drives it: the drafter plans, the tester writes falsifying tests, the implementer codes, the reviewer gates.",
-    agents: ["drafter", "tester", "implementer", "reviewer"],
+      "Turns a task into code changes, checks, and a pull request. The orchestrator routes each round and relays per-role briefs: the tester writes falsifying tests, the implementer codes, and the reviewer gates.",
+    agents: ["orchestrator", "tester", "implementer", "reviewer"],
   },
   {
     id: "plan",

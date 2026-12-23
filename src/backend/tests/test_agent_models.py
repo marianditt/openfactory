@@ -142,7 +142,7 @@ async def test_listing_the_agents_fetches_the_catalog_once(
     assert {agent["name"] for agent in listed.json()} == {
         "implementer",
         "planner",
-        "drafter",
+        "orchestrator",
         "tester",
         "reviewer",
     }
@@ -153,7 +153,8 @@ async def test_every_agent_carries_its_own_default_model(
     api_client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Each agent's card shows its own connector default — coder-class for
-    the relay agents, the cheap preset for the planner."""
+    the tester and the reviewer, the cheap preset for the planner and the
+    orchestrator."""
     async def catalog(*args: object, **kwargs: object) -> list[str]:
         return []
 
@@ -164,7 +165,9 @@ async def test_every_agent_carries_its_own_default_model(
     by_name = {agent["name"]: agent["model"] for agent in listed.json()}
     assert by_name["implementer"]["default"] == "claude-opus-5"
     assert by_name["planner"]["default"] == "claude-haiku-5-5"
-    for name in ("drafter", "tester", "reviewer"):
+    assert by_name["orchestrator"]["default"] == "claude-haiku-5-5"
+    assert by_name["orchestrator"]["current"] == "claude-haiku-5-5"
+    for name in ("tester", "reviewer"):
         assert by_name[name]["default"] == "claude-opus-5"
         assert by_name[name]["current"] == "claude-opus-5"
 
@@ -177,7 +180,7 @@ async def test_config_lists_every_agent(api_client) -> None:
     assert set(config.json()["agents"]) == {
         "implementer",
         "planner",
-        "drafter",
+        "orchestrator",
         "tester",
         "reviewer",
     }

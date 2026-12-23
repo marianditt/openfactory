@@ -33,7 +33,7 @@ def _settings(tmp_path: Path, **overrides) -> Settings:
         db_path=tmp_path / "openfactory.db",
         model_connector="opencode-go",
         zen_base_url="https://upstream.test/go/openai/v1",
-        zen_coder_model="glm-5.3",
+        zen_implementer_model="glm-5.3",
         zen_planner_model="glm-5.3-flash",
         opencode_api_key="oc_secret_upstream_key",
         sandbox_virtual_keys=True,
@@ -66,14 +66,14 @@ async def test_missing_or_unknown_token_is_rejected(tmp_path: Path) -> None:
     _, client = _app(settings, store, httpx.MockTransport(lambda _: httpx.Response(200)))
 
     response = await client.post(
-        "/gateway/v1/chat/completions", json={"model": "coder", "messages": []}
+        "/gateway/v1/chat/completions", json={"model": "implementer", "messages": []}
     )
     assert response.status_code == 401
 
     response = await client.post(
         "/gateway/v1/chat/completions",
         headers={"Authorization": "Bearer ofk_unknown"},
-        json={"model": "coder", "messages": []},
+        json={"model": "implementer", "messages": []},
     )
     assert response.status_code == 401
     await client.aclose()
@@ -97,7 +97,7 @@ async def test_valid_token_forwards_with_the_real_key_and_rewritten_model(
 
     _, client = _app(settings, store, httpx.MockTransport(handler))
     broker = await _broker(settings, store)
-    key = await broker.issue("run_1", "session", models=["coder", "planner", "switch/*"])
+    key = await broker.issue("run_1", "session", models=["implementer", "planner", "switch/*"])
 
     response = await client.post(
         "/gateway/v1/chat/completions",
@@ -105,7 +105,7 @@ async def test_valid_token_forwards_with_the_real_key_and_rewritten_model(
             "Authorization": f"Bearer {key.key}",
             "Content-Type": "application/json",
         },
-        json={"model": "coder", "messages": [{"role": "user", "content": "hi"}]},
+        json={"model": "implementer", "messages": [{"role": "user", "content": "hi"}]},
     )
 
     assert response.status_code == 200
@@ -119,7 +119,7 @@ async def test_valid_token_forwards_with_the_real_key_and_rewritten_model(
     import json as _json
 
     body = _json.loads(request.content)
-    assert body["model"] == "glm-5.3"  # the coder alias, resolved
+    assert body["model"] == "glm-5.3"  # the implementer alias, resolved
     await client.aclose()
 
 
@@ -137,7 +137,7 @@ async def test_switch_models_ride_the_namespace_to_the_upstream(tmp_path: Path) 
 
     _, client = _app(settings, store, httpx.MockTransport(handler))
     broker = await _broker(settings, store)
-    key = await broker.issue("run_1", "session", models=["coder", "planner", "switch/*"])
+    key = await broker.issue("run_1", "session", models=["implementer", "planner", "switch/*"])
 
     await client.post(
         "/gateway/v1/chat/completions",
@@ -148,7 +148,7 @@ async def test_switch_models_ride_the_namespace_to_the_upstream(tmp_path: Path) 
     await client.aclose()
 
 
-async def test_a_token_scoped_to_coder_cannot_use_other_aliases(tmp_path: Path) -> None:
+async def test_a_token_scoped_to_the_implementer_cannot_use_other_aliases(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     store = Store(tmp_path / "openfactory.db")
     await store.init()
@@ -160,7 +160,7 @@ async def test_a_token_scoped_to_coder_cannot_use_other_aliases(tmp_path: Path) 
 
     _, client = _app(settings, store, httpx.MockTransport(handler))
     broker = await _broker(settings, store)
-    key = await broker.issue("run_1", "session", models=["coder"])
+    key = await broker.issue("run_1", "session", models=["implementer"])
 
     response = await client.post(
         "/gateway/v1/chat/completions",
@@ -179,12 +179,12 @@ async def test_revoked_and_expired_tokens_stop_working(tmp_path: Path) -> None:
     _, client = _app(settings, store, httpx.MockTransport(lambda _: httpx.Response(200)))
     broker = await _broker(settings, store)
 
-    key = await broker.issue("run_1", "session", models=["coder"])
+    key = await broker.issue("run_1", "session", models=["implementer"])
     await broker.revoke(key)
     response = await client.post(
         "/gateway/v1/chat/completions",
         headers={"Authorization": f"Bearer {key.key}"},
-        json={"model": "coder", "messages": []},
+        json={"model": "implementer", "messages": []},
     )
     assert response.status_code == 401
 
@@ -193,13 +193,13 @@ async def test_revoked_and_expired_tokens_stop_working(tmp_path: Path) -> None:
         token_hash(expired_token),
         run_id="run_2",
         phase="session",
-        models=["coder"],
+        models=["implementer"],
         expires_at=datetime.now(UTC) - timedelta(minutes=1),
     )
     response = await client.post(
         "/gateway/v1/chat/completions",
         headers={"Authorization": f"Bearer {expired_token}"},
-        json={"model": "coder", "messages": []},
+        json={"model": "implementer", "messages": []},
     )
     assert response.status_code == 401
     # The expired row is prunable so the table does not grow forever.
@@ -224,7 +224,7 @@ async def test_get_models_passes_the_query_through(tmp_path: Path) -> None:
 
     _, client = _app(settings, store, httpx.MockTransport(handler))
     broker = await _broker(settings, store)
-    key = await broker.issue("run_1", "session", models=["coder"])
+    key = await broker.issue("run_1", "session", models=["implementer"])
 
     response = await client.get(
         "/gateway/v1/models?limit=5", headers={"Authorization": f"Bearer {key.key}"}
@@ -248,12 +248,12 @@ async def test_upstream_auth_errors_pass_through(tmp_path: Path) -> None:
 
     _, client = _app(settings, store, httpx.MockTransport(handler))
     broker = await _broker(settings, store)
-    key = await broker.issue("run_1", "session", models=["coder"])
+    key = await broker.issue("run_1", "session", models=["implementer"])
 
     response = await client.post(
         "/gateway/v1/chat/completions",
         headers={"Authorization": f"Bearer {key.key}"},
-        json={"model": "coder", "messages": []},
+        json={"model": "implementer", "messages": []},
     )
     assert response.status_code == 401
     assert "Invalid API key" in response.text
@@ -270,12 +270,12 @@ async def test_unreachable_upstream_reports_a_clear_502(tmp_path: Path) -> None:
 
     _, client = _app(settings, store, httpx.MockTransport(handler))
     broker = await _broker(settings, store)
-    key = await broker.issue("run_1", "session", models=["coder"])
+    key = await broker.issue("run_1", "session", models=["implementer"])
 
     response = await client.post(
         "/gateway/v1/chat/completions",
         headers={"Authorization": f"Bearer {key.key}"},
-        json={"model": "coder", "messages": []},
+        json={"model": "implementer", "messages": []},
     )
     assert response.status_code == 502
     assert "could not reach the model upstream" in response.text
@@ -313,7 +313,7 @@ async def test_the_store_never_sees_the_token_value(tmp_path: Path) -> None:
     store = Store(tmp_path / "openfactory.db")
     await store.init()
     broker = await _broker(settings, store)
-    key = await broker.issue("run_1", "session", models=["coder"])
+    key = await broker.issue("run_1", "session", models=["implementer"])
 
     # The token is retrievable only through its hash; a leaked database does
     # not contain usable credentials.
@@ -335,9 +335,9 @@ def test_parse_duration() -> None:
 
 def test_resolve_model_rewrites_aliases() -> None:
     settings = Settings(_env_file=None, testing=True)
-    assert resolve_model(settings, "coder") == settings.coder_model_id
+    assert resolve_model(settings, "implementer") == settings.implementer_model_id
     assert resolve_model(settings, "planner") == settings.planner_model_id
-    assert resolve_model(settings, "drafter") == settings.drafter_model_id
+    assert resolve_model(settings, "orchestrator") == settings.orchestrator_model_id
     assert resolve_model(settings, "tester") == settings.tester_model_id
     assert resolve_model(settings, "reviewer") == settings.reviewer_model_id
     assert resolve_model(settings, "switch/kimi-k3") == "kimi-k3"

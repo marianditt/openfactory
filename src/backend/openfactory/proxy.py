@@ -2,7 +2,7 @@
 
 Every sandboxed agent call passes through here. The sandbox presents a
 per-run gateway token (``tokens.py``); this proxy validates it, rewrites the
-stable model aliases (``coder``/``planner``/``drafter``/``tester``/
+stable model aliases (one per agent: ``implementer``, ``planner``, ``orchestrator``, ``tester``,
 ``reviewer``/``switch/*``) to the concrete upstream model, attaches the real
 provider credential and the connector's session header, and streams the
 response back. The provider key never crosses the sandbox boundary — the
@@ -89,12 +89,12 @@ def _allowed(model: str, allowed_models: list[str]) -> bool:
 
 def resolve_model(settings: Settings, model: str) -> str:
     """Rewrite a stable alias to the concrete upstream model id."""
-    if model == "coder":
-        return settings.coder_model_id
+    if model == "implementer":
+        return settings.implementer_model_id
     if model == "planner":
         return settings.planner_model_id
-    if model == "drafter":
-        return settings.drafter_model_id
+    if model == "orchestrator":
+        return settings.orchestrator_model_id
     if model == "tester":
         return settings.tester_model_id
     if model == "reviewer":

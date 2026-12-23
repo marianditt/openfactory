@@ -3,6 +3,10 @@
 - Status: Accepted
 - Date: 2026-12-10
 
+- Amended by [ADR 0030](0030-breaking-cleanup-typed-state-and-one-vocabulary.md): the one
+  `graph_decision` kind is gone — the decisions are the distinct `escalation` and
+  `plan_confirm` kinds, beside `pr_review`.
+
 ## Context
 
 Agents must be able to ask questions, graphs must be able to request decisions, and humans must

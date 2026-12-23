@@ -2,6 +2,9 @@
 
 - Status: Accepted
 - Date: 2026-12-17
+- Amended by [ADR 0029](0029-orchestrator-routing-and-brief-relay.md): `OPENFACTORY_ESCALATION_THRESHOLD`
+  and `gate_failures` are now `OPENFACTORY_ATTEMPTS` and the shared `attempts` counter
+  (conflicts, gates, and reviewer rejections all count; clarify never does).
 
 ## Context
 

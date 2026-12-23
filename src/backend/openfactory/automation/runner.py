@@ -14,16 +14,7 @@ import logging
 
 from langgraph.types import Command
 
-from ..agents.base import (
-    DRAFTER,
-    IMPLEMENTER,
-    PLANNER,
-    REVIEWER,
-    TESTER,
-    AgentHandle,
-    AgentRunner,
-    get_agent_runner,
-)
+from ..agents.base import AgentHandle, AgentRole, AgentRunner, get_agent_runner
 from ..checks import GateRunner, get_gate_runner
 from ..config import Settings
 from ..events import EventRecorder
@@ -46,7 +37,7 @@ class GraphRunner:
         checkpointer,
         gate: GateRunner | None = None,
         planner: AgentRunner | None = None,
-        drafter: AgentRunner | None = None,
+        orchestrator: AgentRunner | None = None,
         tester: AgentRunner | None = None,
         reviewer: AgentRunner | None = None,
     ) -> None:
@@ -54,17 +45,24 @@ class GraphRunner:
         self.store = store
         self.recorder = recorder
         self.agent = agent
-        # The planner runs the plan workflow; the drafter drafts the
-        # implementation plan, the tester writes the falsifying tests,
-        # and the reviewer judges the finished diff — the relay the
-        # implement workflow builds on. Constructing them the same way
-        # as the implementer keeps every role configurable (per-agent
-        # model override, test factory double) without a second wiring
-        # path.
-        self.planner = planner or get_agent_runner(settings, store=store, agent="planner")
-        self.drafter = drafter or get_agent_runner(settings, store=store, agent="drafter")
-        self.tester = tester or get_agent_runner(settings, store=store, agent="tester")
-        self.reviewer = reviewer or get_agent_runner(settings, store=store, agent="reviewer")
+        # The planner runs the plan workflow; the orchestrator routes and
+        # relays briefs, the tester writes the falsifying tests, and the
+        # reviewer judges the finished diff — the relay the implement
+        # workflow builds on. Constructing them the same way as the
+        # implementer keeps every role configurable (per-agent model
+        # override, test factory double) without a second wiring path.
+        self.planner = planner or get_agent_runner(
+            settings, store=store, agent=AgentRole.PLANNER
+        )
+        self.orchestrator = orchestrator or get_agent_runner(
+            settings, store=store, agent=AgentRole.ORCHESTRATOR
+        )
+        self.tester = tester or get_agent_runner(
+            settings, store=store, agent=AgentRole.TESTER
+        )
+        self.reviewer = reviewer or get_agent_runner(
+            settings, store=store, agent=AgentRole.REVIEWER
+        )
         self.gate = gate or get_gate_runner(settings)
         self.graphs: dict[RunWorkflow, object] = {}
         self.graph = build_graph(
@@ -73,7 +71,7 @@ class GraphRunner:
                 store=store,
                 recorder=recorder,
                 agent=agent,
-                drafter=self.drafter,
+                orchestrator=self.orchestrator,
                 tester=self.tester,
                 reviewer=self.reviewer,
                 gate=self.gate,
@@ -203,7 +201,7 @@ class GraphRunner:
             graph_input = Command(resume=interrupt.response)
         elif resume_verify:
             # Verification resume never prompts the agent again: the thread
-            # is re-entered at `rebase` below, and `gate_failures` keeps its
+            # is re-entered at `rebase` below, and `attempts` keeps its
             # count, so a failing gate escalates again immediately.
             await self.recorder.emit(
                 run.id,
@@ -225,7 +223,7 @@ class GraphRunner:
             if resume_verify:
                 # Park the checkpointed thread as if `commit` had just
                 # finished: the next node is `rebase`, and the thread's
-                # state (workspace, commit, gate_failures, report) is
+                # state (workspace, commit, attempts, report) is
                 # exactly what the gates need. A missing or unreadable
                 # checkpoint fails the run through the error path below.
                 await graph.aupdate_state(
@@ -314,7 +312,7 @@ class GraphRunner:
         # The session owner follows the workflow: the planner's sessions for
         # plan runs, the implementer's otherwise.
         owner = self.planner if run.workflow == RunWorkflow.PLAN else self.agent
-        owner_role = PLANNER if run.workflow == RunWorkflow.PLAN else IMPLEMENTER
+        owner_role = AgentRole.PLANNER if run.workflow == RunWorkflow.PLAN else AgentRole.IMPLEMENTER
         values: dict = {}
         try:
             snapshot = await self._graph_for(run).aget_state(
@@ -325,19 +323,15 @@ class GraphRunner:
         except Exception:  # noqa: BLE001 - the handles are a nicety, not a need
             values = {}
         handles: dict[str, AgentHandle] = {}
-        for role, payload in (values.get("agent_handles") or {}).items():
-            handle = AgentHandle.from_dict(payload)
-            if handle is not None and handle.instance_id == run.id:
+        for role, handle in (values.get("agent_handles") or {}).items():
+            if isinstance(handle, AgentHandle) and handle.instance_id == run.id:
                 handles[str(role)] = handle
-        legacy = AgentHandle.from_dict(values.get("agent_handle"))
-        if legacy is not None and legacy.instance_id == run.id:
-            handles.setdefault(owner_role, legacy)
-        if owner_role not in handles:
+        if str(owner_role) not in handles:
             # The graph never checkpointed a handle (an early crash, a
             # cancel at node entry). The owner's instance is the documented
             # invariant — its instance id IS the run id — so close it anyway,
             # through a handle that names the owner's role.
-            handles[owner_role] = AgentHandle(
+            handles[str(owner_role)] = AgentHandle(
                 instance_id=run.id, session_id="", agent=owner_role
             )
         for role, handle in handles.items():
@@ -346,13 +340,13 @@ class GraphRunner:
                 # handle names its (run, agent) instance, so any runner
                 # could do it, but keeping the close with the role keeps
                 # per-role bookkeeping honest. Close is idempotent; unknown
-                # roles (tampered or legacy state) fall back to the owner.
+                # roles (tampered state) fall back to the owner.
                 closer = {
-                    IMPLEMENTER: self.agent,
-                    PLANNER: self.planner,
-                    DRAFTER: self.drafter,
-                    TESTER: self.tester,
-                    REVIEWER: self.reviewer,
+                    AgentRole.IMPLEMENTER: self.agent,
+                    AgentRole.PLANNER: self.planner,
+                    AgentRole.ORCHESTRATOR: self.orchestrator,
+                    AgentRole.TESTER: self.tester,
+                    AgentRole.REVIEWER: self.reviewer,
                 }.get(role, owner)
                 await closer.close(handle)
             except Exception:  # noqa: BLE001 - cleanup must not mask the failure

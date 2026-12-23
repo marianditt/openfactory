@@ -3,7 +3,10 @@
 - Status: Accepted; the one-session-per-run half is superseded by
   [ADR 0028](0028-per-agent-views-sessions-and-clarify-routing.md) — sessions are now
   one per (run, agent), so relay roles never share a conversation; the gate's
-  mechanics are unchanged
+  mechanics are unchanged. Amended by
+  [ADR 0029](0029-orchestrator-routing-and-brief-relay.md): `OPENFACTORY_ESCALATION_THRESHOLD`
+  is now `OPENFACTORY_ATTEMPTS`, shared by gates, reviewer rejections, and rebase conflicts;
+  the escalation default is 3
 - Date: 2026-12-12
 
 ## Context

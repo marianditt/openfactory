@@ -14,7 +14,7 @@ same declared globs so no role can bypass its view through bulk selectors:
 - the **tester** sees only the declared test paths, read-write inside
   them, with the directories its globs are anchored under scaffolded so
   it can create new tests there, and blind to everything else;
-- the **drafter**, the **reviewer**, and the **planner** read the full
+- the **orchestrator**, the **reviewer**, and the **planner** read the full
   repository and never write;
 - the automation phases — **gate** and **commit** — are roles too, and
   their view is the full repository, because checks and commits judge the
@@ -36,7 +36,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from .agents.base import DRAFTER, IMPLEMENTER, PLANNER, REVIEWER, TESTER
+from .agents.base import AgentRole
 from .layout import Layout, glob_matches
 from .paths import MANIFEST_NAME
 
@@ -50,12 +50,12 @@ COMMIT = "commit"
 # read-only planners, and the automation phases that judge the tree as it
 # is. The implementer is deliberately absent — its view is the whole
 # workspace minus every declared test path (see `role_view`).
-FULL_VIEW_ROLES = frozenset({PLANNER, DRAFTER, REVIEWER, GATE, COMMIT})
-READ_ONLY_ROLES = frozenset({PLANNER, DRAFTER, REVIEWER})
+FULL_VIEW_ROLES = frozenset({AgentRole.PLANNER, AgentRole.ORCHESTRATOR, AgentRole.REVIEWER, GATE, COMMIT})
+READ_ONLY_ROLES = frozenset({AgentRole.PLANNER, AgentRole.ORCHESTRATOR, AgentRole.REVIEWER})
 # Every role the projection machinery knows. A role outside this set has
 # no view to build, so asking for one fails loudly instead of quietly
 # handing over the full repository.
-VIEW_ROLES = FULL_VIEW_ROLES | {IMPLEMENTER, TESTER}
+VIEW_ROLES = FULL_VIEW_ROLES | {AgentRole.IMPLEMENTER, AgentRole.TESTER}
 
 # Characters that turn a path segment into a pattern; a glob's literal
 # directory prefix ends at the first of them.
@@ -165,7 +165,7 @@ def role_view(role: str, layout: Layout) -> RoleView:
         for glob in app.tests:
             if glob not in tests:
                 tests.append(glob)
-    if role == TESTER:
+    if role == AgentRole.TESTER:
         scaffold: list[str] = []
         for glob in tests:
             prefix = _scaffold_prefix(glob)
@@ -177,7 +177,7 @@ def role_view(role: str, layout: Layout) -> RoleView:
             include=tuple(tests),
             scaffold=tuple(scaffold),
         )
-    if role == IMPLEMENTER:
+    if role == AgentRole.IMPLEMENTER:
         return RoleView(
             role=role,
             read_only=False,

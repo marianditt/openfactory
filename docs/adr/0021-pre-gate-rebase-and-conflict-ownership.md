@@ -5,6 +5,10 @@
 - Update (2026-12-17): the move now runs **once after `commit`**, before both QA gates
   (`checks` then `tests`), so it operates on a clean tree. The conflict mechanics below
   are unchanged; only their position in the graph moved.
+- Amended by [ADR 0029](0029-orchestrator-routing-and-brief-relay.md): conflict resolution
+  is delegated by `orchestrate` (raw reports reach only the orchestrator and human), and
+  conflicts spend one attempt on the shared `OPENFACTORY_ATTEMPTS` counter, so they can
+  escalate with origin `conflicts` instead of failing outright.
 
 ## Context
 

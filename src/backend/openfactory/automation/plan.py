@@ -30,14 +30,21 @@ from pathlib import Path
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
-from pydantic import ValidationError
 
-from ..agents.base import PLANNER, AgentHandle, AgentResult, AgentRunner
+from ..agents.base import (
+    AgentDone,
+    AgentFailure,
+    AgentHandle,
+    AgentQuestion,
+    AgentRole,
+    AgentRunner,
+    AgentSend,
+)
 from ..config import Settings
 from ..connectors.issues import IssueTrackerError, get_issue_tracker
 from ..connectors.repos import get_repo_provider
 from ..events import EventRecorder
-from ..models import IssueLink, PlanProposal
+from ..models import IssueLink, PlanItem, PlanProposal
 from ..store import Store
 from .graph import RunCancelled, _repo_context
 from .state import RunState
@@ -63,66 +70,53 @@ class PlanGraphDeps:
     planner: AgentRunner
 
 
-def _validate_proposal(result: AgentResult) -> dict | None:
-    """Keep only a shaped plan proposal; the result protocol is a contract.
+def _proposal_of(result: AgentDone) -> PlanProposal:
+    """The planner's validated proposal; the result protocol is a contract.
 
-    The whole proposal validates at once: the items are the steps of one
-    outline, so a malformed item must not silently drop a step from the plan.
+    `AgentResultDone` already validated `PlanProposal` as a whole when the
+    planner's result was parsed, so a malformed item never silently drops a
+    step from the plan.
     """
-    items = [
-        {
-            "title": str(item.get("title") or "").strip(),
-            "contribution": str(item.get("contribution") or "").strip(),
-        }
-        for item in result.items
-        if isinstance(item, dict)
-    ]
-    try:
-        proposal = PlanProposal.model_validate(
-            {
-                "goal_title": str(result.goal_title or "").strip(),
-                "plan": str(result.plan or "").strip(),
-                "items": items,
-            }
+    proposal = result.payload.proposal
+    if proposal is None:
+        raise RuntimeError(
+            "the planner returned no usable plan proposal; the result "
+            "protocol requires goal_title, plan, and shaped items "
+            f"(summary: {result.payload.summary or result.text or 'none'})"
         )
-    except ValidationError:
-        return None
-    return proposal.model_dump()
+    return proposal
 
 
-def _plan_question(proposal: dict, repo: str | None) -> str:
+def _plan_question(proposal: PlanProposal, repo: str | None) -> str:
     """Render the proposed plan for the confirm decision (plain text)."""
-    items = proposal.get("items") or []
     lines = [
-        f"Goal: {proposal.get('goal_title')}",
+        f"Goal: {proposal.goal_title}",
         "",
         "Plan:",
-        str(proposal.get("plan") or "").strip(),
+        proposal.plan.strip(),
         "",
-        f"{len(items)} issue(s), one per plan step:",
+        f"{len(proposal.items)} issue(s), one per plan step:",
     ]
-    for index, item in enumerate(items, start=1):
-        lines.append(f"{index}. {item['title']}")
-        contribution = str(item.get("contribution") or "").strip()
-        if contribution:
-            lines.append(f"   {contribution[:_BODY_IN_QUESTION]}")
+    for index, item in enumerate(proposal.items, start=1):
+        lines.append(f"{index}. {item.title}")
+        lines.append(f"   {item.contribution[:_BODY_IN_QUESTION]}")
     where = repo or "the default repository"
     lines.append("")
     lines.append(f"File them on {where}?")
     return "\n".join(lines)
 
 
-def _issue_body(proposal: dict, step: int, item: dict) -> str:
+def _issue_body(proposal: PlanProposal, step: int, item: PlanItem) -> str:
     """The tracker body: the plan as the introduction, the item's
     contribution as the in-scope section, and the other steps fenced out."""
     parts = [
-        f"## Plan: {proposal.get('goal_title')}",
+        f"## Plan: {proposal.goal_title}",
         "",
-        str(proposal.get("plan") or "").strip(),
+        proposal.plan.strip(),
         "",
         "## In scope",
         "",
-        str(item.get("contribution") or "").strip(),
+        item.contribution.strip(),
         "",
         "## Out of scope",
         "",
@@ -143,31 +137,16 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
     async def emit(run_id: str, type: str, message: str | None = None, data: dict | None = None):
         return await recorder.emit(run_id, type, message=message, data=data or {})
 
-    def handle_of(state: RunState, role: str = PLANNER) -> AgentHandle:
-        """The role's checkpointed handle, or a fresh one for its instance.
-
-        The role-keyed map is the source of truth; `agent_handle` keeps the
-        workflow owner's handle for checkpoints written before the map
-        existed, so an in-flight upgrade resumes unchanged.
-        """
-        handle = AgentHandle.from_dict((state.get("agent_handles") or {}).get(role))
-        if handle is None:
-            handle = AgentHandle.from_dict(state.get("agent_handle"))
-        return handle or AgentHandle(
-            instance_id=state["run_id"], session_id="", agent=role
-        )
+    def handle_of(state: RunState, role: AgentRole = AgentRole.PLANNER) -> AgentHandle:
+        """The role's checkpointed handle, or a fresh one for its instance."""
+        handle = (state.get("agent_handles") or {}).get(str(role))
+        return handle or AgentHandle(instance_id=state["run_id"], agent=role)
 
     def handles_of(state: RunState) -> list[AgentHandle]:
         """Every agent handle the checkpoint carries, deduplicated by role."""
-        found: dict[str, AgentHandle] = {}
-        for role, payload in (state.get("agent_handles") or {}).items():
-            handle = AgentHandle.from_dict(payload)
-            if handle is not None:
-                found[str(role)] = handle
-        legacy = AgentHandle.from_dict(state.get("agent_handle"))
-        if legacy is not None:
-            found.setdefault(legacy.agent or PLANNER, legacy)
-        return list(found.values())
+        return list(
+            {str(role): handle for role, handle in (state.get("agent_handles") or {}).items()}.values()
+        )
 
     def guarded(name: str, fn):
         """Check cancellation on entry to every node, without a guard phase."""
@@ -213,15 +192,16 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
         for attempt in range(settings.agent_rate_limit_retries + 1):
             result = await planner.send(
                 handle,
-                task=state["task"],
-                answer=state.get("answer"),
-                check_report=None,
-                workspace=Path(state["workspace"]),
-                repo_context=state.get("repo_context") or "",
+                request=AgentSend(
+                    task=state["task"],
+                    answer=state.get("answer"),
+                    workspace=Path(state["workspace"]),
+                    repo_context=state.get("repo_context") or "",
+                    run_id=run_id,
+                ),
                 emit=agent_emit,
-                run_id=run_id,
             )
-            if result.status != "rate_limited":
+            if not isinstance(result, AgentFailure) or result.status != "rate_limited":
                 break
             if attempt < settings.agent_rate_limit_retries:
                 wait = settings.agent_rate_limit_backoff * (attempt + 1)
@@ -232,14 +212,15 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
                     {"stream": "system", "retry": attempt + 1},
                 )
                 await asyncio.sleep(wait)
-        if result is not None and result.status == "rate_limited":
-            raise RuntimeError(
-                result.error or "the planner stayed rate-limited; try again later"
-            )
-        if result.status == "error":
+        assert result is not None
+        handles = {**(state.get("agent_handles") or {}), str(AgentRole.PLANNER): handle}
+        if isinstance(result, AgentFailure):
+            if result.status == "rate_limited":
+                raise RuntimeError(
+                    result.error or "the planner stayed rate-limited; try again later"
+                )
             raise RuntimeError(result.error or "the planner failed")
-        if result.status == "question":
-            question = result.question or result.text or "Could you clarify the idea?"
+        if isinstance(result, AgentQuestion):
             await emit(
                 run_id,
                 "phase.finished",
@@ -247,47 +228,34 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
                 {"phase": "interview", "status": "question"},
             )
             return {
-                "agent_handle": handle.to_dict(),
                 # Role-keyed: the planner's session of this run, so the
                 # human's answer resumes this same session after the pause.
-                "agent_handles": {
-                    **(state.get("agent_handles") or {}),
-                    PLANNER: handle.to_dict(),
-                },
+                "agent_handles": handles,
                 # The answer was consumed by this round; the session keeps
                 # every earlier question and answer in context.
                 "answer": None,
-                "question": question,
+                "question": result.question,
                 # Who asked: the resume routes the answer back into the
                 # asking role's session.
-                "question_agent": PLANNER,
+                "question_agent": str(AgentRole.PLANNER),
                 "plan_proposal": None,
             }
-        if result.status != "done":
-            raise RuntimeError(f"the planner returned an unknown status: {result.status}")
 
-        proposal = _validate_proposal(result)
-        if proposal is None:
-            raise RuntimeError("the planner proposed no usable plan")
-        items = proposal["items"]
+        proposal = _proposal_of(result)
         await emit(
             run_id,
             "phase.finished",
-            f"Plan proposed ({len(items)} issue(s))",
-            {"phase": "interview", "status": "done", "issues": len(items)},
+            f"Plan proposed ({len(proposal.items)} issue(s))",
+            {"phase": "interview", "status": "done", "issues": len(proposal.items)},
         )
         return {
-            "agent_handle": handle.to_dict(),
-            "agent_handles": {
-                **(state.get("agent_handles") or {}),
-                PLANNER: handle.to_dict(),
-            },
+            "agent_handles": handles,
             "answer": None,
             "question": None,
             "question_agent": None,
             "plan_proposal": proposal,
             # The goal title names the plan; it is the run's summary line.
-            "summary": result.summary or result.goal_title or "Plan proposed",
+            "summary": result.payload.summary or proposal.goal_title,
         }
 
     async def ask(state: RunState) -> RunState:
@@ -309,8 +277,8 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
 
     async def confirm(state: RunState) -> RunState:
         """Both sides agree there is nothing more to refine — or not yet."""
-        proposal = state.get("plan_proposal") or {}
-        if not proposal:
+        proposal = state.get("plan_proposal")
+        if proposal is None:
             return {}
         run_id = state["run_id"]
         await emit(
@@ -321,7 +289,7 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
         )
         answer = interrupt(
             {
-                "kind": "graph_decision",
+                "kind": "plan_confirm",
                 "title": "Confirm the issue plan",
                 "question": _plan_question(proposal, state.get("repo")),
                 "choices": list(PLAN_CHOICES),
@@ -362,9 +330,9 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
         """File the confirmed plan on the work tracker, once: one issue per
         item, all carrying the goal title as their grouping label."""
         run_id = state["run_id"]
-        proposal = state.get("plan_proposal") or {}
-        items = proposal.get("items") or []
-        label = str(proposal.get("goal_title") or "").strip() or None
+        proposal = state.get("plan_proposal")
+        items = proposal.items if proposal is not None else []
+        label = (proposal.goal_title.strip() if proposal is not None else "") or None
         await emit(
             run_id,
             "phase.started",
@@ -375,7 +343,7 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
         links: list[IssueLink] = []
         failures: list[str] = []
         for step, item in enumerate(items, start=1):
-            title = str(item.get("title") or "").strip()
+            title = item.title.strip()
             try:
                 created = await tracker.create_issue(
                     state.get("repo"),
@@ -428,7 +396,7 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
         )
         summary = state.get("summary") or "Issues filed"
         return {
-            "issue_links": [link.model_dump(mode="json") for link in links],
+            "issue_links": links,
             "summary": f"{summary} — {len(links)} issue(s) filed",
         }
 

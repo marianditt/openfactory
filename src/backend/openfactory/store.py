@@ -20,7 +20,6 @@ import aiosqlite
 from .db import connect, init_db
 from .models import (
     GATE_CANCEL,
-    GATE_CHOICES,
     TERMINAL_STATUSES,
     Event,
     Interrupt,
@@ -272,7 +271,7 @@ class Store:
         if unknown:
             raise ValueError(f"cannot update fields: {sorted(unknown)}")
 
-        values: dict[str, Any] = {"updated_at": utcnow()}
+        values: dict[str, Any] = {"updated_at": _iso(utcnow())}
         for key, value in fields.items():
             if isinstance(value, RunStatus):
                 value = value.value
@@ -637,30 +636,23 @@ class Store:
             await conn.commit()
 
     async def escalation_cancel_eligible(self, run_id: str) -> bool:
-        """True when the human cancelled this run at a QA gate escalation.
+        """True when the human cancelled this run at an escalation decision.
 
-        The escalation decision is the only `graph_decision` whose choices are
-        exactly the gate's Continue/Cancel, and `Cancel` — its destructive
-        option — is the only answer that ends a run as cancelled at
-        escalation. Matching the choices keeps other graph decisions (the
-        plan workflow's confirm, for example) from ever qualifying.
+        The escalation interrupt is its own kind, and `Cancel` — its
+        destructive option — is the only answer that ends a run as
+        cancelled at escalation. No other decision kind can ever
+        qualify.
         """
         rows = await self._read_all(
-            "SELECT payload FROM interrupts "
-            "WHERE run_id = ? AND kind = ? AND status = ? AND response = ?",
-            (
-                run_id,
-                InterruptKind.GRAPH_DECISION.value,
-                InterruptStatus.ANSWERED.value,
-                GATE_CANCEL,
-            ),
+            "SELECT status, response FROM interrupts "
+            "WHERE run_id = ? AND kind = ?",
+            (run_id, InterruptKind.ESCALATION.value),
         )
         for row in rows:
-            try:
-                payload = json.loads(row["payload"] or "{}")
-            except ValueError:
-                continue
-            if payload.get("choices") == list(GATE_CHOICES):
+            if (
+                row["status"] == InterruptStatus.ANSWERED.value
+                and row["response"] == GATE_CANCEL
+            ):
                 return True
         return False
 

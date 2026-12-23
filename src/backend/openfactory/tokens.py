@@ -104,7 +104,7 @@ class TokenBroker:
                 token_hash(token),
                 run_id=run_id,
                 phase=phase,
-                models=models or ["coder"],
+                models=models or ["implementer"],
                 expires_at=expires,
             )
         except Exception as exc:  # noqa: BLE001 - surface as a run-level error

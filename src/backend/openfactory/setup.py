@@ -44,28 +44,35 @@ KEY_REPO_BRANCH = "repo_default_branch"
 KEY_PR_REVIEW = "pr_review"
 KEY_MODEL_CONNECTOR = "model_connector"
 KEY_MODEL_BASE_URL = "zen_base_url"
-KEY_MODEL_CODER = "zen_coder_model"
+KEY_MODEL_IMPLEMENTER = "zen_implementer_model"
 KEY_MODEL_PLANNER = "zen_planner_model"
-KEY_MODEL_DRAFTER = "zen_drafter_model"
+KEY_MODEL_ORCHESTRATOR = "zen_orchestrator_model"
 KEY_MODEL_TESTER = "zen_tester_model"
 KEY_MODEL_REVIEWER = "zen_reviewer_model"
 
 # The generated `.env` variable names the cockpit writes for the model preset.
 ENV_MODEL_CONNECTOR = "OPENFACTORY_MODEL_CONNECTOR"
 ENV_ZEN_BASE_URL = "OPENFACTORY_ZEN_BASE_URL"
-ENV_ZEN_CODER_MODEL = "OPENFACTORY_ZEN_CODER_MODEL"
+ENV_ZEN_IMPLEMENTER_MODEL = "OPENFACTORY_ZEN_IMPLEMENTER_MODEL"
 ENV_ZEN_PLANNER_MODEL = "OPENFACTORY_ZEN_PLANNER_MODEL"
-ENV_ZEN_DRAFTER_MODEL = "OPENFACTORY_ZEN_DRAFTER_MODEL"
+ENV_ZEN_ORCHESTRATOR_MODEL = "OPENFACTORY_ZEN_ORCHESTRATOR_MODEL"
 ENV_ZEN_TESTER_MODEL = "OPENFACTORY_ZEN_TESTER_MODEL"
 ENV_ZEN_REVIEWER_MODEL = "OPENFACTORY_ZEN_REVIEWER_MODEL"
 
-# The coder-class relay agents of the implement workflow: each rides its own
-# alias behind the preset's coder default and stays separately switchable.
-# The mapping carries each agent's settings/database key and `.env` name.
-CODER_CLASS_AGENTS = {
-    "drafter": (KEY_MODEL_DRAFTER, ENV_ZEN_DRAFTER_MODEL),
+# The judgment-class relay agents of the implement workflow: each rides its
+# own alias behind the preset's implementer default and stays separately
+# switchable. The mapping carries each agent's settings/database key and
+# `.env` name.
+JUDGMENT_CLASS_AGENTS = {
     "tester": (KEY_MODEL_TESTER, ENV_ZEN_TESTER_MODEL),
     "reviewer": (KEY_MODEL_REVIEWER, ENV_ZEN_REVIEWER_MODEL),
+}
+
+# The cheap-class agents (planning and routing/relaying): they follow the
+# preset's planner default and stay separately switchable.
+PLANNER_CLASS_AGENTS = {
+    "planner": (KEY_MODEL_PLANNER, ENV_ZEN_PLANNER_MODEL),
+    "orchestrator": (KEY_MODEL_ORCHESTRATOR, ENV_ZEN_ORCHESTRATOR_MODEL),
 }
 
 
@@ -109,9 +116,9 @@ def _seed(settings: Settings) -> dict[str, str]:
         KEY_PR_REVIEW: "1" if settings.pr_review else "0",
         KEY_MODEL_CONNECTOR: settings.model_connector,
         KEY_MODEL_BASE_URL: settings.zen_base_url,
-        KEY_MODEL_CODER: settings.zen_coder_model,
+        KEY_MODEL_IMPLEMENTER: settings.zen_implementer_model,
         KEY_MODEL_PLANNER: settings.zen_planner_model,
-        KEY_MODEL_DRAFTER: settings.zen_drafter_model,
+        KEY_MODEL_ORCHESTRATOR: settings.zen_orchestrator_model,
         KEY_MODEL_TESTER: settings.zen_tester_model,
         KEY_MODEL_REVIEWER: settings.zen_reviewer_model,
     }
@@ -138,11 +145,12 @@ async def hydrate_factory_settings(settings: Settings, store: Store) -> None:
     settings.model_connector = stored.get(KEY_MODEL_CONNECTOR, settings.model_connector)
     if stored.get(KEY_MODEL_BASE_URL):
         settings.zen_base_url = stored[KEY_MODEL_BASE_URL]
-    if stored.get(KEY_MODEL_CODER):
-        settings.zen_coder_model = stored[KEY_MODEL_CODER]
-    if stored.get(KEY_MODEL_PLANNER):
-        settings.zen_planner_model = stored[KEY_MODEL_PLANNER]
-    for model_key, _env_name in CODER_CLASS_AGENTS.values():
+    if stored.get(KEY_MODEL_IMPLEMENTER):
+        settings.zen_implementer_model = stored[KEY_MODEL_IMPLEMENTER]
+    for model_key, _env_name in PLANNER_CLASS_AGENTS.values():
+        if stored.get(model_key):
+            setattr(settings, model_key, stored[model_key])
+    for model_key, _env_name in JUDGMENT_CLASS_AGENTS.values():
         if stored.get(model_key):
             setattr(settings, model_key, stored[model_key])
 
@@ -249,9 +257,9 @@ def _update_manifest(settings: Settings) -> None:
         return
     manifest.models.connector = settings.model_connector
     manifest.models.zen_base_url = settings.zen_base_url
-    manifest.models.zen_coder_model = settings.zen_coder_model
+    manifest.models.zen_implementer_model = settings.zen_implementer_model
     manifest.models.zen_planner_model = settings.zen_planner_model
-    manifest.models.zen_drafter_model = settings.zen_drafter_model
+    manifest.models.zen_orchestrator_model = settings.zen_orchestrator_model
     manifest.models.zen_tester_model = settings.zen_tester_model
     manifest.models.zen_reviewer_model = settings.zen_reviewer_model
     save_manifest(manifest, path)
@@ -264,7 +272,8 @@ async def switch_model_connector(
 
     The preset is how, for example, an OpenCode Go subscriber points the
     factory away from the balance-billed Console default: selecting
-    ``opencode-go`` applies the Go endpoint and the Go default coder model.
+    ``opencode-go`` applies the Go endpoint and the Go default implementer
+    model.
     The choice is persisted in the database, the generated ``.env``, and the
     manifest, and takes effect immediately — the gateway proxy resolves the
     upstream from the live settings, so no service restart is needed.
@@ -283,28 +292,30 @@ async def switch_model_connector(
         settings.zen_base_url = connector.default_base_url
         env_values[ENV_ZEN_BASE_URL] = connector.default_base_url
         db_values[KEY_MODEL_BASE_URL] = connector.default_base_url
-    if connector.default_coder_model:
-        settings.zen_coder_model = connector.default_coder_model
-        env_values[ENV_ZEN_CODER_MODEL] = connector.default_coder_model
-        db_values[KEY_MODEL_CODER] = connector.default_coder_model
+    if connector.default_implementer_model:
+        settings.zen_implementer_model = connector.default_implementer_model
+        env_values[ENV_ZEN_IMPLEMENTER_MODEL] = connector.default_implementer_model
+        db_values[KEY_MODEL_IMPLEMENTER] = connector.default_implementer_model
         # The implementer follows the new preset's default model. The model
         # picker can change it (and preflights the choice live).
-        await store.set_agent_model("implementer", connector.default_coder_model)
-        # The relay agents are coder-class work: they follow the preset's
-        # coder default so their aliases resolve on the new upstream, and
-        # stay separately switchable per agent afterwards.
-        for name, (model_key, env_name) in CODER_CLASS_AGENTS.items():
-            setattr(settings, model_key, connector.default_coder_model)
-            env_values[env_name] = connector.default_coder_model
-            db_values[model_key] = connector.default_coder_model
-            await store.set_agent_model(name, connector.default_coder_model)
+        await store.set_agent_model("implementer", connector.default_implementer_model)
+        # The relay agents are judgment-class work: they follow the preset's
+        # implementer default so their aliases resolve on the new upstream,
+        # and stay separately switchable per agent afterwards.
+        for name, (model_key, env_name) in JUDGMENT_CLASS_AGENTS.items():
+            setattr(settings, model_key, connector.default_implementer_model)
+            env_values[env_name] = connector.default_implementer_model
+            db_values[model_key] = connector.default_implementer_model
+            await store.set_agent_model(name, connector.default_implementer_model)
     if connector.default_planner_model:
-        settings.zen_planner_model = connector.default_planner_model
-        env_values[ENV_ZEN_PLANNER_MODEL] = connector.default_planner_model
-        db_values[KEY_MODEL_PLANNER] = connector.default_planner_model
-        # The planner follows the preset too: its alias must resolve on the
-        # new upstream, or every plan run would fail on the first send.
-        await store.set_agent_model("planner", connector.default_planner_model)
+        for name, (model_key, env_name) in PLANNER_CLASS_AGENTS.items():
+            setattr(settings, model_key, connector.default_planner_model)
+            env_values[env_name] = connector.default_planner_model
+            db_values[model_key] = connector.default_planner_model
+            # Both cheap-class agents follow the preset: their aliases must
+            # resolve on the new upstream, or their runs would fail on the
+            # first send.
+            await store.set_agent_model(name, connector.default_planner_model)
     await store.set_factory_settings(db_values)
     _update_env(settings.env_file_path, env_values)
     _update_manifest(settings)

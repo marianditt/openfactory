@@ -3,7 +3,7 @@
 The session lives on disk, not in memory. Each `send` starts a fresh sandbox
 container that mounts a per-instance session directory and continues the same
 OpenCode session (`opencode run --session <id>`). The LangGraph state holds
-only a small handle (instance id, session id, fix attempts, agent), so
+only a small handle (instance id, session id, agent), so
 restarts, interrupts, and idle waits are harmless:
 
 - ``open`` creates the instance directory, mints a per-instance gateway key,
@@ -59,7 +59,7 @@ from ..sandbox.docker import (
     SandboxResult,
 )
 from ..tokens import GatewayKey, GatewayKeyError, TokenBroker
-from .base import IMPLEMENTER, AgentHandle, EmitFn
+from .base import AgentHandle, AgentRole, EmitFn
 
 logger = logging.getLogger(__name__)
 
@@ -118,7 +118,7 @@ class _InstanceMeta:
     key_virtual: bool = True
     key_expires_at: datetime | None = None
     sends: int = 0
-    agent: str = IMPLEMENTER
+    agent: str = AgentRole.IMPLEMENTER
 
     def save(self, path: Path) -> None:
         payload = {
@@ -172,7 +172,7 @@ class _InstanceMeta:
                 key_virtual=bool(payload.get("key_virtual", True)),
                 key_expires_at=expires,
                 sends=int(payload.get("sends") or 0),
-                agent=str(payload.get("agent") or IMPLEMENTER),
+                agent=str(payload.get("agent") or AgentRole.IMPLEMENTER),
             )
         except (TypeError, ValueError):
             return None
@@ -206,14 +206,14 @@ class AgentRuntime:
 
     # ── paths ────────────────────────────────────────────────────────────────
 
-    def instance_dir(self, instance_id: str, agent: str = IMPLEMENTER) -> Path:
+    def instance_dir(self, instance_id: str, agent: str = AgentRole.IMPLEMENTER) -> Path:
         """The run's instance directory for one agent's session."""
         return self.settings.agents_dir / _safe_dir(instance_id) / _safe_dir(agent)
 
-    def session_dir(self, instance_id: str, agent: str = IMPLEMENTER) -> Path:
+    def session_dir(self, instance_id: str, agent: str = AgentRole.IMPLEMENTER) -> Path:
         return self.instance_dir(instance_id, agent) / "session"
 
-    def _meta_path(self, instance_id: str, agent: str = IMPLEMENTER) -> Path:
+    def _meta_path(self, instance_id: str, agent: str = AgentRole.IMPLEMENTER) -> Path:
         return self.instance_dir(instance_id, agent) / "meta.json"
 
     # ── lifecycle ────────────────────────────────────────────────────────────
@@ -223,7 +223,7 @@ class AgentRuntime:
         run_id: str,
         *,
         emit: EmitFn | None = None,
-        agent: str = IMPLEMENTER,
+        agent: str = AgentRole.IMPLEMENTER,
     ) -> AgentHandle:
         """Create the run's session instance for this agent, or reattach.
 
@@ -286,7 +286,7 @@ class AgentRuntime:
         instance so the startup reconciler can clean up strays.
         """
         instance_id = handle.instance_id
-        agent = handle.agent or IMPLEMENTER
+        agent = handle.agent or AgentRole.IMPLEMENTER
         meta = _InstanceMeta.load(self._meta_path(instance_id, agent))
         if meta is None or not meta.session_id:
             raise AgentRuntimeError(
@@ -364,7 +364,7 @@ class AgentRuntime:
         once it holds no instance anymore.
         """
         instance_id = handle.instance_id
-        agent = handle.agent or IMPLEMENTER
+        agent = handle.agent or AgentRole.IMPLEMENTER
         meta = _InstanceMeta.load(self._meta_path(instance_id, agent))
         await self._revoke_key(meta)
         instance = self.instance_dir(instance_id, agent)
@@ -428,12 +428,12 @@ class AgentRuntime:
             )
         )
 
-    async def _mint_key(self, instance_id: str, agent: str = IMPLEMENTER) -> GatewayKey:
+    async def _mint_key(self, instance_id: str, agent: str = AgentRole.IMPLEMENTER) -> GatewayKey:
         # Session tokens cover every agent's stable alias and the switch
         # namespace, so whatever model the operator picks for any agent stays
         # reachable. The phase names the session's agent, so each role's
         # session rides its own gateway alias.
-        phase = "session" if agent == IMPLEMENTER else f"session-{agent}"
+        phase = "session" if agent == AgentRole.IMPLEMENTER else f"session-{agent}"
         try:
             return await self.keys.issue(
                 instance_id,

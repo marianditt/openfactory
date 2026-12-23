@@ -27,7 +27,7 @@ async def test_a_virtual_key_is_issued_scoped_and_revoked(tmp_path: Path) -> Non
     broker = TokenBroker(settings, store)
 
     # when a run's implementer session is issued a key for one model
-    key = await broker.issue("run_1", "factory-implementer", models=["coder"])
+    key = await broker.issue("run_1", "factory-implementer", models=["implementer"])
 
     # then the key is virtual, and only its hash lands in the store
     assert key.key.startswith("ofk_")
@@ -35,7 +35,7 @@ async def test_a_virtual_key_is_issued_scoped_and_revoked(tmp_path: Path) -> Non
     row = await store.get_gateway_token(token_hash(key.key))
     assert row is not None
     assert row["run_id"] == "run_1"
-    assert row["models"] == ["coder"]
+    assert row["models"] == ["implementer"]
     assert await store.get_gateway_token(token_hash("ofk_not-a-real-token")) is None
 
     # when the run closes its session
@@ -49,4 +49,4 @@ def test_session_keys_cover_every_agent_and_the_switch_namespace() -> None:
     """One session key serves every agent's alias, plus the namespace the
     operator's model switch rides on."""
     assert switch_model_id("kimi-k3") == "switch/kimi-k3"
-    assert KEY_MODELS == ["coder", "planner", "drafter", "tester", "reviewer", "switch/*"]
+    assert KEY_MODELS == ["implementer", "planner", "orchestrator", "tester", "reviewer", "switch/*"]

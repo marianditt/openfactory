@@ -1,6 +1,6 @@
 """Gate reports reduced to the implementer's view.
 
-The implementer codes against the drafter's plan and never sees the
+The implementer codes against the orchestrator's brief and never sees the
 tester's tests (see ``openfactory.views``): no declared test path is in
 its view, and a failing gate report is the one channel that could break
 that blindness — a check's raw output can quote test paths, test names,

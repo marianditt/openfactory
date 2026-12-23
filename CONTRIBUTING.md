@@ -181,7 +181,7 @@ constants in `src/backend/openfactory/opencode/bundle.py`, injected into every r
 workspace and displayed read-only in the cockpit. Extending the roster means changing
 the factory — a new role joins the relay's contracts (view, session, result protocol)
 rather than dropping a file into a workspace. Each agent rides a stable gateway alias
-(`factory/coder`, `factory/planner`, `factory/drafter`, `factory/tester`,
+(`factory/implementer`, `factory/planner`, `factory/orchestrator`, `factory/tester`,
 `factory/reviewer`), so changing upstream models never touches prompts. The writing
 roles also get the factory-injected `workspace_bulk_fs` tool: workspace-relative bulk
 move/copy/delete/rename with glob/regex selectors, a per-role path policy, and

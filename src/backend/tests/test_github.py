@@ -37,7 +37,12 @@ def _git(*args: str, cwd: Path | None = None) -> str:
 
 
 def _workspace_git(git_dir: Path, workspace: Path, *args: str) -> str:
-    """Git the way the backend runs it: explicit git dir and work tree."""
+    """Git the way the backend runs it: explicit git dir and work tree.
+
+    Scrub the ambient environment the way `connectors.repos._git` does —
+    otherwise an inherited `GIT_EDITOR` overrides `-c core.editor=true` and
+    `rebase --continue` cannot commit the resolved file.
+    """
     return subprocess.run(
         [
             "git",
@@ -55,6 +60,11 @@ def _workspace_git(git_dir: Path, workspace: Path, *args: str) -> str:
         check=True,
         capture_output=True,
         text=True,
+        env={
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "HOME": str(workspace),
+            "GIT_TERMINAL_PROMPT": "0",
+        },
     ).stdout.strip()
 
 

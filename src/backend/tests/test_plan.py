@@ -112,7 +112,7 @@ async def test_plan_run_interviews_then_files_issues(settings: Settings) -> None
         # The interview question, then the confirm decision.
         assert [interrupt.kind for interrupt in seen] == [
             InterruptKind.AGENT_QUESTION,
-            InterruptKind.GRAPH_DECISION,
+            InterruptKind.PLAN_CONFIRM,
         ]
         # The agent-question interrupt carries the question as its body.
         assert seen[0].body and "repository area" in seen[0].body.lower()
@@ -229,9 +229,9 @@ async def test_plan_run_revision_loop_closes_only_on_confirmation(
 
         assert [interrupt.kind for interrupt in seen] == [
             InterruptKind.AGENT_QUESTION,  # the planner's interview question
-            InterruptKind.GRAPH_DECISION,  # confirm the plan
+            InterruptKind.PLAN_CONFIRM,  # confirm the plan
             InterruptKind.AGENT_QUESTION,  # what should change?
-            InterruptKind.GRAPH_DECISION,  # the revised plan, confirmed
+            InterruptKind.PLAN_CONFIRM,  # the revised plan, confirmed
         ]
         # The revision feedback went back into the same session.
         assert planner.sent_answers == [
@@ -294,7 +294,7 @@ async def test_partial_tracker_failure_keeps_the_filed_links(settings: Settings)
         finished = await store.get_run(run.id)
         assert finished is not None
         assert finished.status is RunStatus.FAILED
-        assert [interrupt.kind for interrupt in seen] == [InterruptKind.GRAPH_DECISION]
+        assert [interrupt.kind for interrupt in seen] == [InterruptKind.PLAN_CONFIRM]
         assert "rejected 1 of 2" in (finished.error or "")
         assert "Cover the report module with a test" in (finished.error or "")
 
@@ -338,7 +338,7 @@ async def test_plan_confirm_refuses_prose(settings: Settings) -> None:
     )
     decision = await store.create_interrupt(
         run.id,
-        InterruptKind.GRAPH_DECISION,
+        InterruptKind.PLAN_CONFIRM,
         "Confirm the issue plan",
         body="The planner proposes 2 issue(s)…",
         payload={"choices": list(PLAN_CHOICES), "destructive": []},

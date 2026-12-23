@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 def utcnow() -> datetime:
@@ -38,15 +38,31 @@ class RunWorkflow(StrEnum):
 
 
 class InterruptKind(StrEnum):
+    """Every way a run can park itself on a human decision or question.
+
+    Decision kinds are answered with one of the exact `choices` their
+    payload carries — the respond API refuses anything else — while the
+    question kinds are answered in free text that the asking agent's own
+    session consumes. Escalation (`Continue`/`Cancel`) and the plan
+    workflow's confirm (`File the issues`/`Keep refining`) are distinct
+    kinds, never one overloaded `graph_decision`.
+    """
+
+    # The plan workflow's single-agent interview questions and revision
+    # feedback; the answer returns to the planner's session.
     AGENT_QUESTION = "agent_question"
-    GRAPH_DECISION = "graph_decision"
-    PR_REVIEW = "pr_review"
-    # A role-tagged clarification: the payload names which agent asked
-    # (`agent`) and where its answer returns (`return_to`), so the cockpit
-    # can say whose session the human is talking to. The implement workflow
-    # rides this kind; the plan workflow's single-agent interview keeps
-    # `agent_question`.
+    # A role-tagged clarification in the implement workflow: the payload
+    # names which agent asked (`agent`) and where its answer returns
+    # (`return_to`) — the asking role's own node.
     CLARIFY = "clarify"
+    # The implement workflow's Continue-or-Cancel decision once the shared
+    # attempt bound is reached; the payload carries the failing loop's
+    # `origin`.
+    ESCALATION = "escalation"
+    # The plan workflow's file-or-refine decision over the proposed plan.
+    PLAN_CONFIRM = "plan_confirm"
+    # The human's review of the pull request the implement workflow opened.
+    PR_REVIEW = "pr_review"
 
 
 class InterruptStatus(StrEnum):
@@ -55,13 +71,13 @@ class InterruptStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
-# Choices offered by the impl workflow's `escalation` interrupt when the agent
-# cannot make a QA gate pass within the configured failed rounds. Like every
-# graph decision, the human answers with one of these exact strings — the
-# cockpit renders them as buttons and the respond API refuses anything else.
-# They live here — not in the graph module — because the store also reads
-# them: an answered escalation interrupt carrying these choices and the
-# `Cancel` answer is what makes a cancelled run eligible to resume as
+# Choices offered by the implement workflow's `escalation` interrupt when an
+# automatic failure loop — a QA gate, the reviewer, or recurring rebase
+# conflicts — reaches the `OPENFACTORY_ATTEMPTS` bound. The human answers with
+# one of these exact strings; the cockpit renders them as buttons and the
+# respond API refuses anything else. They live here — not in the graph module
+# — because the store also reads them: an answered escalation interrupt with
+# the `Cancel` answer is what makes a cancelled run eligible to resume as
 # verification (rebase and re-run the gates without another fix round).
 GATE_CONTINUE = "Continue"
 GATE_CANCEL = "Cancel"
@@ -72,20 +88,21 @@ GATE_DESTRUCTIVE = [GATE_CANCEL]
 
 
 class EscalationOrigin(StrEnum):
-    """Which failure loop reached the escalation threshold.
+    """Which failure loop reached the attempt bound.
 
     The implement workflow's escalation interrupt carries one of these as
-    `origin` — a gate's stage label, or the reviewer whose rejections
-    piled up — beside that loop's failure feedback, so the cockpit can
-    say what the human is deciding about. The field is deliberately
-    nothing like a clarify's `agent` / `return_to` routing: an
-    escalation parks the whole run on one Continue-or-Cancel decision,
-    never one role's session.
+    `origin` — a gate's stage label, the reviewer whose rejections piled
+    up, or the rebase whose conflicts kept recurring — beside that loop's
+    failure feedback, so the cockpit can say what the human is deciding
+    about. The field is deliberately nothing like a clarify's
+    `agent` / `return_to` routing: an escalation parks the whole run on one
+    Continue-or-Cancel decision, never one role's session.
     """
 
     CHECKS = "checks"
     TESTS = "tests"
     REVIEWER = "reviewer"
+    CONFLICTS = "conflicts"
 
 
 class RunCreate(BaseModel):
@@ -131,45 +148,57 @@ class PlanProposal(BaseModel):
     items: list[PlanItem] = Field(min_length=1)
 
 
-# One non-empty line of the drafter's plan: a criterion, a step, or a known
-# bug. A blank entry is a hole in the plan, not a plan entry, so it fails
-# validation instead of surviving as filler.
-PlanLine = Annotated[str, Field(min_length=1, max_length=20_000)]
+class DelegateDecision(BaseModel):
+    """The orchestrator's structured result: one role and its brief.
 
-
-class PlanInterface(BaseModel):
-    """One interface the drafter's plan adds or alters.
-
-    `signature` is the function, type, module, or API; `contract` is its
-    behavioral contract — inputs, outputs, side effects, error behavior —
-    and `location` the module or package path an implementer or a tester
-    needs to find it.
+    The orchestrator routes and relays only: `role` is the next agent to
+    run, and `brief` is the whole instruction that agent receives — what
+    to do and what to leave alone. The orchestrator node validates the
+    whole decision at once — a missing role, an unknown role, or an empty
+    brief fails the run loudly rather than routing without content.
     """
 
-    signature: str = Field(min_length=1, max_length=2000)
-    contract: str = Field(min_length=1, max_length=20_000)
-    location: str = Field(min_length=1, max_length=2000)
+    role: Literal["tester", "implementer"]
+    brief: str = Field(min_length=1, max_length=20_000)
+
+    @field_validator("brief")
+    @classmethod
+    def brief_must_have_content(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("brief must not be blank")
+        return stripped
 
 
-class ImplementationPlan(BaseModel):
-    """The drafter's structured result: what the change accomplishes, the
-    interfaces it adds or alters, the testable criteria that judge it, the
-    ordered steps that reach it, and the known bugs it must not regress.
+class ReviewFeedback(BaseModel):
+    """The reviewer's structured rejection: one section per delegate role.
 
-    The implement workflow validates the whole plan at once — the steps and
-    criteria are one contract, so a malformed step must not silently drop
-    from the plan — and the validated plan rides the checkpointed state into
-    the implementer's prompt. `interfaces` may be empty when the change
-    touches no new interface; `known_bugs` may be empty when none are known.
-    `pseudo_code` is optional and always guidance only.
+    Both sections are mandatory non-empty strings; the explicit word `none`
+    is how a role with nothing to address says so. An all-`none` rejection
+    fails the run loudly — a rejection that names nothing to change is a
+    loop without content.
     """
 
-    goal: str = Field(min_length=1, max_length=20_000)
-    interfaces: list[PlanInterface]
-    acceptance_criteria: list[PlanLine] = Field(min_length=1)
-    steps: list[PlanLine] = Field(min_length=1)
-    known_bugs: list[PlanLine]
-    pseudo_code: str | None = Field(default=None, max_length=200_000)
+    tester: str = Field(min_length=1, max_length=20_000)
+    implementer: str = Field(min_length=1, max_length=20_000)
+
+    @field_validator("tester", "implementer")
+    @classmethod
+    def section_must_have_content(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("feedback section must not be blank")
+        return stripped
+
+    @model_validator(mode="after")
+    def at_least_one_actionable(self) -> ReviewFeedback:
+        if self.tester.lower() == "none" and self.implementer.lower() == "none":
+            raise ValueError("at least one feedback section must be actionable")
+        return self
+
+    def render(self) -> str:
+        """The plain-text sections sent to the orchestrator."""
+        return f"tester: {self.tester}\n\nimplementer: {self.implementer}"
 
 
 class IssueLink(BaseModel):
@@ -229,7 +258,7 @@ class Run(BaseModel):
     resume: bool = Field(default=False, exclude=True)
     resume_interrupt_id: str | None = Field(default=None, exclude=True)
     # Resume a cancelled escalation as verification only: rebase + gates,
-    # without returning to code or resetting gate_failures.
+    # without returning to code or resetting the attempt count.
     resume_verify: bool = Field(default=False, exclude=True)
 
 
@@ -392,8 +421,9 @@ class SetupRuntimeUpdate(BaseModel):
 class ConnectorOption(BaseModel):
     """One model connector preset the cockpit can switch to.
 
-    Selecting a connector applies its preset (endpoint and default coder
-    model); the active one is named by ``PublicConfig.model_connector``.
+    Selecting a connector applies its preset (endpoint and default
+    implementer model); the active one is named by
+    ``PublicConfig.model_connector``.
     """
 
     name: str
@@ -457,10 +487,8 @@ class PublicConfig(BaseModel):
     github_configured: bool = False
     pr_review: bool = False
     virtual_keys: bool = False
-    static_check_command: str = ""
-    checks_auto: bool = False
-    escalation_threshold: int = 3
-    checks_attempts: int = 1
+    # Bound on automatic failure/retry loops; a clarify never counts.
+    attempts: int = 3
     ready: bool = False
     missing: list[str] = Field(default_factory=list)
     runtime_connected: bool = False

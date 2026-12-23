@@ -117,7 +117,7 @@ async def lifespan(app: FastAPI):
     recorder = EventRecorder(store, bus)
     agent = get_agent_runner(settings, store=store)
     planner = get_agent_runner(settings, store=store, agent="planner")
-    drafter = get_agent_runner(settings, store=store, agent="drafter")
+    orchestrator = get_agent_runner(settings, store=store, agent="orchestrator")
     tester = get_agent_runner(settings, store=store, agent="tester")
 
     # Drop gateway tokens whose runs are long gone, then hand every live
@@ -142,7 +142,7 @@ async def lifespan(app: FastAPI):
             agent,
             checkpointer,
             planner=planner,
-            drafter=drafter,
+            orchestrator=orchestrator,
             tester=tester,
         )
         worker = Worker(store, recorder, runner, RuntimeReadiness(settings))

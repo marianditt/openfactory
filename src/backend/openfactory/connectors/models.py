@@ -3,7 +3,7 @@
 A connector is the "source of models" — exactly like a repo connector is the
 source of code. Swapping the connector changes where the backend's gateway
 proxy (``proxy.py``) forwards sandboxed requests, while the aliases OpenCode
-sees (`factory/coder`, `factory/planner`, `factory/drafter`,
+sees (`factory/implementer`, `factory/planner`, `factory/orchestrator`,
 `factory/tester`, `factory/reviewer`) stay stable. Each agent rides its
 own alias, so every agent can sit on a different upstream model.
 
@@ -48,7 +48,7 @@ def switch_model_id(model: str) -> str:
 
 # Virtual keys for agent sessions carry every stable alias and the switch
 # namespace, so any model the operator picks for any agent stays reachable.
-KEY_MODELS = ["coder", "planner", "drafter", "tester", "reviewer", SWITCH_MODEL]
+KEY_MODELS = ["implementer", "planner", "orchestrator", "tester", "reviewer", SWITCH_MODEL]
 
 
 # OpenCode publishes the catalog its own CLI pages through (`opencode
@@ -83,10 +83,12 @@ class OpenCodeZenConnector:
     description: str = "OpenCode Console pay-as-you-go (https://opencode.ai/inference)"
     # The preset the cockpit applies when this connector is selected: its
     # endpoint and default models per agent. `None` keeps the current values.
-    # The relay agents (drafter, tester, reviewer) follow the coder default;
-    # `switch_model_connector` applies it to each of them.
+    # The judgment-class relay agents (tester, reviewer) follow the
+    # implementer default; `switch_model_connector` applies it to each of
+    # them. The planner and the orchestrator follow the cheaper planner
+    # default.
     default_base_url: str | None = "https://opencode.ai/inference/openai/v1"
-    default_coder_model: str | None = "claude-opus-5"
+    default_implementer_model: str | None = "claude-opus-5"
     default_planner_model: str | None = "claude-haiku-5-5"
 
 
@@ -97,15 +99,16 @@ class OpenCodeGoConnector:
     Go uses a different base URL and model IDs from Console, but the same
     personal API key. Go also requires a stable `x-opencode-session` header on
     every chat request, which the backend's proxy adds. Selecting this
-    connector applies the Go base URL and the Go default coder model.
+    connector applies the Go base URL and the Go default implementer model.
     """
 
     name: str = "opencode-go"
     description: str = "OpenCode Go (https://opencode.ai/inference/go)"
     default_base_url: str | None = "https://opencode.ai/inference/go/openai/v1"
-    default_coder_model: str | None = "glm-5.3"
-    # Go serves its own catalog, so the planner follows the verified Go model
-    # rather than the Console haiku default; the picker can switch it per agent.
+    default_implementer_model: str | None = "glm-5.3"
+    # Go serves its own catalog, so the planner and the orchestrator follow
+    # the verified Go model rather than the Console haiku default; the picker
+    # can switch either per agent.
     default_planner_model: str | None = "glm-5.3"
 
 
@@ -124,7 +127,7 @@ class OpenAICompatibleConnector:
     description: str = "Any OpenAI-compatible chat-completions endpoint"
     # Custom endpoints keep whatever base URL and models the operator set.
     default_base_url: str | None = None
-    default_coder_model: str | None = None
+    default_implementer_model: str | None = None
     default_planner_model: str | None = None
 
 

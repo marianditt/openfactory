@@ -3,6 +3,10 @@
 - Status: Accepted
 - Date: 2026-12-13
 
+- Amended by [ADR 0030](0030-breaking-cleanup-typed-state-and-one-vocabulary.md): the
+  button-only decisions are the distinct `escalation`, `plan_confirm`, and
+  `pr_review` kinds — never one `graph_decision`.
+
 ## Context
 
 The PR review interrupt (and the checks gate decision) was answered through the same free-text

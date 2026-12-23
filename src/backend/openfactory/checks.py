@@ -17,13 +17,14 @@ plus a reason for down. The original stays exactly what the implementing
 agent made, so the commit guard (see `connectors/repos.py`) faces only the
 agent's own edits.
 
-Checks come from three places, merged by name (first match wins):
+Checks come from two places:
 
-1. `OPENFACTORY_STATIC_CHECK_COMMAND` — the simple single-command input.
-2. `checks:` in the manifest / `OPENFACTORY_CHECKS` — named entries with a
-   stage, for multi-language repos.
-3. Auto-discovery from the target repository (opt in with
-   `OPENFACTORY_CHECKS_AUTO=1`): ruff, make targets, npm scripts, pytest.
+1. The repository's saved configuration (edited or discovered in the
+   cockpit, stored per repo) — an explicit, possibly empty list always
+   wins.
+2. `checks:` in the manifest / `OPENFACTORY_CHECKS` — named entries with
+   a stage, for multi-language repos. With no saved repository config,
+   these are the whole gate.
 
 An optional per-repository setup command can install dependencies before
 checks; it runs once in the same copy as that round's checks, so installed
@@ -207,27 +208,13 @@ def resolve_checks(
 ) -> list[CheckSpec]:
     """The effective checks for one gate stage.
 
-    Per-repository checks (configured in the cockpit, stored in DB) take
-    precedence. If none are configured for the repo, fall back to the legacy
-    global settings/auto-discovery behavior.
+    Per-repository checks (configured or discovered in the cockpit, stored
+    in DB) take precedence. With no saved repository config, the manifest's
+    `checks:` entries are the whole gate.
     """
     if repo_checks is not None:
         return [spec for spec in repo_checks if spec.stage == stage]
-
-    manual = [spec for spec in settings.checks if spec.stage == stage]
-    if stage == PRECOMMIT and settings.static_check_command:
-        if not any(spec.name == "static" for spec in manual):
-            manual.insert(
-                0, CheckSpec(name="static", command=settings.static_check_command)
-            )
-    if not settings.checks_auto:
-        return manual
-
-    manual_names = {spec.name for spec in manual}
-    discovered = [
-        spec for spec in discover_checks(workspace) if spec.stage == stage
-    ]
-    return manual + [spec for spec in discovered if spec.name not in manual_names]
+    return [spec for spec in settings.checks if spec.stage == stage]
 
 
 # ── gate runners ─────────────────────────────────────────────────────────────

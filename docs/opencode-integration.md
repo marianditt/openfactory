@@ -14,14 +14,14 @@ per run — no agent ever continues another agent's conversation.
 
 | Role | OpenCode agent | Model alias | Writes | Result protocol |
 | --- | --- | --- | --- | --- |
-| drafter | `factory-drafter` | `factory/drafter` | nothing (read-only) | `implementation_plan` |
+| orchestrator | `factory-orchestrator` | `factory/orchestrator` | nothing (read-only) | `delegate` (`role` + `brief`) |
 | tester | `factory-tester` | `factory/tester` | declared test paths only | `changed_files` |
-| implementer | `factory-implementer` | `factory/coder` | anything except declared test paths | `changed_files` |
+| implementer | `factory-implementer` | `factory/implementer` | anything except declared test paths | `changed_files` |
 | reviewer | `factory-reviewer` | `factory/reviewer` | nothing (read-only) | `approved` + per-role `feedback` |
 | planner | `factory-planner` | `factory/planner` | nothing (read-only) | `goal_title`/`plan`/`items` |
 
-The implementer keeps the historical `coder` alias; every other agent rides its own
-name. Which role runs on a given send is the send command's `--agent` flag — one
+Every agent rides its own-name alias, so the roster and the gateway share one
+vocabulary. Which role runs on a given send is the send command's `--agent` flag — one
 workspace serves one run, and the relay's rounds rotate through the roles.
 
 ## Install & run
@@ -42,7 +42,7 @@ opencode run \
   --format json \       # newline-delimited JSON events
   --session <id> \      # continue this session, or create it on first use
   --agent factory-implementer \   # any of the five factory-* agents
-  --model factory/coder \         # the role's stable gateway alias
+  --model factory/implementer \  # the role's stable gateway alias
   "<prompt>"
 ```
 
@@ -57,7 +57,7 @@ Per job, written into the cloned workspace before the container starts:
 opencode.json
 AGENTS.md
 .opencode/agents/factory-implementer.md
-.opencode/agents/factory-drafter.md
+.opencode/agents/factory-orchestrator.md
 .opencode/agents/factory-tester.md
 .opencode/agents/factory-reviewer.md
 .opencode/agents/factory-planner.md
@@ -95,16 +95,17 @@ the exact `OPENFACTORY_RESULT:` shapes last. Concretely:
 - **Role views** — the implementer learns the tests are the tester's: every declared
   test path is outside its view, never to be read, written, or named. The tester
   learns the reverse: it writes only at the declared test paths, and the source is
-  deliberately absent from its view. The drafter, reviewer, and planner read the full
+  deliberately absent from its view. The orchestrator, reviewer, and planner read the full
   repository and never write.
-- **Round policies** — the implementer never runs checks itself (results arrive as a
-  `<check_report>` already reduced to its view); a `<rebase_conflict>` round is
-  autonomous and file-editing only. Every relay agent asks at most one question per
-  round, and only when a single answer genuinely unblocks it. The reviewer judges
-  against the **authoritative prompt** — the original task or issue — with the
-  drafter's plan as context only, subordinate to it; a plan that misses the prompt is
-  a defect to name for the drafter. The planner's interview and item-balance rules are
-  unchanged from before.
+- **Round policies** — the orchestrator is the read-only single entry point for every
+  round: it receives raw task/issue text, gate reports, reviewer feedback, and rebase
+  conflicts, chooses one delegate (`tester` or `implementer`) and relays a per-role
+  brief. Delegates work only from that brief (never raw reports) and ask at most one
+  question per round when a single answer genuinely unblocks them. A rebase-conflict
+  round is delegated by the orchestrator; the human is asked only when the delegation
+  is unclear. The reviewer judges against the **authoritative prompt** alone — the
+  original task or issue. The planner's interview and item-balance rules are unchanged
+  from before.
 - **The result protocol** — the exact JSON lines for that role (see below).
 
 The always-visible files around the skill only route to it — they never restate it:
@@ -141,7 +142,7 @@ The tool accepts `operation` (`move`, `copy`, `delete`, `rename`), `selectors`
   and protected factory paths stay denied even if an override tried to allow
   them.
 
-The drafter, reviewer, and planner receive no plugin at all, and their config
+The orchestrator, reviewer, and planner receive no plugin at all, and their config
 denies the tool explicitly. This tool is only written into factory-run workspaces.
 It is not an operator config tool and is irrelevant to the session driving the
 factory.
@@ -151,7 +152,7 @@ factory.
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "factory/coder",
+  "model": "factory/implementer",
   "default_agent": "factory-implementer",   // the role this workspace runs
   "update": "disable",
   "permissions": [
@@ -182,9 +183,9 @@ factory.
         "apiKey": "{env:OPENFACTORY_LLM_KEY}"
       },
       "models": {
-        "coder":    { "modelID": "coder",    "name": "Factory Coder" },
+        "implementer": { "modelID": "implementer", "name": "Factory Implementer" },
         "planner":  { "modelID": "planner",  "name": "Factory Planner" },
-        "drafter":  { "modelID": "drafter",  "name": "Factory Drafter" },
+        "orchestrator": { "modelID": "orchestrator", "name": "Factory Orchestrator" },
         "tester":   { "modelID": "tester",   "name": "Factory Tester" },
         "reviewer": { "modelID": "reviewer", "name": "Factory Reviewer" }
       }
@@ -222,12 +223,12 @@ Notes:
 ---
 description: Implements a coding task inside the workspace.
 mode: primary
-model: factory/coder
+model: factory/implementer
 ---
 
 You are the OpenFactory implementer: turn the assigned task into a
-focused change inside this workspace. Implement the drafter's plan
-in the source it belongs to — the tests are the tester's, and every
+focused change inside this workspace. Implement the orchestrator's
+brief in the source it belongs to — the tests are the tester's, and every
 declared test path is outside your view.
 `.opencode/skills/openfactory/SKILL.md` is your contract for every
 round of this run — read it before your first action and follow it
@@ -241,8 +242,8 @@ The other four definitions share the front-matter shape, each with its own
 description, `model: factory/<alias>`, and a body that names the role and routes
 to the same skill:
 
-- `factory-drafter` — "Drafts a task or issue into a structured implementation
-  plan." You do not write code, tests, or any file.
+- `factory-orchestrator` — "Routes tasks and reports with briefs to the tester or
+  implementer." You do not write code, tests, or any file.
 - `factory-tester` — "Writes tests that falsify a buggy implementation." Only at
   the declared test paths; bulk moves through the injected tool, scoped to those
   paths.
@@ -268,12 +269,9 @@ OPENFACTORY_RESULT: {"status":"question","question":"…"}
 The relay's shapes:
 
 ```text
-# drafter — the structured implementation plan
-OPENFACTORY_RESULT: {"status":"done","summary":"…","implementation_plan":{
-  "goal":"…",
-  "interfaces":[{"signature":"…","contract":"…","location":"…"}],
-  "acceptance_criteria":["…"], "steps":["…"], "known_bugs":["…"],
-  "pseudo_code":"optional — omit the field when there is nothing to sketch"}}
+# orchestrator — the next delegate and its complete brief
+OPENFACTORY_RESULT: {"status":"done","summary":"…","delegate":{
+  "role":"tester"|"implementer","brief":"<the full instruction for that role>"}}
 
 # tester — the test files it created, updated, or deleted
 OPENFACTORY_RESULT: {"status":"done","summary":"…","changed_files":["<declared test path>"]}
@@ -282,32 +280,33 @@ OPENFACTORY_RESULT: {"status":"done","summary":"…","changed_files":["<declared
 OPENFACTORY_RESULT: {"status":"done","summary":"…","changed_files":["<path>"]}
 
 # reviewer — the binary verdict; a rejection carries one actionable
-# section per relay agent, or the explicit "none"
+# section per delegate, or the explicit "none"
 OPENFACTORY_RESULT: {"status":"done","approved":true}
-OPENFACTORY_RESULT: {"status":"done","approved":false,"feedback":{"drafter":"…","tester":"…","implementer":"…"}}
+OPENFACTORY_RESULT: {"status":"done","approved":false,"feedback":{"tester":"…","implementer":"…"}}
 ```
 
-- The drafter's plan is validated whole: `goal`, `interfaces` (each with
-  `signature`, behavioral `contract`, and `location`), at least one
-  `acceptance_criterion`, the ordered `steps`, `known_bugs` (possibly empty), and
-  optional, guidance-only `pseudo_code`. An unshaped plan fails the run loudly —
-  a plan that silently drops a step is worse than a run that stops.
+- The orchestrator's `delegate` is validated whole: `role` must be `tester` or
+  `implementer` and `brief` must be non-empty; an unshaped decision fails the run
+  loudly. An implementer brief naming a declared test path also fails the run
+  loudly.
 - The tester's `changed_files` must all match the manifest's declared test
   globs; anything else fails the round by name. The implementer's must all sit
   inside its view.
-- The reviewer's rejection needs all three sections (`drafter`, `tester`,
-  `implementer`); each is one actionable instruction for that agent or the
-  explicit word `none`, and a rejection whose every section is `none` — or a
-  verdict without its shape — fails the run instead of looping without content.
-  The relay re-enters only the agents with actionable sections, in fixed order:
-  an agent runs when its own section or any earlier one is actionable.
+- The reviewer's rejection needs both sections (`tester`, `implementer`); each is
+  one actionable instruction for that delegate or the explicit word `none`, and a
+  rejection whose every section is `none` — or a verdict without its shape — fails
+  the run instead of looping without content. Every rejection re-enters
+  `orchestrator`, which reads the sections and decides the next delegate.
 
 The planner's shape is the structured plan proposal — `goal_title`, `plan`, and
 `items` (a `title` and a `contribution` each) — which become one filed issue per
 item with a GitHub-safe grouping label derived from the goal title.
 
 The driver parses the **last** occurrence of `OPENFACTORY_RESULT:` (falling back to the last fenced
-JSON block). Malformed output degrades gracefully: the implementer treats the whole reply as a summary.
+JSON block). The parsed line becomes a typed `AgentResult` whose `done` payload is validated against
+the role's Pydantic model — the same contract the graph enforces — so an unshaped decision, verdict,
+or proposal fails the run loudly at the node that consumes it. Malformed output degrades gracefully
+only for the plain working roles: the implementer treats the whole reply as a summary.
 
 The graph maps `status=question` from any agent into a LangGraph `interrupt()`. On
 resume the answer is passed back into the **asking agent's own session** — the
@@ -319,7 +318,7 @@ one-shot per send while still supporting human-in-the-loop through the cockpit.
 
 Each run owns **one OpenCode session per role that runs in it**, living on disk, not
 in memory: `data/agents/<run>/<agent>/`. The graph state carries only a small
-role-keyed handle — `{instance_id, session_id, attempts, agent}` — so restarts,
+role-keyed handle — `{instance_id, session_id, agent}` — so restarts,
 interrupts, and idle waits are harmless, and no handle can ever route one agent's
 conversation into another's session:
 
@@ -368,28 +367,27 @@ the Docker CLI with the compose plugin). Every gate round also gets a throwaway 
 - **precommit** (`checks` phase) runs on the rebased commit — lint, format, typecheck.
 - **prepush** (`tests` phase) runs after `checks` on the same commit — heavyweight suites.
 
-A failed gate loops back to the **drafter**, not the implementer: the relay re-runs
-drafter → tester → code and amends the single run commit, re-rebases and re-runs both gates.
-Every check runs (no early exit); failures are aggregated into a short report that is
-**reduced to the implementer's view** — the failing check names and at most the non-test
-source paths and lines they flag, fail closed — and folded into the drafter's relay section so
-the plan can be revised. Raw output, test paths, and test names never cross the barrier; the
-unsanitized report stays with the human and the event stream.
+A failed gate loops back to `orchestrator`: the raw report reaches only the orchestrator,
+the human's decision, and the event stream. The orchestrator relays a fresh brief to the
+delegate that should fix it, and the rounds amend the single run commit, re-rebase and
+re-run both gates. Every check runs (no early exit); failures are aggregated into a short
+report for the human's escalation decision. Raw output, test paths, and test names never
+reach a delegate — only the orchestrator's brief does.
 
-Gate failures and reviewer rejections share one failed-round counter. After
-`OPENFACTORY_ESCALATION_THRESHOLD` failed rounds (default 3) the `escalation` node pauses on a
-`graph_decision` interrupt whose payload names the failing loop's `origin` — `checks`, `tests`,
-or `reviewer` — and offers **Continue** (resetting the count; a gate origin synthesizes
-drafter-led relay feedback from the already-sanitized report, a reviewer origin reuses the
-reviewer's own sections) or **Cancel** (which ends the run as `cancelled`). Rebase conflicts go
-straight back to the agent and never count toward escalation.
+Failed gates, reviewer rejections, and stopped rebases all spend one attempt on the shared
+`OPENFACTORY_ATTEMPTS` counter (default 3); a clarifying question never does. When the bound
+is reached, the `escalation` node pauses on an `escalation` interrupt whose payload names
+the failing loop's `origin` — `checks`, `tests`, `reviewer`, or `conflicts` — and offers
+**Continue** (resetting the count and re-entering `orchestrator` with the same failure
+context) or **Cancel** (which ends the run as `cancelled`). Rebase conflicts go to
+`orchestrator` like any other failure loop, so they can escalate too.
 
-Where the checks come from (merged by name, human input first):
+Where the checks come from (the repository's saved config first, by name):
 
-1. `OPENFACTORY_STATIC_CHECK_COMMAND` — the simple single-command input.
+1. The repository's saved checks (edited or discovered in the cockpit).
 2. `checks:` in `openfactory.yaml` (or `OPENFACTORY_CHECKS`) — named entries with a stage, for
-   multi-language repos.
-3. Opt-in per-repo discovery (`OPENFACTORY_CHECKS_AUTO=1`): ruff config → `ruff check .` and
+   multi-language repos; with no saved repository config these are the whole gate.
+3. Per-repo discovery through the same cockpit: ruff config → `ruff check .` and
    `ruff format --check .`; `Makefile` `lint:`/`test:` targets; `package.json` `lint`/`typecheck`
    scripts; a `tests/` directory → `python3 -m pytest -q` (prepush).
 
@@ -426,7 +424,7 @@ docker run --rm --init \
   openfactory-agent:dev \
   opencode run --standalone --archived --auto --format json \
     --session <session-id> \
-    --agent factory-implementer --model factory/coder "<prompt>"
+    --agent factory-implementer --model factory/implementer "<prompt>"
 ```
 
 Gate containers use the same shape with `--label openfactory.role=gate`, no key,
@@ -440,7 +438,7 @@ per gate round, labeled with the run id, its `/var/lib/docker` on a per-round
 directory beside the staged workspace copy — nothing survives the round.
 
 The backend issues a per-instance gateway token scoped to every agent alias
-(`coder`, `planner`, `drafter`, `tester`, `reviewer`) and the `switch/*`
+(`implementer`, `planner`, `orchestrator`, `tester`, `reviewer`) and the `switch/*`
 namespace when the session opens
 and revokes it on close. The sandbox never sees the provider credential — the token is
 only useful against the backend's own proxy, which swaps in the real key server-side

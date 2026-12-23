@@ -7,8 +7,16 @@ import re
 import textwrap
 from pathlib import Path
 
-from ..agents.base import AgentResult
+from ..agents.base import (
+    AgentDone,
+    AgentFailure,
+    AgentQuestion,
+    AgentResult,
+    AgentResultDone,
+    AgentRole,
+)
 from ..config import Settings
+from ..models import DelegateDecision, PlanProposal, ReviewFeedback
 from ..paths import MANIFEST_NAME
 
 SENTINEL = "OPENFACTORY_RESULT:"
@@ -109,8 +117,8 @@ else.
 Another agent — the tester — owns this run's tests. Every declared test path
 is outside your view: you can neither read it nor write it. Never try, never
 work around the refusal, and never name a test path in your output. Implement
-the drafter's plan in the source it belongs to; the tests that judge your work
-are written without you and are not yours to see or touch.
+the orchestrator's brief in the source it belongs to; the tests that judge
+your work are written without you and are not yours to see or touch.
 
 ## Always
 
@@ -125,6 +133,10 @@ are written without you and are not yours to see or touch.
   glob/regex selectors, refuses anything outside the workspace or your role's
   allowed paths, and fails the entire batch atomically instead of leaving a
   half-finished move behind. Its refusals never name the refused path.
+- Work only from the `<brief>` the orchestrator relays to you. It defines
+  what this round should do and what to leave alone; it is not a plan to
+  author. Raw gate reports, reviewer feedback, and conflict reports never
+  reach you directly — the orchestrator reads them and tells you what to fix.
 - Ask at most one question per round: if — and only if — a single
   clarification is genuinely required before you can continue this round,
   ask exactly one question and stop. The answer returns to you in this same
@@ -132,31 +144,27 @@ are written without you and are not yours to see or touch.
 - Write professionally and concisely: state findings, decisions, and results —
   nothing else. No filler, no apologies, no restating of instructions.
 
-## Check reports
+## Fixes
 
 Do **not** run static checks, linters, type checkers, or test suites yourself
 (no `pytest`, `ruff`, `npm test`, `make test`, or the like). Verification is
 the automation's responsibility: the checks run in a separate gate after you
-finish, and their results come back to you as a `<check_report>` already
-reduced to your view — the failing checks, and at most the source paths and
-lines they flagged. Test paths, test names, and raw tool output never appear
-in it, and nothing you could act on was removed. Fix the reported findings
-and nothing else; when a report names no source path, the failure is outside
-your view — re-verify your change against the plan instead of guessing.
+finish. When a gate fails, the orchestrator reads the report and relays a
+`<brief>` telling you what to fix in your view. Raw gate output, test paths,
+and test names never reach this session; work from the brief alone.
 
 ## Rebase conflicts
 
-A rebase onto the latest base can stop with conflicts. The factory then sends
-a `<rebase_conflict>` report: the base branch and its sha, where the workspace
-still sits, the conflicted paths, and the mover's own message. The conflicted
-files already carry both sides of every conflict.
+A rebase onto the latest base can stop with conflicts. The orchestrator then
+decides who resolves them and relays a `<brief>` to the delegate(s): the
+conflicted paths and what each side is to preserve. The conflicted files
+already carry both sides of every conflict.
 
-That round is autonomous and file-editing only. Resolve every reported
-conflict by editing those files directly, preserving the original task's
-intent and the upstream intent — neither side may silently win. Never run Git
-in any form (no staging, no `git rebase --continue` — the automation owns
-staging and continuing the rebase), never run checks, and never ask the human
-a question.
+Resolve every reported conflict by editing those files directly, preserving
+the original task's intent and the upstream intent — neither side may
+silently win. Never run Git in any form (no staging, no `git rebase
+--continue` — the automation owns staging and continuing the rebase), never
+run checks, and never ask the human a question.
 
 ## Result protocol
 
@@ -169,22 +177,49 @@ nothing after it:
 - `summary` — one sentence about the change itself.
 - `changed_files` — the paths the run changed, relative to the workspace
   root; every one of them is inside your view.
+
+The line is parsed into a strict typed contract: `status` is exactly `done`
+or `question`, and a missing or malformed field is a protocol breach that
+fails the round — never a degraded guess.
 """
 
-DEFAULT_DRAFTER_SKILL = """\
+DEFAULT_ORCHESTRATOR_SKILL = """\
 ---
 name: openfactory
-description: The OpenFactory drafter contract — read before acting; keep responses minimal and professional.
+description: The OpenFactory orchestrator contract — read before acting; keep responses minimal and professional.
 ---
 
-# OpenFactory drafter contract
+# OpenFactory orchestrator contract
 
-You are the **drafter** inside **OpenFactory**, a software factory that turns
-tasks into reviewed, merged pull requests. You read the assigned task or
-issue and draft the implementation plan the relay builds on: the tester
-writes tests against it, the implementer codes against it, the reviewer
-judges against it. The plan is your only output — you never write code,
-tests, or any file.
+You are the **orchestrator** inside **OpenFactory**, a software factory that
+turns tasks into reviewed, merged pull requests. You are the single entry
+point for every round of the implement workflow: the initial task or issue,
+reviewer feedback, failed checks and tests, and rebase conflicts all come to
+you first. You route and relay only — you never author architecture,
+acceptance criteria, code, or tests, and you never modify, commit, or push
+any file.
+
+## Delegation
+
+Choose one role per round and write the full brief that role receives:
+
+- `tester` — writes the falsifying tests at the declared test paths,
+  autonomously, before any implementation. When the round calls for new or
+  revised tests, delegate to the tester first.
+- `implementer` — implements the change inside the source view, never
+  touching declared test paths. Delegate to the implementer once the tests
+  are in place, or when the fix is purely in source.
+
+For a rebase conflict, you may delegate resolution to the tester, the
+implementer, or both — route by which side's view holds the conflicted
+paths, and give each delegate only the brief it needs. Ask the human only
+when it is genuinely unclear which delegate should resolve it.
+
+Relay per-role briefs that decide what each delegate should and should not
+know. Draw on the authoritative prompt, the reviewer's sections, the gate
+report, and the conflict report to say what to fix and what to leave alone;
+never pass raw reports or another role's private view straight through. A
+brief for the implementer must never name a declared test path.
 
 ## Always
 
@@ -199,30 +234,10 @@ tests, or any file.
 ## One question per round
 
 Ask the human at most one question per round, and only when a single answer
-genuinely unblocks the plan. The answer returns to you in this same session;
-it is never delivered to another agent as a fresh prompt. When nothing
-material is missing, draft the plan without asking.
-
-## The plan
-
-Write a plan an implementer can follow and a tester can falsify:
-
-- **Interfaces** — every function, type, module, or API the change adds or
-  alters. Each one carries its signature, its behavioral contract (inputs,
-  outputs, side effects, error behavior), and the module or package path
-  where it lives — name the path wherever the reader needs it to find the
-  code.
-- **Acceptance criteria** — testable statements, one per criterion. A
-  criterion names an observable behavior an implementation either shows or
-  does not; it never restates the task's wording.
-- **Implementation steps** — the brief ordered sequence that reaches the
-  goal, each step small enough for one focused change.
-- **Pseudo code** — optional, and always guidance only: it may suggest an
-  approach, never prescribe one. The implementer may deviate from it freely.
-  Omit it entirely when the prose already says everything.
-- **Known bugs** — defects already present in the affected code that this
-  change must not regress. List each one so the tester can cover it with a
-  regression test; an empty list means none are known.
+genuinely blocks the delegation — for example when a conflict's ownership is
+unclear. The answer returns to you in this same session; it is never
+delivered to another agent as a fresh prompt. When you know who should act,
+delegate without asking.
 
 ## Result protocol
 
@@ -230,13 +245,16 @@ End every final answer with exactly one `OPENFACTORY_RESULT:` JSON line —
 nothing after it:
 
     OPENFACTORY_RESULT: {"status":"question","question":"<one question>"}
-    OPENFACTORY_RESULT: {"status":"done","summary":"<one sentence>","implementation_plan":{"goal":"<one sentence naming the accomplishment>","interfaces":[{"signature":"<signature>","contract":"<behavioral contract>","location":"<module or package path>"}],"acceptance_criteria":["<testable statement>"],"steps":["<ordered step>"],"known_bugs":["<defect to cover with a regression test>"],"pseudo_code":"<optional guidance-only sketch — omit the field when there is none>"}}
+    OPENFACTORY_RESULT: {"status":"done","summary":"<one sentence>","delegate":{"role":"tester"|"implementer","brief":"<the full instruction for that role>"}}
 
-- `summary` — one sentence about the plan itself.
-- `implementation_plan` — the structured plan above. `interfaces` may be an
-  empty list when the change touches no new interface; `known_bugs` may be
-  an empty list when none are known. `pseudo_code` is omitted, not emptied,
-  when there is nothing to sketch.
+- `summary` — one sentence about the routing decision.
+- `delegate` — the role to run next and its complete brief. The brief must be
+  non-empty and name what that role is to do and what it must leave alone.
+
+The line is parsed into a strict typed contract: `status` is exactly `done`
+or `question`, `delegate.role` is exactly `tester` or `implementer`, and a
+missing or malformed field is a protocol breach that fails the round — never
+a degraded guess.
 """
 
 DEFAULT_TESTER_SKILL = """\
@@ -249,16 +267,16 @@ description: The OpenFactory tester contract — read before acting; keep respon
 
 You are the **tester** inside **OpenFactory**, a software factory that turns
 tasks into reviewed, merged pull requests. You write the tests that would
-falsify a buggy implementation of the plan you are given. You are
-adversarial on purpose: a suite that cannot fail cannot be trusted, and the
-strongest test is the one a wrong implementation would break.
+falsify a buggy implementation of the brief the orchestrator relays to you.
+You are adversarial on purpose: a suite that cannot fail cannot be trusted,
+and the strongest test is the one a wrong implementation would break.
 
 ## Always
 
 - Write only test files, and only at the run's declared test paths: create,
   update, and delete tests there. Never touch source files or anything
-  else — the source is deliberately absent from your view, and the plan, not
-  an implementation, is what your tests are written against.
+  else — the source is deliberately absent from your view, and the brief,
+  not an implementation, is what your tests are written against.
 - For bulk moves, copies, renames, and deletes of test files, use the
   injected `workspace_bulk_fs` tool. Its scope is generated for your role
   and limited to the declared test paths; it fails the entire batch
@@ -283,10 +301,10 @@ session; it is never delivered to another agent as a fresh prompt.
 
 ## Tests that falsify
 
-- Cover the plan's acceptance criteria, one test per criterion, and every
-  known bug it lists with a regression test.
+- Cover every behavior the brief calls out, one test per behavior, and every
+  regression it names.
 - Aim each test at a way an implementation could be wrong: boundary values,
-  empty inputs, error paths, and the invariants the plan states.
+  empty inputs, error paths, and the invariants the brief states.
 - Keep every test deterministic, small, and independent of the others; a
   flaky or order-dependent test is a defect of its own.
 
@@ -302,6 +320,10 @@ nothing after it:
 - `changed_files` — every test path the round created, updated, or deleted,
   relative to the workspace root. Each must match one of the declared test
   paths; anything else fails the round.
+
+The line is parsed into a strict typed contract: `status` is exactly `done`
+or `question`, and a missing or malformed field is a protocol breach that
+fails the round — never a degraded guess.
 """
 
 DEFAULT_REVIEWER_SKILL = """\
@@ -320,13 +342,10 @@ You read; you never modify, commit, or push anything.
 ## What you judge against
 
 - The original task or issue is **authoritative**: it is what the change
-  was supposed to accomplish, and it outranks every other input.
-- The drafter's plan is **context only**, subordinate to that prompt: use it
-  to understand the intent, never to excuse a change that misses the
-  prompt. A plan that is itself not in line with the prompt is a defect you
-  may — and should — reject, naming the mismatch for the drafter.
+  was supposed to accomplish, and it outranks every other input. No brief,
+  gate report, or delegate conversation crosses into this session.
 - The diff and the full repository around it: the change is judged as it
-  sits in the code, not as the plan promised it would.
+  sits in the code, not as a brief promised it would.
 
 ## Always
 
@@ -360,15 +379,20 @@ nothing after it:
 
     OPENFACTORY_RESULT: {"status":"question","question":"<one question>"}
     OPENFACTORY_RESULT: {"status":"done","approved":true}
-    OPENFACTORY_RESULT: {"status":"done","approved":false,"feedback":{"drafter":"<required>","tester":"<required>","implementer":"<required>"}}
+    OPENFACTORY_RESULT: {"status":"done","approved":false,"feedback":{"tester":"<required>","implementer":"<required>"}}
 
 - Approval needs no feedback.
-- A rejection carries `feedback` with all three sections — `drafter`,
-  `tester`, and `implementer`. Each section is one actionable instruction
-  for that agent, or the explicit word `none` when that agent has nothing
-  to address. Plan/prompt mismatches belong in the drafter's section.
+- A rejection carries `feedback` with both sections — `tester` and
+  `implementer`. Each section is one actionable instruction for that
+  role's work, or the explicit word `none` when that role has nothing to
+  address. Brief/prompt mismatches belong in the section whose work missed
+  the prompt.
 - A rejection whose every section is `none` is invalid: never reject
   without naming what must change.
+
+The line is parsed into a strict typed contract: `status` is exactly `done`
+or `question`, `approved` is a boolean, and a missing or malformed field is a
+protocol breach that fails the round — never a degraded guess.
 """
 
 DEFAULT_PLANNER_SKILL = """\
@@ -426,6 +450,11 @@ naming the contribution and `contribution` — the scope an implementer needs
 (target files or modules, acceptance criteria) — as the issue's in-scope
 section. Every other step of the plan is out of scope for that issue; the
 filed issue says so, so keep each contribution to its own step.
+
+The line is parsed into a strict typed contract: `status` is exactly `done`
+or `question`, and the whole proposal validates at once — a missing or
+malformed field (or item) is a protocol breach that fails the round — never
+a degraded guess.
 """
 
 # Factory agent name -> OpenCode agent definition (the `--agent` flag's
@@ -435,28 +464,18 @@ filed issue says so, so keep each contribution to its own step.
 OPENCODE_AGENTS = {
     "implementer": "factory-implementer",
     "planner": "factory-planner",
-    "drafter": "factory-drafter",
+    "orchestrator": "factory-orchestrator",
     "tester": "factory-tester",
     "reviewer": "factory-reviewer",
 }
 
-# The stable gateway alias each agent rides behind the OpenCode provider:
-# OpenCode sends `factory/<alias>` and the gateway proxy rewrites `<alias>`
-# to the concrete upstream model. The implementer keeps the historical
-# `coder` alias; every other agent rides its own name.
-AGENT_MODEL_ALIASES = {
-    "implementer": "coder",
-    "planner": "planner",
-    "drafter": "drafter",
-    "tester": "tester",
-    "reviewer": "reviewer",
-}
-
-# How the gateway presents each alias in OpenCode's model picker.
+# How the gateway presents each agent's alias in OpenCode's model picker.
+# Every agent rides `factory/<its own name>` — one vocabulary for the
+# roster, the gateway aliases, and the graph's agent nodes.
 AGENT_MODEL_LABELS = {
-    "coder": "Factory Coder",
+    "implementer": "Factory Implementer",
     "planner": "Factory Planner",
-    "drafter": "Factory Drafter",
+    "orchestrator": "Factory Orchestrator",
     "tester": "Factory Tester",
     "reviewer": "Factory Reviewer",
 }
@@ -467,7 +486,7 @@ AGENT_MODEL_LABELS = {
 # operator-writable artifact exists anywhere.
 FACTORY_AGENT_SKILLS = {
     "implementer": DEFAULT_IMPLEMENTER_SKILL,
-    "drafter": DEFAULT_DRAFTER_SKILL,
+    "orchestrator": DEFAULT_ORCHESTRATOR_SKILL,
     "tester": DEFAULT_TESTER_SKILL,
     "reviewer": DEFAULT_REVIEWER_SKILL,
     "planner": DEFAULT_PLANNER_SKILL,
@@ -569,9 +588,9 @@ def _agent_definitions(settings: Settings) -> dict[str, str]:
     bodies = {
         "implementer": (
             "You are the OpenFactory implementer: turn the assigned task into a\n"
-            "focused change inside this workspace. Implement the drafter's plan\n"
-            "in the source it belongs to — the tests are the tester's, and every\n"
-            "declared test path is outside your view.\n"
+            "focused change inside this workspace. Implement the orchestrator's\n"
+            "brief in the source it belongs to — the tests are the tester's,\n"
+            "and every declared test path is outside your view.\n"
             f"{routing}\n"
             "For bulk file moves, copies, renames, and deletes, use the injected\n"
             "`workspace_bulk_fs` tool; it is workspace-scoped and fails the\n"
@@ -582,10 +601,10 @@ def _agent_definitions(settings: Settings) -> dict[str, str]:
             "into a plan the factory can file as issues. You do not write code.\n"
             f"{routing}"
         ),
-        "drafter": (
-            "You are the OpenFactory drafter: read the assigned task or issue\n"
-            "and draft the implementation plan the relay builds on. You do not\n"
-            "write code, tests, or any file.\n"
+        "orchestrator": (
+            "You are the OpenFactory orchestrator: read the assigned task or\n"
+            "issue and route it with a brief to the tester or the implementer.\n"
+            "You do not write code, tests, or any file.\n"
             f"{routing}"
         ),
         "tester": (
@@ -606,7 +625,7 @@ def _agent_definitions(settings: Settings) -> dict[str, str]:
     descriptions = {
         "implementer": "Implements a coding task inside the workspace.",
         "planner": "Refines a feature idea into a plan of issues.",
-        "drafter": "Drafts a task or issue into a structured implementation plan.",
+        "orchestrator": "Routes tasks and reports with briefs to the tester or implementer.",
         "tester": "Writes tests that falsify a buggy implementation.",
         "reviewer": "Judges a change production-ready before it is published.",
     }
@@ -651,11 +670,12 @@ def _opencode_config(
 ) -> dict:
     """The factory-managed OpenCode config.
 
-    ``model_bindings`` maps a stable alias ("coder", "planner", "drafter",
-    "tester", "reviewer") to the gateway model name behind it: the alias
-    itself for the connector default, or "switch/<model>" when the operator
-    switched that agent's model at runtime (persisted in the database).
-    OpenCode keeps sending `factory/<alias>`; only the binding changes.
+    ``model_bindings`` maps a stable alias (each agent's own name:
+    "implementer", "planner", "orchestrator", "tester", "reviewer") to the
+    gateway model name behind it: the alias itself for the connector
+    default, or "switch/<model>" when the operator switched that agent's
+    model at runtime (persisted in the database). OpenCode keeps sending
+    `factory/<alias>`; only the binding changes.
     ``agent`` selects whose definition is the workspace's default; the send
     command also passes ``--agent`` explicitly.
 
@@ -673,7 +693,7 @@ def _opencode_config(
     """
     bindings = dict(model_bindings or {})
     models: dict[str, dict] = {}
-    for alias in AGENT_MODEL_ALIASES.values():
+    for alias in AGENT_MODEL_LABELS:
         binding = bindings.get(alias) or alias
         label = AGENT_MODEL_LABELS[alias]
         if binding != alias:
@@ -682,7 +702,7 @@ def _opencode_config(
             models[alias] = {"modelID": alias, "name": label}
     config: dict = {
         "$schema": "https://opencode.ai/config.json",
-        "model": settings.coder_model,
+        "model": settings.implementer_model,
         "default_agent": OPENCODE_AGENTS.get(agent, "factory-implementer"),
         "update": "disable",
         "permissions": [
@@ -864,49 +884,88 @@ def _extract_json(text: str) -> dict | None:
     return None
 
 
-def parse_result(text: str) -> AgentResult:
+def parse_result(text: str, *, agent: AgentRole = AgentRole.IMPLEMENTER) -> AgentResult:
+    """Parse one agent's `OPENFACTORY_RESULT` line into a typed result.
+
+    The result is one of three shapes — `AgentQuestion`, `AgentFailure`, or
+    `AgentDone` — and the `done` payload is validated against
+    `AgentResultDone` for this role, using the same Pydantic models the
+    graph enforces. An unrecognized status reads as done, whose incomplete
+    payload then fails the run loudly at the node that consumes it, and a
+    failing status without a message gets one synthesized so the parse
+    itself can never crash on a malformed line. An unshaped role-specific
+    field leaves the payload incomplete, so the node that consumes it fails
+    the run with the role's contract in the message, instead of silently
+    routing without content.
+    """
     streamed = _stream_text(text)
     readable = streamed or text
     payload = _extract_json(readable) or _extract_json(text)
+
     if payload is None:
-        # Degrade gracefully: treat prose as the summary.
-        return AgentResult(
-            status="done", text=readable, summary=readable.strip() or "Agent finished"
+        # Prose, not a sentinel line: the working roles degrade gracefully
+        # to a summary; the structured roles fail loudly on the incomplete
+        # payload this produces.
+        summary = readable.strip() or "Agent finished"
+        return AgentDone(
+            agent=agent,
+            text=readable,
+            payload=AgentResultDone(agent=agent, summary=summary),
         )
 
+    status = payload.get("status", "done")
+    if status == "question":
+        question = payload.get("question")
+        if not isinstance(question, str) or not question.strip():
+            question = "Could you clarify what you want?"
+        return AgentQuestion(agent=agent, question=question.strip(), text=readable)
+    if status in ("error", "rate_limited"):
+        error = payload.get("error")
+        if not isinstance(error, str) or not error.strip():
+            # The typed result refuses a failing status without a message;
+            # never let a malformed line crash the parse itself.
+            error = f"the agent reported status={status} without a message"
+        return AgentFailure(status=status, agent=agent, error=error, text=readable)
+
+    # Anything else reads as done, whose payload validation fails loudly
+    # downstream at the node that consumes it.
+    summary = payload.get("summary")
     changed = payload.get("changed_files") or []
     if not isinstance(changed, list):
         changed = [str(changed)]
-    items = payload.get("items") or []
-    if not isinstance(items, list):
-        items = []
-    # Only shaped items survive; the plan workflow validates the rest.
-    items = [item for item in items if isinstance(item, dict)]
-    goal_title = payload.get("goal_title")
-    plan = payload.get("plan")
-    # The drafter's structured plan rides through as-is; the draft node
-    # validates the whole plan at once — an unshaped plan fails the run
-    # there rather than silently dropping a step here.
-    implementation_plan = payload.get("implementation_plan")
-    # The reviewer's verdict rides through typed: only a boolean `approved`
-    # and only a dict `feedback` survive. The review node validates the
-    # whole verdict at once — a missing boolean or a malformed rejection
-    # fails the run there rather than silently looping without content.
-    approved = payload.get("approved")
-    feedback = payload.get("feedback")
-    return AgentResult(
-        status=str(payload.get("status", "done")),
-        text=readable,
-        question=payload.get("question"),
-        summary=payload.get("summary"),
-        changed_files=[str(item) for item in changed],
-        goal_title=goal_title.strip() if isinstance(goal_title, str) else None,
-        plan=plan.strip() if isinstance(plan, str) else None,
-        items=items,
-        implementation_plan=implementation_plan
-        if isinstance(implementation_plan, dict)
-        else None,
-        approved=approved if isinstance(approved, bool) else None,
-        feedback=feedback if isinstance(feedback, dict) else None,
-        error=payload.get("error"),
+    done_data: dict = {
+        "agent": agent,
+        "summary": summary.strip() if isinstance(summary, str) else None,
+        "changed_files": [str(item) for item in changed],
+    }
+    if agent == AgentRole.ORCHESTRATOR:
+        delegate = payload.get("delegate")
+        if isinstance(delegate, dict):
+            try:
+                done_data["delegate"] = DelegateDecision.model_validate(delegate)
+            except ValueError:
+                pass
+    elif agent == AgentRole.REVIEWER:
+        approved = payload.get("approved")
+        if isinstance(approved, bool):
+            done_data["approved"] = approved
+        feedback = payload.get("feedback")
+        if isinstance(feedback, dict):
+            try:
+                done_data["feedback"] = ReviewFeedback.model_validate(feedback)
+            except ValueError:
+                pass
+    elif agent == AgentRole.PLANNER:
+        try:
+            done_data["proposal"] = PlanProposal.model_validate(
+                {
+                    "goal_title": payload.get("goal_title"),
+                    "plan": payload.get("plan"),
+                    "items": payload.get("items"),
+                }
+            )
+        except ValueError:
+            pass
+    return AgentDone(
+        agent=agent, text=readable, payload=AgentResultDone.model_validate(done_data)
     )

@@ -6,42 +6,56 @@ agent ever continues another agent's conversation:
 
 - ``open`` creates (or reattaches to) the on-disk session and returns a small
   handle that is safe to keep in LangGraph state.
-- ``send`` continues that session with a message — the initial task, a
-  clarification answer, a failing check report, or a rebase-conflict report —
-  each time in a fresh sandbox container that mounts the same session
-  directory.
+- ``send`` continues that session with one typed `AgentSend` — the initial
+  task, a clarification answer, a failing check report, or a rebase-conflict
+  report — each time in a fresh sandbox container that mounts the same
+  session directory.
 - ``close`` revokes the session's gateway key and deletes the session state;
   ``close_run`` does the same for every agent session the run opened.
 
-The deterministic test agent lives in ``openfactory.testing`` and implements
+An agent's result is one discriminated union: `AgentQuestion`, `AgentDone`,
+or `AgentFailure`. The discriminator is the closed `status` set, so a result
+that is neither a question, a done payload, nor a failure cannot exist — and
+a `done` result always carries its role's typed payload, validated by the
+same Pydantic models the graph enforces.
+
+The deterministic test agents live in ``openfactory.testing`` and implement
 the same protocol without Docker.
 """
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
+from typing import Annotated, Literal, Protocol
+
+from pydantic import BaseModel, Field
 
 from ..config import Settings
+from ..models import DelegateDecision, PlanProposal, ReviewFeedback
 
 EmitFn = Callable[..., Awaitable[None]]
 
-# The agents the factory runs, one per workflow role. The name is the key for
-# the per-agent model override (`agent_settings` in the database), for the
-# built-in skill the bundle injects and the cockpit displays read-only, and
-# for the run's per-(run, agent) session: one persistent session per role, so
-# no agent ever continues another agent's conversation.
-IMPLEMENTER = "implementer"
-PLANNER = "planner"
-DRAFTER = "drafter"
-TESTER = "tester"
-REVIEWER = "reviewer"
+
+class AgentRole(StrEnum):
+    """The agents the factory runs, one per workflow role.
+
+    The name is the key for the per-agent model override (`agent_settings` in
+    the database), for the built-in skill the bundle injects and the cockpit
+    displays read-only, for the run's per-(run, agent) session, and — since
+    every agent node in the graph is named for the role that runs it — for
+    the phase the run's event stream carries.
+    """
+
+    IMPLEMENTER = "implementer"
+    PLANNER = "planner"
+    ORCHESTRATOR = "orchestrator"
+    TESTER = "tester"
+    REVIEWER = "reviewer"
 
 
-@dataclass
-class AgentHandle:
+class AgentHandle(BaseModel):
     """A small, checkpointable reference to a persistent agent session.
 
     Only identifiers live here — never secrets — so LangGraph can checkpoint
@@ -49,85 +63,148 @@ class AgentHandle:
     directory on disk. ``instance_id`` is the run id: the session itself is
     per-(run, agent), and ``agent`` selects which of the run's instances the
     handle names — one session per role, so no agent ever continues another
-    agent's conversation. ``attempts`` counts the fix rounds the agent has
-    used for the current failing gate.
+    agent's conversation.
     """
 
     instance_id: str
-    session_id: str
-    attempts: int = 0
-    agent: str = IMPLEMENTER
-
-    def to_dict(self) -> dict:
-        return {
-            "instance_id": self.instance_id,
-            "session_id": self.session_id,
-            "attempts": self.attempts,
-            "agent": self.agent,
-        }
-
-    @classmethod
-    def from_dict(cls, value: dict | None) -> AgentHandle | None:
-        if not isinstance(value, dict) or not value.get("instance_id"):
-            return None
-        try:
-            attempts = int(value.get("attempts") or 0)
-        except (TypeError, ValueError):
-            attempts = 0
-        return cls(
-            instance_id=str(value["instance_id"]),
-            session_id=str(value.get("session_id") or ""),
-            attempts=attempts,
-            agent=str(value.get("agent") or IMPLEMENTER),
-        )
+    session_id: str = ""
+    agent: AgentRole = AgentRole.IMPLEMENTER
 
 
-@dataclass
-class ConflictReport:
+class ConflictReport(BaseModel):
     """A rebase onto the latest base that stopped with conflicts.
 
     The stopped rebase is left in place, so the workspace files already carry
-    both sides of every conflict; this report is everything the agent needs
-    to resolve them: the base the run was moving onto (``base_branch`` /
-    ``base_sha``), where the run branch still sits (``head_sha``), the
-    conflicted paths, and the mover's own message. The agent resolves by
-    editing files alone — the automation owns staging and continuing the
-    rebase once the session replies.
+    both sides of every conflict; this report is everything the orchestrator
+    needs to delegate the resolution: the base the run was moving onto
+    (``base_branch`` / ``base_sha``), where the run branch still sits
+    (``head_sha``), the conflicted paths, and the mover's own message. The
+    delegate resolves by editing files alone — the automation owns staging
+    and continuing the rebase once the session replies.
     """
 
     base_branch: str | None = None
     base_sha: str | None = None
     head_sha: str | None = None
-    conflicts: list[str] = field(default_factory=list)
+    conflicts: list[str] = Field(default_factory=list)
     output: str = ""
 
 
-@dataclass
-class AgentResult:
-    status: str = "done"  # question | done | error | rate_limited
-    text: str = ""
-    question: str | None = None
+class AgentSend(BaseModel):
+    """The typed input to one agent send.
+
+    The graph constructs one of these per round. Every field is validated at
+    the boundary, and the information barrier is structural: `brief` is the
+    only round-specific payload a delegate sees, while raw check reports,
+    reviewer feedback, and conflict reports go to the orchestrator alone.
+    """
+
+    task: str
+    answer: str | None = None
+    check_report: str | None = None
+    conflict_report: ConflictReport | None = None
+    brief: str | None = None
+    review_feedback: str | None = None
+    diff: str | None = None
+    workspace: Path
+    repo_context: str
+    run_id: str = ""
+
+    def for_role(self, role: AgentRole) -> AgentSend:
+        """The view of this input allowed to cross into `role`'s session."""
+        if role == AgentRole.ORCHESTRATOR:
+            return self
+        if role == AgentRole.REVIEWER:
+            return self.model_copy(
+                update={
+                    "check_report": None,
+                    "conflict_report": None,
+                    "brief": None,
+                    "review_feedback": None,
+                }
+            )
+        # Delegates (tester, implementer) and the planner receive only the
+        # relayed brief and their clarification answer — never raw reports.
+        return self.model_copy(
+            update={
+                "check_report": None,
+                "conflict_report": None,
+                "review_feedback": None,
+                "diff": None,
+            }
+        )
+
+
+class AgentResultDone(BaseModel):
+    """The typed payload of a `done` agent result, discriminated by `agent`.
+
+    An agent's result is one contract: the status plus exactly the payload
+    its role is allowed to produce. The graph validates the whole payload
+    (`DelegateDecision`, `ReviewFeedback`, `PlanProposal`, or changed paths)
+    before any of it reaches state or another agent.
+    """
+
+    agent: AgentRole
     summary: str | None = None
-    changed_files: list[str] = field(default_factory=list)
-    # Planner sends only: the plan's goal title, its brief outline, and the
-    # proposed items (title, contribution) as emitted in the result protocol.
-    goal_title: str | None = None
-    plan: str | None = None
-    items: list[dict] = field(default_factory=list)
-    # Drafter sends only: the structured implementation plan (goal,
-    # interfaces, acceptance_criteria, steps, known_bugs, and optional
-    # guidance-only pseudo_code) as emitted in the result protocol. The
-    # draft node validates the whole plan at once — an unshaped plan fails
-    # the run rather than silently dropping a step.
-    implementation_plan: dict | None = None
-    # Reviewer sends only: the binary verdict and, on rejection, the
-    # structured feedback with one section per relay agent. The review
-    # node validates the whole verdict at once — a missing boolean, a
-    # missing section, or an all-"none" rejection fails the run rather
-    # than silently looping without content.
+    changed_files: list[str] = Field(default_factory=list)
+    # Orchestrator: a validated `DelegateDecision` (role + brief).
+    delegate: DelegateDecision | None = None
+    # Reviewer: a binary verdict and, on rejection, shaped feedback.
     approved: bool | None = None
-    feedback: dict | None = None
-    error: str | None = None
+    feedback: ReviewFeedback | None = None
+    # Planner: a validated `PlanProposal` (goal_title, plan, items).
+    proposal: PlanProposal | None = None
+
+    def completed(self) -> bool:
+        """The role's done payload is complete and internally consistent."""
+        if self.agent == AgentRole.ORCHESTRATOR:
+            return self.delegate is not None
+        if self.agent == AgentRole.REVIEWER:
+            if self.approved is None:
+                return False
+            return self.approved or self.feedback is not None
+        if self.agent == AgentRole.PLANNER:
+            return self.proposal is not None
+        return True
+
+
+class AgentQuestion(BaseModel):
+    """One agent round that ends asking the human exactly one question.
+
+    The question is the round's whole payload: the answer returns to this
+    agent's own session through the role-tagged clarify interrupt.
+    """
+
+    status: Literal["question"] = "question"
+    agent: AgentRole
+    question: str = Field(min_length=1, max_length=20_000)
+    text: str = ""
+
+
+class AgentDone(BaseModel):
+    """One agent round that finished — its role's typed payload is mandatory."""
+
+    status: Literal["done"] = "done"
+    agent: AgentRole
+    payload: AgentResultDone
+    text: str = ""
+
+
+class AgentFailure(BaseModel):
+    """One agent round that failed, or stayed rate-limited past its retries."""
+
+    status: Literal["error", "rate_limited"]
+    agent: AgentRole
+    error: str = Field(min_length=1, max_length=20_000)
+    text: str = ""
+
+
+# One agent result, discriminated by its closed status set. Constructing a
+# result that is none of these three shapes is a type error, not a runtime
+# surprise the graph has to police.
+AgentResult = Annotated[
+    AgentQuestion | AgentDone | AgentFailure, Field(discriminator="status")
+]
 
 
 class AgentRunner(Protocol):
@@ -143,64 +220,38 @@ class AgentRunner(Protocol):
         self,
         handle: AgentHandle,
         *,
-        task: str,
-        answer: str | None,
-        check_report: str | None,
-        conflict_report: ConflictReport | None = None,
-        # The drafter's validated plan, when the send's role works from one.
-        # The code node passes it so the implementer's first-round prompt
-        # carries the plan; fix and conflict rounds keep their own report
-        # prompts, and the plan-owning roles never receive one.
-        implementation_plan: dict | None = None,
-        # The reviewer's rejection section addressed to this role, when a
-        # rejection's relay reaches it. The literal word "none" means the
-        # role runs because an earlier section was actionable, not because
-        # anything is addressed to it; None means this round is not a
-        # rejection relay round at all.
-        review_feedback: str | None = None,
-        # The run's diff against its base, when the send's role judges the
-        # change (the reviewer); the roles that build the change never
-        # receive one.
-        diff: str | None = None,
-        workspace: Path,
-        repo_context: str,
+        request: AgentSend,
         emit: EmitFn,
-        run_id: str = "",
     ) -> AgentResult: ...
 
-    async def close(self, handle: AgentHandle, *, emit: EmitFn | None = None) -> None:
-        """Revoke the session key and delete the session state. Idempotent."""
 
-    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:
-        """Close every agent session of a run. Idempotent.
+def get_agent_runner(
+    settings: Settings, store=None, *, agent: AgentRole = AgentRole.IMPLEMENTER
+) -> AgentRunner:
+    """The runner for one factory agent role.
 
-        The runner close paths call this after the handles they hold, so a
-        session the graph opened but never checkpointed — a crash between
-        the two — is still cleaned up, for every agent the run touched.
-        """
-
-
-def get_agent_runner(settings: Settings, store=None, *, agent: str = IMPLEMENTER) -> AgentRunner:
-    # Production always runs the sandboxed OpenCode agent. The deterministic
-    # test agents live in ``openfactory.testing`` and are only reachable when a
-    # test explicitly enables the test factory. The store (optional) carries
-    # runtime-editable per-agent settings such as the model override.
+    Production always returns the sandboxed OpenCode runner; the
+    deterministic test agents live in ``openfactory.testing`` and are only
+    reachable when a test explicitly enables the test factory. The store
+    (optional) carries runtime-editable per-agent settings such as the
+    model override.
+    """
     if settings.testing:
         from ..testing import (
             FakeAgent,
-            FakeDrafterAgent,
+            FakeOrchestratorAgent,
             FakePlannerAgent,
             FakeReviewerAgent,
             FakeTesterAgent,
         )
 
-        if agent == PLANNER:
+        if agent == AgentRole.PLANNER:
             return FakePlannerAgent(settings)
-        if agent == DRAFTER:
-            return FakeDrafterAgent(settings)
-        if agent == TESTER:
+        if agent == AgentRole.ORCHESTRATOR:
+            return FakeOrchestratorAgent(settings)
+        if agent == AgentRole.TESTER:
             return FakeTesterAgent(settings)
-        if agent == REVIEWER:
+        if agent == AgentRole.REVIEWER:
             return FakeReviewerAgent(settings)
         return FakeAgent(settings, agent=agent)
 

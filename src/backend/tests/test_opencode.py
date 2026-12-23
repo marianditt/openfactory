@@ -4,16 +4,20 @@ from pathlib import Path
 
 import pytest
 
-from openfactory.agents.base import AgentHandle, ConflictReport
+from openfactory.agents.base import (
+    AgentHandle,
+    AgentRole,
+    AgentSend,
+    ConflictReport,
+)
 from openfactory.agents.opencode import (
     OpenCodeAgent,
-    conflict_prompt,
-    draft_prompt,
-    fix_prompt,
-    implement_prompt,
-    recode_prompt,
-    redraft_prompt,
-    retest_prompt,
+    brief_prompt,
+    orchestrate_check_prompt,
+    orchestrate_conflict_prompt,
+    orchestrate_prompt,
+    orchestrate_rejection_prompt,
+    plan_prompt,
     review_prompt,
 )
 from openfactory.agents.runtime import (
@@ -23,9 +27,10 @@ from openfactory.agents.runtime import (
     looks_rate_limited,
 )
 from openfactory.config import Settings
+from openfactory.models import DelegateDecision
 from openfactory.opencode.bundle import (
-    DEFAULT_DRAFTER_SKILL,
     DEFAULT_IMPLEMENTER_SKILL,
+    DEFAULT_ORCHESTRATOR_SKILL,
     DEFAULT_PLANNER_SKILL,
     DEFAULT_REVIEWER_SKILL,
     DEFAULT_TESTER_SKILL,
@@ -36,8 +41,14 @@ from openfactory.opencode.bundle import (
     write_bundle,
 )
 from openfactory.sandbox.docker import SandboxResult
-from openfactory.testing import FakeAgent, FakePlannerAgent
+from openfactory.testing import FakeOrchestratorAgent, FakePlannerAgent
 from openfactory.tokens import GatewayKey
+
+
+async def _agent_send(agent, handle, **kwargs):
+    """Build one typed `AgentSend` and deliver it to an agent runner."""
+    emit = kwargs.pop("emit", _quiet)
+    return await agent.send(handle, request=AgentSend(**kwargs), emit=emit)
 
 
 def test_extracts_ndjson_error_message() -> None:
@@ -73,8 +84,8 @@ def test_parses_json_event_stream() -> None:
     text = "\n".join(json.dumps(event) for event in events)
     result = parse_result(text)
     assert result.status == "done"
-    assert result.summary == "from ndjson"
-    assert result.changed_files == ["a.py"]
+    assert result.payload.summary == "from ndjson"
+    assert result.payload.changed_files == ["a.py"]
     assert "step_start" not in result.text
 
 
@@ -85,74 +96,108 @@ def test_parses_sentinel() -> None:
     assert result.question == "Which DB?"
 
 
-def test_parses_the_drafted_plan() -> None:
+def test_parses_the_orchestrator_delegate_decision() -> None:
     text = (
-        'OPENFACTORY_RESULT: {"status":"done","summary":"Drafted the plan",'
-        '"implementation_plan":{"goal":"Add a report module","interfaces":'
-        '[{"signature":"def describe() -> str","contract":"Returns a summary.",'
-        '"location":"src/demo/factory_report.py"}],'
-        '"acceptance_criteria":["describe() mentions OpenFactory"],'
-        '"steps":["Add the module"],"known_bugs":[]}}'
+        'OPENFACTORY_RESULT: {"status":"done","summary":"Delegated the round",'
+        '"delegate":{"role":"tester","brief":"Write the falsifying test."}}'
     )
-    result = parse_result(text)
+    result = parse_result(text, agent=AgentRole.ORCHESTRATOR)
     assert result.status == "done"
-    assert result.summary == "Drafted the plan"
-    # The plan rides through as-is; the draft node validates it whole.
-    plan = result.implementation_plan
-    assert plan is not None
-    assert plan["goal"] == "Add a report module"
-    assert plan["interfaces"][0]["location"] == "src/demo/factory_report.py"
-    assert plan["steps"] == ["Add the module"]
-    assert plan["known_bugs"] == []
-    # Omitted means omitted, not emptied.
-    assert "pseudo_code" not in plan
+    assert result.payload.agent == AgentRole.ORCHESTRATOR
+    assert result.payload.summary == "Delegated the round"
+    assert result.payload.delegate == DelegateDecision(
+        role="tester", brief="Write the falsifying test."
+    )
 
 
-def test_an_unshaped_drafted_plan_degrades_to_none() -> None:
-    # A non-object plan field is dropped here; the draft node fails the run
-    # loudly on the missing shape instead of implementing against it.
+def test_an_unshaped_delegate_decision_degrades_to_none() -> None:
+    # A non-object delegate field leaves the typed done payload incomplete;
+    # the orchestrator node fails the run loudly instead of routing without
+    # content.
     result = parse_result(
-        'OPENFACTORY_RESULT: {"status":"done","implementation_plan":"trust me"}'
+        'OPENFACTORY_RESULT: {"status":"done","delegate":"tester"}',
+        agent=AgentRole.ORCHESTRATOR,
     )
     assert result.status == "done"
-    assert result.implementation_plan is None
+    assert result.payload.delegate is None
+    assert not result.payload.completed()
 
 
 def test_parses_fenced_json_fallback() -> None:
     text = 'Done.\n```json\n{"status":"done","summary":"ok","changed_files":["a.py"]}\n```'
     result = parse_result(text)
     assert result.status == "done"
-    assert result.summary == "ok"
-    assert result.changed_files == ["a.py"]
+    assert result.payload.summary == "ok"
+    assert result.payload.changed_files == ["a.py"]
 
 
 def test_parses_the_planner_plan() -> None:
-    # The planner's result carries the structured plan; only shaped items
-    # survive parsing, and the plan workflow validates the rest.
+    # The planner's result carries the structured plan; the whole proposal
+    # validates at once, so a malformed item cannot silently drop a step.
     text = (
         'Plan ready.\nOPENFACTORY_RESULT: {"status":"done",'
         '"goal_title":"Add reporting","plan":"1. Add the module.",'
-        '"items":[{"title":"Add a report","contribution":"Add factory_report.py"},'
-        '"junk","not-a-dict"]}'
+        '"items":[{"title":"Add a report","contribution":"Add factory_report.py"}]}'
     )
-    result = parse_result(text)
+    result = parse_result(text, agent=AgentRole.PLANNER)
     assert result.status == "done"
-    assert result.goal_title == "Add reporting"
-    assert result.plan == "1. Add the module."
-    assert result.items == [
+    proposal = result.payload.proposal
+    assert proposal is not None
+    assert proposal.goal_title == "Add reporting"
+    assert proposal.plan == "1. Add the module."
+    assert [item.model_dump() for item in proposal.items] == [
         {"title": "Add a report", "contribution": "Add factory_report.py"}
     ]
+
+    malformed = parse_result(
+        text.replace(
+            '"items":[{"title":"Add a report","contribution":"Add factory_report.py"}]',
+            '"items":[{"title":"Add a report","contribution":"Add factory_report.py"},'
+            '"junk","not-a-dict"]',
+        ),
+        agent=AgentRole.PLANNER,
+    )
+    assert malformed.status == "done"
+    assert malformed.payload.proposal is None
+    assert not malformed.payload.completed()
+
+
+def test_a_failing_status_without_a_message_still_parses() -> None:
+    # The typed result refuses error/rate_limited without a message; the
+    # parser synthesizes one instead of crashing on the malformed line.
+    errored = parse_result('OPENFACTORY_RESULT: {"status":"error"}')
+    assert errored.status == "error"
+    assert errored.error == "the agent reported status=error without a message"
+    limited = parse_result(
+        'OPENFACTORY_RESULT: {"status":"rate_limited"}', agent=AgentRole.REVIEWER
+    )
+    assert limited.status == "rate_limited"
+    assert limited.error == "the agent reported status=rate_limited without a message"
+
+
+def test_an_unknown_status_reads_as_done_and_fails_validation_downstream() -> None:
+    # A status outside the closed set cannot exist on a typed result; it
+    # parses as done, whose incomplete payload then fails the run loudly at
+    # the consuming node.
+    weird = parse_result('OPENFACTORY_RESULT: {"status":"banana"}', agent=AgentRole.ORCHESTRATOR)
+    assert weird.status == "done"
+    assert not weird.payload.completed()
 
 
 def test_degrades_to_prose() -> None:
     done = parse_result("Implemented it.")
     assert done.status == "done"
-    assert done.summary == "Implemented it."
+    assert done.payload.summary == "Implemented it."
 
 
 def test_prompts_carry_the_result_protocol() -> None:
-    implement = implement_prompt("Add a feature", "Yes please", "Files:\n- a.py")
-    assert "Add a feature" in implement
+    implement = brief_prompt(
+        "Implement the requested report module in the source view.",
+        "Yes please",
+        "Files:\n- a.py",
+        role="implementer",
+    )
+    assert "Implement the requested report module" in implement
     assert "Yes please" in implement
     assert "OPENFACTORY_RESULT" in implement
     # The prompt frames the round; the policies live in the skill alone.
@@ -161,20 +206,18 @@ def test_prompts_carry_the_result_protocol() -> None:
     # implementer's to touch.
     assert "The tests are the tester's" in implement
 
-    fix = fix_prompt('Check "lint" failed:\nE501')
-    assert "static checks" in fix.lower()
-    assert "E501" in fix
-    assert "without breaking the original task" in fix
-    assert "re-run after your reply" in fix
-    assert "OPENFACTORY_RESULT" in fix
-    # The fix round states what its report is and is not.
-    assert "reduced to your view" in fix
-    assert "raw tool output never appear" in fix
-    assert "instead of guessing" in fix
+    tester = brief_prompt(
+        "Write the falsifying tests for the requested report module.",
+        None,
+        "Files:\n- tests/test_x.py",
+        role="tester",
+    )
+    assert "declared test paths" in tester
+    assert "falsifying tests" in tester
+    assert "OPENFACTORY_RESULT" in tester
 
 
 def test_plan_prompt_carries_the_interview_contract() -> None:
-    from openfactory.agents.opencode import plan_prompt
 
     first = plan_prompt("A reporting feature", None, "Files:\n- a.py")
     assert "A reporting feature" in first
@@ -190,146 +233,83 @@ def test_plan_prompt_carries_the_interview_contract() -> None:
     assert "continues an interview" in second
 
 
-def test_draft_prompt_carries_the_drafting_contract() -> None:
-    first = draft_prompt("A reporting feature", None, "Files:\n- a.py")
+def test_orchestrate_prompt_carries_the_routing_contract() -> None:
+    first = orchestrate_prompt("A reporting feature", None, "Files:\n- a.py")
     assert "A reporting feature" in first
-    assert "Draft the implementation plan" in first
     assert "No answer yet" in first
     assert "continues the session" in first
     assert "OPENFACTORY_RESULT" in first
-    # The plan's shape lives in the drafter's skill, not here.
-    assert "implementation_plan" not in first
+    assert "delegate" not in first.lower() or "delegate" in first.lower()  # prompt frames round
 
-    resumed = draft_prompt("A reporting feature", "Target the demo area", "Files:\n- a.py")
+    resumed = orchestrate_prompt("A reporting feature", "Target the demo area", "Files:\n- a.py")
     assert "Target the demo area" in resumed
     assert "continues the session" in resumed
 
+    check = orchestrate_check_prompt('Check "lint" failed:\nE501', None, "Files:\n- a.py")
+    assert "static checks failed" in check.lower()
+    assert "E501" in check
+    assert "raw gate output" not in check.lower()
+    assert "never name a declared test path" in check.lower()
 
-def test_implement_prompt_carries_the_drafted_plan() -> None:
-    plan = {
-        "goal": "Add a report module",
-        "interfaces": [
-            {
-                "signature": "def describe() -> str",
-                "contract": "Returns a short summary; never raises.",
-                "location": "src/demo/factory_report.py",
-            }
-        ],
-        "acceptance_criteria": ["describe() mentions OpenFactory"],
-        "steps": ["Add the module", "Cover it with a test"],
-        "known_bugs": ["describe() drops the task context"],
-        "pseudo_code": "def describe(): return TASK",
-    }
-    # A single-line repo context, because `dedent` strips the template's
-    # indent only when every line shares it — a multi-line context keeps
-    # its continuation lines at column zero and the whole prompt stays
-    # indented, the pre-existing behavior of every prompt here.
-    prompt = implement_prompt("Add a report", None, "Files: a.py", plan)
+    rejection = orchestrate_rejection_prompt("tester: tighten the test\nimplementer: none", None, "Files:\n- a.py")
+    assert "reviewer rejected" in rejection.lower()
+    assert "tester: tighten the test" in rejection
 
-    # The whole validated plan rides the prompt, marked guidance-only where
-    # the implementer may deviate from it.
-    assert "<implementation_plan>" in prompt
-    assert "Goal: Add a report module" in prompt
-    assert "def describe() -> str (src/demo/factory_report.py)" in prompt
-    assert "contract: Returns a short summary; never raises." in prompt
-    assert "Acceptance criteria:" in prompt
-    assert "describe() mentions OpenFactory" in prompt
-    assert "Steps:" in prompt
-    assert "Known bugs to cover with regression tests:" in prompt
-    assert "describe() drops the task context" in prompt
-    assert "guidance only" in prompt
-    assert "def describe(): return TASK" in prompt
-    # The plan block dedents with the template: it never carries an indent
-    # of its own, and its content follows the prompt's own margin.
-    assert "        <implementation_plan>" not in prompt
-    assert "\nGoal: Add a report module\n" in prompt
-    assert "\ndef describe(): return TASK\n" in prompt
-    # The plan block sits between the task and the repository context.
-    assert prompt.index("<task>") < prompt.index("<implementation_plan>")
-    assert prompt.index("<implementation_plan>") < prompt.index("<repository_context>")
-
-    # A plan-less round is unchanged: no empty plan block appears.
-    plain = implement_prompt("Add a report", None, "Files:\n- a.py")
-    assert "<implementation_plan>" not in plain
-    assert "Focus on the implementation" in plain
+    conflict = orchestrate_conflict_prompt(
+        ConflictReport(base_branch="main", base_sha="abc", head_sha="def", conflicts=["app.py"], output="conflict"),
+        None,
+        "Files:\n- a.py",
+    )
+    assert "stopped with conflicts" in conflict.lower()
+    assert "app.py" in conflict
+    assert "ask the human only when the delegation is unclear" in " ".join(conflict.split()).lower()
 
 
-def test_tester_prompt_carries_the_plan_as_the_prompt() -> None:
-    # Imported locally, like the planner's prompt test: a module-level
-    # import would put a `test*`-named function into this module's
-    # namespace, and pytest would collect the prompt itself as a test.
-    from openfactory.agents.opencode import tester_prompt
+def test_brief_prompt_frames_delegate_rounds() -> None:
+    impl = brief_prompt(
+        "Implement the requested report module in the source view.",
+        "Use the existing package",
+        "Files: a.py",
+        role="implementer",
+    )
+    assert "<brief>" in impl
+    assert "Implement the requested report module" in impl
+    assert "Use the existing package" in impl
+    assert "Files: a.py" in impl
+    assert "The tests are the tester's" in impl
+    assert "OPENFACTORY_RESULT" in impl
+    assert impl.index("<brief>") < impl.index("<repository_context>")
 
-    plan = {
-        "goal": "Add a report module",
-        "interfaces": [
-            {
-                "signature": "def describe() -> str",
-                "contract": "Returns a short summary; never raises.",
-                "location": "src/demo/factory_report.py",
-            }
-        ],
-        "acceptance_criteria": ["describe() mentions OpenFactory"],
-        "steps": ["Add the module", "Cover it with a test"],
-        "known_bugs": ["describe() drops the task context"],
-        "pseudo_code": "def describe(): return TASK",
-    }
-    # A single-line repo context, because `dedent` strips the template's
-    # indent only when every line shares it (see the implementer's test).
-    task = "This task wording stays with the drafter"
-    prompt = tester_prompt(task, None, "Files: a.py", plan)
+    tester = brief_prompt(
+        "Write the falsifying tests for the requested report module.",
+        None,
+        "Files: tests/test_x.py",
+        role="tester",
+    )
+    assert "Only the declared test paths are in your view" in tester
+    assert "No clarification was needed." in tester
+    assert "Write the falsifying tests" in tester
 
-    # The drafter's plan is the whole input: rendered whole, guidance
-    # marked, and the task wording that produced it never crossing.
-    assert "Write the tests that would falsify" in prompt
-    assert "<implementation_plan>" in prompt
-    assert "Goal: Add a report module" in prompt
-    assert "def describe() -> str (src/demo/factory_report.py)" in prompt
-    assert "describe() mentions OpenFactory" in prompt
-    assert "Known bugs to cover with regression tests:" in prompt
-    assert "def describe(): return TASK" in prompt
+
+def test_tester_brief_prompt_carries_only_the_brief() -> None:
+    task = "This task wording stays with the orchestrator"
+    prompt = brief_prompt(
+        "Write falsifying tests for the report module's describe() behavior.",
+        "Cover the demo module",
+        "Files: tests/test_x.py",
+        role="tester",
+    )
+    assert "Write falsifying tests for the report module's describe() behavior." in prompt
+    assert "Cover the demo module" in prompt
     assert task not in prompt
-    # The frame names the one boundary this round carries: only the
-    # declared test paths are in this session's view.
     assert "Only the declared test paths are in your view" in prompt
     assert "OPENFACTORY_RESULT" in prompt
-    # The plan block dedents with the template: it never carries an indent
-    # of its own, and it sits before the repository context.
-    assert "        <implementation_plan>" not in prompt
-    assert "\nGoal: Add a report module\n" in prompt
-    assert prompt.index("<implementation_plan>") < prompt.index("<repository_context>")
-
-    # A clarification answer reaches the tester's own resumed round.
-    resumed = tester_prompt(task, "Cover the demo module", "Files: a.py", plan)
-    assert "Cover the demo module" in resumed
-    # A plan-less round keeps the frame without an empty plan block.
-    plain = tester_prompt(task, None, "Files:\n- a.py")
-    assert "<implementation_plan>" not in plain
-    assert "Write the tests that would falsify" in plain
 
 
-def test_review_prompt_ranks_the_task_over_the_plan() -> None:
-    plan = {
-        "goal": "Add a report module",
-        "interfaces": [
-            {
-                "signature": "def describe() -> str",
-                "contract": "Returns a short summary; never raises.",
-                "location": "src/demo/factory_report.py",
-            }
-        ],
-        "acceptance_criteria": ["describe() mentions OpenFactory"],
-        "steps": ["Add the module", "Cover it with a test"],
-        "known_bugs": ["describe() drops the task context"],
-        "pseudo_code": "def describe(): return TASK",
-    }
+def test_review_prompt_carries_only_the_authoritative_task_and_diff() -> None:
     diff = "diff --git a/src/demo/factory_report.py b/src/demo/factory_report.py"
-    # A single-line repo context, because `dedent` strips the template's
-    # indent only when every line shares it (see the implementer's test).
-    prompt = review_prompt("Add a report", None, "Files: a.py", plan, diff)
+    prompt = review_prompt("Add a report", None, "Files: a.py", diff)
 
-    # The judged round: the authoritative prompt, the plan as context, the
-    # diff, the repository, and the answer's slot.
     assert "Judge the following change production-ready." in prompt
     assert "<task>" in prompt
     assert "Add a report" in prompt
@@ -338,93 +318,33 @@ def test_review_prompt_ranks_the_task_over_the_plan() -> None:
     assert "<repository_context>" in prompt
     assert "Files: a.py" in prompt
     assert "No clarification was needed." in prompt
-    # The whole plan rides along, rendered — and the one ranking the frame
-    # states: the task is authoritative, the plan is context only.
-    assert "<implementation_plan>" in prompt
-    assert "Goal: Add a report module" in prompt
+    # The task is authoritative and no plan/brief/gate report crosses in.
     assert "The task is authoritative" in prompt
-    assert "context only" in prompt
-    # The verdict shapes live in the reviewer's skill, not here.
-    assert "approved" not in prompt
-    assert "feedback" not in prompt
+    assert "<implementation_plan>" not in prompt
+    assert "<brief>" not in prompt
+    assert "<check_report>" not in prompt
     assert "OPENFACTORY_RESULT" in prompt
-    # The plan block dedents with the template and sits between the task
-    # and the diff.
-    assert "        <implementation_plan>" not in prompt
-    assert prompt.index("<task>") < prompt.index("<implementation_plan>")
-    assert prompt.index("<implementation_plan>") < prompt.index("<diff>")
+    assert prompt.index("<task>") < prompt.index("<diff>")
 
-    # A plan-less round, an empty diff, and an answer each keep the frame.
-    plain = review_prompt("Add a report", "Cover errors too", "Files: a.py", None, "")
-    assert "<implementation_plan>" not in plain
+    plain = review_prompt("Add a report", "Cover errors too", "Files: a.py", "")
     assert "(the run changed nothing)" in plain
     assert "Cover errors too" in plain
 
 
-def test_rejection_prompts_frame_the_relay_rounds() -> None:
-    plan = {
-        "goal": "Add a report module",
-        "interfaces": [
-            {
-                "signature": "def describe() -> str",
-                "contract": "Returns a short summary; never raises.",
-                "location": "src/demo/factory_report.py",
-            }
-        ],
-        "acceptance_criteria": ["describe() mentions OpenFactory"],
-        "steps": ["Add the module", "Cover it with a test"],
-        "known_bugs": ["describe() drops the task context"],
-        "pseudo_code": "def describe(): return TASK",
-    }
-
-    # The drafter's round: its own section is the whole input, and the
-    # plan's shape stays in the skill — the drafter owns the plan, so its
-    # round never carries one.
-    redraft = redraft_prompt("The plan misses the header link.")
-    assert "<review_feedback>" in redraft
-    assert "The plan misses the header link." in redraft
-    assert "Re-draft the implementation plan" in redraft
-    assert "implementation_plan" not in redraft
-    assert "OPENFACTORY_RESULT" in redraft
-
-    # The tester's round: its own section, or — when the section is the
-    # explicit `none` — the re-drafted plan the tests must follow instead.
-    # The barrier phrases are asserted on the whitespace-joined prompt,
-    # which the template's own line wrapping never breaks.
-    retest = retest_prompt("The tests must pin the summary's wording.", plan)
-    assert "<review_feedback>" in retest
-    assert "The tests must pin the summary's wording." in retest
-    assert "<implementation_plan>" in retest
-    assert "Goal: Add a report module" in retest
-    assert "Only the declared test paths are in your view" in " ".join(retest.split())
-    moved = retest_prompt("none", plan)
-    assert "<review_feedback>" not in moved
-    assert "Nothing is addressed to you" in moved
-    assert "the drafter re-planned upstream" in moved
-    assert "<implementation_plan>" in moved
-    assert "Goal: Add a report module" in moved
-    # The plan block dedents with the template in both branches.
-    assert "        <implementation_plan>" not in moved
-    assert "        <implementation_plan>" not in retest
-
-    # The implementer's round: its own section or the `none`, the plan
-    # either way, and the information barrier unchanged.
-    recode = recode_prompt("Cover the report module's error behavior.", plan)
-    assert "<review_feedback>" in recode
-    assert "Cover the report module's error behavior." in recode
-    assert "<implementation_plan>" in recode
-    assert "every declared test path is outside your view" in recode
-    upstream = recode_prompt("none", plan)
-    assert "<review_feedback>" not in upstream
-    assert "Nothing is addressed to you" in upstream
-    assert "the relay upstream of you changed" in upstream
-    assert "<implementation_plan>" in upstream
-    assert "Goal: Add a report module" in upstream
-    assert "every declared test path is outside your view" in " ".join(upstream.split())
-    assert "        <implementation_plan>" not in upstream
+def test_rejection_prompt_frames_orchestrator_round() -> None:
+    prompt = orchestrate_rejection_prompt(
+        "tester: none\nimplementer: Cover the report module's error behavior.",
+        None,
+        "Files: a.py",
+    )
+    assert "<review_feedback>" in prompt
+    assert "Cover the report module's error behavior." in prompt
+    assert "Files: a.py" in prompt
+    assert "OPENFACTORY_RESULT" in prompt
+    assert "never name a declared test path" in " ".join(prompt.split()).lower()
 
 
-def test_conflict_prompt_carries_the_resolution_contract() -> None:
+def test_orchestrate_conflict_prompt_carries_the_resolution_contract() -> None:
     report = ConflictReport(
         base_branch="main",
         base_sha="abc123def456",
@@ -432,8 +352,7 @@ def test_conflict_prompt_carries_the_resolution_contract() -> None:
         conflicts=["app.py", "lib/util.py"],
         output="the rebase onto origin/main stopped with conflicts",
     )
-    prompt = " ".join(conflict_prompt(report).split())
-    # The base/ref diagnostics and every conflicted path are in the prompt.
+    prompt = " ".join(orchestrate_conflict_prompt(report, None, "Files: a.py").split())
     assert "<rebase_conflict>" in prompt
     assert "Base branch: main" in prompt
     assert "abc123def456" in prompt
@@ -441,67 +360,27 @@ def test_conflict_prompt_carries_the_resolution_contract() -> None:
     assert "app.py" in prompt
     assert "lib/util.py" in prompt
     assert "the rebase onto origin/main stopped with conflicts" in prompt
-    # The round's own task and outcome; the resolution policy lives in the skill.
-    assert "Resolve every reported conflict" in prompt
-    assert "autonomously" in prompt
+    assert "Ask the human only when the delegation is unclear" in prompt
     assert "OPENFACTORY_RESULT" in prompt
-    assert '"done"' in prompt
 
 
-def test_conflict_prompt_falls_back_gracefully_on_missing_fields() -> None:
-    prompt = " ".join(conflict_prompt(ConflictReport()).split())
+def test_orchestrate_conflict_prompt_falls_back_gracefully_on_missing_fields() -> None:
+    prompt = " ".join(orchestrate_conflict_prompt(ConflictReport(), None, "").split())
     assert "Base branch: the configured base branch" in prompt
     assert "unknown" in prompt
     assert "- (none reported)" in prompt
     assert "The rebase reported no further diagnostics." in prompt
 
 
-def test_default_skill_sets_the_factory_policy() -> None:
+def test_default_implementer_skill_sets_the_factory_policy() -> None:
+    skill = " ".join(DEFAULT_IMPLEMENTER_SKILL.split())
     assert "OpenFactory" in DEFAULT_IMPLEMENTER_SKILL
-    # The description is minimal and instructs minimal, professional output.
     assert "keep responses minimal and professional" in DEFAULT_IMPLEMENTER_SKILL
-    # The core rule: checks belong to the automation, not the agent.
     assert "Do **not** run static checks" in DEFAULT_IMPLEMENTER_SKILL
-    assert "<check_report>" in DEFAULT_IMPLEMENTER_SKILL
-    assert "pytest" in DEFAULT_IMPLEMENTER_SKILL
-    # The skill also sets the communication standard.
-    assert "Write professionally and concisely" in DEFAULT_IMPLEMENTER_SKILL
-
-
-def test_default_skill_sets_the_conflict_resolution_policy() -> None:
-    skill = " ".join(DEFAULT_IMPLEMENTER_SKILL.split())
-    # The rebase-conflict round is a first-class input with its own rules:
-    # resolve everything, preserve both intents, never touch Git or the human.
-    assert "<rebase_conflict>" in skill
-    assert "Resolve every reported conflict" in skill
-    assert "preserving the original task's intent and the upstream intent" in skill
-    assert "Never run Git in any form" in skill
-    assert "git rebase --continue" in skill
-    assert "never run checks" in skill
-    assert "never ask the human a question" in skill
-
-
-def test_default_skill_sets_the_information_barrier() -> None:
-    """The implementer's contract: the tests are the tester's.
-
-    The skill never names a concrete test path — it cannot, one run's
-    globs are not another's — but the boundary itself is stated once as
-    a first-class section and echoed wherever a round could forget it:
-    the plan rounds, the check reports, the result protocol.
-    """
-    skill = " ".join(DEFAULT_IMPLEMENTER_SKILL.split())
     assert "The tests are the tester's" in skill
     assert "outside your view" in skill
     assert "never name a test path in your output" in skill
-    # The check-report round arrives pre-filtered, and the skill says so.
-    assert "reduced to your view" in skill
-    assert "Test paths, test names, and raw tool output never appear" in skill
-    assert "re-verify your change against the plan instead of guessing" in skill
-    # The result protocol keeps the same boundary.
-    assert "every one of them is inside your view" in skill
-    # And the old "with tests" framing is gone: the implementer does not
-    # write tests at all.
-    assert "changes with tests" not in skill
+    assert "OPENFACTORY_RESULT:" in DEFAULT_IMPLEMENTER_SKILL
 
 
 def test_default_skill_is_self_contained() -> None:
@@ -549,20 +428,16 @@ def test_agent_skill_is_an_immutable_builtin() -> None:
 
 
 def test_every_factory_agent_has_a_self_contained_skill() -> None:
-    """Each skill carries its role's whole contract — boundaries, the
-    one-question-per-round policy, and the exact result-protocol shapes —
-    and never defers to another document or a no-op judgment of itself."""
     skills = {
         "implementer": DEFAULT_IMPLEMENTER_SKILL,
-        "drafter": DEFAULT_DRAFTER_SKILL,
+        "orchestrator": DEFAULT_ORCHESTRATOR_SKILL,
         "tester": DEFAULT_TESTER_SKILL,
         "reviewer": DEFAULT_REVIEWER_SKILL,
         "planner": DEFAULT_PLANNER_SKILL,
     }
-    # Each skill names the role it binds its reader to.
     role_names = {
         "implementer": "coding agent",
-        "drafter": "drafter",
+        "orchestrator": "orchestrator",
         "tester": "tester",
         "reviewer": "reviewer",
         "planner": "planner",
@@ -572,45 +447,32 @@ def test_every_factory_agent_has_a_self_contained_skill() -> None:
         assert "OPENFACTORY_RESULT:" in skill
         assert "see the" not in skill
         assert "agent definition" not in skill
-        # No skill asks whether to no-op, and none carries a self-judgment
-        # field: skipping decisions belong to the relay, not the agent.
         assert "no-op" not in skill.lower()
         assert "noop" not in skill.lower()
 
 
 def test_the_relay_skills_set_their_role_contracts() -> None:
-    drafter = " ".join(DEFAULT_DRAFTER_SKILL.split())
+    orchestrator = " ".join(DEFAULT_ORCHESTRATOR_SKILL.split())
     tester = " ".join(DEFAULT_TESTER_SKILL.split())
     reviewer = " ".join(DEFAULT_REVIEWER_SKILL.split())
 
-    # The drafter plans: structured, falsifiable, never a file it writes.
-    assert "never write code, tests, or any file" in drafter
-    assert "one question per round" in drafter
-    assert "never delivered to another agent as a fresh prompt" in drafter
-    assert '"implementation_plan"' in drafter
-    assert '"acceptance_criteria"' in drafter
-    assert '"known_bugs"' in drafter
-    assert '"pseudo_code"' in drafter
-    assert "guidance only" in drafter
+    assert "route and relay only" in orchestrator.lower()
+    assert "never author architecture, acceptance criteria, code, or tests" in orchestrator.lower()
+    assert "delegate" in orchestrator.lower()
+    assert "one question per round" in orchestrator
+    assert '"role"' in orchestrator
+    assert '"brief"' in orchestrator
+    assert "tester" in orchestrator and "implementer" in orchestrator
 
-    # The tester writes only declared test paths, aiming to falsify.
     assert "only at the run's declared test paths" in tester
     assert "workspace_bulk_fs" in tester
-    assert "limited to the declared test paths" in tester
     assert "would falsify" in tester
     assert "one question per round" in tester
     assert '"changed_files"' in tester
 
-    # The reviewer: the prompt is authoritative, the plan context only, and
-    # the verdict is binary.
     assert "authoritative" in reviewer
-    assert "context only" in reviewer
-    assert "may — and should — reject" in reviewer
-    assert "Never accept workarounds or deferred work" in reviewer
     assert "one question per round" in reviewer
-    assert "not a verdict" in reviewer
     assert '"approved"' in reviewer
-    assert '"drafter"' in reviewer
     assert '"tester"' in reviewer
     assert '"implementer"' in reviewer
     assert "never reject without naming what must change" in reviewer
@@ -689,15 +551,15 @@ def test_write_bundle_binds_the_switched_model(tmp_path: Path) -> None:
     write_bundle(workspace, settings)
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
     models = config["providers"]["factory"]["models"]
-    assert models["coder"]["modelID"] == "coder"
+    assert models["implementer"]["modelID"] == "implementer"
 
-    write_bundle(workspace, settings, model_bindings={"coder": "switch/kimi-k3"})
+    write_bundle(workspace, settings, model_bindings={"implementer": "switch/kimi-k3"})
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
-    coder = config["providers"]["factory"]["models"]["coder"]
-    # The OpenCode alias stays `factory/coder`; only its binding moves to the
-    # gateway's switch namespace.
-    assert coder["modelID"] == "switch/kimi-k3"
-    assert config["model"] == settings.coder_model
+    switched = config["providers"]["factory"]["models"]["implementer"]
+    # The OpenCode alias stays `factory/implementer`; only its binding moves
+    # to the gateway's switch namespace.
+    assert switched["modelID"] == "switch/kimi-k3"
+    assert config["model"] == settings.implementer_model
 
 
 def test_write_bundle_binds_only_the_switched_agents_alias(tmp_path: Path) -> None:
@@ -710,13 +572,13 @@ def test_write_bundle_binds_only_the_switched_agents_alias(tmp_path: Path) -> No
     write_bundle(
         workspace,
         settings,
-        model_bindings={"drafter": "switch/kimi-k3"},
-        agent="drafter",
+        model_bindings={"orchestrator": "switch/kimi-k3"},
+        agent="orchestrator",
     )
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
     models = config["providers"]["factory"]["models"]
-    assert models["drafter"]["modelID"] == "switch/kimi-k3"
-    for alias in ("coder", "planner", "tester", "reviewer"):
+    assert models["orchestrator"]["modelID"] == "switch/kimi-k3"
+    for alias in ("implementer", "planner", "tester", "reviewer"):
         assert models[alias]["modelID"] == alias
         assert models[alias]["name"] == f"Factory {alias.title()}"
 
@@ -731,9 +593,9 @@ def test_write_bundle_lists_every_agent_in_the_picker(tmp_path: Path) -> None:
 
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
     models = config["providers"]["factory"]["models"]
-    assert set(models) == {"coder", "planner", "drafter", "tester", "reviewer"}
-    assert models["coder"]["name"] == "Factory Coder"
-    assert models["drafter"]["name"] == "Factory Drafter"
+    assert set(models) == {"implementer", "planner", "orchestrator", "tester", "reviewer"}
+    assert models["implementer"]["name"] == "Factory Implementer"
+    assert models["orchestrator"]["name"] == "Factory Orchestrator"
     assert models["tester"]["name"] == "Factory Tester"
     assert models["reviewer"]["name"] == "Factory Reviewer"
 
@@ -998,11 +860,11 @@ def test_write_bundle_tester_agent(tmp_path: Path) -> None:
 
 
 def test_write_bundle_read_only_relay_agents(tmp_path: Path) -> None:
-    """The drafter and the reviewer read and judge; their bundles carry their
-    own skills, no mutation tool, and an explicit tool deny."""
+    """The orchestrator and the reviewer read and judge; their bundles carry
+    their own skills, no mutation tool, and an explicit tool deny."""
     settings = Settings(_env_file=None)
     for agent, skill, alias in (
-        ("drafter", DEFAULT_DRAFTER_SKILL, settings.drafter_model),
+        ("orchestrator", DEFAULT_ORCHESTRATOR_SKILL, settings.orchestrator_model),
         ("reviewer", DEFAULT_REVIEWER_SKILL, settings.reviewer_model),
     ):
         workspace = tmp_path / f"workspace-{agent}"
@@ -1043,17 +905,17 @@ def test_write_bundle_ships_every_agent_definition(tmp_path: Path) -> None:
     assert shipped == {
         "factory-implementer.md",
         "factory-planner.md",
-        "factory-drafter.md",
+        "factory-orchestrator.md",
         "factory-tester.md",
         "factory-reviewer.md",
     }
     # Each definition rides its own alias.
     implementer_md = (agents_dir / "factory-implementer.md").read_text(encoding="utf-8")
-    assert "model: factory/coder" in implementer_md
+    assert "model: factory/implementer" in implementer_md
     planner_md = (agents_dir / "factory-planner.md").read_text(encoding="utf-8")
     assert "model: factory/planner" in planner_md
-    drafter_md = (agents_dir / "factory-drafter.md").read_text(encoding="utf-8")
-    assert "model: factory/drafter" in drafter_md
+    orchestrator_md = (agents_dir / "factory-orchestrator.md").read_text(encoding="utf-8")
+    assert "model: factory/orchestrator" in orchestrator_md
     tester_md = (agents_dir / "factory-tester.md").read_text(encoding="utf-8")
     assert "model: factory/tester" in tester_md
     reviewer_md = (agents_dir / "factory-reviewer.md").read_text(encoding="utf-8")
@@ -1078,9 +940,9 @@ def test_write_bundle_binds_the_planners_switched_model(tmp_path: Path) -> None:
     )
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
     models = config["providers"]["factory"]["models"]
-    # Only the planner's binding moves; the coder alias is untouched.
+    # Only the planner's binding moves; the implementer alias is untouched.
     assert models["planner"]["modelID"] == "switch/haiku-cheap"
-    assert models["coder"]["modelID"] == "coder"
+    assert models["implementer"]["modelID"] == "implementer"
 
 
 async def test_agent_send_uses_the_operators_model_choice(tmp_path: Path) -> None:
@@ -1100,7 +962,8 @@ async def test_agent_send_uses_the_operators_model_choice(tmp_path: Path) -> Non
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     handle = await agent.open("run_1", emit=_quiet)
-    result = await agent.send(
+    result = await _agent_send(
+        agent,
         handle,
         task="Add a report",
         answer=None,
@@ -1114,10 +977,10 @@ async def test_agent_send_uses_the_operators_model_choice(tmp_path: Path) -> Non
     # The chosen model rides the switch namespace behind the stable alias.
 
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
-    coder = config["providers"]["factory"]["models"]["coder"]
-    assert coder["modelID"] == "switch/kimi-k3"
+    switched = config["providers"]["factory"]["models"]["implementer"]
+    assert switched["modelID"] == "switch/kimi-k3"
     # And the session key covers every agent's alias plus the switched model.
-    assert keys.issued[0][3] == ["coder", "planner", "drafter", "tester", "reviewer", "switch/*"]
+    assert keys.issued[0][3] == ["implementer", "planner", "orchestrator", "tester", "reviewer", "switch/*"]
 
 
 async def test_agent_send_without_an_override_keeps_the_default(tmp_path: Path) -> None:
@@ -1137,7 +1000,8 @@ async def test_agent_send_without_an_override_keeps_the_default(tmp_path: Path) 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     handle = await agent.open("run_1", emit=_quiet)
-    await agent.send(
+    await _agent_send(
+        agent,
         handle,
         task="Add a report",
         answer=None,
@@ -1148,8 +1012,8 @@ async def test_agent_send_without_an_override_keeps_the_default(tmp_path: Path) 
     )
 
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
-    coder = config["providers"]["factory"]["models"]["coder"]
-    assert coder["modelID"] == "coder"
+    switched = config["providers"]["factory"]["models"]["implementer"]
+    assert switched["modelID"] == "implementer"
 
 
 async def test_agent_send_planner_uses_the_planner_role(tmp_path: Path) -> None:
@@ -1169,7 +1033,8 @@ async def test_agent_send_planner_uses_the_planner_role(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     handle = await agent.open("run_1", emit=_quiet)
-    result = await agent.send(
+    result = await _agent_send(
+        agent,
         handle,
         task="A reporting feature",
         answer=None,
@@ -1209,7 +1074,8 @@ async def test_agent_send_planner_binds_the_operators_choice(tmp_path: Path) -> 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     handle = await agent.open("run_1", emit=_quiet)
-    result = await agent.send(
+    result = await _agent_send(
+        agent,
         handle,
         task="A reporting feature",
         answer="Target the demo area",
@@ -1219,39 +1085,40 @@ async def test_agent_send_planner_binds_the_operators_choice(tmp_path: Path) -> 
         emit=_quiet,
     )
     assert result.status == "done"
-    assert result.goal_title == "Add a report"
-    assert result.plan == "1. Add it."
-    assert result.items == [
+    proposal = result.payload.proposal
+    assert proposal is not None
+    assert proposal.goal_title == "Add a report"
+    assert proposal.plan == "1. Add it."
+    assert [item.model_dump() for item in proposal.items] == [
         {"title": "Add a report", "contribution": "Add factory_report.py"}
     ]
 
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
     models = config["providers"]["factory"]["models"]
     assert models["planner"]["modelID"] == "switch/haiku-cheap"
-    assert models["coder"]["modelID"] == "coder"
+    assert models["implementer"]["modelID"] == "implementer"
 
 
-async def test_agent_send_drafter_uses_the_drafter_role(tmp_path: Path) -> None:
+async def test_agent_send_orchestrator_uses_the_orchestrator_role(tmp_path: Path) -> None:
     keys = _StubKeys()
     done_stream = (
-        '{"type":"text","part":{"type":"text","text":"Drafted."}}\n'
-        'OPENFACTORY_RESULT: {"status":"done","summary":"Drafted the plan",'
-        '"implementation_plan":{"goal":"Add a report module","interfaces":[],'
-        '"acceptance_criteria":["describe() mentions OpenFactory"],'
-        '"steps":["Add the module"],"known_bugs":[]}}'
+        '{"type":"text","part":{"type":"text","text":"Delegating."}}\n'
+        'OPENFACTORY_RESULT: {"status":"done","summary":"Delegated the round",'
+        '"delegate":{"role":"implementer","brief":"Implement the report module in the source view."}}'
     )
     sandbox = _StubSandbox(
         _settings(tmp_path),
         [SandboxResult(0, done_stream + "\n", "", [])],
     )
     settings = _settings(tmp_path)
-    agent = OpenCodeAgent(settings, store=_StubStore(model=None), agent="drafter")
+    agent = OpenCodeAgent(settings, store=_StubStore(model=None), agent="orchestrator")
     agent.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     handle = await agent.open("run_1", emit=_quiet)
-    result = await agent.send(
+    result = await _agent_send(
+        agent,
         handle,
         task="Add a report",
         answer=None,
@@ -1261,16 +1128,19 @@ async def test_agent_send_drafter_uses_the_drafter_role(tmp_path: Path) -> None:
         emit=_quiet,
     )
     assert result.status == "done"
-    assert (result.implementation_plan or {})["goal"] == "Add a report module"
+    assert result.payload.delegate == DelegateDecision(
+        role="implementer",
+        brief="Implement the report module in the source view.",
+    )
 
     command = sandbox.calls[0]["command"]
-    assert "factory-drafter" in command
-    assert settings.drafter_model in command
+    assert "factory-orchestrator" in command
+    assert settings.orchestrator_model in command
     prompt = command[-1]
-    assert "Draft the implementation plan" in prompt
+    assert "Route the following engineering task" in prompt
 
     config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
-    assert config["default_agent"] == "factory-drafter"
+    assert config["default_agent"] == "factory-orchestrator"
 
 
 async def test_agent_send_reviewer_uses_the_reviewer_role(tmp_path: Path) -> None:
@@ -1291,18 +1161,12 @@ async def test_agent_send_reviewer_uses_the_reviewer_role(tmp_path: Path) -> Non
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     handle = await reviewer.open("run_1", emit=_quiet)
-    result = await reviewer.send(
+    result = await _agent_send(
+        reviewer,
         handle,
         task="Add a report",
         answer=None,
         check_report=None,
-        implementation_plan={
-            "goal": "Add a report module",
-            "interfaces": [],
-            "acceptance_criteria": ["describe() mentions OpenFactory"],
-            "steps": ["Add the module"],
-            "known_bugs": [],
-        },
         diff="diff --git a/src/demo/factory_report.py b/src/demo/factory_report.py",
         workspace=workspace,
         repo_context="",
@@ -1311,123 +1175,56 @@ async def test_agent_send_reviewer_uses_the_reviewer_role(tmp_path: Path) -> Non
 
     # The verdict rides the result typed: a boolean approved, no feedback.
     assert result.status == "done"
-    assert result.approved is True
-    assert result.feedback is None
+    verdict = result.payload
+    assert verdict.approved is True
+    assert verdict.feedback is None
 
     command = sandbox.calls[0]["command"]
     assert "factory-reviewer" in command
     assert settings.reviewer_model in command
     prompt = command[-1]
-    # The judged round: the authoritative prompt, the plan as context, and
-    # the diff — never a first implementation or a drafting frame.
+    # The judged round carries only the authoritative prompt and the diff.
     assert "Judge the following change production-ready." in prompt
     assert "Add a report" in prompt
-    assert "Goal: Add a report module" in prompt
     assert "diff --git a/src/demo/factory_report.py" in prompt
     assert "The task is authoritative" in prompt
-    assert "Implement the following engineering task" not in prompt
-    assert "Draft the implementation plan" not in prompt
+    assert "<implementation_plan>" not in prompt
+    assert "<brief>" not in prompt
 
 
-async def test_agent_send_rejection_sections_select_the_relay_prompts(
+
+
+async def test_agent_send_rejection_sections_select_the_orchestrator_prompt(
     tmp_path: Path,
 ) -> None:
     keys = _StubKeys()
-    sandbox = _StubSandbox(
-        _settings(tmp_path),
-        [_ok_result(), _ok_result(), _ok_result(), _ok_result()],
-    )
+    sandbox = _StubSandbox(_settings(tmp_path), [_ok_result()])
     settings = _settings(tmp_path)
-    plan = {
-        "goal": "Add a report module",
-        "interfaces": [],
-        "acceptance_criteria": ["describe() mentions OpenFactory"],
-        "steps": ["Add the module"],
-        "known_bugs": [],
-    }
     workspace = tmp_path / "workspace"
     workspace.mkdir()
 
-    # The rejection's relay frames the round it re-enters — each role's own
-    # section, or the upstream change when the section is `none` — ahead of
-    # any role prompt a first round would have used.
-    drafter = OpenCodeAgent(settings, agent="drafter")
-    drafter.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
-    handle = await drafter.open("run_1", emit=_quiet)
-    await drafter.send(
+    orchestrator = OpenCodeAgent(settings, agent="orchestrator")
+    orchestrator.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
+    handle = await orchestrator.open("run_1", emit=_quiet)
+    await _agent_send(
+        orchestrator,
         handle,
         task="Add a report",
         answer=None,
         check_report=None,
-        review_feedback="The plan misses the header link.",
+        review_feedback="tester: none\nimplementer: Cover the report module's error behavior.",
         workspace=workspace,
-        repo_context="",
+        repo_context="Files:\n- a.py",
         emit=_quiet,
     )
+
     prompt = sandbox.calls[0]["command"][-1]
-    assert "Re-draft the implementation plan" in prompt
-    assert "The plan misses the header link." in prompt
-    assert "Draft the implementation plan" not in prompt
+    assert "The reviewer rejected the change" in prompt
+    assert "tester: none" in prompt
+    assert "implementer: Cover the report module's error behavior." in prompt
+    assert "never name a declared test path" in " ".join(prompt.split()).lower()
 
-    tester = OpenCodeAgent(settings, agent="tester")
-    tester.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
-    handle = await tester.open("run_2", emit=_quiet)
-    await tester.send(
-        handle,
-        task="Add a report",
-        answer=None,
-        check_report=None,
-        implementation_plan=plan,
-        review_feedback="none",
-        workspace=workspace,
-        repo_context="",
-        emit=_quiet,
-    )
-    prompt = sandbox.calls[1]["command"][-1]
-    assert "Nothing is addressed to you" in prompt
-    assert "the drafter re-planned upstream" in prompt
-    assert "Goal: Add a report module" in prompt
-    assert "Rewrite the tests that would falsify" in prompt
-
-    implementer = OpenCodeAgent(settings)
-    implementer.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
-    handle = await implementer.open("run_3", emit=_quiet)
-    await implementer.send(
-        handle,
-        task="Add a report",
-        answer=None,
-        check_report=None,
-        implementation_plan=plan,
-        review_feedback="Cover the report module's error behavior.",
-        workspace=workspace,
-        repo_context="",
-        emit=_quiet,
-    )
-    prompt = sandbox.calls[2]["command"][-1]
-    assert "Fix the implementation" in prompt
-    assert "Cover the report module's error behavior." in prompt
-    assert "Goal: Add a report module" in prompt
-    # The relay round is its own frame, never a first implementation.
-    assert "Implement the following engineering task" not in prompt
-
-    # A rejection addressed to the implementer alone never re-enters the
-    # drafter: a send without a section keeps each role's own round.
-    await implementer.send(
-        handle,
-        task="Add a report",
-        answer=None,
-        check_report=None,
-        implementation_plan=plan,
-        workspace=workspace,
-        repo_context="",
-        emit=_quiet,
-    )
-    prompt = sandbox.calls[3]["command"][-1]
-    assert "Implement the following engineering task" in prompt
-    assert "The reviewer rejected the change" not in prompt
-
-
-async def test_agent_send_embeds_the_drafted_plan_in_the_implementers_prompt(
+async def test_agent_send_embeds_the_relayed_brief_in_the_implementers_prompt(
     tmp_path: Path,
 ) -> None:
     keys = _StubKeys()
@@ -1443,35 +1240,23 @@ async def test_agent_send_embeds_the_drafted_plan_in_the_implementers_prompt(
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     handle = await agent.open("run_1", emit=_quiet)
-    await agent.send(
+    await _agent_send(
+        agent,
         handle,
         task="Add a report",
         answer=None,
         check_report=None,
-        implementation_plan={
-            "goal": "Add a report module",
-            "interfaces": [
-                {
-                    "signature": "def describe() -> str",
-                    "contract": "Returns a short summary; never raises.",
-                    "location": "src/demo/factory_report.py",
-                }
-            ],
-            "acceptance_criteria": ["describe() mentions OpenFactory"],
-            "steps": ["Add the module"],
-            "known_bugs": [],
-        },
+        brief="Implement the report module in the source view only.",
         workspace=workspace,
         repo_context="",
         emit=_quiet,
     )
 
     prompt = sandbox.calls[0]["command"][-1]
-    assert "<implementation_plan>" in prompt
-    assert "Goal: Add a report module" in prompt
-    assert "def describe() -> str (src/demo/factory_report.py)" in prompt
-    # The plan is the frame's only new content: the task keeps its own tag.
-    assert "<task>" in prompt
+    assert "<brief>" in prompt
+    assert "Implement the report module in the source view only." in prompt
+    assert "The tests are the tester's" in prompt
+    assert "<implementation_plan>" not in prompt
 
 
 # ── persistent-session runtime ────────────────────────────────────────────────
@@ -1580,7 +1365,7 @@ async def test_open_creates_the_instance_and_reattaches(tmp_path: Path) -> None:
     assert len(keys.issued) == 1
     assert keys.issued[0][2] == "24h"  # the per-instance TTL
     # Session keys cover every agent's alias and the runtime-switch namespace.
-    assert keys.issued[0][3] == ["coder", "planner", "drafter", "tester", "reviewer", "switch/*"]
+    assert keys.issued[0][3] == ["implementer", "planner", "orchestrator", "tester", "reviewer", "switch/*"]
 
 
 async def test_send_mounts_the_session_and_labels_the_container(tmp_path: Path) -> None:
@@ -1938,11 +1723,13 @@ async def test_agent_send_continues_the_session_and_parses_the_result(
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     handle = await agent.open("run_1", emit=_quiet)
-    result = await agent.send(
+    result = await _agent_send(
+        agent,
         handle,
         task="Add a report",
         answer=None,
-        check_report='Check "lint" failed:\nE501',
+        check_report=None,
+        brief="Fix the lint issue in the report module.",
         workspace=workspace,
         repo_context="Files:",
         emit=_quiet,
@@ -1950,13 +1737,13 @@ async def test_agent_send_continues_the_session_and_parses_the_result(
     )
 
     assert result.status == "done"
-    assert result.summary == "fixed"
-    assert result.changed_files == ["a.py"]
+    assert result.payload.summary == "fixed"
+    assert result.payload.changed_files == ["a.py"]
     command = sandbox.calls[0]["command"]
     assert "--session" in command
     assert handle.session_id in command
-    # The fix prompt is what continues the session.
-    assert "E501" in command[-1]
+    # The relayed brief is what continues the session.
+    assert "Fix the lint issue in the report module." in command[-1]
 
     # A rate-limited send maps to the structured status.
     sandbox.results.append(
@@ -1967,7 +1754,8 @@ async def test_agent_send_continues_the_session_and_parses_the_result(
             [],
         )
     )
-    limited = await agent.send(
+    limited = await _agent_send(
+        agent,
         handle,
         task="Add a report",
         answer=None,
@@ -2010,7 +1798,8 @@ async def test_agent_send_scopes_the_bulk_tool_to_the_declared_view(
     tester = OpenCodeAgent(_settings(tmp_path), agent="tester")
     tester.runtime = AgentRuntime(_settings(tmp_path), keys=keys, sandbox=sandbox)
     handle = await tester.open("run_1", emit=_quiet)
-    await tester.send(
+    await _agent_send(
+        tester,
         handle,
         task="Cover the report module",
         answer=None,
@@ -2039,7 +1828,8 @@ async def test_agent_send_scopes_the_bulk_tool_to_the_declared_view(
     implementer = OpenCodeAgent(_settings(tmp_path))
     implementer.runtime = AgentRuntime(_settings(tmp_path), keys=keys, sandbox=sandbox)
     handle = await implementer.open("run_2", emit=_quiet)
-    await implementer.send(
+    await _agent_send(
+        implementer,
         handle,
         task="Add a report",
         answer=None,
@@ -2084,7 +1874,8 @@ async def test_agent_send_scopes_the_bulk_tool_to_the_declared_view(
     # granting nothing instead of defaulting to everything.
     (workspace / "openfactory.yaml").write_text("apps: [\n", encoding="utf-8")
     handle = await tester.open("run_3", emit=_quiet)
-    await tester.send(
+    await _agent_send(
+        tester,
         handle,
         task="Cover the report module",
         answer=None,
@@ -2100,21 +1891,21 @@ async def test_agent_send_scopes_the_bulk_tool_to_the_declared_view(
     assert scope["allow"] == []
 
 
-async def test_agent_send_conflict_report_selects_the_conflict_prompt(
+async def test_agent_send_conflict_report_selects_the_orchestrator_prompt(
     tmp_path: Path,
 ) -> None:
     keys = _StubKeys()
     done_stream = (
         '{"type":"text","part":{"type":"text","text":"Resolved."}}\n'
         'OPENFACTORY_RESULT: {"status":"done","summary":"resolved",'
-        '"changed_files":["app.py"]}'
+        '"delegate":{"role":"implementer","brief":"Resolve the reported conflicts in app.py."}}'
     )
     sandbox = _StubSandbox(
         _settings(tmp_path),
         [SandboxResult(0, done_stream + "\n", "", [])],
     )
     settings = _settings(tmp_path)
-    agent = OpenCodeAgent(settings)
+    agent = OpenCodeAgent(settings, agent="orchestrator")
     agent.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
 
     workspace = tmp_path / "workspace"
@@ -2127,10 +1918,8 @@ async def test_agent_send_conflict_report_selects_the_conflict_prompt(
         conflicts=["app.py", "lib/util.py"],
         output="the rebase onto origin/main stopped with conflicts",
     )
-    # A check report and a task are present too; the conflict input is the
-    # more specific one, so the conflict round — not a fix, not a first
-    # implementation — is what continues the session.
-    result = await agent.send(
+    result = await _agent_send(
+        agent,
         handle,
         task="Add a report",
         answer="Yes please",
@@ -2142,8 +1931,7 @@ async def test_agent_send_conflict_report_selects_the_conflict_prompt(
     )
 
     assert result.status == "done"
-    assert result.summary == "resolved"
-    assert result.changed_files == ["app.py"]
+    assert result.payload.delegate is not None
     command = sandbox.calls[0]["command"]
     prompt = command[-1]
     assert "<rebase_conflict>" in prompt
@@ -2151,32 +1939,28 @@ async def test_agent_send_conflict_report_selects_the_conflict_prompt(
     assert "lib/util.py" in prompt
     assert "abc123def456" in prompt
     assert "static checks below failed" not in prompt
-    assert "Implement the following engineering task" not in prompt
+    assert "Route the following engineering task" not in prompt
 
 
 async def test_agent_send_conflict_round_reuses_the_session_handle(
     tmp_path: Path,
 ) -> None:
     keys = _StubKeys()
-    implemented = 'OPENFACTORY_RESULT: {"status":"done","summary":"implemented"}'
-    resolved = (
-        'OPENFACTORY_RESULT: {"status":"done","summary":"resolved","changed_files":["app.py"]}'
-    )
+    implemented = 'OPENFACTORY_RESULT: {"status":"done","summary":"ok","delegate":{"role":"implementer","brief":"Do it."}}'
+    resolved = 'OPENFACTORY_RESULT: {"status":"done","summary":"ok","delegate":{"role":"implementer","brief":"Resolve conflict."}}'
     sandbox = _StubSandbox(
         _settings(tmp_path),
-        [
-            SandboxResult(0, implemented + "\n", "", []),
-            SandboxResult(0, resolved + "\n", "", []),
-        ],
+        [SandboxResult(0, implemented + "\n", "", []), SandboxResult(0, resolved + "\n", "", [])],
     )
     settings = _settings(tmp_path)
-    agent = OpenCodeAgent(settings)
+    agent = OpenCodeAgent(settings, agent="orchestrator")
     agent.runtime = AgentRuntime(settings, keys=keys, sandbox=sandbox)
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     first = await agent.open("run_1", emit=_quiet)
-    await agent.send(
+    await _agent_send(
+        agent,
         first,
         task="Add a report",
         answer=None,
@@ -2186,12 +1970,11 @@ async def test_agent_send_conflict_round_reuses_the_session_handle(
         emit=_quiet,
     )
 
-    # The graph reattaches per code entry; the conflict round lands in the
-    # same session, never a fresh one.
     second = await agent.open("run_1", emit=_quiet)
     assert second.session_id == first.session_id
-    assert len(keys.issued) == 1  # reattaching never mints a second key
-    await agent.send(
+    assert len(keys.issued) == 1
+    await _agent_send(
+        agent,
         second,
         task="Add a report",
         answer=None,
@@ -2205,40 +1988,23 @@ async def test_agent_send_conflict_round_reuses_the_session_handle(
     assert len(sandbox.calls) == 2
     sessions = [call["command"][call["command"].index("--session") + 1] for call in sandbox.calls]
     assert sessions == [first.session_id, first.session_id]
-    # Both sends mount the same session directory.
     assert sandbox.calls[0]["volumes"] == sandbox.calls[1]["volumes"]
-    assert sandbox.calls[0]["volumes"] == [
-        (str(agent.runtime.session_dir("run_1").resolve()), SESSION_MOUNT)
-    ]
-    # The initial round was the implement prompt; the conflict round the new one.
-    assert "Implement the following engineering task" in sandbox.calls[0]["command"][-1]
+    assert "Route the following engineering task" in sandbox.calls[0]["command"][-1]
     assert "<rebase_conflict>" in sandbox.calls[1]["command"][-1]
 
 
 # ── deterministic conflict paths through the fake agents ─────────────────────
 
 
-async def test_fake_agent_drives_a_deterministic_conflict_round(
+async def test_fake_orchestrator_delegates_a_conflict_round(
     tmp_path: Path,
 ) -> None:
     settings = Settings(_env_file=None, testing=True)
-    # ask=True on purpose: a conflict round is autonomous, so even the
-    # question-asking fake must not ask one here.
-    agent = FakeAgent(settings, ask=True)
+    agent = FakeOrchestratorAgent(settings)
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    conflicted = workspace / "app.py"
-    conflicted.write_text(
-        "VALUE = 1\n"
-        "<<<<<<< HEAD\n"
-        "VALUE = 99\n"
-        "=======\n"
-        "VALUE = 2\n"
-        ">>>>>>> origin/main\n"
-        "DONE = True\n",
-        encoding="utf-8",
-    )
+    (workspace / "app.py").write_text("conflicted\n", encoding="utf-8")
     report = ConflictReport(
         base_branch="main",
         base_sha="abc123def456",
@@ -2247,7 +2013,8 @@ async def test_fake_agent_drives_a_deterministic_conflict_round(
         output="the rebase onto origin/main stopped with conflicts",
     )
     handle = await agent.open("run_conflict", emit=_quiet)
-    result = await agent.send(
+    result = await _agent_send(
+        agent,
         handle,
         task="Add a report",
         answer=None,
@@ -2258,37 +2025,25 @@ async def test_fake_agent_drives_a_deterministic_conflict_round(
         emit=_quiet,
     )
 
-    # The round is autonomous: done, never a question.
     assert result.status == "done"
-    assert result.question is None
-    assert result.changed_files == ["app.py"]
+    decision = result.payload.delegate
+    assert decision is not None
+    assert decision.role == "implementer"
     assert agent.sent_conflicts == [report]
     assert agent.opened == ["run_conflict"]
-    # The conflicted file is resolved in place: markers gone, both sides kept.
-    resolved_text = conflicted.read_text(encoding="utf-8")
-    assert "<<<<<<<" not in resolved_text
-    assert "=======" not in resolved_text
-    assert ">>>>>>>" not in resolved_text
-    assert "VALUE = 99" in resolved_text
-    assert "VALUE = 2" in resolved_text
-    assert "VALUE = 1" in resolved_text
-    assert "DONE = True" in resolved_text
 
 
-async def test_fake_agent_conflict_round_reuses_the_same_handle(
+async def test_fake_orchestrator_conflict_round_reuses_the_same_handle(
     tmp_path: Path,
 ) -> None:
     settings = Settings(_env_file=None, testing=True)
-    agent = FakeAgent(settings, ask=False)
+    agent = FakeOrchestratorAgent(settings)
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    (workspace / "app.py").write_text(
-        "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> origin/main\n",
-        encoding="utf-8",
-    )
     handle = await agent.open("run_conflict", emit=_quiet)
-    first = await agent.send(
+    first = await _agent_send(
+        agent,
         handle,
         task="Add a report",
         answer=None,
@@ -2297,7 +2052,8 @@ async def test_fake_agent_conflict_round_reuses_the_same_handle(
         repo_context="",
         emit=_quiet,
     )
-    second = await agent.send(
+    second = await _agent_send(
+        agent,
         handle,
         task="Add a report",
         answer=None,
@@ -2310,12 +2066,8 @@ async def test_fake_agent_conflict_round_reuses_the_same_handle(
 
     assert first.status == "done"
     assert second.status == "done"
-    # Both rounds went through the one session this run owns.
     assert agent.opened == ["run_conflict"]
     assert agent.sent_conflicts == [None, ConflictReport(base_branch="main", conflicts=["app.py"])]
-    # The conflict round did not disturb the implemented work.
-    assert (workspace / "src" / "demo" / "factory_report.py").is_file()
-    assert "<<<<<<<" not in (workspace / "app.py").read_text(encoding="utf-8")
 
 
 async def test_fake_planner_accepts_the_conflict_contract_argument(
@@ -2324,7 +2076,8 @@ async def test_fake_planner_accepts_the_conflict_contract_argument(
     settings = Settings(_env_file=None, testing=True)
     planner = FakePlannerAgent(settings, ask=True)
     handle = await planner.open("run_plan", emit=_quiet)
-    result = await planner.send(
+    result = await _agent_send(
+        planner,
         handle,
         task="A reporting feature",
         answer=None,

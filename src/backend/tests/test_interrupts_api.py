@@ -43,9 +43,9 @@ async def given_a_pending_clarify(store: Store, run_id: str) -> str:
     clarify = await store.create_interrupt(
         run_id,
         InterruptKind.CLARIFY,
-        "The drafter needs a clarification",
-        body="Which module should the report live in?",
-        payload={"kind": "clarify", "agent": "drafter", "return_to": "draft"},
+        "The orchestrator needs a clarification",
+        body="Which agent should resolve the conflict?",
+        payload={"kind": "clarify", "agent": "orchestrator", "return_to": "orchestrator"},
     )
     return clarify.id
 

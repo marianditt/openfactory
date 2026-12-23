@@ -112,23 +112,23 @@ describe("InterruptPanel", () => {
   });
 
   it("answers a role-tagged clarification with free text, addressed to its asker", async () => {
-    // given a pending clarify from the drafter — no choice buttons, just
-    // the drafter's own question
+    // given a pending clarify from the orchestrator — no choice buttons,
+    // just the orchestrator's own question
     renderPanel([
       anInterrupt({
         id: "int_clarify",
         kind: "clarify",
-        title: "The drafter needs a clarification",
-        body: "Which module should the report live in?",
-        payload: { kind: "clarify", agent: "drafter", return_to: "draft" },
+        title: "The orchestrator needs a clarification",
+        body: "Which delegate should resolve this?",
+        payload: { agent: "orchestrator", return_to: "orchestrator" },
       }),
     ]);
 
     // then the input says who the human is answering
-    const answer = screen.getByPlaceholderText("Answer the drafter…");
+    const answer = screen.getByPlaceholderText("Answer the orchestrator…");
     expect(screen.queryByRole("button", { name: /Continue|Cancel/ })).toBeNull();
 
-    // when the human answers the drafter directly
+    // when the human answers the orchestrator directly
     fireEvent.change(answer, { target: { value: "Target the demo module." } });
     fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
 
@@ -171,21 +171,6 @@ describe("InterruptPanel", () => {
     expect(screen.getByRole("link", { name: /PR #9/ }).getAttribute("href")).toBe(
       "https://example.test/pull/9",
     );
-  });
-
-  it("reveals the proposed plan behind a toggle", () => {
-    // given a PR review carrying a multi-line plan
-    const plan = "1. Add pagination\n2. Cover it with tests";
-    renderPanel([aPrReview({ payload: { plan } })]);
-    // Plans are free-form text with their own line breaks, so match them as
-    // written: testing-library's default normalization collapses whitespace,
-    // which makes the exact multi-line string unfindable.
-    const asWritten = { normalizer: (text: string) => text };
-
-    // then the plan is hidden until asked for
-    expect(screen.queryByText(plan, asWritten)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /proposed plan/ }));
-    expect(screen.getByText(plan, asWritten)).toBeTruthy();
   });
 
   it("links back to the run from the inbox scope", () => {

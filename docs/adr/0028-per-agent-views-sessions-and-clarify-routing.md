@@ -1,6 +1,6 @@
 # ADR 0028 — Per-agent views and sessions, and role-tagged clarifications
 
-- Status: Accepted
+- Status: Accepted (amended 2026-12-23 by ADR 0029: the drafter is replaced by the orchestrator)
 - Date: 2026-12-21
 
 ## Context
@@ -10,7 +10,7 @@ that was right while one implementer owned the whole run. ADR 0026's relay break
 both halves of that assumption. One shared session would let every role read every
 other role's conversation: the implementer would see the tests written to falsify
 it, the tester would see the implementation its tests must stay unbiased against,
-and the drafter's drafting chatter would ride along into coding rounds — the
+and the orchestrator's routing chatter would ride along into coding rounds — the
 information barrier (ADR 0027) would exist in the tooling and die in the context
 window.
 
@@ -53,7 +53,7 @@ its model.**
   either.
 
 - **`clarify` is role-tagged.** The implement workflow's question interrupt is a
-  new kind, `clarify`, whose payload names `agent` (drafter, tester, implementer,
+  new kind, `clarify`, whose payload names `agent` (orchestrator, tester, implementer,
   reviewer — the card says who is asking) and `return_to` (the asking role's node).
   On resume, the `clarify` node routes the answer back into **the asking role's
   own session** — the same send, the same conversation — and no other agent ever
@@ -74,7 +74,7 @@ its model.**
 
 - ADR 0014's "one session per run" becomes "one session per (run, agent)"; the
   close/reconciler semantics carry over unchanged, applied per role directory.
-- Gateway tokens must be scoped to every role's alias (coder, planner, drafter,
+- Gateway tokens must be scoped to every role's alias (coder, planner, orchestrator,
   tester, reviewer) plus `switch/*` (`KEY_MODELS`), since any role's session can be
   open at any time.
 - The cockpit can finally render the question honestly: the clarify card names the

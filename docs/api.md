@@ -66,7 +66,7 @@ so merging it closes the issue. `null` for prompt-dispatched runs and all plan r
 {
   "id": "int_...",
   "run_id": "run_...",
-  "kind": "agent_question|clarify|graph_decision|pr_review",
+  "kind": "agent_question|clarify|escalation|plan_confirm|pr_review",
   "title": "string",
   "body": "string|null",
   "payload": { },
@@ -115,11 +115,8 @@ readiness.
   "github_configured": true,
   "pr_review": true,
   "virtual_keys": true,
-  "agents": ["implementer", "drafter", "tester", "reviewer", "planner"],
-  "static_check_command": "",
-  "checks_auto": false,
-  "escalation_threshold": 3,
-  "checks_attempts": 1,
+  "agents": ["implementer", "orchestrator", "tester", "reviewer", "planner"],
+  "attempts": 3,
   "ready": true,
   "missing": [],
   "runtime_connected": true,
@@ -133,8 +130,11 @@ readiness.
 `/api/agents`. `model` is the implementer's effective model (the database choice if the
 operator switched one, else the connector default). Agent model selection is per-agent via
 `/api/agents`.
-Static checks are configured per repository via `/api/repo-checks` (discover/edit/save); the legacy
-`static_check_command`/`checks_auto` fields remain as fallback for repos with no saved check config.
+`attempts` is the `OPENFACTORY_ATTEMPTS` bound: every automatic loop-back (failed checks,
+failed tests, reviewer rejection, stopped rebase) spends one attempt and the `escalation`
+interrupt asks the human once it is reached; a clarifying question never counts.
+Static checks are configured per repository via `/api/repo-checks` (discover/edit/save); with
+no saved config, the manifest's `checks:` entries are the whole gate.
 `ready` is true only when a repository and an agent runtime are both connected; `missing` names the
 requirement ids (`agent_runtime`, `repository`).
 
@@ -176,9 +176,9 @@ the database choice if the operator switched one, else the connector default.
     }
   },
   {
-    "name": "drafter",
-    "skill": "# OpenFactory drafter contract\n\nYou are the drafter inside OpenFactory…",
-    "model": { "current": "claude-opus-5", "default": "claude-opus-5", "available": ["…"] }
+    "name": "orchestrator",
+    "skill": "# OpenFactory orchestrator contract\n\nYou are the orchestrator inside OpenFactory…",
+    "model": { "current": "claude-haiku-5-5", "default": "claude-haiku-5-5", "available": ["…"] }
   },
   {
     "name": "tester",
@@ -201,9 +201,9 @@ the database choice if the operator switched one, else the connector default.
   }
 ]
 ```
-The drafter, tester, implementer, and reviewer run the `implement` workflow as a relay;
-the planner runs the `plan` workflow's interview. Each rides its own gateway alias
-(`factory/coder` for the implementer, `factory/drafter`, `factory/tester`,
+The orchestrator, tester, implementer, and reviewer run the `implement` workflow as a
+relay; the planner runs the `plan` workflow's interview. Each rides its own gateway alias
+(`factory/orchestrator`, `factory/tester`, `factory/implementer` for the implementer,
 `factory/reviewer`, `factory/planner`) behind its own default model, switchable per agent.
 
 ### `PUT /api/agents/{name}/model`
@@ -250,7 +250,7 @@ Request:
 feature idea, not a coding assignment: the planner agent interviews the human (one question
 per round, through `agent_question` interrupts), proposes a plan — a titled goal, a brief
 numbered outline, one item per step — and, after the human confirms through the
-`graph_decision` interrupt (`File the issues` / `Keep refining`), files one issue per item on
+`plan_confirm` interrupt (`File the issues` / `Keep refining`), files one issue per item on
 the configured issue tracker (`OPENFACTORY_ISSUE_TRACKER`, GitHub today): a GitHub-safe
 label derived from the goal title as each issue's label, the outline as its
 introduction, the item's contribution as its in-scope section, and every other
@@ -314,7 +314,7 @@ Response: `200` + updated `Interrupt`. `409` if not pending.
 The question kinds — `clarify` (implement runs: role-tagged, the payload's `agent`
 names who asked and `return_to` where the answer goes) and `agent_question` (plan
 interviews) — take any free-text answer; it is consumed by the asking agent.
-Decision interrupts (`pr_review`, `graph_decision`) take **only one of their listed
+Decision interrupts (`pr_review`, `escalation`, `plan_confirm`) take **only one of their listed
 `choices`** (exactly, e.g. `"Reject and close"`, the escalation's `"Continue"` /
 `"Cancel"`, or the plan confirm's `"File the issues"` /
 `"Keep refining"`); anything else is refused with `409` and the interrupt stays pending.
@@ -394,7 +394,7 @@ manual action for the
 case where the checks or their infrastructure, not the change, were broken. The run
 rebases onto the latest base (picking up any fix) and runs checks, tests, and the
 agent review again,
-*without* returning to any agent and *without* resetting the failure count: a failing
+*without* returning to any agent and *without* resetting the attempt count: a failing
 gate or a rejection escalates again immediately; a passing one publishes as usual.
 `202` + `Run`
 (requeued, status `queued`).
@@ -463,10 +463,11 @@ Standard FastAPI status codes (400/404/409/503).
   `agent_question`, where the answer goes to the asking agent's own session.
 - Implement runs pause on three shapes: a role-tagged `clarify` (payload `agent` +
   `return_to`; the answer returns to the asking relay agent's session), the
-  escalation `graph_decision` (payload `origin` — `checks`, `tests`, or `reviewer` —
+  `escalation` decision (payload `origin` — `checks`, `tests`, `reviewer`, or
+  `conflicts` —
   with `choices` `Continue` / `Cancel`, `Cancel` the destructive one), and `pr_review`.
 - Plan runs pause on the same two shapes: `agent_question` for interview questions and
-  revision feedback, and a `graph_decision` whose `choices` are `File the issues` /
+  revision feedback, and a `plan_confirm` whose `choices` are `File the issues` /
   `Keep refining` (nothing destructive). The `file` phase emits one `issue.created` per
   issue and the success path emits a final `run.issues` summary — the plan workflow's
   counterpart of the implementer's `artifact.updated`.
