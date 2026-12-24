@@ -106,53 +106,90 @@ def factory_readiness(settings: Settings) -> FactoryReadiness:
     )
 
 
-def _seed(settings: Settings) -> dict[str, str]:
-    """Adopt an existing manifest/env configuration on first boot."""
-    return {
-        KEY_AGENT_RUNTIME: settings.agent_runtime,
-        KEY_REPO_CONNECTOR: settings.repo_connector,
-        KEY_REPO_DEFAULT: settings.repo_default or "",
-        KEY_REPO_BRANCH: settings.repo_default_branch or "",
-        KEY_PR_REVIEW: "1" if settings.pr_review else "0",
-        KEY_MODEL_CONNECTOR: settings.model_connector,
-        KEY_MODEL_BASE_URL: settings.zen_base_url,
-        KEY_MODEL_IMPLEMENTER: settings.zen_implementer_model,
-        KEY_MODEL_PLANNER: settings.zen_planner_model,
-        KEY_MODEL_ORCHESTRATOR: settings.zen_orchestrator_model,
-        KEY_MODEL_TESTER: settings.zen_tester_model,
-        KEY_MODEL_REVIEWER: settings.zen_reviewer_model,
-    }
+def _env_secrets(path: Path) -> dict[str, str | None]:
+    """Read secret fields written by cockpit setup from the generated .env.
+
+    Secrets are write-only: they live in `.env` (or the process environment
+    already captured in `settings`), never in SQLite. Reading the file on each
+    snapshot lets a cockpit secret change take effect without mutating the
+    settings object any caller holds.
+    """
+    if not path.is_file():
+        return {}
+    pairs: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key, _, value = stripped.partition("=")
+            pairs[key.strip()] = value.strip()
+    updates: dict[str, str | None] = {}
+    for field, env_name in (
+        ("opencode_api_key", "OPENCODE_API_KEY"),
+        ("openai_api_key", "OPENFACTORY_OPENAI_API_KEY"),
+        ("github_token", "OPENFACTORY_GITHUB_TOKEN"),
+    ):
+        if env_name in pairs:
+            updates[field] = pairs[env_name] or None
+    return updates
 
 
-async def hydrate_factory_settings(settings: Settings, store: Store) -> None:
-    """Make the database the authority for non-secret setup choices.
+async def seed_factory_settings(settings: Settings, store: Store) -> None:
+    """Adopt an existing manifest/env configuration on first boot.
 
-    On a factory that predates cockpit setup the database has no rows yet; seed
-    it from the manifest/env so existing installs are auto-adopted instead of
-    being forced through setup again.
+    Only called explicitly at startup when the database has no setup rows;
+    afterwards SQLite is the authority for non-secret choices.
+    """
+    if await store.get_factory_settings():
+        return
+    await store.set_factory_settings(
+        {
+            KEY_AGENT_RUNTIME: settings.agent_runtime,
+            KEY_REPO_CONNECTOR: settings.repo_connector,
+            KEY_REPO_DEFAULT: settings.repo_default or "",
+            KEY_REPO_BRANCH: settings.repo_default_branch or "",
+            KEY_PR_REVIEW: "1" if settings.pr_review else "0",
+            KEY_MODEL_CONNECTOR: settings.model_connector,
+            KEY_MODEL_BASE_URL: settings.zen_base_url,
+            KEY_MODEL_IMPLEMENTER: settings.zen_implementer_model,
+            KEY_MODEL_PLANNER: settings.zen_planner_model,
+            KEY_MODEL_ORCHESTRATOR: settings.zen_orchestrator_model,
+            KEY_MODEL_TESTER: settings.zen_tester_model,
+            KEY_MODEL_REVIEWER: settings.zen_reviewer_model,
+        }
+    )
+
+
+async def effective_settings(settings: Settings, store: Store) -> Settings:
+    """Build a fresh settings snapshot with the database as the authority.
+
+    Non-secret setup choices live in SQLite; secrets and operational paths live
+    in the environment/.env. Nothing is mutated in place: every call returns a
+    new snapshot, so cockpit switches take effect without process-global state.
     """
     stored = await store.get_factory_settings()
-    if not stored:
-        await store.set_factory_settings(_seed(settings))
-        return
-    settings.agent_runtime = stored.get(KEY_AGENT_RUNTIME, settings.agent_runtime)
-    settings.repo_connector = stored.get(KEY_REPO_CONNECTOR, settings.repo_connector)
-    settings.repo_default = stored.get(KEY_REPO_DEFAULT) or None
-    settings.repo_default_branch = stored.get(KEY_REPO_BRANCH) or None
-    settings.pr_review = stored.get(KEY_PR_REVIEW, "1" if settings.pr_review else "0") == "1"
-    # Databases created before cockpit-switchable presets carry no model rows;
-    # the manifest/env values stay in force for those.
-    settings.model_connector = stored.get(KEY_MODEL_CONNECTOR, settings.model_connector)
-    if stored.get(KEY_MODEL_BASE_URL):
-        settings.zen_base_url = stored[KEY_MODEL_BASE_URL]
-    if stored.get(KEY_MODEL_IMPLEMENTER):
-        settings.zen_implementer_model = stored[KEY_MODEL_IMPLEMENTER]
-    for model_key, _env_name in PLANNER_CLASS_AGENTS.values():
-        if stored.get(model_key):
-            setattr(settings, model_key, stored[model_key])
-    for model_key, _env_name in JUDGMENT_CLASS_AGENTS.values():
-        if stored.get(model_key):
-            setattr(settings, model_key, stored[model_key])
+    updates: dict[str, object] = _env_secrets(settings.env_file_path)
+    if stored:
+        updates.update(
+            {
+                "agent_runtime": stored.get(KEY_AGENT_RUNTIME, settings.agent_runtime),
+                "repo_connector": stored.get(KEY_REPO_CONNECTOR, settings.repo_connector),
+                "repo_default": stored.get(KEY_REPO_DEFAULT) or None,
+                "repo_default_branch": stored.get(KEY_REPO_BRANCH) or None,
+                "pr_review": stored.get(KEY_PR_REVIEW, "1" if settings.pr_review else "0") == "1",
+                # Databases created before cockpit-switchable presets carry no
+                # model rows; the manifest/env values stay in force for those.
+                "model_connector": stored.get(KEY_MODEL_CONNECTOR, settings.model_connector),
+            }
+        )
+        for key, field in (
+            (KEY_MODEL_BASE_URL, "zen_base_url"),
+            (KEY_MODEL_IMPLEMENTER, "zen_implementer_model"),
+            *((model_key, model_key) for _name, (model_key, _env) in PLANNER_CLASS_AGENTS.items()),
+            *((model_key, model_key) for _name, (model_key, _env) in JUDGMENT_CLASS_AGENTS.items()),
+        ):
+            if stored.get(key):
+                updates[field] = stored[key]
+    return settings.model_copy(update=updates)
 
 
 def _update_env(path: Path, values: dict[str, str]) -> None:
@@ -217,24 +254,15 @@ async def connect_runtime(
 
     secret = runtime_secret_name(settings)
     _update_env(settings.env_file_path, {secret: key})
-    if secret == "OPENCODE_API_KEY":
-        settings.opencode_api_key = key
-    else:
-        settings.openai_api_key = key
-    settings.agent_runtime = provider.name
     await store.set_factory_settings({KEY_AGENT_RUNTIME: provider.name})
-    return factory_readiness(settings)
+    return factory_readiness(await effective_settings(settings, store))
 
 
 async def disconnect_runtime(settings: Settings, store: Store) -> FactoryReadiness:
     secret = runtime_secret_name(settings)
     _update_env(settings.env_file_path, {secret: ""})
-    if secret == "OPENCODE_API_KEY":
-        settings.opencode_api_key = None
-    else:
-        settings.openai_api_key = None
     await store.set_factory_settings({KEY_AGENT_RUNTIME: settings.agent_runtime})
-    return factory_readiness(settings)
+    return factory_readiness(await effective_settings(settings, store))
 
 
 def _update_manifest(settings: Settings) -> None:
@@ -285,15 +313,12 @@ async def switch_model_connector(
     except ValueError as exc:
         raise SetupError(str(exc)) from exc
 
-    settings.model_connector = connector.name
     env_values = {ENV_MODEL_CONNECTOR: connector.name}
     db_values = {KEY_MODEL_CONNECTOR: connector.name}
     if connector.default_base_url:
-        settings.zen_base_url = connector.default_base_url
         env_values[ENV_ZEN_BASE_URL] = connector.default_base_url
         db_values[KEY_MODEL_BASE_URL] = connector.default_base_url
     if connector.default_implementer_model:
-        settings.zen_implementer_model = connector.default_implementer_model
         env_values[ENV_ZEN_IMPLEMENTER_MODEL] = connector.default_implementer_model
         db_values[KEY_MODEL_IMPLEMENTER] = connector.default_implementer_model
         # The implementer follows the new preset's default model. The model
@@ -303,13 +328,11 @@ async def switch_model_connector(
         # implementer default so their aliases resolve on the new upstream,
         # and stay separately switchable per agent afterwards.
         for name, (model_key, env_name) in JUDGMENT_CLASS_AGENTS.items():
-            setattr(settings, model_key, connector.default_implementer_model)
             env_values[env_name] = connector.default_implementer_model
             db_values[model_key] = connector.default_implementer_model
             await store.set_agent_model(name, connector.default_implementer_model)
     if connector.default_planner_model:
         for name, (model_key, env_name) in PLANNER_CLASS_AGENTS.items():
-            setattr(settings, model_key, connector.default_planner_model)
             env_values[env_name] = connector.default_planner_model
             db_values[model_key] = connector.default_planner_model
             # Both cheap-class agents follow the preset: their aliases must
@@ -318,8 +341,9 @@ async def switch_model_connector(
             await store.set_agent_model(name, connector.default_planner_model)
     await store.set_factory_settings(db_values)
     _update_env(settings.env_file_path, env_values)
-    _update_manifest(settings)
-    return factory_readiness(settings)
+    updated = await effective_settings(settings, store)
+    _update_manifest(updated)
+    return factory_readiness(updated)
 
 
 async def _validate_github(repo: str, token: str, api_url: str) -> tuple[str, str]:
@@ -383,10 +407,6 @@ async def connect_repository(
         message = ""
     branch = (payload.branch or "").strip() or None
 
-    settings.repo_default = repo
-    settings.repo_default_branch = branch
-    if payload.connector == "github" and token:
-        settings.github_token = token
     await store.set_factory_settings(
         {
             KEY_REPO_CONNECTOR: payload.connector,
@@ -405,13 +425,10 @@ async def connect_repository(
         env_values["OPENFACTORY_GITHUB_TOKEN"] = token
     _update_env(settings.env_file_path, env_values)
     _ = message  # validation detail is intentionally not persisted
-    return factory_readiness(settings)
+    return factory_readiness(await effective_settings(settings, store))
 
 
 async def disconnect_repository(settings: Settings, store: Store) -> FactoryReadiness:
-    settings.repo_default = None
-    settings.repo_default_branch = None
-    settings.github_token = None
     await store.set_factory_settings(
         {
             KEY_REPO_CONNECTOR: settings.repo_connector,
@@ -428,4 +445,4 @@ async def disconnect_repository(settings: Settings, store: Store) -> FactoryRead
             "OPENFACTORY_GITHUB_TOKEN": "",
         },
     )
-    return factory_readiness(settings)
+    return factory_readiness(await effective_settings(settings, store))

@@ -166,7 +166,7 @@ function InterruptCard({
       )}
 
       {respond.error && (
-        <p className="mt-1.5 text-[11px] text-rose-300">{(respond.error as Error).message}</p>
+        <p className="mt-1.5 text-[11px] text-rose-300">{(respond.error).message}</p>
       )}
     </article>
   );

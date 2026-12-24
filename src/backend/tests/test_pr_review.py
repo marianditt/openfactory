@@ -40,7 +40,7 @@ class FakePRProvider(FixtureRepoProvider):
     last_issue_content: str = ""
     last_pr_body: str = ""
 
-    async def issue_content(self, repo_ref: str | None, issue: str | None) -> str:
+    async def issue_content(self, repo_ref: str | None, issue: str | None) -> str:  # noqa: ARG002
         FakePRProvider.last_issue_content = str(issue)
         return (
             "Issue #3: Add a report\n\nPage the report endpoint and link it "
@@ -48,22 +48,22 @@ class FakePRProvider(FixtureRepoProvider):
         )
 
     async def publish(
-        self, workspace: Path, *, repo_ref: str | None, title: str, body: str
+        self, workspace: Path, *, repo_ref: str | None, title: str, body: str  # noqa: ARG002
     ) -> PullRequest | None:
         FakePRProvider.last_pr_body = body
         return PullRequest(number=9, url="https://example.test/pull/9", state="open")
 
     async def merge_pull_request(
-        self, repo_ref: str | None, number: int, *, title: str
+        self, repo_ref: str | None, number: int, *, title: str  # noqa: ARG002
     ) -> str:
         assert number == 9
         return "merged-sha"
 
-    async def close_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
+    async def close_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:  # noqa: ARG002
         assert number == 9
         return PullRequest(number=number, url="https://example.test/pull/9", state="closed")
 
-    async def sync_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
+    async def sync_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:  # noqa: ARG002
         return PullRequest(number=number, url="https://example.test/pull/9", state="merged")
 
 

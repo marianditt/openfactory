@@ -53,10 +53,12 @@ class RuntimeReadiness:
         settings: Settings,
         *,
         probe: ReadinessProbe | None = None,
+        settings_loader: Callable[[], Awaitable[Settings]] | None = None,
         settle_seconds: float = 5.0,
         cache_seconds: float = 2.0,
     ) -> None:
         self.settings = settings
+        self.settings_loader = settings_loader
         self.probe: ReadinessProbe = probe or self._probe_services
         self.settle_seconds = settle_seconds
         self.cache_seconds = cache_seconds
@@ -73,7 +75,7 @@ class RuntimeReadiness:
 
         try:
             observed = await self.probe()
-        except Exception as exc:  # noqa: BLE001 - a broken probe must block runs, not kill the worker
+        except Exception as exc:
             logger.warning("runtime readiness probe failed: %s", exc, exc_info=True)
             observed = Readiness(False, (f"readiness check failed ({exc.__class__.__name__})",))
         if observed.ready:
@@ -94,7 +96,8 @@ class RuntimeReadiness:
         return state
 
     async def _probe_services(self) -> Readiness:
-        readiness = factory_readiness(self.settings)
+        settings = await self.settings_loader() if self.settings_loader else self.settings
+        readiness = factory_readiness(settings)
         if readiness.ready:
             return Readiness(True)
         return Readiness(

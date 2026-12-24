@@ -21,7 +21,7 @@ func Uninstall(flags Flags, force bool) error {
 		return fmt.Errorf(
 			"uninstall refuses a source checkout's state directory.\n" +
 				"Inside the checkout run: openfactory reset\n" +
-				"The binary itself is removed from the location it runs from.")
+				"The binary itself is removed from the location it runs from")
 	}
 
 	if !force {

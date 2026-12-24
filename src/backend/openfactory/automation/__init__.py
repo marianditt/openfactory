@@ -11,9 +11,9 @@ from .runner import GraphRunner
 from .state import RunState
 
 __all__ = [
+    "PLAN_CHOICES",
     "GraphDeps",
     "GraphRunner",
-    "PLAN_CHOICES",
     "PlanGraphDeps",
     "RunCancelled",
     "RunState",

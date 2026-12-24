@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 # The unified product release version (vX.Y.Z); source builds keep "dev".
 ARG OPENFACTORY_VERSION=dev

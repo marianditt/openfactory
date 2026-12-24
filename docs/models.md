@@ -188,8 +188,7 @@ it with `register_model_connector`, or drop it into the plugins directory
 (`<state>/openfactory_plugins/`, or the path in `OPENFACTORY_PLUGIN_PATH`) as a module that
 registers itself at import time — copy the pattern from an existing connector.
 
-The backend imports plugins from the plugin path at startup. Milestone 2 evolves this
-into packaging/entry points.
+The backend imports plugins from the plugin path at startup.
 
 ## Failure handling
 

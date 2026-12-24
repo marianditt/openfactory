@@ -353,7 +353,7 @@ class DirectoryRepoProvider:
         self.settings = settings
         self.source = source.resolve()
 
-    async def prepare(self, workspace: Path, repo_ref: str | None) -> str:
+    async def prepare(self, workspace: Path, repo_ref: str | None) -> str:  # noqa: ARG002 - interface signature
         if not self.source.is_dir():
             raise GitError(f"source repository not found: {self.source}")
         if workspace.exists():
@@ -421,14 +421,14 @@ class DirectoryRepoProvider:
             head = None
         return RebaseResult(status="noop", head_sha=head, output=reason)
 
-    async def rebase(self, workspace: Path, repo_ref: str | None) -> RebaseResult:
+    async def rebase(self, workspace: Path, repo_ref: str | None) -> RebaseResult:  # noqa: ARG002 - interface signature
         """No upstream to rebase onto: the copied tree is already the base."""
         return await self._rebase_noop(
             workspace,
             "the directory provider has no upstream; the workspace is already current",
         )
 
-    async def continue_rebase(self, workspace: Path, repo_ref: str | None) -> RebaseResult:
+    async def continue_rebase(self, workspace: Path, repo_ref: str | None) -> RebaseResult:  # noqa: ARG002 - interface signature
         """No upstream means a rebase is never stopped: nothing to continue.
 
         The explicit ``noop`` answer keeps callers working with providers
@@ -476,34 +476,34 @@ class DirectoryRepoProvider:
         status = await _git(workspace, "status", "--porcelain", home=home)
         return bool(status.strip())
 
-    async def issue_content(self, repo_ref: str | None, issue: str | None) -> str:
+    async def issue_content(self, repo_ref: str | None, issue: str | None) -> str:  # noqa: ARG002 - interface signature
         """A copied tree has no issue source to resolve a reference against."""
         if not issue:
             return ""
         raise GitError("this repository provider cannot load issues")
 
-    async def list_open_issues(self, repo_ref: str | None) -> list[IssueSummary]:
+    async def list_open_issues(self, repo_ref: str | None) -> list[IssueSummary]:  # noqa: ARG002 - interface signature
         raise GitError("this repository provider has no issues to list")
 
     async def publish(
         self,
-        workspace: Path,
+        workspace: Path,  # noqa: ARG002 - interface signature
         *,
-        repo_ref: str | None,
-        title: str,
-        body: str,
+        repo_ref: str | None,  # noqa: ARG002 - interface signature
+        title: str,  # noqa: ARG002 - interface signature
+        body: str,  # noqa: ARG002 - interface signature
     ) -> PullRequest | None:
         return None
 
     async def merge_pull_request(
-        self, repo_ref: str | None, number: int, *, title: str
+        self, repo_ref: str | None, number: int, *, title: str  # noqa: ARG002 - interface signature
     ) -> str:
         raise GitError("this provider does not support pull requests")
 
-    async def close_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
+    async def close_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:  # noqa: ARG002 - interface signature
         raise GitError("this provider does not support pull requests")
 
-    async def sync_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
+    async def sync_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:  # noqa: ARG002 - interface signature
         raise GitError("this provider does not support pull requests")
 
 
@@ -1211,7 +1211,7 @@ def available_repo_providers() -> dict[str, Callable[[Settings], RepoProvider]]:
     return dict(_REPO_FACTORIES)
 
 
-def get_repo_provider(settings: Settings, repo_ref: str | None) -> RepoProvider:
+def get_repo_provider(settings: Settings, repo_ref: str | None) -> RepoProvider:  # noqa: ARG001 - interface signature
     name = settings.repo_connector
     try:
         factory = _REPO_FACTORIES[name]

@@ -94,7 +94,7 @@ function RuntimeCard({ config }: { config: PublicConfig }) {
             <select id="runtime-provider" value={provider} onChange={(event) => setProvider(event.target.value)} className="h-9 w-full rounded-lg border border-midnight-600/70 bg-midnight-900/80 px-3 text-sm text-ink outline-none transition focus:border-glow/50 focus:ring-2 focus:ring-glow/20">
               {config.runtimes.map((runtime) => (
                 <option key={runtime.name} value={runtime.name} disabled={!runtime.available}>
-                  {runtime.label}{runtime.available ? "" : " (coming soon)"}
+                  {runtime.label}
                 </option>
               ))}
             </select>
@@ -124,8 +124,8 @@ function RuntimeCard({ config }: { config: PublicConfig }) {
             </div>
           </div>
         )}
-        {connect.error && <p className="text-[11px] text-rose-300">{(connect.error as Error).message}</p>}
-        {disconnect.error && <p className="text-[11px] text-rose-300">{(disconnect.error as Error).message}</p>}
+        {connect.error && <p className="text-[11px] text-rose-300">{(connect.error).message}</p>}
+        {disconnect.error && <p className="text-[11px] text-rose-300">{(disconnect.error).message}</p>}
       </div>
     </section>
   );
@@ -159,7 +159,7 @@ function ModelConnectorCard({ config }: { config: PublicConfig }) {
             </div>
           );
         })}
-        {switchConnector.error && <p className="text-[11px] text-rose-300">{(switchConnector.error as Error).message}</p>}
+        {switchConnector.error && <p className="text-[11px] text-rose-300">{(switchConnector.error).message}</p>}
       </div>
     </section>
   );
@@ -222,8 +222,8 @@ function RepositoryCard({ config }: { config: PublicConfig }) {
             </div>
           </div>
         )}
-        {connect.error && <p className="text-[11px] text-rose-300">{(connect.error as Error).message}</p>}
-        {disconnect.error && <p className="text-[11px] text-rose-300">{(disconnect.error as Error).message}</p>}
+        {connect.error && <p className="text-[11px] text-rose-300">{(connect.error).message}</p>}
+        {disconnect.error && <p className="text-[11px] text-rose-300">{(disconnect.error).message}</p>}
       </div>
     </section>
   );
@@ -237,7 +237,7 @@ type CheckRow = RepoCheck & { rowId: string };
 let checkRowSeq = 0;
 const newCheckRow = (check: RepoCheck): CheckRow => ({ ...check, rowId: `check-row-${++checkRowSeq}` });
 
-const toRepoChecks = (rows: CheckRow[]): RepoCheck[] => rows.map(({ rowId, ...check }) => check);
+const toRepoChecks = (rows: CheckRow[]): RepoCheck[] => rows.map(({ rowId: _rowId, ...check }) => check);
 
 function StaticChecksCard({ repo }: { repo: string | null }) {
   const checksQuery = useRepoChecks(repo);
@@ -308,9 +308,9 @@ function StaticChecksCard({ repo }: { repo: string | null }) {
         </div>
 
         {checksQuery.isLoading && <p className="text-[11px] text-ink-faint">Loading checks…</p>}
-        {checksQuery.error && <p className="text-[11px] text-rose-300">{(checksQuery.error as Error).message}</p>}
-        {discover.error && <p className="text-[11px] text-rose-300">{(discover.error as Error).message}</p>}
-        {save.error && <p className="text-[11px] text-rose-300">{(save.error as Error).message}</p>}
+        {checksQuery.error && <p className="text-[11px] text-rose-300">{(checksQuery.error).message}</p>}
+        {discover.error && <p className="text-[11px] text-rose-300">{(discover.error).message}</p>}
+        {save.error && <p className="text-[11px] text-rose-300">{(save.error).message}</p>}
 
         <div className="space-y-2">
           {rows.length === 0 ? (

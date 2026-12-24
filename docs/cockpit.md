@@ -33,8 +33,7 @@ the operator can switch the runtime or repository at any time without restarting
 
 - **Factory status** shows two requirements: agent runtime and repository, each with a
   connected/not-connected state. The factory is ready only when both are connected.
-- **Agent runtime** — pick a coding-agent runtime (OpenCode today; unavailable runtimes are
-  marked *coming soon*), paste its API key, and the key is validated live before it is saved.
+- **Agent runtime** — pick a coding-agent runtime (OpenCode is the available runtime), paste its API key, and the key is validated live before it is saved.
   The key is write-only: it goes to `.openfactory/.env` and is never returned by the API.
   Saving or clearing it updates the settings the backend's gateway proxy reads, so the new
   credential applies immediately.
@@ -192,5 +191,5 @@ inbox, and diff queries so the UI converges even if a stream is interrupted.
 
 ## Stack
 
-React 18, TypeScript, Vite, Tailwind v3, TanStack Query, React Router,
+React 19, TypeScript, Vite, Tailwind v3, TanStack Query, React Router,
 `@xyflow/react`, `lucide-react`. No component library runtime — primitives live in the repo.

@@ -71,7 +71,7 @@ async def test_the_catalog_fetch_lists_unique_models_sorted() -> None:
 
 async def test_a_failed_catalog_fetch_reports_no_models() -> None:
     # given an upstream that answers 500
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
         return httpx.Response(500)
 
     settings = connector_settings(
@@ -283,7 +283,7 @@ async def test_a_preflight_classifies_each_provider_failure_its_own_way(
     status_code: int, payload: dict, reason: str, fragment: str
 ) -> None:
     # given an upstream that answers this failure
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
         return httpx.Response(status_code, json=payload)
 
     settings = connector_settings(

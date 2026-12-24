@@ -31,7 +31,7 @@ jobs:
           go-version-file: src/cli/go.mod
           # The CLI module is stdlib-only: no go.sum, nothing to cache.
           cache: false
-      - run: go vet ./...
+      - run: go vet ./... && go run honnef.co/go/tools/cmd/staticcheck@v0.6.1 -checks=all ./...
         working-directory: src/cli
       - run: go test ./...
         working-directory: src/cli
@@ -41,6 +41,8 @@ jobs:
           node-version: 22
       - run: npm install -g pnpm@12.8.2
       - run: pnpm install --frozen-lockfile
+        working-directory: src/frontend
+      - run: pnpm exec eslint .
         working-directory: src/frontend
       - run: pnpm typecheck
         working-directory: src/frontend
@@ -146,8 +148,8 @@ jobs:
 
       - name: render the release Compose file
         run: |
-          sed "s/__VERSION__/${{ steps.semver.outputs.version }}/g" \
-            src/cli/internal/assets/compose.release.yaml > release/compose.yaml
+          cd src/cli
+          go run ./cmd/render-compose "${{ steps.semver.outputs.version }}" > ../../release/compose.yaml
       - name: publish the GitHub release
         uses: softprops/action-gh-release@v2
         with:

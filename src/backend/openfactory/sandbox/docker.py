@@ -11,6 +11,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import ClassVar
 
 from ..config import Settings
 
@@ -100,7 +101,7 @@ class DockerSandbox:
     # e2e suites, so `/tmp` allows exec (go test executes the binaries it
     # links into the temp dir; pytest/pnpm do not need it, but compiled test
     # suites do) and resource limits are roomier for Docker-in-docker.
-    _PROFILES = {
+    _PROFILES: ClassVar[dict[str, dict[str, str]]] = {
         "agent": {
             "memory": "2g",
             "cpus": "2",
@@ -422,7 +423,7 @@ class DockerSandbox:
         return result
 
 
-async def remove_run_containers(settings: Settings, run_id: str) -> int:
+async def remove_run_containers(settings: Settings, run_id: str) -> int:  # noqa: ARG001 - interface signature
     """Force-remove every sandbox container belonging to one run.
 
     A backstop on the cancel path: cancelling the in-flight send normally

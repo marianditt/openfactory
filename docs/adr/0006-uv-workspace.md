@@ -5,8 +5,8 @@
 
 ## Context
 
-We will eventually split protocol, connector SDK, and possibly the worker into packages, but M0 is a
-single modular-monolith backend. We want one lockfile, one virtualenv, and fast local development
+The backend is a single modular monolith, with clean seams for splitting protocol, connector SDK,
+or the worker into workspace members. We want one lockfile, one virtualenv, and fast local development
 without prematurely creating many packages.
 
 ## Decision
@@ -19,6 +19,6 @@ without prematurely creating many packages.
 
 ## Consequences
 
-- Single install command and consistent versions across future shared packages.
+- Single install command and consistent versions across shared packages.
 - Extracting a package later is additive (add a member) rather than a repo reorganization.
 - Consumers must run commands through `uv run`; `make` targets wrap the common ones.

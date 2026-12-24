@@ -35,10 +35,12 @@ Distribution goals:
   `${XDG_DATA_HOME:-~/.local/share}/openfactory`. A legacy `~/.openfactory` with a manifest
   is adopted when the XDG directory is uninitialized. The internal layout is unchanged from
   ADR 0013.
-- **Pull-based release stack.** `src/cli/internal/assets/compose.release.yaml` is the single
-  template; `up` renders it into the state directory with the CLI's version and runs
-  `docker compose pull` + `up -d`. Dev mode instead copies the checkout's build-based
-  Compose file and runs `up --build`. Third-party images stay pinned inside the template.
+- **Pull-based release stack.** `src/cli/internal/assets/compose.yaml` (symlinked at the
+  repository root) is the single template; `up` renders it into the state directory —
+  pinning the published images in release mode, selecting local build contexts in dev —
+  and release mode runs `docker compose pull` + `up -d`, dev mode `up --build`. CI renders
+  the release asset through the CLI's renderer. Third-party images stay pinned inside the
+  template.
 - **Unified versioning.** One semver tags the CLI binary, the backend/cockpit/sandbox
   images, and the rendered Compose asset. CI derives the next version from Conventional
   Commits, tags, builds and pushes the images, attaches binaries + checksums + the rendered

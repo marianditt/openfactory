@@ -136,7 +136,7 @@ def parse_repo_ref(value: str) -> RepoRef:
         parsed = httpx.URL(raw)
         if parsed.host not in _GITHUB_HOSTS:
             raise GitHubError(
-                f"unsupported GitHub host {parsed.host!r}; only github.com is supported in M1"
+                f"unsupported GitHub host {parsed.host!r}; only github.com is supported"
             )
         raw = parsed.path
     raw = raw.strip("/")

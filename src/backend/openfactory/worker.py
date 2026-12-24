@@ -109,7 +109,7 @@ class Worker:
             )
             try:
                 await self.runner.execute(run)
-            except Exception as exc:  # noqa: BLE001 - last-resort guard
+            except Exception as exc:
                 logger.exception("unhandled error executing run %s", run.id)
                 await record(
                     self.store,

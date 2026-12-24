@@ -15,9 +15,9 @@ function useSetupMutation<TInput>(mutationFn: (input: TInput) => Promise<unknown
     onSuccess: () => {
       // Activation changes what every screen may do, so refresh the derived
       // readiness and the agent/model/catalog data together.
-      queryClient.invalidateQueries({ queryKey: ["config"] });
-      queryClient.invalidateQueries({ queryKey: ["agents"] });
-      queryClient.invalidateQueries({ queryKey: ["repo-checks"] });
+      void queryClient.invalidateQueries({ queryKey: ["config"] });
+      void queryClient.invalidateQueries({ queryKey: ["agents"] });
+      void queryClient.invalidateQueries({ queryKey: ["repo-checks"] });
     },
   });
 }
@@ -113,8 +113,8 @@ export function useCreateRun() {
       workflow?: RunWorkflow;
     }) => api.createRun(input.task, input.repo, input.issue, input.workflow),
     onSuccess: (run) => {
-      queryClient.invalidateQueries({ queryKey: ["runs"] });
-      queryClient.setQueryData(["run", run.id], run);
+      void queryClient.invalidateQueries({ queryKey: ["runs"] });
+      void queryClient.setQueryData(["run", run.id], run);
     },
   });
 }
@@ -125,10 +125,10 @@ export function useRespond(runId: string | null) {
     mutationFn: (input: { interruptId: string; response: string }) =>
       api.respond(runId!, input.interruptId, input.response),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["run", runId] });
-      queryClient.invalidateQueries({ queryKey: ["runs"] });
-      queryClient.invalidateQueries({ queryKey: ["interrupts", runId] });
-      queryClient.invalidateQueries({ queryKey: ["inbox"] });
+      void queryClient.invalidateQueries({ queryKey: ["run", runId] });
+      void queryClient.invalidateQueries({ queryKey: ["runs"] });
+      void queryClient.invalidateQueries({ queryKey: ["interrupts", runId] });
+      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
     },
   });
 }
@@ -143,7 +143,7 @@ export function useSetAgentModel() {
     mutationFn: (input: { name: string; model: string }) =>
       api.setAgentModel(input.name, input.model),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["agents"] });
+      void queryClient.invalidateQueries({ queryKey: ["agents"] });
     },
   });
 }
@@ -161,7 +161,7 @@ export function useSaveRepoChecks(repo?: string | null) {
   return useMutation({
     mutationFn: (config: RepoChecksConfig) => api.saveRepoChecks(config, repo ?? undefined),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["repo-checks", repo ?? ""] });
+      void queryClient.invalidateQueries({ queryKey: ["repo-checks", repo ?? ""] });
     },
   });
 }
@@ -171,7 +171,7 @@ export function useDiscoverRepoChecks(repo?: string | null) {
   return useMutation({
     mutationFn: () => api.discoverRepoChecks(repo ?? undefined),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["repo-checks", repo ?? ""] });
+      void queryClient.invalidateQueries({ queryKey: ["repo-checks", repo ?? ""] });
     },
   });
 }
@@ -181,9 +181,9 @@ export function useCancel(runId: string | null) {
   return useMutation({
     mutationFn: () => api.cancel(runId!),
     onSuccess: (run) => {
-      queryClient.setQueryData(["run", run.id], run);
-      queryClient.invalidateQueries({ queryKey: ["run", runId] });
-      queryClient.invalidateQueries({ queryKey: ["runs"] });
+      void queryClient.setQueryData(["run", run.id], run);
+      void queryClient.invalidateQueries({ queryKey: ["run", runId] });
+      void queryClient.invalidateQueries({ queryKey: ["runs"] });
     },
   });
 }
@@ -193,7 +193,7 @@ export function useRetry(runId: string | null) {
   return useMutation({
     mutationFn: () => api.retry(runId!),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["runs"] });
+      void queryClient.invalidateQueries({ queryKey: ["runs"] });
     },
   });
 }
@@ -203,9 +203,9 @@ export function useResumeVerification(runId: string | null) {
   return useMutation({
     mutationFn: () => api.resumeVerification(runId!),
     onSuccess: (run) => {
-      queryClient.setQueryData(["run", run.id], run);
-      queryClient.invalidateQueries({ queryKey: ["run", runId] });
-      queryClient.invalidateQueries({ queryKey: ["runs"] });
+      void queryClient.setQueryData(["run", run.id], run);
+      void queryClient.invalidateQueries({ queryKey: ["run", runId] });
+      void queryClient.invalidateQueries({ queryKey: ["runs"] });
     },
   });
 }
@@ -224,8 +224,8 @@ export function useSyncPullRequest(runId: string | null) {
   return useMutation({
     mutationFn: () => api.syncPullRequest(runId!),
     onSuccess: (run) => {
-      queryClient.setQueryData(["run", run.id], run);
-      queryClient.invalidateQueries({ queryKey: ["runs"] });
+      void queryClient.setQueryData(["run", run.id], run);
+      void queryClient.invalidateQueries({ queryKey: ["runs"] });
     },
   });
 }
@@ -235,11 +235,11 @@ export function useRejectPullRequest(runId: string | null) {
   return useMutation({
     mutationFn: () => api.closePullRequest(runId!),
     onSuccess: (run) => {
-      queryClient.setQueryData(["run", run.id], run);
-      queryClient.invalidateQueries({ queryKey: ["run", runId] });
-      queryClient.invalidateQueries({ queryKey: ["runs"] });
-      queryClient.invalidateQueries({ queryKey: ["interrupts", runId] });
-      queryClient.invalidateQueries({ queryKey: ["inbox"] });
+      void queryClient.setQueryData(["run", run.id], run);
+      void queryClient.invalidateQueries({ queryKey: ["run", runId] });
+      void queryClient.invalidateQueries({ queryKey: ["runs"] });
+      void queryClient.invalidateQueries({ queryKey: ["interrupts", runId] });
+      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
     },
   });
 }

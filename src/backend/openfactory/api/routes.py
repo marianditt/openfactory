@@ -13,6 +13,7 @@ from fastapi.responses import StreamingResponse
 from .. import __version__
 from ..automation.graph import PR_REVIEW_CHOICES, PR_REVIEW_REJECT
 from ..automation.plan import PLAN_CHOICES
+from ..config import settings_for
 from ..connectors.github import issue_number
 from ..connectors.models import (
     available_model_connectors,
@@ -77,7 +78,7 @@ def _state(request: Request):
 
 @router.get("/health", response_model=HealthResponse)
 async def health(request: Request) -> HealthResponse:
-    settings = _state(request).settings
+    settings = await settings_for(request)
     model = settings.implementer_model_id
     store = getattr(_state(request), "store", None)
     if store is not None:
@@ -97,7 +98,7 @@ async def health(request: Request) -> HealthResponse:
 @router.get("/system/version", response_model=SystemVersion)
 async def system_version(request: Request) -> SystemVersion:
     """The running version and the latest published release, best effort."""
-    return await version_status(_state(request).settings)
+    return await version_status(await settings_for(request))
 
 
 @router.get("/system/diagnostics", response_model=list[SystemEvent])
@@ -125,9 +126,9 @@ async def system_upgrade(payload: SystemUpgradeRequest, request: Request) -> Sys
     it replaces the backend serving this request. The cockpit polls
     ``/api/health`` until the new version answers.
     """
-    state = _state(request)
+    _state(request)
     try:
-        return await start_upgrade(state.settings, force=payload.force)
+        return await start_upgrade(await settings_for(request), force=payload.force)
     except UpgradeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -167,7 +168,7 @@ async def list_agents(request: Request) -> list[AgentPublic]:
     still gets its chance.
     """
     state = _state(request)
-    settings = state.settings
+    settings = await settings_for(request)
     store = getattr(state, "store", None)
     # One catalog fetch serves every agent: the connector's offer is not
     # per-agent, and the upstream listing is too slow to ask for twice.
@@ -190,7 +191,7 @@ async def set_agent_model(
     reported here instead of failing the next run.
     """
     state = _state(request)
-    settings = state.settings
+    settings = await settings_for(request)
     store = getattr(state, "store", None)
     if store is None:
         raise HTTPException(status_code=503, detail="the store is not available")
@@ -235,7 +236,7 @@ def _connector_options() -> list[ConnectorOption]:
 
 @router.get("/config", response_model=PublicConfig)
 async def config(request: Request) -> PublicConfig:
-    settings = _state(request).settings
+    settings = await settings_for(request)
     readiness = factory_readiness(settings)
     return PublicConfig(
         agent="test" if settings.testing else settings.agent_runtime,
@@ -269,7 +270,7 @@ async def setup_runtime(payload: SetupRuntimeUpdate, request: Request) -> Factor
     if store is None:
         raise HTTPException(status_code=503, detail="the store is not available")
     try:
-        return await connect_runtime(state.settings, store, payload)
+        return await connect_runtime(await settings_for(request), store, payload)
     except SetupError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -280,7 +281,7 @@ async def remove_runtime(request: Request) -> FactoryReadiness:
     store = getattr(state, "store", None)
     if store is None:
         raise HTTPException(status_code=503, detail="the store is not available")
-    return await disconnect_runtime(state.settings, store)
+    return await disconnect_runtime(await settings_for(request), store)
 
 
 @router.put("/setup/connector", response_model=FactoryReadiness)
@@ -293,7 +294,7 @@ async def setup_connector(
     if store is None:
         raise HTTPException(status_code=503, detail="the store is not available")
     try:
-        return await switch_model_connector(state.settings, store, payload)
+        return await switch_model_connector(await settings_for(request), store, payload)
     except SetupError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
@@ -308,7 +309,7 @@ async def setup_repository(
     if store is None:
         raise HTTPException(status_code=503, detail="the store is not available")
     try:
-        return await connect_repository(state.settings, store, payload)
+        return await connect_repository(await settings_for(request), store, payload)
     except SetupError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -319,7 +320,7 @@ async def remove_repository(request: Request) -> FactoryReadiness:
     store = getattr(state, "store", None)
     if store is None:
         raise HTTPException(status_code=503, detail="the store is not available")
-    return await disconnect_repository(state.settings, store)
+    return await disconnect_repository(await settings_for(request), store)
 
 
 def _require_activated(settings) -> None:
@@ -348,10 +349,10 @@ async def list_issues(request: Request, repo: str | None = None) -> list[IssuePu
     never travels with this listing. Read-only; an unreachable GitHub
     surfaces as `502`, a provider without issues as `409`.
     """
-    state = _state(request)
-    _require_activated(state.settings)
-    repo_ref = _repo_ref(request, repo)
-    provider = get_repo_provider(state.settings, repo_ref)
+    _state(request)
+    _require_activated(await settings_for(request))
+    repo_ref = await _repo_ref(request, repo)
+    provider = get_repo_provider(await settings_for(request), repo_ref)
     if not getattr(provider, "supports_issue_listing", False):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -372,7 +373,7 @@ async def list_issues(request: Request, repo: str | None = None) -> list[IssuePu
 @router.post("/runs", response_model=Run, status_code=status.HTTP_201_CREATED)
 async def create_run(payload: RunCreate, request: Request) -> Run:
     state = _state(request)
-    settings = state.settings
+    settings = await settings_for(request)
     _require_activated(settings)
     if payload.issue is not None:
         # Selecting an issue is an implement-workflow entry point; the plan
@@ -412,7 +413,7 @@ async def retry_run(run_id: str, request: Request) -> Run:
     side effects cannot be replayed safely. The source run is left untouched.
     """
     state = _state(request)
-    _require_activated(state.settings)
+    _require_activated(await settings_for(request))
     source = await state.store.get_run(run_id)
     if source is None:
         raise HTTPException(status_code=404, detail="run not found")
@@ -487,7 +488,7 @@ async def resume_verification(run_id: str, request: Request) -> Run:
     escalates again immediately; a passing one publishes as usual.
     """
     state = _state(request)
-    _require_activated(state.settings)
+    _require_activated(await settings_for(request))
     run = await state.store.get_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="run not found")
@@ -675,10 +676,10 @@ async def get_diff(run_id: str, request: Request) -> DiffResponse:
     run = await state.store.get_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="run not found")
-    workspace = state.settings.workspaces_dir / run_id
+    workspace = (await settings_for(request)).workspaces_dir / run_id
     if not workspace.is_dir():
         return DiffResponse(diff="", files=[])
-    provider = get_repo_provider(state.settings, run.repo)
+    provider = get_repo_provider(await settings_for(request), run.repo)
     try:
         diff, files = await provider.diff(workspace, run.base_sha)
     except GitError as exc:
@@ -695,7 +696,7 @@ async def sync_pull_request(run_id: str, request: Request) -> Run:
         raise HTTPException(status_code=404, detail="run not found")
     if not run.pr_number:
         raise HTTPException(status_code=409, detail="this run has no pull request")
-    provider = get_repo_provider(state.settings, run.repo)
+    provider = get_repo_provider(await settings_for(request), run.repo)
     if not provider.supports_pull_requests:
         raise HTTPException(status_code=409, detail="the repository provider has no pull requests")
     try:
@@ -756,7 +757,7 @@ async def close_pull_request(run_id: str, request: Request) -> Run:
             state.worker.wake()
             return await state.store.get_run(run_id) or run
 
-    provider = get_repo_provider(state.settings, run.repo)
+    provider = get_repo_provider(await settings_for(request), run.repo)
     if not provider.supports_pull_requests:
         raise HTTPException(status_code=409, detail="the repository provider has no pull requests")
     try:
@@ -808,8 +809,8 @@ async def cancel(run_id: str, request: Request) -> Run:
 # ── repository static checks ───────────────────────────────────────────────
 
 
-def _repo_ref(request: Request, repo: str | None) -> str:
-    repo = (repo or _state(request).settings.repo_default or "").strip()
+async def _repo_ref(request: Request, repo: str | None) -> str:
+    repo = (repo or (await settings_for(request)).repo_default or "").strip()
     if not repo:
         raise HTTPException(
             status_code=400,
@@ -828,7 +829,7 @@ def _repo_checks_config(rows: list[dict], setup_command: str) -> RepoChecksConfi
 @router.get("/repo-checks", response_model=RepoChecksConfig)
 async def list_repo_checks(request: Request, repo: str | None = None) -> RepoChecksConfig:
     state = _state(request)
-    repo_ref = _repo_ref(request, repo)
+    repo_ref = await _repo_ref(request, repo)
     rows = await state.store.list_repo_checks(repo_ref)
     return _repo_checks_config(rows, await state.store.get_repo_checks_setup(repo_ref))
 
@@ -838,7 +839,7 @@ async def update_repo_checks(
     payload: RepoChecksUpdate, request: Request, repo: str | None = None
 ) -> RepoChecksConfig:
     state = _state(request)
-    repo_ref = _repo_ref(request, repo)
+    repo_ref = await _repo_ref(request, repo)
     by_name: dict[str, RepoCheck] = {}
     for item in payload.checks:
         by_name[item.name] = item
@@ -860,13 +861,13 @@ async def discover_repo_checks(request: Request, repo: str | None = None) -> Rep
     from ..checks import discover_checks
 
     state = _state(request)
-    repo_ref = _repo_ref(request, repo)
+    repo_ref = await _repo_ref(request, repo)
     existing = await state.store.list_repo_checks(repo_ref)
     manual = [RepoCheck(**row) for row in existing if row.get("source") == "manual"]
     manual_names = {c.name for c in manual}
 
     workspace = None
-    workspaces_dir = state.settings.workspaces_dir
+    workspaces_dir = (await settings_for(request)).workspaces_dir
     if workspaces_dir.exists():
         candidates = sorted(
             workspaces_dir.glob("run_*"),

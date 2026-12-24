@@ -24,7 +24,7 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from .config import Settings
+from .config import Settings, settings_for
 from .connectors.models import SESSION_HEADER, SESSION_ID, SWITCH_MODEL, upstream
 from .store import Store
 from .tokens import token_hash
@@ -105,7 +105,7 @@ def resolve_model(settings: Settings, model: str) -> str:
 
 
 def _upstream_headers(settings: Settings, content_type: str | None) -> dict[str, str]:
-    base, key, session_header = upstream(settings)
+    _base, key, session_header = upstream(settings)
     headers: dict[str, str] = {}
     if content_type:
         headers["Content-Type"] = content_type
@@ -126,7 +126,7 @@ def _client_for(request: Request) -> tuple[httpx.AsyncClient, bool]:
 
 @router.api_route("/v1/{path:path}", methods=["GET", "POST", "DELETE"], response_model=None)
 async def forward(path: str, request: Request) -> JSONResponse | StreamingResponse:
-    settings: Settings = request.app.state.settings
+    settings: Settings = await settings_for(request)
     row = await _resolve_token(request)
     if row is None:
         return _unauthorized(

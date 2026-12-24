@@ -5,7 +5,7 @@
 
 ## Context
 
-Milestone 0 shipped a deterministic fake agent and a fixture repository as convenient defaults.
+A deterministic fake agent and a fixture repository originally shipped as convenient defaults.
 They made the first run work without a model key or Docker, but they also leaked into production
 paths: the API reported a fake-agent flag, the cockpit rendered "deterministic agent" labels, the
 database could contain demo runs, and setup could configure a project that never contacted a

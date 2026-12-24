@@ -6,8 +6,8 @@ local development defaults to `.openfactory/` so generated state stays together.
 
 from __future__ import annotations
 
-from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -460,6 +460,18 @@ class Settings(BaseSettings):
         return (self.host_agents_dir / rel).resolve()
 
 
-@lru_cache
 def get_settings() -> Settings:
+    """Return a fresh settings snapshot; nothing is cached process-wide."""
     return Settings()
+
+
+async def settings_for(request: Any) -> Settings:
+    """The live settings snapshot for one request.
+
+    The app owns an explicit settings loader; tests and minimal apps that only
+    set ``app.state.settings`` fall back to that snapshot.
+    """
+    loader = getattr(request.app.state, "settings_loader", None)
+    if loader is not None:
+        return await loader()
+    return request.app.state.settings

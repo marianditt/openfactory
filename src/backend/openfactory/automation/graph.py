@@ -1415,7 +1415,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             return "escalation"
         return "orchestrator"
 
-    def after_escalation(state: RunState) -> str:
+    def after_escalation(state: RunState) -> str:  # noqa: ARG001 - interface signature
         """Continue re-enters the orchestrator; Cancel raised in the node."""
         return "orchestrator"
 

@@ -266,7 +266,7 @@ func mustRun(args ...string) string {
 // (root-owned leftovers from older installs), a throwaway busybox container
 // wipes the contents through the Docker daemon first. Never sudo.
 func RemoveTree(path string) error {
-	if _, err := os.Stat(path); errors_IsNotExist(err) {
+	if _, err := os.Stat(path); errorsIsNotExist(err) {
 		return nil
 	}
 	if err := os.RemoveAll(path); err == nil {
@@ -300,7 +300,7 @@ func RemoveChildrenExcept(dir, keep string) error {
 	return nil
 }
 
-func errors_IsNotExist(err error) bool {
+func errorsIsNotExist(err error) bool {
 	return err != nil && os.IsNotExist(err)
 }
 

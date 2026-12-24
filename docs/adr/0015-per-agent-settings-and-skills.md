@@ -14,8 +14,8 @@ The implementer's instructions lived hardcoded in `opencode/bundle.py`. Two prob
    runs inside a factory, that the automation runs static checks for it, and that it should
    never burn turns running `pytest`/`ruff` itself. A policy buried in Python is invisible
    to the operator, who is the one accountable for it.
-2. Settings had no per-agent structure. Today there is one agent in one workflow; the
-   roadmap has many agents (reviewer, planner) in many workflows.
+2. Settings had no per-agent structure. A single agent in one workflow cannot support the
+   factory's roster of agents across workflows.
 
 ## Decision
 
@@ -45,5 +45,5 @@ The implementer's instructions lived hardcoded in `opencode/bundle.py`. Two prob
   through the mounted render artifact, keeping the existing configuration flow intact.
 - `save_manifest` uses a dumper that writes multiline strings as `|` blocks; round-trips
   preserve skill content exactly.
-- Adding a future agent means adding a manifest entry and (later) its own config fields —
+- Adding another agent means adding a manifest entry and its own config fields —
   no schema surgery on a single flat section.

@@ -33,7 +33,7 @@ The suite is organized by what a test proves; each feature owns its own module.
 ```bash
 make install         # backend (uv sync) + cockpit (pnpm) dependencies
 make test            # backend pytest + cockpit UI tests + Go CLI tests
-make lint            # ruff + go vet + cockpit typecheck
+make lint            # strict ruff + go vet/staticcheck + eslint + tsc --noEmit
 cd src/frontend && pnpm build
 ```
 

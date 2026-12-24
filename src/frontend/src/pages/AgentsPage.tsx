@@ -66,7 +66,7 @@ function AgentModelPicker({ agent, ready }: { agent: AgentInfo; ready: boolean }
           {setModel.isPending ? <><Loader2 className="h-3.5 w-3.5 animate-spin" /> Checking</> : "Check & use"}
         </Button>
       </div>
-      {setModel.error && <p className="w-full text-[11px] text-rose-300">Not saved — {(setModel.error as Error).message}</p>}
+      {setModel.error && <p className="w-full text-[11px] text-rose-300">Not saved — {(setModel.error).message}</p>}
       <p className="w-full text-[10px] text-ink-faint/70">
         {!ready ? "Activate the factory in connectors before changing an agent model." : "Every model the connector offers is listed. Check & use verifies the choice against the API key before it is saved."}
       </p>
@@ -113,7 +113,7 @@ export default function AgentsPage() {
       </div>
 
       {agents.isLoading && <div className="surface px-4 py-3 text-[11px] text-ink-faint">Loading agents…</div>}
-      {agents.error && <div className="surface px-4 py-3 text-[11px] text-rose-300">{(agents.error as Error).message}</div>}
+      {agents.error && <div className="surface px-4 py-3 text-[11px] text-rose-300">{(agents.error).message}</div>}
 
       {WORKFLOW_GROUPS.map((group) => {
         const groupAgents = group.agents.map((name) => byName.get(name)).filter(Boolean) as AgentInfo[];

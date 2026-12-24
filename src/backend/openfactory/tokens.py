@@ -107,7 +107,7 @@ class TokenBroker:
                 models=models or ["implementer"],
                 expires_at=expires,
             )
-        except Exception as exc:  # noqa: BLE001 - surface as a run-level error
+        except Exception as exc:
             raise GatewayKeyError(f"could not persist the gateway token: {exc}") from exc
         return GatewayKey(key=token, alias=alias, expires_at=expires)
 
@@ -118,7 +118,7 @@ class TokenBroker:
             return
         try:
             await self.store.delete_gateway_token(token_hash(key.key))
-        except Exception:  # noqa: BLE001 - revocation is best effort
+        except Exception:
             logger.warning("could not revoke gateway token %s", key.alias, exc_info=True)
 
     async def _issue_static(self) -> GatewayKey:
@@ -146,6 +146,6 @@ class TokenBroker:
                     models=[],
                     expires_at=None,
                 )
-            except Exception:  # noqa: BLE001 - the static token must never block a send
+            except Exception:
                 logger.warning("could not persist the static gateway token", exc_info=True)
         return self._static

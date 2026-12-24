@@ -146,12 +146,12 @@ class FakeAgent:
         if emit is not None:
             await self._log(emit, f"Fake session closed: {handle.session_id}")
 
-    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:
+    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:  # noqa: ARG002 - interface signature
         """Close every agent session of the run; the fake records the sweep."""
         self.closed_runs.append(run_id)
 
     async def send(
-        self, handle: AgentHandle, *, request: AgentSend, emit: EmitFn
+        self, handle: AgentHandle, *, request: AgentSend, emit: EmitFn  # noqa: ARG002 - interface signature
     ) -> AgentResult:
         inp = request.for_role(self.agent)
         self.sent_reports.append(inp.check_report)
@@ -272,12 +272,12 @@ class FakePlannerAgent:
         if emit is not None:
             await self._log(emit, f"Fake planner session closed: {handle.session_id}")
 
-    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:
+    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:  # noqa: ARG002 - interface signature
         """Close every agent session of the run; the fake records the sweep."""
         self.closed_runs.append(run_id)
 
     async def send(
-        self, handle: AgentHandle, *, request: AgentSend, emit: EmitFn
+        self, handle: AgentHandle, *, request: AgentSend, emit: EmitFn  # noqa: ARG002 - interface signature
     ) -> AgentResult:
         inp = request.for_role(self.agent)
         self.sent_answers.append(inp.answer)
@@ -428,12 +428,12 @@ class FakeOrchestratorAgent:
         if emit is not None:
             await self._log(emit, f"Fake orchestrator session closed: {handle.session_id}")
 
-    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:
+    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:  # noqa: ARG002 - interface signature
         """Close every agent session of the run; the fake records the sweep."""
         self.closed_runs.append(run_id)
 
     async def send(
-        self, handle: AgentHandle, *, request: AgentSend, emit: EmitFn
+        self, handle: AgentHandle, *, request: AgentSend, emit: EmitFn  # noqa: ARG002 - interface signature
     ) -> AgentResult:
         inp = request.for_role(self.agent)
         self.sent_tasks.append(inp.task)
@@ -599,12 +599,12 @@ class FakeTesterAgent:
         if emit is not None:
             await self._log(emit, f"Fake tester session closed: {handle.session_id}")
 
-    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:
+    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:  # noqa: ARG002 - interface signature
         """Close every agent session of the run; the fake records the sweep."""
         self.closed_runs.append(run_id)
 
     async def send(
-        self, handle: AgentHandle, *, request: AgentSend, emit: EmitFn
+        self, handle: AgentHandle, *, request: AgentSend, emit: EmitFn  # noqa: ARG002 - interface signature
     ) -> AgentResult:
         inp = request.for_role(self.agent)
         self.sent_tasks.append(inp.task)
@@ -747,12 +747,12 @@ class FakeReviewerAgent:
         if emit is not None:
             await self._log(emit, f"Fake reviewer session closed: {handle.session_id}")
 
-    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:
+    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:  # noqa: ARG002 - interface signature
         """Close every agent session of the run; the fake records the sweep."""
         self.closed_runs.append(run_id)
 
     async def send(
-        self, handle: AgentHandle, *, request: AgentSend, emit: EmitFn
+        self, handle: AgentHandle, *, request: AgentSend, emit: EmitFn  # noqa: ARG002 - interface signature
     ) -> AgentResult:
         inp = request.for_role(self.agent)
         self.sent_tasks.append(inp.task)

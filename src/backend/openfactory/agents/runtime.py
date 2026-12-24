@@ -55,7 +55,6 @@ from ..models import RunStatus
 from ..sandbox.docker import (
     RUN_LABEL,
     DockerSandbox,
-    SandboxError,
     SandboxResult,
 )
 from ..tokens import GatewayKey, GatewayKeyError, TokenBroker
@@ -322,10 +321,7 @@ class AgentRuntime:
                 extra_env=SESSION_ENV,
             )
 
-        try:
-            result = await attempt()
-        except SandboxError:
-            raise
+        result = await attempt()
         if result.returncode != 0 and looks_like_auth_failure(result.stdout + result.stderr):
             # The key may have been revoked or expired mid-run; mint a new one
             # and retry the send once.
@@ -398,7 +394,7 @@ class AgentRuntime:
             meta = _InstanceMeta.load(meta_path)
             try:
                 await self._revoke_key(meta)
-            except Exception:  # noqa: BLE001 - one bad instance never blocks the rest
+            except Exception:
                 logger.warning(
                     "could not revoke the session key of the %s instance of run %s",
                     agent_name or "flat",
@@ -580,7 +576,7 @@ async def reconcile_instances_detailed(settings: Settings, store) -> dict[str, A
                         meta_path.unlink(missing_ok=True)
                     else:
                         shutil.rmtree(run_dir, ignore_errors=True)
-            except Exception:  # noqa: BLE001 - never block startup on cleanup
+            except Exception:
                 logger.warning(
                     "could not close orphaned agent instance %s",
                     label,
@@ -596,7 +592,7 @@ async def reconcile_instances_detailed(settings: Settings, store) -> dict[str, A
     }
 
 
-async def _remove_stray_containers(settings: Settings) -> int:
+async def _remove_stray_containers(settings: Settings) -> int:  # noqa: ARG001
     """Sweep per-run containers left behind by a crash; return the count removed.
 
     Only containers carrying the run label are removed: agent sandboxes and

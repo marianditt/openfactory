@@ -241,7 +241,7 @@ async def test_upstream_auth_errors_pass_through(tmp_path: Path) -> None:
     store = Store(tmp_path / "openfactory.db")
     await store.init()
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
         return httpx.Response(
             401, json={"error": {"message": "Invalid API key", "type": "auth_error"}}
         )
@@ -265,7 +265,7 @@ async def test_unreachable_upstream_reports_a_clear_502(tmp_path: Path) -> None:
     store = Store(tmp_path / "openfactory.db")
     await store.init()
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
         raise httpx.ConnectError("connection refused")
 
     _, client = _app(settings, store, httpx.MockTransport(handler))

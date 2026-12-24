@@ -42,7 +42,7 @@ def load_plugins(settings: Settings) -> list[Path]:
         sys.modules[module_name] = module
         try:
             spec.loader.exec_module(module)
-        except Exception:  # noqa: BLE001 - a broken plugin must not kill the backend
+        except Exception:
             logger.exception("plugin failed to load: %s", resolved)
             continue
         _LOADED.add(resolved)

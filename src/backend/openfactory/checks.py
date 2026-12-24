@@ -202,7 +202,7 @@ def discover_checks(workspace: Path) -> list[CheckSpec]:
 
 def resolve_checks(
     settings: Settings,
-    workspace: Path,
+    workspace: Path,  # noqa: ARG001 - interface signature
     stage: str,
     repo_checks: list[CheckSpec] | None = None,
 ) -> list[CheckSpec]:

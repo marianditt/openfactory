@@ -14,7 +14,7 @@ from openfactory.worker import Worker
 
 
 class _FailingRunner:
-    async def execute(self, run) -> None:
+    async def execute(self, run) -> None:  # noqa: ARG002
         raise RuntimeError("runner exploded")
 
 
@@ -79,9 +79,9 @@ async def test_worker_holds_queued_runs_until_services_are_ready(tmp_path: Path)
         def __init__(self) -> None:
             self.calls = 0
 
-        async def execute(self, _run) -> None:
+        async def execute(self, run) -> None:
             self.calls += 1
-            await store.finish_run(_run.id, RunStatus.SUCCEEDED)
+            await store.finish_run(run.id, RunStatus.SUCCEEDED)
 
     runner = _RecordingRunner()
     worker = Worker(store, EventRecorder(store, EventBus()), runner, readiness)

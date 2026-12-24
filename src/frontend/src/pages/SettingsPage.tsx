@@ -133,7 +133,7 @@ function SystemCard() {
         {phase !== "upgrading" && system?.update_available ? (
           <button
             type="button"
-            onClick={upgrade}
+            onClick={() => { void upgrade(); }}
             className="ml-auto rounded-lg border border-glow/40 bg-glow/10 px-2.5 py-1 text-[11px] font-medium text-glow-soft transition hover:bg-glow/20"
           >
             Upgrade

@@ -9,6 +9,7 @@ credentials. Production code never imports it; constructing it requires
 from __future__ import annotations
 
 import asyncio
+from typing import ClassVar
 
 from ..config import Settings
 from ..connectors.issues import CreatedIssue, IssueTrackerError
@@ -25,9 +26,9 @@ class FakeIssueTracker:
 
     name = "fake"
 
-    filed: list[dict] = []
-    fail_titles: set[str] = set()
-    warning_titles: set[str] = set()
+    filed: ClassVar[list[dict]] = []
+    fail_titles: ClassVar[set[str]] = set()
+    warning_titles: ClassVar[set[str]] = set()
 
     def __init__(self, settings: Settings) -> None:
         if not settings.testing:

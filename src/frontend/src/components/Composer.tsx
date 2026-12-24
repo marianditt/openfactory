@@ -147,7 +147,7 @@ export function Composer({ onCreated }: { onCreated: (run: Run) => void }) {
         )}
 
         {create.error && (
-          <p className="mt-2 text-xs text-rose-300">{(create.error as Error).message}</p>
+          <p className="mt-2 text-xs text-rose-300">{(create.error).message}</p>
         )}
       </div>
 

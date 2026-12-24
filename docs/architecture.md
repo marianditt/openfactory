@@ -1,7 +1,7 @@
 # Architecture
 
-This document describes OpenFactory's architecture as shipped — through Milestone 4, the
-four-agent implement workflow. It is the source of truth for how the pieces fit together.
+This document describes OpenFactory's architecture as shipped. It is the source of truth
+for how the pieces fit together.
 
 ## 1. Vocabulary
 
@@ -505,117 +505,28 @@ workspace/commit/diff path is the same.
 
 ## 9. OpenCode integration
 
-Per job the backend writes a factory-managed bundle into the workspace:
+Per job the backend writes a factory-owned bundle into the workspace: `opencode.json`
+(providers → the backend's gateway, permissions, model/agent defaults),
+`.opencode/agents/*.md` (one definition per role, all five shipped), the selected role's
+built-in skill under `.opencode/skills/openfactory/SKILL.md`, the workspace-scoped bulk
+filesystem tool under `.opencode/plugins/` for the implementer and tester, and `AGENTS.md`
+(repository instructions, routing to the run's skill). The skills are factory constants —
+the operator cannot edit them, and the cockpit shows them read-only.
 
-```
-opencode.json                 providers → the backend's gateway, permissions, model/agent defaults
-.opencode/agents/*.md         factory agent definitions — one file per role, all five shipped
-.opencode/skills/openfactory/SKILL.md   the selected role's built-in skill
-.opencode/plugins/ + scope    the workspace-scoped bulk filesystem tool (implementer/tester only)
-AGENTS.md                     repository instructions, routing to the run's skill
-```
-
-Every piece is factory-owned and immutable to the operator: the skills are
-factory constants with no operator-editable file behind them — the bundle
-writer injects them, `up` renders nothing, and the cockpit's agent settings
-page displays each skill read-only (`GET /api/agents`). The skills tell each
-agent it operates inside a factory: the implementer learns the factory runs
-the static checks for it (results arrive as a sanitized report reduced to its
-view) and never to run them itself; the tester learns it writes only the
-paths the manifest declares as tests; the orchestrator and reviewer learn they
-read and judge but never write; the planner learns the interview protocol and
-the issue-quality rules, and never to modify, commit, or push.
-
-Then runs (one workspace serves one run of one workflow, so the flags select
-the role and its model alias):
-
-```bash
-opencode run --standalone --archived --auto --format json \
-  --agent factory-implementer --model factory/implementer "<prompt>"
-opencode run … --agent factory-orchestrator --model factory/orchestrator "<routing prompt>"
-opencode run … --agent factory-tester    --model factory/tester    "<test prompt>"
-opencode run … --agent factory-reviewer  --model factory/reviewer  "<review prompt>"
-opencode run … --agent factory-planner   --model factory/planner   "<interview prompt>"
-```
-
-The run keeps **one persistent OpenCode session per role** on disk (see
-[`opencode-integration.md`](opencode-integration.md#persistent-sessions));
-each send starts a fresh container that continues that role's session via
-`--session <id>`. Details, exact config, and the result protocol:
+Each send runs one-shot headless OpenCode with `--agent factory-<role> --model
+factory/<role>`, continuing that role's persistent session via `--session`. Details —
+exact config, agent definitions, result protocol, sessions, and the checks gate:
 [`opencode-integration.md`](opencode-integration.md).
-
-### Static checks gate
-
-After `commit`, one `rebase` moves the workspace onto the latest selected base:
-the provider refreshes its backend-owned mirror, the run's git dir fetches from
-it, and the single run commit is replayed. Then both gates — `checks` (**precommit**)
-and `tests` (**prepush**) — run against that same clean, rebased commit in a
-short-lived gate container (the toolchain image, workspace mounted, no
-model access, egress-enabled). E2e suites get a real Docker: every gate round
-starts a throwaway privileged docker-in-docker sidecar on the gate network, and
-the round's containers talk to it via `DOCKER_HOST` — the host daemon is never
-exposed to the gate, because the gate executes agent-written repo code. A rebase
-conflict is reported to `orchestrator` alone, which writes a brief and delegates
-resolution to the tester, the implementer, or both; the delegates edit files,
-and the backend validates the resolutions, stages them, and continues the rebase
-(ADR 0029). A failing gate report or reviewer rejection likewise goes to
-`orchestrator` alone; only its relayed brief crosses into a delegate's session,
-while the unsanitized report stays with the human and the event stream. Failed
-gates, reviewer rejections, and stopped rebases all spend one attempt on the
-shared `OPENFACTORY_ATTEMPTS` counter; clarifying questions never do. After
-`OPENFACTORY_ATTEMPTS` attempts (default 3), an `escalation` node raises a
-`escalation` interrupt carrying the failing loop's `origin` (`checks`,
-`tests`, `reviewer`, or `conflicts`) and letting the human continue or cancel
-the run. Cancelling there is
-not final: the run can be resumed for verification only — re-entering the
-checkpoint at `rebase` with the attempt count kept, so the gates and the agent
-review re-run without another fix round and escalate again on the first
-failure (ADR 0024).
-Checks come from settings,
-the manifest, or opt-in per-repo discovery (ruff, make targets, npm scripts,
-pytest); nothing configured means nothing runs — no move and no checks.
-Commands execute with `bash -lc`. The gate image ships the toolchain (`uv`,
-`pnpm`, `ruff`, `pytest`, Go, make, git, the Docker CLI and compose plugin) —
-setup and each check run in separate containers sharing only the staged copy,
-so tools cannot be installed from inside the gate. A repo can save an
-idempotent `setup_command` that the gate runs before each check's container
-(e.g. to install dependencies); only the dependencies land in the copy.
-Setup output must be git-ignored: `commit` stages untracked files.
 
 ## 10. Model-gateway proxy
 
-- The backend itself is the model gateway: a FastAPI route group under
-  `/gateway/v1` that the sandbox's OpenCode provider points at. There is no
-  gateway sidecar and no gateway key database — one fewer container, and one
-  fewer proxy hop in front of the provider's own gateway.
-- Aliases are resolved server-side: the request's `implementer` / `planner` /
-  `orchestrator` / `tester` / `reviewer` maps to
-  the concrete model of the **selected model connector** (persisted in the
-  database, `.env`, and the manifest by cockpit setup; the proxy reads the
-  live settings, so a switch applies without any restart).
-- Every connector also honors a `switch/*` namespace: any concrete model id
-  the connector offers can ride `switch/<model>`. This powers **runtime model
-  switching** — the operator picks any agent's model in the cockpit, the choice
-  is persisted in the database (`agent_settings` table), and from the next run
-  that agent's OpenCode alias (`factory/implementer`, `factory/planner`,
-  `factory/orchestrator`, `factory/tester`, or `factory/reviewer`) binds to
-  `switch/<model>`.
-- Agents and OpenCode reference the stable aliases (`factory/implementer`,
-  `factory/planner`, and the relay's `factory/orchestrator`, `factory/tester`,
-  `factory/reviewer`); swapping the connector or upstream model does not touch
-  prompts or agent config. The planner and orchestrator ride cheap-but-effective
-  defaults (haiku/mini class) — interviews, issue drafting, and routing/relaying
-  do not need the implementer's model.
-- The sandbox authenticates with a **per-run gateway token** (`tokens.py`,
-  `gateway_tokens` table, SHA-256 hashes only). Tokens are scoped to every
-  agent alias (`implementer`, `planner`, `orchestrator`, `tester`, `reviewer`) **and** the
-  `switch/*` namespace (so the operator's choice
-  stays reachable); the backend issues and revokes them. If per-run tokens
-  are disabled, a single shared non-expiring token is used — the provider
-  credential still never enters the sandbox.
-- Error mapping stays with the factory: the proxy passes provider responses
-  through unchanged (status and body), and the backend's send loop reacts to
-  rate limits and auth failures from the agent's output.
+The backend itself is the in-process model gateway (`/gateway/v1`): there is no sidecar
+and no gateway key database. The sandbox presents a short-lived per-run token and never
+holds the upstream provider credential; the proxy validates the token, resolves the
+request's stable alias to the selected connector's concrete model, attaches the credential,
+and streams the provider's response through unchanged. Connector presets, aliases, runtime
+model switching, and failure handling: [`models.md`](models.md). Token lifecycle and
+sandbox scope: [`opencode-integration.md#persistent-sessions`](opencode-integration.md#persistent-sessions).
 
 ## 11. Extension points
 
@@ -664,5 +575,4 @@ Setup output must be git-ignored: `commit` stages untracked files.
   and the issue-tracker seam is deliberately protocol-shaped for Jira/Azure-style trackers;
   see ADR 0020).
 - Multi-repo runs, parallel jobs, multi-user/auth.
-- A hosted installer; the CLI wraps Docker Compose and currently builds from the checkout.
-- Hosted/versioned image distribution (up works from a checkout; publishing images is next).
+- A hosted installer; the CLI wraps Docker Compose and installs from the published release.

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 
 from langgraph.types import Command
 
@@ -40,8 +41,10 @@ class GraphRunner:
         orchestrator: AgentRunner | None = None,
         tester: AgentRunner | None = None,
         reviewer: AgentRunner | None = None,
+        settings_loader: Callable[[], Awaitable[Settings]] | None = None,
     ) -> None:
         self.settings = settings
+        self.settings_loader = settings_loader
         self.store = store
         self.recorder = recorder
         self.agent = agent
@@ -64,38 +67,44 @@ class GraphRunner:
             settings, store=store, agent=AgentRole.REVIEWER
         )
         self.gate = gate or get_gate_runner(settings)
-        self.graphs: dict[RunWorkflow, object] = {}
-        self.graph = build_graph(
+        self.checkpointer = checkpointer
+        self.graph, self.plan_graph, self.graphs = self._build_graphs(settings)
+
+    def _build_graphs(self, settings: Settings):
+        graph = build_graph(
             GraphDeps(
                 settings=settings,
-                store=store,
-                recorder=recorder,
-                agent=agent,
+                store=self.store,
+                recorder=self.recorder,
+                agent=self.agent,
                 orchestrator=self.orchestrator,
                 tester=self.tester,
                 reviewer=self.reviewer,
                 gate=self.gate,
             ),
-            checkpointer,
+            self.checkpointer,
         )
-        self.graphs[RunWorkflow.IMPLEMENT] = self.graph
-        self.plan_graph = build_plan_graph(
+        plan_graph = build_plan_graph(
             PlanGraphDeps(
                 settings=settings,
-                store=store,
-                recorder=recorder,
+                store=self.store,
+                recorder=self.recorder,
                 planner=self.planner,
             ),
-            checkpointer,
+            self.checkpointer,
         )
-        self.graphs[RunWorkflow.PLAN] = self.plan_graph
+        return graph, plan_graph, {
+            RunWorkflow.IMPLEMENT: graph,
+            RunWorkflow.PLAN: plan_graph,
+        }
 
-    def _graph_for(self, run: Run):
+    def _graph_for(self, run: Run, graphs: dict | None = None):
         try:
             workflow = RunWorkflow(run.workflow)
         except ValueError:
             workflow = RunWorkflow.IMPLEMENT
-        return self.graphs.get(workflow, self.graph)
+        chosen = graphs if graphs is not None else self.graphs
+        return chosen.get(workflow, self.graph)
 
     async def _emit_status(self, run_id: str, run: Run) -> None:
         await self.recorder.emit(
@@ -120,7 +129,7 @@ class GraphRunner:
             await asyncio.sleep(interval)
             try:
                 requested = await self.store.is_cancel_requested(run_id)
-            except Exception:  # noqa: BLE001 - polling must never kill the run
+            except Exception:
                 logger.debug("cancel poll for run %s failed", run_id, exc_info=True)
                 continue
             if not requested:
@@ -182,7 +191,7 @@ class GraphRunner:
             await graph_task
         except (asyncio.CancelledError, RunCancelled):
             pass
-        except Exception:  # noqa: BLE001 - the cancel wins over a racing failure
+        except Exception:
             logger.debug("run %s also raised while being cancelled", run.id, exc_info=True)
         return None
 
@@ -219,7 +228,10 @@ class GraphRunner:
             }
 
         try:
-            graph = self._graph_for(run)
+            graphs = self.graphs
+            if self.settings_loader is not None:
+                _, _, graphs = self._build_graphs(await self.settings_loader())
+            graph = self._graph_for(run, graphs)
             if resume_verify:
                 # Park the checkpointed thread as if `commit` had just
                 # finished: the next node is `rebase`, and the thread's
@@ -235,7 +247,7 @@ class GraphRunner:
         except RunCancelled:
             await self._cancelled(run)
             return
-        except Exception as exc:  # noqa: BLE001 - surface any failure to the cockpit
+        except Exception as exc:
             logger.exception("run %s failed", run.id)
             await self._close_session(run)
             await self._fail(run, str(exc) or exc.__class__.__name__)
@@ -349,7 +361,7 @@ class GraphRunner:
                     AgentRole.REVIEWER: self.reviewer,
                 }.get(role, owner)
                 await closer.close(handle)
-            except Exception:  # noqa: BLE001 - cleanup must not mask the failure
+            except Exception:
                 logger.warning(
                     "could not close the %s session for run %s",
                     role,
@@ -358,7 +370,7 @@ class GraphRunner:
                 )
         try:
             await owner.close_run(run.id)
-        except Exception:  # noqa: BLE001 - cleanup must not mask the failure
+        except Exception:
             logger.warning(
                 "could not sweep the agent sessions for run %s", run.id, exc_info=True
             )
@@ -405,7 +417,7 @@ class GraphRunner:
             # a cancellation absorbed on the way out of the graph).
             try:
                 await remove_run_containers(self.settings, run.id)
-            except Exception:  # noqa: BLE001 - cleanup must not mask the cancel
+            except Exception:
                 logger.warning(
                     "could not sweep the sandbox containers for run %s",
                     run.id,

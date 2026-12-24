@@ -25,4 +25,4 @@ later. v1 runs one job at a time.
 
 - Zero-ops, easy backup, deterministic local dev.
 - Single-writer limits and no cross-process fan-out yet; acceptable until the worker is split.
-- `events` grows unbounded; add retention/compaction in a later milestone.
+- `events` grows unbounded; retention/compaction is not implemented.

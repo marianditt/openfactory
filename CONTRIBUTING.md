@@ -10,14 +10,13 @@ OpenFactory, start with the [README](README.md).
 - Improve documentation, examples, and ADRs.
 - Add connectors or tools; extend the factory's agent roster (its skills are
   factory-owned contracts, so a new role is a source change, not a config drop).
-- Pick up items from the [roadmap](docs/roadmap.md).
 
 ## Prerequisites
 
 | Tool | Why |
 | --- | --- |
 | Go 1.25+ | The `openfactory` CLI (`src/cli/`) |
-| Python 3.11+ | Backend (`requires-python = ">=3.11"`) |
+| Python 3.13+ | Backend (`requires-python = ">=3.13"`) |
 | [`uv`](https://docs.astral.sh/uv/) | Python workspace + dependency management |
 | Node.js 22 + [pnpm](https://pnpm.io/) | Cockpit dev server and typecheck |
 | Docker Engine + Compose v2 | Sandbox jobs and the full stack |
@@ -66,7 +65,7 @@ src/frontend/      React + TypeScript cockpit (pnpm project)
 docker/agent/         the minimal OpenCode agent sandbox image
 docker/checks/        the checks (gate) toolchain sandbox image
 fixtures/           Fixture repo used only by the test factory
-docs/               Architecture, API, OpenCode integration, models, roadmap, ADRs
+docs/               Architecture, API, OpenCode integration, models, cockpit, ADRs
 scripts/            Installer, demo, smoke test, sandbox verification
 ```
 
@@ -133,7 +132,7 @@ Run these before opening a pull request:
 
 ```bash
 make test             # pytest src/backend/tests + cockpit UI tests + go test ./... (src/cli)
-make lint             # ruff + go vet + cockpit tsc --noEmit
+make lint             # strict ruff + go vet/staticcheck + eslint + tsc --noEmit
 cd src/frontend && pnpm build   # production build
 ```
 
@@ -196,10 +195,14 @@ decisions, and review steps must surface there as interrupts.
 
 ## Conventions
 
-- **Python** — `ruff` (`E, F, I, UP, B`, line length 100), type hints, `async`/`await` throughout the
+- **Python** — extremely strict `ruff` (`select = ["ALL"]`, line length 100); unused imports,
+  variables, arguments, and dead code are errors. Type hints and `async`/`await` throughout the
   backend. Run `make lint`.
-- **Go** — stdlib only in `src/cli/`; `gofmt` clean, `go vet` part of `make lint`.
-- **TypeScript** — strict mode; run `pnpm typecheck` (part of `make lint`).
+- **Go** — stdlib only in `src/cli/`; `gofmt` clean, `go vet` plus pinned `staticcheck -checks=all`
+  (including unused declarations) are part of `make lint`.
+- **TypeScript** — strict mode with `noUnusedLocals`/`noUnusedParameters`, plus extremely strict
+  `eslint` (`@eslint/js` recommended, `typescript-eslint` strictTypeChecked, React Hooks rules);
+  unused code is an error. Run `make lint`.
 - **Security boundaries** — the sandbox is untrusted. Keep mounts workspace-only (each
   role mounts exactly its own session directory), pass secrets only through the backend,
   and never hand the sandbox a GitHub token or the provider credential. Keep the role

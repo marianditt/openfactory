@@ -12,22 +12,21 @@ provider side) and "downstream" (the consumer side) must be unambiguous.
 
 ## Decision
 
-- Introduce a **model connector**: the source of models, mirroring repo connectors. M0 ships
-  `opencode-zen` (default) and `openai-compatible`.
+- Introduce a **model connector**: the source of models, mirroring repo connectors. Built-in
+  connectors are `opencode-zen` (default), `opencode-go`, and `openai-compatible`.
 - Agents/OpenCode always request stable aliases `factory/coder` and `factory/planner`.
   **Update (2026-12-12):** the planner agent was removed — one implementer agent implements the task
   directly, so the single stable alias is `factory/coder`.
 - A connector renders a LiteLLM `model_list` (`openfactory models render`), mapping aliases
   (`coder`, `planner`) to upstream models. **Update (2026-12-12):** `model_list` maps only `coder`.
-- All model traffic flows through **LiteLLM**. Only the proxy holds upstream keys. In M0 the sandbox
-  gets the LiteLLM master key as `OPENFACTORY_LLM_KEY`; M1 replaces it with per-job virtual keys.
+- All model traffic flows through **LiteLLM**. Only the proxy holds upstream keys; the sandbox receives a short-lived per-run gateway token
+as `OPENFACTORY_LLM_KEY`, never the upstream credential.
 - Direction is defined relative to the gateway: upstream = provider, downstream = consumer.
 
 ## Consequences
 
 - Swapping providers/models is configuration plus a re-render, not a code change.
 - One stable request path: agent → LiteLLM → upstream.
-- A new provider is a small `ModelConnector` implementation; M2 makes this a manifest/entry-point
-  package with a scaffold command.
+- A new provider is a small `ModelConnector` implementation, registerable through the local
+  plugin seam.
 - Zen model ids drift, so they are env-configurable and re-rendered.
-- M0's shared master key is not isolation; it is a local single-user shortcut.

@@ -27,7 +27,7 @@ class ChunkedStream:
     def __init__(self, chunks: list[bytes]) -> None:
         self._chunks = list(chunks)
 
-    async def read(self, n: int = -1) -> bytes:
+    async def read(self, n: int = -1) -> bytes:  # noqa: ARG002
         return self._chunks.pop(0) if self._chunks else b""
 
 
@@ -36,7 +36,7 @@ def test_the_agent_command_is_hardened_and_hides_the_llm_key(
 ) -> None:
     # given the hardened agent sandbox
     settings = sandbox_settings(tmp_path, sandbox_uid=1234, sandbox_gid=2345)
-    monkeypatch.setattr(DockerSandbox, "_binary", lambda self: "/usr/bin/docker")
+    monkeypatch.setattr(DockerSandbox, "_binary", lambda self: "/usr/bin/docker")  # noqa: ARG005
     sandbox = DockerSandbox(settings)
 
     # when the agent's command is assembled with the real key in hand
@@ -126,12 +126,12 @@ async def test_a_cancelled_wait_stops_its_container(
     """A cancelled sandbox wait must not leave its container running."""
     # given a sandbox whose container never exits on its own
     settings = sandbox_settings(tmp_path, agent_timeout=60)
-    monkeypatch.setattr(DockerSandbox, "_binary", lambda self: "/usr/bin/docker")
+    monkeypatch.setattr(DockerSandbox, "_binary", lambda self: "/usr/bin/docker")  # noqa: ARG005
     launched: list[list[str]] = []
     removed: list[str] = []
 
     class _FakeStream:
-        async def read(self, n: int = -1) -> bytes:
+        async def read(self, n: int = -1) -> bytes:  # noqa: ARG002
             return b""
 
     class _FakeProcess:
@@ -185,7 +185,7 @@ async def test_a_pruned_image_is_rebuilt_and_the_run_retries(
     checkout.mkdir(parents=True)
     (checkout / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
     settings = sandbox_settings(tmp_path, project_dir=tmp_path)
-    monkeypatch.setattr(DockerSandbox, "_binary", lambda self: "/usr/bin/docker")
+    monkeypatch.setattr(DockerSandbox, "_binary", lambda self: "/usr/bin/docker")  # noqa: ARG005
     calls: list[list[str]] = []
 
     class _Stream:
@@ -193,7 +193,7 @@ async def test_a_pruned_image_is_rebuilt_and_the_run_retries(
             self.data = data
             self.sent = False
 
-        async def read(self, n: int = -1) -> bytes:
+        async def read(self, n: int = -1) -> bytes:  # noqa: ARG002
             if self.sent:
                 return b""
             self.sent = True

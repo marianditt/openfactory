@@ -454,23 +454,11 @@ Standard FastAPI status codes (400/404/409/503).
   is omitted, the backend uses `OPENFACTORY_REPO_DEFAULT`. `issue` accepts `#123`, `123`, or
   an issue URL — and makes the run issue-driven (see `POST /api/runs`): the workflow pulls
   the content and the merged PR closes the issue.
-- `pr_review` interrupts carry `pr_url`, `pr_number`, `branch`, `commit_sha`, `summary`,
-  `choices` (`Approve and merge`, `Reject and close`, `Leave open`), and `destructive`
-  (`Reject and close` — the choices the cockpit renders as danger buttons). The answer
-  must be exactly one of the listed choices; the graph compares by equality, so prose
-  can never merge or close a PR. Decision interrupts render as buttons only in the
-  cockpit — free text is reserved for the question kinds, `clarify` and
-  `agent_question`, where the answer goes to the asking agent's own session.
-- Implement runs pause on three shapes: a role-tagged `clarify` (payload `agent` +
-  `return_to`; the answer returns to the asking relay agent's session), the
-  `escalation` decision (payload `origin` — `checks`, `tests`, `reviewer`, or
-  `conflicts` —
-  with `choices` `Continue` / `Cancel`, `Cancel` the destructive one), and `pr_review`.
-- Plan runs pause on the same two shapes: `agent_question` for interview questions and
-  revision feedback, and a `plan_confirm` whose `choices` are `File the issues` /
-  `Keep refining` (nothing destructive). The `file` phase emits one `issue.created` per
-  issue and the success path emits a final `run.issues` summary — the plan workflow's
-  counterpart of the implementer's `artifact.updated`.
+- Interrupt kinds, payloads, `destructive` choices, and cockpit affordances:
+  [`architecture.md#6-human-in-the-loop-protocol`](architecture.md#6-human-in-the-loop-protocol).
+- The `file` phase emits one `issue.created` per issue and the success path emits a final
+  `run.issues` summary — the plan workflow's counterpart of the implementer's
+  `artifact.updated`.
 - Issues are filed through the pluggable issue-tracker connector (`OPENFACTORY_ISSUE_TRACKER`).
   `github` is built in; plugin connectors can register more (Jira, Azure-style, …) without
   touching the graph. Partial filing failures persist the links that did land and fail the

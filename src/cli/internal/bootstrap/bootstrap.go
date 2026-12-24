@@ -201,20 +201,12 @@ func retireLegacySandboxKeys(envPath string) error {
 	return nil
 }
 
-// renderCompose produces the generated stack definition: the checkout's
-// Compose file in dev mode (project directory = checkout, so its relative
-// build contexts resolve), the release stack with the version baked in
-// otherwise.
+// renderCompose produces the generated stack definition from the one
+// committed Compose template: local build contexts in dev, pinned release
+// images otherwise.
 func renderCompose(resolved statedir.Resolved, version string) (string, error) {
 	if resolved.Dev {
-		raw, err := os.ReadFile(filepath.Join(resolved.Checkout, "compose.yaml"))
-		if err != nil {
-			return "", fmt.Errorf(
-				"the checkout at %s has no compose.yaml; run up from a full checkout",
-				resolved.Checkout,
-			)
-		}
-		return string(raw), nil
+		return assets.DevCompose(version), nil
 	}
 	return assets.ReleaseCompose(version), nil
 }

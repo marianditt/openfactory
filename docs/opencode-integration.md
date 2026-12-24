@@ -367,6 +367,12 @@ the Docker CLI with the compose plugin). Every gate round also gets a throwaway 
 - **precommit** (`checks` phase) runs on the rebased commit — lint, format, typecheck.
 - **prepush** (`tests` phase) runs after `checks` on the same commit — heavyweight suites.
 
+The toolchain (language runtimes, package managers, build tools) must ship in the checks
+image: setup and each check run in separate containers sharing only the staged workspace
+copy, with no writable place to install a tool into the image. An optional per-repo
+`setup_command` installs dependencies once into that copy before the checks, so its
+installed files are visible to this round's checks and discarded with the copy afterwards.
+
 A failed gate loops back to `orchestrator`: the raw report reaches only the orchestrator,
 the human's decision, and the event stream. The orchestrator relays a fresh brief to the
 delegate that should fix it, and the rounds amend the single run commit, re-rebase and

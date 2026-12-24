@@ -8,6 +8,14 @@ venv/
 .ruff_cache/
 .mypy_cache/
 
+# OpenCode artifacts. OpenCode only runs headless inside the agent sandbox;
+# its config, skills, logs, and caches are never part of the OpenFactory project.
+.opencode/
+opencode.json
+opencode.jsonc
+AGENTS.md
+.opencode-cache/
+
 # Go CLI build output
 bin/
 

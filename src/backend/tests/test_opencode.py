@@ -1295,8 +1295,8 @@ class _StubSandbox:
         workspace,
         command,
         *,
-        run_id,
-        on_line=None,
+        run_id,  # noqa: ARG002
+        on_line=None,  # noqa: ARG002
         llm_key=None,
         labels=None,
         volumes=(),
@@ -1323,7 +1323,7 @@ class _StubStore:
     def __init__(self, model: str | None = None) -> None:
         self.model = model
 
-    async def get_agent_model(self, agent: str) -> str | None:
+    async def get_agent_model(self, agent: str) -> str | None:  # noqa: ARG002
         return self.model
 
 
@@ -2094,5 +2094,5 @@ async def test_fake_planner_accepts_the_conflict_contract_argument(
     assert result.question
 
 
-async def _quiet(*args, **kwargs) -> None:
+async def _quiet(*args, **kwargs) -> None:  # noqa: ARG001
     return None

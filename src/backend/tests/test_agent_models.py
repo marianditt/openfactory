@@ -51,10 +51,10 @@ async def test_a_model_is_preflighted_before_it_is_saved(
     checked: list[str] = []
 
     # given a catalog with two models, and a preflight that rejects one
-    async def catalog(*args: object, **kwargs: object) -> list[str]:
+    async def catalog(*args: object, **kwargs: object) -> list[str]:  # noqa: ARG001
         return ["glm-5.3", "kimi-k3"]
 
-    async def reject(settings_: object, model: str, **kwargs: object) -> ModelPreflight:
+    async def reject(settings_: object, model: str, **kwargs: object) -> ModelPreflight:  # noqa: ARG001
         checked.append(model)
         return ModelPreflight(
             model=model,
@@ -79,7 +79,7 @@ async def test_a_model_is_preflighted_before_it_is_saved(
     assert await store.get_agent_model("implementer") is None
 
     # given a preflight that accepts the model
-    async def accept(settings_: object, model: str, **kwargs: object) -> ModelPreflight:
+    async def accept(settings_: object, model: str, **kwargs: object) -> ModelPreflight:  # noqa: ARG001
         checked.append(model)
         return ModelPreflight(model=model, ok=True, reason="ok", message="ok")
 
@@ -104,7 +104,7 @@ async def test_the_picker_offers_the_bindings_in_force(
     current or default binding.
     """
     # given a catalog that hides both the current and the default model
-    async def catalog(*args: object, **kwargs: object) -> list[str]:
+    async def catalog(*args: object, **kwargs: object) -> list[str]:  # noqa: ARG001
         return ["glm-5.3"]
 
     monkeypatch.setattr("openfactory.api.routes.connector_models", catalog)
@@ -128,7 +128,7 @@ async def test_listing_the_agents_fetches_the_catalog_once(
     # given a catalog that counts its calls
     calls: list[str] = []
 
-    async def catalog(*args: object, **kwargs: object) -> list[str]:
+    async def catalog(*args: object, **kwargs: object) -> list[str]:  # noqa: ARG001
         calls.append("fetch")
         return ["glm-5.3"]
 
@@ -155,7 +155,7 @@ async def test_every_agent_carries_its_own_default_model(
     """Each agent's card shows its own connector default — coder-class for
     the tester and the reviewer, the cheap preset for the planner and the
     orchestrator."""
-    async def catalog(*args: object, **kwargs: object) -> list[str]:
+    async def catalog(*args: object, **kwargs: object) -> list[str]:  # noqa: ARG001
         return []
 
     monkeypatch.setattr("openfactory.api.routes.connector_models", catalog)

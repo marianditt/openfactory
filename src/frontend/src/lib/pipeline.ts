@@ -602,7 +602,10 @@ export function derivePipeline(
       const raw = event.data.interrupt;
       if (!raw || typeof raw !== "object") continue;
       const note = raw as Record<string, unknown>;
-      const id = typeof note.id === "string" ? note.id : String(note.id ?? event.id);
+      const id =
+        typeof note.id === "string" || typeof note.id === "number"
+          ? String(note.id)
+          : String(event.id);
       const kind = typeof note.kind === "string" ? note.kind : "agent_question";
       const payload =
         note.payload && typeof note.payload === "object"

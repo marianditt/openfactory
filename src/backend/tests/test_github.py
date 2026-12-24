@@ -92,7 +92,7 @@ async def test_git_declares_the_workspace_safe(
         async def communicate(self):
             return b"ok", b""
 
-    async def fake_exec(*argv: object, **kwargs: object):
+    async def fake_exec(*argv: object, **kwargs: object):  # noqa: ARG001
         recorded["argv"] = tuple(argv)
         return FakeProcess()
 
@@ -397,7 +397,7 @@ async def test_github_provider_clone_commit_push_and_merge(
     # the backend: it addresses the git dir explicitly on every invocation.
     (workspace / ".git").write_text("gitdir: /tmp/attacker.git", encoding="utf-8")
     (workspace / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
-    branch, sha = await provider.commit(workspace, "change value")
+    branch, _sha = await provider.commit(workspace, "change value")
     (workspace / ".git").unlink()
     assert branch.startswith("openfactory/")
     diff, files = await provider.diff(workspace, base_sha)
@@ -422,9 +422,8 @@ async def test_github_provider_clone_commit_push_and_merge(
     assert state.merged is True
 
 
-async def test_github_provider_reject_closes_pull_request(
-    settings: Settings, remote_root: Path
-) -> None:
+@pytest.mark.usefixtures("remote_root")
+async def test_github_provider_reject_closes_pull_request(settings: Settings) -> None:
     """Rejecting a PR closes it on the remote without merging anything."""
     settings.ensure_dirs()
     fake = FakeGitHub()
@@ -548,9 +547,8 @@ async def test_github_provider_rebase_uses_the_default_branch_when_unconfigured(
     assert _workspace_git(git_dir, workspace, "stash", "list") == ""
 
 
-async def test_github_provider_rebase_when_already_current(
-    upstream: Upstream, tmp_path: Path
-) -> None:
+@pytest.mark.usefixtures("upstream")
+async def test_github_provider_rebase_when_already_current(tmp_path: Path) -> None:
     """A base that has not moved completes with nothing disturbed."""
     settings = _run_settings(tmp_path, repo_default_branch="release")
     settings.ensure_dirs()
@@ -1118,9 +1116,8 @@ async def test_github_provider_continue_rebase_restores_after_a_landed_move(
     assert not _rebase_in_progress(git_dir)
 
 
-async def test_github_provider_continue_rebase_without_an_operation(
-    tmp_path: Path, upstream: Upstream
-) -> None:
+@pytest.mark.usefixtures("upstream")
+async def test_github_provider_continue_rebase_without_an_operation(tmp_path: Path) -> None:
     """Continuing with nothing in flight is a loud caller error, not success."""
     from openfactory.connectors.repos import GitError
 
@@ -1170,9 +1167,8 @@ async def test_fixture_provider_rebase_is_an_explicit_noop(tmp_path: Path) -> No
     assert await provider.diff(workspace, base_sha) == ("", [])
 
 
-async def test_github_provider_has_uncommitted_changes(
-    tmp_path: Path, upstream: Upstream
-) -> None:
+@pytest.mark.usefixtures("upstream")
+async def test_github_provider_has_uncommitted_changes(tmp_path: Path) -> None:
     settings = _run_settings(tmp_path)
     settings.ensure_dirs()
     provider = GitHubRepoProvider(settings)
@@ -1339,9 +1335,8 @@ async def test_github_ensure_label_reports_uncreatable_labels(settings: Settings
         await client.ensure_label(parse_repo_ref("owner/name"), "Not creatable")
 
 
-async def test_commit_guard_rejects_an_oversized_change(
-    tmp_path: Path, upstream: Upstream, remote_root: Path
-) -> None:
+@pytest.mark.usefixtures("upstream", "remote_root")
+async def test_commit_guard_rejects_an_oversized_change(tmp_path: Path) -> None:
     """A staged change beyond the size limits is refused, loudly.
 
     The gate works on throwaway copies, so this is the backstop against what
@@ -1375,9 +1370,8 @@ async def test_commit_guard_rejects_an_oversized_change(
     assert _workspace_git(git_dir, workspace, "rev-parse", "HEAD") == head_before
 
 
-async def test_commit_guard_rejects_a_file_count_explosion(
-    tmp_path: Path, upstream: Upstream, remote_root: Path
-) -> None:
+@pytest.mark.usefixtures("upstream", "remote_root")
+async def test_commit_guard_rejects_a_file_count_explosion(tmp_path: Path) -> None:
     """A change staging far too many files is refused, with the paths listed."""
     settings = _run_settings(
         tmp_path,
@@ -1405,9 +1399,8 @@ async def test_commit_guard_rejects_a_file_count_explosion(
     assert _workspace_git(git_dir, workspace, "rev-parse", "HEAD") == head_before
 
 
-async def test_commit_guard_can_be_disabled(
-    tmp_path: Path, upstream: Upstream, remote_root: Path
-) -> None:
+@pytest.mark.usefixtures("upstream", "remote_root")
+async def test_commit_guard_can_be_disabled(tmp_path: Path) -> None:
     """Zero disables each limit; the same oversized change then commits."""
     settings = _run_settings(
         tmp_path,

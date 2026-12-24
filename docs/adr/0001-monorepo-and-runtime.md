@@ -17,11 +17,11 @@ is meant to be extended by others.
   repos, agents, and sandbox behind interfaces. Extract a worker process or swap backends later.
 - Treat OpenFactory as an **integrated development factory** (a runtime + connectors + declarative
   manifests + a cockpit that operates it), not a single library.
-- Ship the runtime via **Docker Compose**; the `openfactory` CLI (M1) wraps it and scaffolds
-  connectors. A pip-installable core remains possible by extraction.
+- Ship the runtime via **Docker Compose**; the `openfactory` CLI wraps it and generates the
+  state directory.
 
 ## Consequences
 
 - Fast to build and reason about; one `docker compose up`.
-- Clear seams for future splitting and for connector packages.
-- The CLI becomes the primary UX for setup/upgrades; installer work is deferred.
+- Clear seams for splitting and for connector packages.
+- The CLI is the primary UX for setup and upgrades.

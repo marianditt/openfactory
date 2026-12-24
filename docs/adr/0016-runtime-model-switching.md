@@ -46,5 +46,4 @@ the backend only ever reads env + database (never the manifest) at runtime.
 - The gateway config must be re-rendered once (`openfactory up`) to carry the `switch/*`
   entry; afterwards, switching never touches it again.
 - `GET /api/health` reports the implementer's *effective* model (database choice or default).
-- Future agents (reviewer, planner) get the same mechanism for free: one `agent_settings`
-  row and one provider alias each.
+- Every agent gets the same mechanism: one `agent_settings` row and one provider alias each.

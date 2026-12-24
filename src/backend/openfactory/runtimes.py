@@ -1,14 +1,11 @@
 """Agent runtime providers.
 
-A runtime is the coding-agent platform the factory drives (OpenCode, Claude
-Code, …). It is distinct from:
+A runtime is the coding-agent platform the factory drives. It is distinct from:
 
 - the **coding agent** (today the single predefined ``implementer``), and
 - the **model** that agent runs on (a preset the operator may change).
 
-OpenCode is the only available runtime today. Claude Code is listed so the
-cockpit can show where the factory is going, but it is deliberately disabled
-until a real integration exists.
+OpenCode is the available runtime.
 """
 
 from __future__ import annotations
@@ -31,12 +28,6 @@ RUNTIME_PROVIDERS: dict[str, RuntimeProvider] = {
         name="opencode",
         label="OpenCode",
         description="Sandboxed coding-agent runtime. Connect it with an OpenCode API key.",
-    ),
-    "claude-code": RuntimeProvider(
-        name="claude-code",
-        label="Claude Code",
-        description="Anthropic's coding-agent runtime (coming soon).",
-        available=False,
     ),
 }
 

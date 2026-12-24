@@ -88,7 +88,7 @@ export default function RunsPage() {
           <p className="text-[11px] text-ink-faint">
             Start it with <span className="font-mono">openfactory up</span>
           </p>
-          <Button variant="outline" size="sm" className="mt-1" onClick={() => runs.refetch()}>
+          <Button variant="outline" size="sm" className="mt-1" onClick={() => { void runs.refetch(); }}>
             Retry
           </Button>
         </div>

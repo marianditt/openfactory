@@ -74,7 +74,7 @@ def _git(*args: str, cwd: Path) -> str:
 
 def _step(step):
     """A scripted rebase step: a plain result, or a callable workspace → result."""
-    return step if callable(step) else (lambda workspace: step)
+    return step if callable(step) else (lambda workspace: step)  # noqa: ARG005
 
 
 class ScriptedRebaseProvider(FixtureRepoProvider):
@@ -150,12 +150,12 @@ class PRFixtureProvider(FixtureRepoProvider):
     supports_pull_requests = True
 
     async def publish(
-        self, workspace: Path, *, repo_ref: str | None, title: str, body: str
+        self, workspace: Path, *, repo_ref: str | None, title: str, body: str  # noqa: ARG002
     ) -> PullRequest | None:
         return PullRequest(number=4, url="https://example.test/pull/4", state="open")
 
     async def merge_pull_request(
-        self, repo_ref: str | None, number: int, *, title: str
+        self, repo_ref: str | None, number: int, *, title: str  # noqa: ARG002
     ) -> str:
         assert number == 4
         return "merged-sha"
@@ -1782,7 +1782,7 @@ async def test_failed_run_closes_the_session(settings: Settings) -> None:
     recorder = EventRecorder(store, EventBus())
 
     class ExplodingAgent(FakeAgent):
-        async def send(self, *args, **kwargs):
+        async def send(self, *args, **kwargs):  # noqa: ARG002
             return AgentFailure(status="error", agent=AgentRole.IMPLEMENTER, error="the model exploded")
 
     agent = ExplodingAgent(settings)
@@ -1851,7 +1851,7 @@ async def test_cancel_interrupts_a_run_stuck_inside_a_node(settings: Settings) -
             super().__init__(settings, ask=False)
             self.in_send = asyncio.Event()
 
-        async def send(self, *args, **kwargs):
+        async def send(self, *args, **kwargs):  # noqa: ARG002
             self.in_send.set()
             await asyncio.sleep(3600)  # the endless loop
 
@@ -2287,7 +2287,7 @@ async def test_mixed_rebase_conflicts_go_to_both_delegates_in_sequence(
             output="both source and test paths conflict",
         )
 
-    def _source_conflict(workspace: Path) -> RebaseResult:
+    def _source_conflict(workspace: Path) -> RebaseResult:  # noqa: ARG001
         return _UNRESOLVED
 
     settings.checks = [CheckSpec(name="static", command="make lint")]
@@ -2332,7 +2332,7 @@ async def test_mixed_rebase_conflicts_go_to_both_delegates_in_sequence(
 async def test_rebase_failure_fails_the_run(settings: Settings) -> None:
     """A move that cannot even start (fetch, missing base) fails clearly."""
 
-    def _failing(workspace: Path) -> RebaseResult:
+    def _failing(workspace: Path) -> RebaseResult:  # noqa: ARG001
         raise GitError("the base branch 'gone' does not exist on the upstream mirror")
 
     settings.checks = [CheckSpec(name="static", command="make lint")]
@@ -2396,11 +2396,11 @@ async def test_checks_stage_rebase_move_is_reflected_in_the_diff(
     assert finished.base_sha is not None
 
     events = await store.list_events(run_id)
-    prepare = [
+    prepare = next(
         event
         for event in events
         if event.type == "phase.finished" and event.data.get("phase") == "prepare"
-    ][0]
+    )
     old_base = prepare.data["base_sha"]
     assert finished.base_sha != old_base
     messages = [event.message or "" for event in events]
@@ -2464,11 +2464,11 @@ async def test_test_rebase_rewrite_refreshes_the_commit(
     assert finished is not None
     assert finished.status is RunStatus.SUCCEEDED
     events = await store.list_events(run_id)
-    committed = [
+    committed = next(
         event
         for event in events
         if event.type == "phase.finished" and event.data.get("phase") == "commit"
-    ][0]
+    )
     stale = committed.data["commit_sha"]
 
     # The recorded commit follows the rewritten head, and the base follows
@@ -2944,7 +2944,7 @@ async def test_a_verdict_without_its_shape_fails_the_run(settings: Settings) -> 
     class VerdictlessReviewer(FakeReviewerAgent):
         """A reviewer whose round ends without the protocol's verdict."""
 
-        async def send(self, handle, **kwargs):
+        async def send(self, handle, **kwargs):  # noqa: ARG002
             return malformed_result(
                 {"agent": "reviewer"}, agent=AgentRole.REVIEWER, summary="I read the change."
             )

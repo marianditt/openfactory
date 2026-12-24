@@ -121,7 +121,7 @@ describe("PhaseGraph", () => {
     seq = 0;
     scrollIntoView.mockClear();
     Element.prototype.scrollIntoView =
-      scrollIntoView as unknown as typeof Element.prototype.scrollIntoView;
+      scrollIntoView;
   });
 
   it("lists every implement phase in workflow order", () => {

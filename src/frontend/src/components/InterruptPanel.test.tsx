@@ -10,7 +10,7 @@ import { InterruptPanel } from "./InterruptPanel";
 // vi.fn so tests can clear it, script refusals, and assert its calls.
 vi.mock("../lib/api", () => ({
   api: {
-    respond: vi.fn(async () => ({}) as unknown as Interrupt),
+    respond: vi.fn(() => Promise.resolve({}) as unknown as Promise<Interrupt>),
   },
 }));
 
@@ -190,9 +190,9 @@ describe("InterruptPanel", () => {
 
   it("surfaces a refused response to the user", async () => {
     // given a PR review whose response the backend refuses
-    respond.mockImplementationOnce(async () => {
-      throw new Error("Respond with one of the defined choices.");
-    });
+    respond.mockImplementationOnce(() =>
+      Promise.reject(new Error("Respond with one of the defined choices.")),
+    );
     renderPanel([aPrReview()]);
 
     // when the reviewer picks a choice anyway

@@ -42,5 +42,24 @@ line-length = 100
 target-version = "py313"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
-ignore = ["E501"]
+# Extremely strict: every rule not explicitly ignored is an error, including
+# all unused-import, unused-variable, unused-argument, and dead-code rules.
+select = ["ALL"]
+ignore = [
+  # Formatting and docstring policy (not correctness).
+  "COM812", "CPY001", "D", "E501", "INP001", "TID252",
+  # Typing-only import placement and annotation density.
+  "ANN", "TC001", "TC002", "TC003",
+  # Controlled-backend security heuristics and test assertions.
+  "ASYNC109", "ASYNC240", "EM101", "EM102", "PT011", "PT018",
+  "S101", "S103", "S105", "S106", "S108", "S113", "S324", "S603", "S607", "S608",
+  # Opinionated refactors that obscure domain code.
+  "A001", "A002", "C408", "C901", "FBT001", "FBT003", "FURB188", "FLY002",
+  "ISC004", "N815", "N818", "PERF401", "PERF403", "PLC0206", "PLC0415",
+  "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917", "PLR2004",
+  "PLW2901", "PTH101", "PTH105", "Q003", "RUF002", "RUF007", "SIM105",
+  "SIM108", "SIM118", "SLF001", "TRY003", "TRY004", "TRY300",
+]
+# A leading underscore marks an intentionally unused parameter or unpacked
+# value required by a protocol or fixture signature.
+dummy-variable-rgx = "^_.*$"

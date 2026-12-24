@@ -16,7 +16,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from .. import __version__
 from ..agents import get_agent_runner
 from ..automation.runner import GraphRunner
-from ..config import get_settings
+from ..config import Settings
 from ..connectors.plugins import load_plugins
 from ..diagnostics import (
     memavailable_kb,
@@ -29,7 +29,7 @@ from ..events import EventBus, EventRecorder
 from ..models import HealthResponse
 from ..proxy import router as gateway_proxy_router
 from ..readiness import RuntimeReadiness
-from ..setup import hydrate_factory_settings
+from ..setup import effective_settings, seed_factory_settings
 from ..store import Store
 from ..worker import Worker
 from .routes import health as api_health
@@ -43,7 +43,10 @@ async def lifespan(app: FastAPI):
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
     )
     boot_id = uuid.uuid4().hex[:12]
-    settings = get_settings()
+    # Every boot builds a fresh settings snapshot; no process-global cache or
+    # in-place mutation. The loader rebuilds it from env + database on demand
+    # so cockpit setup switches take effect without a restart.
+    settings = Settings()
     settings.ensure_dirs()
     load_plugins(settings)
     if settings.testing:
@@ -91,9 +94,13 @@ async def lifespan(app: FastAPI):
             ),
             data={"boot_id": boot_id, **restarts},
         )
-    # Cockpit setup choices are authoritative for non-secret configuration.
-    # Seeding from the manifest/env the first time auto-adopts existing installs.
-    await hydrate_factory_settings(settings, store)
+    # Cockpit setup choices are authoritative for non-secret configuration;
+    # seed the database from the env/manifest on first boot of an existing
+    # install, then build a fresh snapshot for the running process.
+    await seed_factory_settings(settings, store)
+    settings = await effective_settings(settings, store)
+    async def settings_loader() -> Settings:
+        return await effective_settings(Settings(), store)
     # Close orphaned agent sessions (crashed runs) and remove stray sandbox
     # containers before the worker claims anything; sessions of runs that can
     # still resume are kept on disk.
@@ -115,10 +122,13 @@ async def lifespan(app: FastAPI):
     )
     bus = EventBus()
     recorder = EventRecorder(store, bus)
-    agent = get_agent_runner(settings, store=store)
+    # One wiring path for all five roles: each role's runner comes from the
+    # same factory with its own per-agent model override and test double.
+    agent = get_agent_runner(settings, store=store, agent="implementer")
     planner = get_agent_runner(settings, store=store, agent="planner")
     orchestrator = get_agent_runner(settings, store=store, agent="orchestrator")
     tester = get_agent_runner(settings, store=store, agent="tester")
+    reviewer = get_agent_runner(settings, store=store, agent="reviewer")
 
     # Drop gateway tokens whose runs are long gone, then hand every live
     # component the same async client.
@@ -144,10 +154,18 @@ async def lifespan(app: FastAPI):
             planner=planner,
             orchestrator=orchestrator,
             tester=tester,
+            reviewer=reviewer,
+            settings_loader=settings_loader,
         )
-        worker = Worker(store, recorder, runner, RuntimeReadiness(settings))
+        worker = Worker(
+            store,
+            recorder,
+            runner,
+            RuntimeReadiness(settings, settings_loader=settings_loader),
+        )
 
         app.state.settings = settings
+        app.state.settings_loader = settings_loader
         app.state.store = store
         app.state.bus = bus
         app.state.recorder = recorder

@@ -125,7 +125,7 @@ def _asset_url(release: dict, name: str) -> str | None:
     return None
 
 
-async def version_status(settings: Settings) -> SystemVersion:
+async def version_status(settings: Settings) -> SystemVersion:  # noqa: ARG001 - interface signature
     """The running version and the latest published one, best effort."""
     release = await latest_release()
     latest = str(release["tag_name"]) if release and release.get("tag_name") else None

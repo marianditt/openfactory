@@ -105,7 +105,7 @@ function RunView({ runId }: { runId: string }) {
           )}
           <button
             type="button"
-            onClick={copyId}
+            onClick={() => { void copyId(); }}
             className="flex items-center gap-1 rounded-md px-1 py-0.5 font-mono text-[10px] text-ink-faint transition hover:text-ink-muted"
             title="Copy run id"
           >

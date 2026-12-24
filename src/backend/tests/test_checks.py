@@ -148,12 +148,12 @@ class _RecordingSandbox:
 
     async def run(
         self,
-        workspace,
+        workspace,  # noqa: ARG002
         command,
         *,
-        run_id,
-        role="agent",
-        on_line=None,
+        run_id,  # noqa: ARG002
+        role="agent",  # noqa: ARG002
+        on_line=None,  # noqa: ARG002
         llm_key=None,
         labels=None,
         volumes=(),
@@ -190,16 +190,16 @@ class _PollutingSandbox:
     async def run(
         self,
         workspace,
-        command,
+        command,  # noqa: ARG002
         *,
-        run_id,
-        role="agent",
-        on_line=None,
-        llm_key=None,
-        labels=None,
-        volumes=(),
-        name=None,
-        extra_env=None,
+        run_id,  # noqa: ARG002
+        role="agent",  # noqa: ARG002
+        on_line=None,  # noqa: ARG002
+        llm_key=None,  # noqa: ARG002
+        labels=None,  # noqa: ARG002
+        volumes=(),  # noqa: ARG002
+        name=None,  # noqa: ARG002
+        extra_env=None,  # noqa: ARG002
     ):
         mount = Path(workspace)
         self.mounts.append(mount)
@@ -222,12 +222,12 @@ class _RaisingSandbox:
         self.settings = settings
         self.mounts: list[Path] = []
 
-    async def run(self, workspace, *args, **kwargs):
+    async def run(self, workspace, *args, **kwargs):  # noqa: ARG002
         self.mounts.append(Path(workspace))
         raise SandboxError("docker was not found")
 
 
-async def _noop_emit(*args, **kwargs) -> None:
+async def _noop_emit(*args, **kwargs) -> None:  # noqa: ARG001
     return None
 
 
@@ -283,14 +283,14 @@ async def test_docker_gate_reports_a_sandbox_error_as_a_failure(tmp_path: Path) 
     settings = _settings(tmp_path)
 
     class _BrokenSandbox(_RecordingSandbox):
-        async def run(self, *args, **kwargs):
+        async def run(self, *args, **kwargs):  # noqa: ARG002
             raise SandboxError("docker was not found")
 
     gate = DockerGate(settings, sandbox=_BrokenSandbox(settings, []))
     workspace = tmp_path / "ws"
     workspace.mkdir()
 
-    async def emit(*args, **kwargs):
+    async def emit(*args, **kwargs):  # noqa: ARG001
         return None
 
     outcome = await gate.run(
@@ -351,7 +351,7 @@ async def test_docker_gate_setup_failure_skips_checks(tmp_path: Path) -> None:
     workspace = tmp_path / "ws"
     workspace.mkdir()
 
-    async def emit(*args, **kwargs):
+    async def emit(*args, **kwargs):  # noqa: ARG001
         return None
 
     outcome = await gate.run(
@@ -503,7 +503,7 @@ class _FakeDind:
 
     instances: ClassVar[list["_FakeDind"]] = []
 
-    def __init__(self, settings, run_id, *, data_dir) -> None:
+    def __init__(self, settings, run_id, *, data_dir) -> None:  # noqa: ARG002
         self.run_id = run_id
         self.data_dir = Path(data_dir)
         self.stopped = False

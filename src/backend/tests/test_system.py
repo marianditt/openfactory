@@ -46,7 +46,7 @@ def test_is_newer() -> None:
 
 @pytest.mark.asyncio
 async def test_version_status_tolerates_a_failed_check(monkeypatch) -> None:
-    async def unreachable(*args, **kwargs):
+    async def unreachable(*args, **kwargs):  # noqa: ARG001
         return None
 
     monkeypatch.setattr("openfactory.system.latest_release", unreachable)
@@ -75,7 +75,7 @@ async def test_start_upgrade_rejects_when_not_newer(monkeypatch, tmp_path: Path)
     monkeypatch.setenv("OPENFACTORY_COMPOSE_FILE", str(tmp_path / "compose.yaml"))
     monkeypatch.setenv("OPENFACTORY_ENV_FILE", str(tmp_path / ".env"))
 
-    async def same_release(*args, **kwargs):
+    async def same_release(*args, **kwargs):  # noqa: ARG001
         return {"tag_name": __version__, "html_url": "https://example.com", "assets": []}
 
     monkeypatch.setattr("openfactory.system.latest_release", same_release)
@@ -93,7 +93,7 @@ async def test_download_rejects_an_incompatible_compose_file(monkeypatch) -> Non
 
     def client_factory(*args, **kwargs):
         kwargs["transport"] = httpx.MockTransport(
-            lambda request: httpx.Response(200, text="services:\n  openfactory-backend: {}\n")
+            lambda request: httpx.Response(200, text="services:\n  openfactory-backend: {}\n")  # noqa: ARG005
         )
         return original(*args, **kwargs)
 
@@ -117,7 +117,7 @@ async def test_download_accepts_a_proxy_only_compose_file(monkeypatch) -> None:
     )
 
     def client_factory(*args, **kwargs):
-        kwargs["transport"] = httpx.MockTransport(lambda request: httpx.Response(200, text=modern))
+        kwargs["transport"] = httpx.MockTransport(lambda request: httpx.Response(200, text=modern))  # noqa: ARG005
         return original(*args, **kwargs)
 
     monkeypatch.setattr("openfactory.system.httpx.AsyncClient", client_factory)
@@ -171,7 +171,7 @@ def _release_env(monkeypatch: pytest.MonkeyPatch, host: Path) -> None:
 def _fake_release(monkeypatch: pytest.MonkeyPatch) -> None:
     """A latest release with a Compose asset, downloadable without network."""
 
-    async def newer(*args, **kwargs):
+    async def newer(*args, **kwargs):  # noqa: ARG001
         return {
             "tag_name": "v9.9.10",
             "html_url": "https://example.com/release",
@@ -180,10 +180,10 @@ def _fake_release(monkeypatch: pytest.MonkeyPatch) -> None:
             ],
         }
 
-    async def download(url: str) -> str:
+    async def download(url: str) -> str:  # noqa: ARG001
         return "services:\n  openfactory-backend: {image: v9.9.10}\n"
 
-    async def no_wait(compose: list[str]) -> bool:
+    async def no_wait(compose: list[str]) -> bool:  # noqa: ARG001
         return False
 
     monkeypatch.setattr("openfactory.system.latest_release", newer)
@@ -227,7 +227,7 @@ async def test_start_upgrade_stages_the_stack_through_the_writable_mount(
         async def communicate(self):
             return b"abcdef123456", b""
 
-    async def fake_exec(*argv: str, **_kwargs: object) -> _Started:
+    async def fake_exec(*argv: str, **kwargs: object) -> _Started:  # noqa: ARG001
         launched.append(list(argv))
         return _Started()
 

@@ -1,7 +1,7 @@
 SHELL := /bin/bash
 UV ?= uv
 STATE_DIR ?= .openfactory
-COMPOSE ?= docker compose -f $(if $(wildcard $(STATE_DIR)/compose.yaml),$(STATE_DIR)/compose.yaml,compose.yaml) --project-directory .
+COMPOSE ?= env OPENFACTORY_STATE_DIR=$(abspath $(STATE_DIR)) PWD=$(CURDIR) docker compose -f $(if $(wildcard $(STATE_DIR)/compose.yaml),$(STATE_DIR)/compose.yaml,compose.yaml) --project-directory .
 CLI ?= ./bin/openfactory
 
 .PHONY: help install cli dev-backend dev-cockpit agent-image gate-image sandbox-images up down logs test test-cli test-cockpit lint demo smoke sandbox-check reset status doctor
@@ -50,10 +50,10 @@ test-cli: ## Run the Go CLI tests
 test-cockpit: ## Run the cockpit UI tests (vitest + jsdom)
 	cd src/frontend && pnpm test
 
-lint: ## Lint backend, vet the CLI, and typecheck the cockpit
+lint: ## Strict lint for backend, CLI (vet + staticcheck), and cockpit (eslint + tsc)
 	$(UV) run ruff check src/backend
-	cd src/cli && go vet ./...
-	cd src/frontend && pnpm typecheck
+	cd src/cli && go vet ./... && go run honnef.co/go/tools/cmd/staticcheck@v0.6.1 -checks=all ./...
+	cd src/frontend && pnpm exec eslint . && pnpm typecheck
 
 demo: ## Fire a demo run at a locally running backend
 	./scripts/demo.sh

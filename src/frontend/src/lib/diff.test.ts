@@ -27,7 +27,7 @@ describe("parseDiff", () => {
     // given the two file headers, each file keeps its own path
     expect(files.map((file) => file.path)).toEqual(["src/one.ts", "src/two.ts"]);
 
-    const one = files[0]!;
+    const one = files[0];
     // index/---/+++ lines are structural, not content
     expect(one.rows.map((row) => row.type)).toEqual([
       "meta",
@@ -55,7 +55,7 @@ describe("parseDiff", () => {
     expect(one.rows.find((row) => row.type === "del")!.oldNo).toBe(2);
 
     // a new file's first addition is its new line 1
-    expect(files[1]!.rows.find((row) => row.type === "add")!.newNo).toBe(1);
+    expect(files[1].rows.find((row) => row.type === "add")!.newNo).toBe(1);
   });
 
   it("ignores anything before the first file header", () => {
@@ -77,7 +77,7 @@ describe("parseDiff", () => {
       "+extra",
     ].join("\n");
 
-    const rows = parseDiff(raw)[0]!.rows;
+    const rows = parseDiff(raw)[0].rows;
 
     // both hunk headers were kept
     expect(rows.filter((row) => row.type === "hunk")).toHaveLength(2);

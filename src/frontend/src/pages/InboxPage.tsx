@@ -50,7 +50,7 @@ export default function InboxPage() {
         <div className="surface flex flex-col items-center gap-2 px-4 py-10 text-center">
           <CloudOff className="h-6 w-6 text-rose-300" />
           <p className="text-[12px] text-ink-muted">Backend unreachable</p>
-          <Button variant="outline" size="sm" className="mt-1" onClick={() => inbox.refetch()}>
+          <Button variant="outline" size="sm" className="mt-1" onClick={() => { void inbox.refetch(); }}>
             Retry
           </Button>
         </div>

@@ -24,15 +24,15 @@ from .trackers import FakeIssueTracker
 
 __all__ = [
     "FakeAgent",
-    "FakeOrchestratorAgent",
     "FakeGate",
     "FakeIssueTracker",
+    "FakeOrchestratorAgent",
     "FakePlannerAgent",
     "FakeReviewerAgent",
     "FakeTesterAgent",
     "FixtureRepoProvider",
-    "malformed_result",
     "install_test_factory",
+    "malformed_result",
 ]
 
 

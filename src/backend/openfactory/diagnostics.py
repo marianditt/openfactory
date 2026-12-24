@@ -40,7 +40,7 @@ async def record(
             run_id=run_id,
             data=data or {},
         )
-    except Exception:  # noqa: BLE001 - diagnostics are strictly observational
+    except Exception:
         logger.debug("could not record diagnostic event %s", kind, exc_info=True)
 
 
@@ -124,7 +124,7 @@ async def memory_sampler(
                     low_notified = False
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 - the sampler must never disturb the loop
+        except Exception:
             logger.debug("memory sampling failed", exc_info=True)
 
 

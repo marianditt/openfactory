@@ -73,12 +73,9 @@ func TestEnsureStateSeedsDefaultsOnce(t *testing.T) {
 	}
 }
 
-func TestEnsureStateDevCopiesCheckoutCompose(t *testing.T) {
+func TestEnsureStateDevRendersBuildBasedCompose(t *testing.T) {
 	checkout := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(checkout, "src", "backend"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(checkout, "compose.yaml"), []byte("name: dev-stack\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	state := filepath.Join(t.TempDir(), "openfactory")
@@ -94,8 +91,14 @@ func TestEnsureStateDevCopiesCheckoutCompose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(compose) != "name: dev-stack\n" {
-		t.Fatalf("dev compose should be the checkout's stack verbatim, got %q", compose)
+	if !strings.Contains(string(compose), "build: ${OPENFACTORY_BACKEND_CONTEXT:-./src/backend}") {
+		t.Fatal("dev compose should build the backend from the checkout")
+	}
+	if !strings.Contains(string(compose), "build: ${OPENFACTORY_COCKPIT_CONTEXT:-./src/frontend}") {
+		t.Fatal("dev compose should build the cockpit from the checkout")
+	}
+	if strings.Contains(string(compose), "__VERSION__") || strings.Contains(string(compose), "__BACKEND_SOURCE__") {
+		t.Fatal("no placeholder may survive rendering")
 	}
 
 	raw, err := os.ReadFile(resolved.EnvFile())

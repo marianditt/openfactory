@@ -30,6 +30,6 @@ Headless `opencode run` is one-shot and cannot block on native interactive promp
 ## Consequences
 
 - Durable pauses survive process restarts (checkpointer).
-- Native OpenCode `question`/permission prompts are not used in M0; a future `opencode serve`
+- Native OpenCode `question`/permission prompts are not used; an `opencode serve`
   runner can adopt them behind the same `AgentRunner` interface.
 - The result protocol must stay strictly documented and tested.

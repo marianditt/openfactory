@@ -5,7 +5,7 @@
 
 ## Context
 
-Through Milestone 3 the implement workflow was one agent doing everything: a single
+Previously the implement workflow was one agent doing everything: a single
 implementer session received the task, decided how to approach it, wrote the change,
 and decided it was done. The quality gates around it could not catch the failure
 modes that matter. The static-checks gates verify the *repo's* health — lint, format,

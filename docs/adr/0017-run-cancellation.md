@@ -50,7 +50,7 @@ The requirement: cancelling a run must actually stop it, quickly, from wherever 
 - The LangGraph checkpoint of a cancelled run stays mid-node and is simply never resumed
   (a cancelled run is terminal); the startup reconciler closes any leftover session.
 - The flag is per-run and single-worker, so polling one row per executing run is
-  negligible; a future multi-worker split can trade the poll for a signal without
+  negligible; a multi-worker split can trade the poll for a signal without
   changing the API or the store.
 
 > **Update:** the `guard` nodes are gone. Every node now checks `cancel_requested`

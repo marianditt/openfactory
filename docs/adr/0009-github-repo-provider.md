@@ -5,7 +5,7 @@
 
 ## Context
 
-Milestone 1 must turn a real GitHub issue into a pull request. The agent is untrusted and must
+A real GitHub issue must turn into a pull request. The agent is untrusted and must
 never receive a GitHub token, yet the backend needs the token to clone, push, open the PR, and
 merge it. The cockpit must remain the only place where a human approves the merge.
 
@@ -27,15 +27,15 @@ merge it. The cockpit must remain the only place where a human approves the merg
 - When `OPENFACTORY_PR_REVIEW=1`, the graph raises a `pr_review` interrupt after publishing.
   Approving resumes the graph and merges; leaving it open ends the run with the PR still open.
   The cockpit can re-sync PR state from GitHub at any time.
-- Only `github.com` references are accepted in M1 (`owner/name`, HTTPS, and `git@` forms). GitHub
-  Enterprise and other forges can plug in through the provider registry later.
+- Only `github.com` references are accepted (`owner/name`, HTTPS, and `git@` forms). Other
+  forges can plug in through the provider registry.
 
 ## Consequences
 
 - The token exists only in the backend container and backend-owned mirror.
 - A fresh clone per job still works with workspace-only isolation; a `git worktree` would not.
 - The mirror costs disk and adds a refresh step, acceptable for one job at a time.
-- Re-running a published run can collide with an existing branch/PR; M1 surfaces the provider error
-  instead of force-pushing.
+- Re-running a published run can collide with an existing branch/PR; the provider error is
+  surfaced instead of force-pushing.
 - `pr_review` is the first interrupt that gates an external side effect (merge), so side effects
   before the interrupt are never repeated on resume.

@@ -28,10 +28,10 @@ class FakeGate:
 
     async def run(
         self,
-        workspace: Path,
+        workspace: Path,  # noqa: ARG002 - interface signature
         checks: list[CheckSpec],
         *,
-        run_id: str,
+        run_id: str,  # noqa: ARG002 - interface signature
         emit,
         setup_command: str = "",
     ) -> GateOutcome:

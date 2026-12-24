@@ -21,7 +21,7 @@ class ListingProvider(FixtureRepoProvider):
     name = "listing"
     supports_issue_listing = True
 
-    async def list_open_issues(self, repo_ref: str | None) -> list[IssueSummary]:
+    async def list_open_issues(self, repo_ref: str | None) -> list[IssueSummary]:  # noqa: ARG002
         return [
             IssueSummary(
                 number=12,
@@ -42,12 +42,13 @@ def listing_provider(api_stack, monkeypatch: pytest.MonkeyPatch) -> ListingProvi
     """The connected repository answers issue listings from a canned list."""
     provider = ListingProvider(api_stack.settings)
     monkeypatch.setattr(
-        "openfactory.api.routes.get_repo_provider", lambda settings, repo: provider
+        "openfactory.api.routes.get_repo_provider", lambda settings, repo: provider  # noqa: ARG005
     )
     return provider
 
 
-async def test_the_picker_lists_the_open_issues(api_client, listing_provider) -> None:
+@pytest.mark.usefixtures("listing_provider")
+async def test_the_picker_lists_the_open_issues(api_client) -> None:
     response = await api_client.get("/api/issues?repo=owner/name")
 
     assert response.status_code == 200
@@ -71,7 +72,7 @@ async def test_a_provider_without_issues_is_a_conflict(api_stack, api_client, mo
     """The directory/fixture provider has no issue source to list."""
     provider = FixtureRepoProvider(api_stack.settings)
     monkeypatch.setattr(
-        "openfactory.api.routes.get_repo_provider", lambda settings, repo: provider
+        "openfactory.api.routes.get_repo_provider", lambda settings, repo: provider  # noqa: ARG005
     )
 
     response = await api_client.get("/api/issues?repo=owner/name")

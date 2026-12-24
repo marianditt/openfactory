@@ -27,7 +27,7 @@ class FixtureRepoProvider(DirectoryRepoProvider):
             )
         super().__init__(settings, source or settings.fixture_repo)
 
-    async def rebase(self, workspace: Path, repo_ref: str | None) -> RebaseResult:
+    async def rebase(self, workspace: Path, repo_ref: str | None) -> RebaseResult:  # noqa: ARG002 - interface signature
         """The local template is the whole upstream: rebasing is a no-op.
 
         Graph-level tests can therefore call `rebase` on fixture workspaces and
@@ -41,12 +41,12 @@ class FixtureRepoProvider(DirectoryRepoProvider):
         )
 
     async def merge_pull_request(
-        self, repo_ref: str | None, number: int, *, title: str
+        self, repo_ref: str | None, number: int, *, title: str  # noqa: ARG002 - interface signature
     ) -> str:
         raise GitError("the fixture provider does not support pull requests")
 
-    async def close_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
+    async def close_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:  # noqa: ARG002 - interface signature
         raise GitError("the fixture provider does not support pull requests")
 
-    async def sync_pull_request(self, repo_ref: str | None, number: int):
+    async def sync_pull_request(self, repo_ref: str | None, number: int):  # noqa: ARG002 - interface signature
         raise GitError("the fixture provider does not support pull requests")

@@ -13,11 +13,6 @@ filed on your tracker, one per planned step and all sharing the plan's label.
 Every question any agent has, and every decision that needs approval, comes back to the
 cockpit — so you stay in control without babysitting a terminal.
 
-> **Status:** Milestone 4 — GitHub pull requests, review/merge, cockpit-driven setup, the
-> plan workflow (idea in, a labeled plan of issues out), and the orchestrator-routed
-> implement relay over a manifest-driven workspace layout. See the
-> [roadmap](docs/roadmap.md).
-
 ## How it works
 
 1. **You submit work** in the cockpit: a task to implement, an open GitHub issue to
@@ -52,9 +47,8 @@ cockpit — so you stay in control without babysitting a terminal.
    or leave the pull request open; or read the issues the planner filed and follow
    their links.
 
-Under the hood OpenFactory executes the work in an isolated workspace and uses pluggable
-connectors for repositories, issue trackers, and models. See
-[architecture](docs/architecture.md) for the full design.
+OpenFactory executes the work in an isolated workspace and uses pluggable connectors for
+repositories, issue trackers, and models.
 
 ## Get started
 
@@ -105,8 +99,7 @@ openfactory down     # stop
 
 ### Releases and upgrades
 
-Every push to `main` publishes a release: one semver tags the CLI binary, the backend, cockpit,
-and sandbox images, and the rendered Compose stack. Upgrade from the terminal with
+One version tags the CLI binary, the backend, cockpit, and sandbox images. Upgrade from the terminal with
 `openfactory upgrade`, or from the cockpit: **Settings > System** shows the running version, checks
 for the latest release, and can roll the stack to it (the cockpit reconnects and shows the new
 version). The CLI binary upgrades itself with `openfactory upgrade`.
@@ -148,33 +141,9 @@ For a GitHub repository, pick an open issue in the composer (or just type a task
 OpenFactory pulls the issue's content itself and the relay works from it, prepares an
 isolated workspace, opens a pull request with the result, and asks for your
 review in the cockpit before merging — merging the PR closes the issue. A plan run files
-its confirmed issues in the repository
-instead — through the pluggable issue tracker (`OPENFACTORY_ISSUE_TRACKER`; GitHub built
-in), one issue per planned item, each labeled with the plan's goal title.
+its confirmed issues in the repository instead, one issue per planned item, each labeled
+with the plan's goal title.
 Repository credentials stay with OpenFactory — the agents never see them.
-
-## Repository layout
-
-The repository is itself an `apps:` layout manifest — the same contract OpenFactory
-enforces on the repositories it runs:
-
-```
-src/backend/     the Python control plane (tests: src/backend/tests/**)
-src/cli/         the openfactory CLI, Go (tests: src/cli/**/*_test.go)
-src/frontend/    the cockpit, React + TypeScript (tests: src/frontend/src/**/*.test.{ts,tsx})
-docker/          the agent and gate sandbox images
-docs/            architecture, API, agent runtime, models, cockpit, roadmap, ADRs
-```
-
-## Documentation
-
-- [Architecture](docs/architecture.md) — components, data flow, state machine, security
-- [API](docs/api.md) — REST + SSE contract
-- [Agent runtime](docs/opencode-integration.md) — permissions, isolation, and configuration
-- [Models](docs/models.md) — model connectors and the model gateway
-- [Cockpit](docs/cockpit.md) — layout and interaction details
-- [Roadmap](docs/roadmap.md) — milestones and acceptance criteria
-- [ADRs](docs/adr/) — architecture decision records
 
 ## Safety
 

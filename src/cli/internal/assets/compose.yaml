@@ -1,15 +1,15 @@
-# OpenFactory release stack — pull-based, state-dir agnostic.
+# OpenFactory Compose stack — one definition for dev and release.
 #
-# `openfactory up` renders this file into the state directory (replacing
-# __VERSION__ with the installed CLI's release) and starts it with
-# docker compose. All host paths derive from OPENFACTORY_STATE_DIR, so the
-# same file serves any state directory. Release builds attach a fully
-# rendered copy (version baked in) as the release's `compose.yaml` asset;
-# the cockpit's stack upgrade applies that asset the same way.
-name: openfactory
+# `openfactory up` renders this template into the state directory: dev selects
+# local build contexts, release pins the published images and version. CI
+# attaches a rendered release copy as the GitHub Release `compose.yaml` asset.
+# All host paths derive from OPENFACTORY_STATE_DIR and PWD (both supplied by
+# the CLI's Compose invocation), so the same file serves any state directory.
+name: ${OPENFACTORY_PROJECT_NAME:-openfactory}
 
 services:
   backend:
+    # __BACKEND_SOURCE__
     image: ghcr.io/marianditt/openfactory-backend:__VERSION__
     restart: unless-stopped
     env_file:
@@ -23,8 +23,8 @@ services:
       # Host path Docker must bind-mount into job containers.
       OPENFACTORY_HOST_WORKSPACES_DIR: ${OPENFACTORY_STATE_DIR}/data/workspaces
       # Same bridge for persistent agent sessions (mounted per send).
-      OPENFACTORY_HOST_AGENTS_DIR: ${OPENFACTORY_STATE_DIR}/data/agents
       OPENFACTORY_AGENTS_DIR: /data/agents
+      OPENFACTORY_HOST_AGENTS_DIR: ${OPENFACTORY_STATE_DIR}/data/agents
       # The agent sandbox reaches the backend's model-gateway proxy on the
       # internal agent network: they present a per-run token, and only the
       # backend holds the real provider credential. No egress — that network
@@ -35,13 +35,12 @@ services:
       # The generated state dir, mounted read-write so cockpit setup can
       # persist secrets back to the canonical .env file.
       OPENFACTORY_STATE_DIR: /state
-      # Stack upgrades drive Compose from inside the backend. The state dir is
-      # mounted at its own host path below so the Compose CLI can read the
-      # stack and the daemon resolves host paths.
-      OPENFACTORY_PROJECT_DIR: ${OPENFACTORY_STATE_DIR}
+      # Stack upgrades drive Compose from inside the backend; the host project
+      # is mounted at its own path below so Compose can see the stack.
+      OPENFACTORY_PROJECT_DIR: ${PWD}
       OPENFACTORY_COMPOSE_FILE: ${OPENFACTORY_STATE_DIR}/compose.yaml
       OPENFACTORY_ENV_FILE: ${OPENFACTORY_STATE_DIR}/.env
-      # The image the upgrade helper orchestrates Compose from (this service).
+      # __SELF_IMAGE__
       OPENFACTORY_SELF_IMAGE: ghcr.io/marianditt/openfactory-backend:__VERSION__
     volumes:
       - ${OPENFACTORY_STATE_DIR}/data:/data
@@ -58,6 +57,7 @@ services:
       - agent
 
   cockpit:
+    # __COCKPIT_SOURCE__
     image: ghcr.io/marianditt/openfactory-cockpit:__VERSION__
     restart: unless-stopped
     ports:
@@ -73,13 +73,17 @@ networks:
   default:
     labels:
       - openfactory.managed=true
-  # The agent sandbox network: internal, gateway-only reachability.
+  # The agent sandbox network. Internal: no route to the internet; the
+  # backend's gateway proxy is the only other member, so agent containers
+  # can reach the model gateway and nothing else.
   agent:
     name: openfactory-agent
     internal: true
     labels:
       - openfactory.managed=true
-  # The checks (gate) sandbox network: egress-enabled for dependency pulls.
+  # The checks (gate) sandbox network. Egress-enabled: gate containers pull
+  # dependencies and the per-round docker-in-docker sidecar pulls images.
+  # No OpenFactory service joins it — the gate never gets a model token.
   checks:
     name: openfactory-gate
     labels:

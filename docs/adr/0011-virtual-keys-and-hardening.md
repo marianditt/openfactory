@@ -5,7 +5,7 @@
 
 ## Context
 
-In Milestone 0 the sandbox received the LiteLLM master key. That key can call every model and
+Initially the sandbox received the LiteLLM master key. That key can call every model and
 cannot be revoked per job. The sandbox also needed a hardening pass: explicit resource limits,
 read-only root, no-new-privileges, and a network that can reach only the gateway.
 
