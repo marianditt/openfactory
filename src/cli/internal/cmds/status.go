@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/marianditt/openfactory/cli/internal/ui"
+	"github.com/marianditt/openfactory/cli/internal/version"
 )
 
 // health is the backend's /api/health payload.
@@ -65,7 +66,10 @@ func Status(flags Flags) error {
 
 	base := fmt.Sprintf("http://127.0.0.1:%d", APIPort(resolved.EnvFile()))
 	if current := getHealth(base); current != nil {
-		ui.OK("backend %s (v%s, runtime %s)", current.Status, current.Version, current.AgentRuntime)
+		ui.OK(
+			"backend %s (v%s, runtime %s)",
+			current.Status, version.StripV(current.Version), current.AgentRuntime,
+		)
 		ui.Plain("  model %s via %s", current.Model, current.ModelConnector)
 	} else {
 		ui.Warn("backend not reachable at %s (is the factory up? run openfactory up)", base)

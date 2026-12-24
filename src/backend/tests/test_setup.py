@@ -283,6 +283,23 @@ async def test_connect_and_disconnect_repository(
     assert "OPENFACTORY_GITHUB_TOKEN=\n" in env
 
 
+async def test_the_fixture_connector_needs_no_repo_name() -> None:
+    """The test factory's repository brings its own template source.
+
+    ``OPENFACTORY_TESTING=1 OPENFACTORY_REPO_CONNECTOR=fixture`` is the
+    documented test-factory boot; the fixture provider copies
+    ``settings.fixture_repo`` and ignores the repo name, so demanding one
+    would leave the worker waiting for an activation that can never happen
+    and every dispatched run stuck in ``queued``.
+    """
+    settings = Settings(_env_file=None, testing=True, repo_connector="fixture")
+    readiness = setup.factory_readiness(settings)
+
+    assert readiness.repo_connected is True
+    assert readiness.ready is True
+    assert readiness.missing == []
+
+
 async def test_effective_settings_adopts_an_existing_manifest_install(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     settings.opencode_api_key = "sk-live"

@@ -81,6 +81,13 @@ class SetupError(ValueError):
 
 
 def _repo_connected(settings: Settings) -> bool:
+    # The test factory's fixture provider ships its own template source and
+    # ignores the repo name, so the documented test-mode boot
+    # (``OPENFACTORY_TESTING=1 OPENFACTORY_REPO_CONNECTOR=fixture``)
+    # activates without one. Production never selects this connector: the
+    # provider registers only behind Settings(testing=True).
+    if settings.testing and settings.repo_connector == "fixture":
+        return True
     if not settings.repo_default:
         return False
     # GitHub additionally needs a credential to push and open pull requests.

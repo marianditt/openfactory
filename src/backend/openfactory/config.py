@@ -9,11 +9,31 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .models import CheckSpec
-from .paths import DATA_PATH, ENV_NAME, ENV_PATH, PLUGINS_PATH, STATE_DIR
+from .paths import ENV_NAME, ENV_PATH, STATE_DIR
+
+
+def _shipped_fixture_repo() -> Path:
+    """The template repository shipped with the source checkout.
+
+    The package sits at a different depth in a source checkout
+    (``src/backend/openfactory``), an installed wheel (``site-packages``),
+    and a release image (``/app/openfactory``), so a hardcoded ancestor
+    count would crash the import — and with it every request the backend
+    could ever serve. Walk up from this module to the tree that carries
+    ``fixtures/`` instead; an install that ships no fixtures (the release
+    image) anchors to the filesystem root, and the test factory reports the
+    missing directory when it is asked for one.
+    """
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        candidate = parent / "fixtures" / "demo-repo"
+        if candidate.is_dir():
+            return candidate
+    return here.parents[-1] / "fixtures" / "demo-repo"
 
 
 class Settings(BaseSettings):
@@ -46,16 +66,19 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("OPENFACTORY_STATE_DIR", "state_dir"),
     )
 
-    # Persistence
-    db_path: Path = Field(
-        default=DATA_PATH / "openfactory.db",
+    # Persistence. `None` means "anchor under the resolved state root" —
+    # see `_anchor_generated_paths`: a static default here would stay tied to
+    # the working directory this process happened to start in, so setting
+    # OPENFACTORY_STATE_DIR alone would move the .env but not the database.
+    db_path: Path | None = Field(
+        default=None,
         validation_alias=AliasChoices("OPENFACTORY_DB_PATH", "OPENFACTORY_DB", "db_path"),
     )
     checkpoints_path: Path | None = None
 
     # Workspaces
-    workspaces_dir: Path = Field(
-        default=DATA_PATH / "workspaces",
+    workspaces_dir: Path | None = Field(
+        default=None,
         validation_alias=AliasChoices(
             "OPENFACTORY_WORKSPACES_DIR", "OPENFACTORY_WORKSPACES", "workspaces_dir"
         ),
@@ -82,27 +105,37 @@ class Settings(BaseSettings):
     # Git metadata for run checkouts lives OUTSIDE the workspace that is mounted
     # into the sandbox: the agent edits files but can never reach .git (config,
     # hooks, refs). The backend addresses it with explicit --git-dir/--work-tree.
-    git_dirs_dir: Path = Field(
-        default=DATA_PATH / "gitdirs",
+    git_dirs_dir: Path | None = Field(
+        default=None,
         validation_alias=AliasChoices("OPENFACTORY_GIT_DIRS_DIR", "git_dirs_dir"),
     )
     # Persistent OpenCode sessions, one directory per (run, agent). Only the
     # `session` subdirectory is ever mounted into a sandbox container;
     # `meta.json` beside it (with the per-instance gateway key) stays
     # backend-private.
-    agents_dir: Path = Field(
-        default=DATA_PATH / "agents",
+    agents_dir: Path | None = Field(
+        default=None,
         validation_alias=AliasChoices(
             "OPENFACTORY_AGENTS_DIR", "OPENFACTORY_SESSIONS_DIR", "agents_dir"
         ),
+    )
+    # Mirrors for gate copies and upstream clones.
+    mirrors_dir: Path | None = Field(
+        default=None,
+        validation_alias=AliasChoices("OPENFACTORY_MIRRORS_DIR", "OPENFACTORY_MIRRORS", "mirrors_dir"),
+    )
+    # Local connector plugins (scaffolded by `openfactory add connector`).
+    plugin_path: Path | None = Field(
+        default=None,
+        validation_alias=AliasChoices("OPENFACTORY_PLUGIN_PATH", "plugin_path"),
     )
     # Test factory only. Production code never reads this flag; test agents and
     # providers refuse to construct unless it is enabled explicitly.
     testing: bool = False
     # The local template repository the fixture provider copies from. Anchored
-    # to the source checkout (cwd-independent), because it ships with the
-    # tree, not with the working directory a server happens to start in.
-    fixture_repo: Path = Path(__file__).resolve().parents[3] / "fixtures" / "demo-repo"
+    # by walking up to the tree that ships it (see `_shipped_fixture_repo`),
+    # never by counting this module's ancestors.
+    fixture_repo: Path = Field(default_factory=_shipped_fixture_repo)
 
     # Repository connectors
     repo_connector: str = "github"
@@ -147,12 +180,6 @@ class Settings(BaseSettings):
             "OPENFACTORY_COMMIT_MAX_TOTAL_BYTES", "commit_max_total_bytes"
         ),
     )
-    mirrors_dir: Path = Field(
-        default=DATA_PATH / "mirrors",
-        validation_alias=AliasChoices(
-            "OPENFACTORY_MIRRORS_DIR", "OPENFACTORY_MIRRORS", "mirrors_dir"
-        ),
-    )
     github_token: str | None = Field(
         default=None,
         validation_alias=AliasChoices("OPENFACTORY_GITHUB_TOKEN", "GITHUB_TOKEN"),
@@ -162,8 +189,31 @@ class Settings(BaseSettings):
     github_merge_method: str = "squash"
     pr_review: bool = True
 
-    # Local connector plugins (scaffolded by `openfactory add connector`).
-    plugin_path: Path = PLUGINS_PATH
+    @model_validator(mode="after")
+    def _anchor_generated_paths(self) -> Settings:
+        """Anchor every unset generated path under the resolved state root.
+
+        ``OPENFACTORY_STATE_DIR`` moves the whole factory: the database,
+        workspaces, git dirs, mirrors, sessions, and plugins follow the state
+        root unless a finer-grained variable pins one of them. Static
+        defaults cannot express that — they would stay anchored to the
+        working directory this process happened to start in, and the state
+        root would only ever move the ``.env`` file.
+        """
+        data = self.state_dir / "data"
+        if self.db_path is None:
+            self.db_path = data / "openfactory.db"
+        if self.workspaces_dir is None:
+            self.workspaces_dir = data / "workspaces"
+        if self.git_dirs_dir is None:
+            self.git_dirs_dir = data / "gitdirs"
+        if self.mirrors_dir is None:
+            self.mirrors_dir = data / "mirrors"
+        if self.agents_dir is None:
+            self.agents_dir = data / "agents"
+        if self.plugin_path is None:
+            self.plugin_path = self.state_dir / "openfactory_plugins"
+        return self
 
     @field_validator("repo_connector")
     @classmethod

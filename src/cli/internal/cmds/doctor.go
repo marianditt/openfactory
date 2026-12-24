@@ -9,6 +9,7 @@ import (
 	"github.com/marianditt/openfactory/cli/internal/dockerx"
 	"github.com/marianditt/openfactory/cli/internal/statedir"
 	"github.com/marianditt/openfactory/cli/internal/ui"
+	"github.com/marianditt/openfactory/cli/internal/version"
 )
 
 // doctorRow is one check result.
@@ -65,7 +66,9 @@ func Doctor(flags Flags) error {
 
 	base := fmt.Sprintf("http://127.0.0.1:%d", APIPort(resolved.EnvFile()))
 	if current := getHealth(base); current != nil {
-		add("ok", "backend", fmt.Sprintf("%s — v%s, runtime %s", base, current.Version, current.AgentRuntime))
+		add("ok", "backend", fmt.Sprintf(
+			"%s — v%s, runtime %s", base, version.StripV(current.Version), current.AgentRuntime,
+		))
 	} else {
 		add("warn", "backend", base+" is not reachable (is the factory up?)")
 	}

@@ -89,6 +89,46 @@ def test_only_the_state_dirs_env_is_read(
     assert all(Path(entry).parent.name == paths.STATE_DIR_NAME for entry in env_files[:1])
 
 
+def test_the_state_dir_env_moves_every_generated_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # given only the generated-state root env — no per-path overrides
+    for name in (
+        "OPENFACTORY_STATE_DIR",
+        "OPENFACTORY_DB_PATH",
+        "OPENFACTORY_DB",
+        "OPENFACTORY_WORKSPACES_DIR",
+        "OPENFACTORY_WORKSPACES",
+        "OPENFACTORY_GIT_DIRS_DIR",
+        "OPENFACTORY_MIRRORS_DIR",
+        "OPENFACTORY_MIRRORS",
+        "OPENFACTORY_AGENTS_DIR",
+        "OPENFACTORY_SESSIONS_DIR",
+        "OPENFACTORY_PLUGIN_PATH",
+        "OPENFACTORY_CHECKPOINTS_PATH",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    state = tmp_path / "elsewhere"
+
+    # when the settings load with the state root pointed elsewhere
+    monkeypatch.setenv("OPENFACTORY_STATE_DIR", str(state))
+    settings = Settings(_env_file=None)
+
+    # then every generated path follows the state root: the variable moves
+    # the whole factory, not just the .env file
+    assert settings.db_path == state / "data" / "openfactory.db"
+    assert settings.workspaces_dir == state / "data" / "workspaces"
+    assert settings.git_dirs_dir == state / "data" / "gitdirs"
+    assert settings.mirrors_dir == state / "data" / "mirrors"
+    assert settings.agents_dir == state / "data" / "agents"
+    assert settings.checkpoints_db == state / "data" / "checkpoints.db"
+    assert settings.plugin_path == state / "openfactory_plugins"
+    assert settings.env_file_path == state / ".env"
+    # and nothing is left anchored to the working directory's state tree
+    assert paths.STATE_DIR not in settings.db_path.parents
+    assert paths.DATA_PATH not in settings.agents_dir.parents
+
+
 def test_every_agent_rides_its_own_model_alias() -> None:
     settings = Settings(_env_file=None)
     # Every agent rides its own-name alias; nothing keeps a historical

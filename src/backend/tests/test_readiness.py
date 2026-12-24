@@ -67,6 +67,20 @@ async def test_unactivated_factory_keeps_runs_blocked() -> None:
     assert "agent_runtime" in status.message
 
 
+async def test_the_fixture_connector_passes_the_worker_gate() -> None:
+    """The documented test-factory boot lets the worker claim runs.
+
+    ``OPENFACTORY_TESTING=1 OPENFACTORY_REPO_CONNECTOR=fixture make
+    dev-backend`` must activate without a repo name: the fixture provider
+    ships its own template repository, so the readiness gate must let runs
+    through instead of holding them queued forever.
+    """
+    settings = Settings(_env_file=None, testing=True, repo_connector="fixture")
+    gate = RuntimeReadiness(settings, settle_seconds=0, cache_seconds=0)
+    status = await gate.check()
+    assert status.ready is True
+
+
 async def test_activated_factory_is_ready() -> None:
     settings = Settings(
         _env_file=None,
