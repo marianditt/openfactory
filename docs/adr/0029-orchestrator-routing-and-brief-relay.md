@@ -122,6 +122,12 @@ run; fix rounds, rejection rounds, and conflict resolutions amend that commit.
   agent nodes carry their roles' names, the escalation is its own phase and
   interrupt kind, and every graph decision is no longer one overloaded
   `graph_decision`.
+- Amended 2026-12-24 by
+  [ADR 0031](0031-hub-and-spoke-relay-orchestrator-decides-commit.md): the
+  relay became hub-and-spoke — the orchestrator's decision gained the
+  `commit` routing with its structured `CommitDecision`, both delegates
+  always report their results back to the hub, and the fixed
+  `implementer → commit` edge is gone.
 - Every implement round may ask at most one question through the role-tagged
   `clarify` interrupt (ADR 0028), including the orchestrator; a question never
   counts as an attempt and never escalates.

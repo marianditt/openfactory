@@ -31,6 +31,7 @@ from .base import (
     AgentRole,
     AgentSend,
     ConflictReport,
+    DelegateResult,
     EmitFn,
 )
 from .runtime import AgentRuntime, AgentRuntimeError, SendOutcome
@@ -54,7 +55,36 @@ def _brief_block(brief: str | None) -> str:
     return f"\n        <brief>\n{textwrap.indent(brief.strip(), 8 * ' ')}\n        </brief>"
 
 
-def orchestrate_prompt(task: str, answer: str | None, repo_context: str) -> str:
+def _delegate_result_block(result: DelegateResult | None) -> str:
+    """Render the previous delegate round's report-back, if one exists.
+
+    This is all the orchestrator sees of that round — the delegate's
+    session never crosses roles. It arrives on the rounds that follow a
+    delegate, so the orchestrator can decide what happens next from the
+    work's actual result.
+    """
+    if result is None:
+        return ""
+    files = (
+        "\n".join(f"            - {path}" for path in result.changed_files)
+        or "            - (none reported)"
+    )
+    return (
+        f"\n        <delegate_result>\n"
+        f"        Role: {result.role}\n"
+        f"        Summary: {result.summary.strip()}\n"
+        f"        Changed files:\n"
+        f"{files}\n"
+        f"        </delegate_result>"
+    )
+
+
+def orchestrate_prompt(
+    task: str,
+    answer: str | None,
+    repo_context: str,
+    delegate_result: DelegateResult | None = None,
+) -> str:
     """The orchestrator's initial or clarification round: the input and answer.
 
     The how — routing and relaying rules and the exact result protocol —
@@ -64,9 +94,10 @@ def orchestrate_prompt(task: str, answer: str | None, repo_context: str) -> str:
     """
     return textwrap.dedent(
         f"""\
-        Route the following engineering task and write the brief for the
-        delegate that should act on it.
-
+        Route the following engineering task: delegate to the tester or the
+        implementer with a brief, or — once their work is complete — commit
+        it.
+{_delegate_result_block(delegate_result)}
         <task>
         {task.strip()}
         </task>
@@ -80,8 +111,8 @@ def orchestrate_prompt(task: str, answer: str | None, repo_context: str) -> str:
         </latest_answer>
 
         This continues the session: earlier questions and answers are already
-        in it. Consider everything said so far, then delegate to the tester
-        or the implementer.
+        in it, and the repository context reflects every change made so far.
+        Consider everything said so far, then decide the next step.
 
         End with the OPENFACTORY_RESULT line.
         """
@@ -89,7 +120,10 @@ def orchestrate_prompt(task: str, answer: str | None, repo_context: str) -> str:
 
 
 def orchestrate_check_prompt(
-    report: str, answer: str | None, repo_context: str
+    report: str,
+    answer: str | None,
+    repo_context: str,
+    delegate_result: DelegateResult | None = None,
 ) -> str:
     """The orchestrator's failed-gate round: the raw check report is its input.
 
@@ -101,7 +135,7 @@ def orchestrate_check_prompt(
         f"""\
         The static checks failed. Decide which delegate should fix the
         failure and write its brief.
-
+{_delegate_result_block(delegate_result)}
         <check_report>
         {report.strip()}
         </check_report>
@@ -123,7 +157,10 @@ def orchestrate_check_prompt(
 
 
 def orchestrate_rejection_prompt(
-    feedback: str, answer: str | None, repo_context: str
+    feedback: str,
+    answer: str | None,
+    repo_context: str,
+    delegate_result: DelegateResult | None = None,
 ) -> str:
     """The orchestrator's reviewer-rejection round: the reviewer's sections."""
     return textwrap.dedent(
@@ -131,7 +168,7 @@ def orchestrate_rejection_prompt(
         The reviewer rejected the change. Decide which delegate — the tester,
         the implementer, or both in sequence — should address it, and write
         the brief for the delegate you choose now.
-
+{_delegate_result_block(delegate_result)}
         <review_feedback>
         {feedback.strip()}
         </review_feedback>
@@ -153,7 +190,10 @@ def orchestrate_rejection_prompt(
 
 
 def orchestrate_conflict_prompt(
-    report: ConflictReport, answer: str | None, repo_context: str
+    report: ConflictReport,
+    answer: str | None,
+    repo_context: str,
+    delegate_result: DelegateResult | None = None,
 ) -> str:
     """The orchestrator's rebase-conflict round: the raw conflict report."""
     base = report.base_branch or "the configured base branch"
@@ -166,8 +206,9 @@ def orchestrate_conflict_prompt(
         The rebase onto the latest base stopped with conflicts. Decide which
         delegate — the tester, the implementer, or both — resolves them, and
         write the brief for the delegate you choose now. Ask the human only
-        when the delegation is unclear.
-
+        when the delegation is unclear. Committing is not available until the
+        conflicts are resolved and the rebase has continued.
+{_delegate_result_block(delegate_result)}
         <rebase_conflict>
         Base branch: {base}
         Base sha: {base_sha}
@@ -396,26 +437,38 @@ class OpenCodeAgent:
             workspace_tool_scope=self._tool_scope(input.workspace),
         )
         # The most specific input selects the prompt. The orchestrator alone
-        # receives raw check reports, reviewer sections, and conflict reports;
-        # delegates receive only the relayed brief. The reviewer judges the
-        # authoritative task against the diff, with no brief or report in
-        # its session.
+        # receives raw check reports, reviewer sections, conflict reports,
+        # and the previous delegate's report-back; delegates receive only
+        # the relayed brief. The reviewer judges the authoritative task
+        # against the diff, with no brief or report in its session.
         if orchestrator:
             if input.conflict_report:
                 prompt = orchestrate_conflict_prompt(
-                    input.conflict_report, input.answer, input.repo_context
+                    input.conflict_report,
+                    input.answer,
+                    input.repo_context,
+                    input.delegate_result,
                 )
             elif input.check_report:
                 prompt = orchestrate_check_prompt(
-                    input.check_report, input.answer, input.repo_context
+                    input.check_report,
+                    input.answer,
+                    input.repo_context,
+                    input.delegate_result,
                 )
             elif input.review_feedback:
                 prompt = orchestrate_rejection_prompt(
-                    input.review_feedback, input.answer, input.repo_context
+                    input.review_feedback,
+                    input.answer,
+                    input.repo_context,
+                    input.delegate_result,
                 )
             else:
                 prompt = orchestrate_prompt(
-                    input.task, input.answer, input.repo_context
+                    input.task,
+                    input.answer,
+                    input.repo_context,
+                    input.delegate_result,
                 )
         elif reviewer:
             prompt = review_prompt(

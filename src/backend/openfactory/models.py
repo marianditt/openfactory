@@ -72,8 +72,9 @@ class InterruptStatus(StrEnum):
 
 
 # Choices offered by the implement workflow's `escalation` interrupt when an
-# automatic failure loop — a QA gate, the reviewer, or recurring rebase
-# conflicts — reaches the `OPENFACTORY_ATTEMPTS` bound. The human answers with
+# automatic failure loop — a QA gate, the reviewer, recurring rebase
+# conflicts, or a relay that never commits — reaches the `OPENFACTORY_ATTEMPTS`
+# bound. The human answers with
 # one of these exact strings; the cockpit renders them as buttons and the
 # respond API refuses anything else. They live here — not in the graph module
 # — because the store also reads them: an answered escalation interrupt with
@@ -92,17 +93,26 @@ class EscalationOrigin(StrEnum):
 
     The implement workflow's escalation interrupt carries one of these as
     `origin` — a gate's stage label, the reviewer whose rejections piled
-    up, or the rebase whose conflicts kept recurring — beside that loop's
-    failure feedback, so the cockpit can say what the human is deciding
-    about. The field is deliberately nothing like a clarify's
-    `agent` / `return_to` routing: an escalation parks the whole run on one
-    Continue-or-Cancel decision, never one role's session.
+    up, the rebase whose conflicts kept recurring, or the relay that kept
+    delegating without ever committing — beside that loop's failure
+    feedback, so the cockpit can say what the human is deciding about. The
+    field is deliberately nothing like a clarify's `agent` / `return_to`
+    routing: an escalation parks the whole run on one Continue-or-Cancel
+    decision, never one role's session.
     """
 
     CHECKS = "checks"
     TESTS = "tests"
     REVIEWER = "reviewer"
     CONFLICTS = "conflicts"
+    # The relay's own bound: more calls to one delegate than the
+    # per-role round bound (the same `OPENFACTORY_ATTEMPTS` threshold)
+    # without a commit decision.
+    DELEGATES = "delegates"
+    # The orchestrator chose commit while a rebase conflict was still
+    # unresolved. Committing past a conflict is never executed: the first
+    # such violation escalates at once, with nothing counted.
+    CONFLICT_IGNORED = "conflict_ignored"
 
 
 class RunCreate(BaseModel):
@@ -148,26 +158,75 @@ class PlanProposal(BaseModel):
     items: list[PlanItem] = Field(min_length=1)
 
 
-class DelegateDecision(BaseModel):
-    """The orchestrator's structured result: one role and its brief.
+class CommitDecision(BaseModel):
+    """The orchestrator's structured commit instruction: what the run's single
+    commit says, the change's version impact, and the merge request's own
+    title and description.
 
-    The orchestrator routes and relays only: `role` is the next agent to
-    run, and `brief` is the whole instruction that agent receives — what
-    to do and what to leave alone. The orchestrator node validates the
-    whole decision at once — a missing role, an unknown role, or an empty
-    brief fails the run loudly rather than routing without content.
+    `role: "commit"` in a `DelegateDecision` is the relay's completion
+    signal — the tester's and the implementer's work is committed as the
+    run's single commit — and this is the whole payload that decision
+    carries. The automation, never an agent, applies it: the commit message
+    rides the git commit, the title and description ride the pull request,
+    and the version impact is recorded in the event stream and the PR body
+    (the factory never bumps version files itself).
     """
 
-    role: Literal["tester", "implementer"]
-    brief: str = Field(min_length=1, max_length=20_000)
+    message: str = Field(min_length=1, max_length=20_000)
+    version: Literal["patch", "minor", "major"]
+    mr_title: str = Field(min_length=1, max_length=256)
+    mr_description: str = Field(min_length=1, max_length=20_000)
+
+    @field_validator("message", "mr_title", "mr_description")
+    @classmethod
+    def field_must_have_content(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("commit decision field must not be blank")
+        return stripped
+
+
+class DelegateDecision(BaseModel):
+    """The orchestrator's structured result: one routing and its payload.
+
+    The orchestrator routes and relays only: `role` is what happens next —
+    a delegate round for the `tester` or the `implementer`, or `commit` to
+    commit both delegates' work as the run's single commit. A delegate
+    round carries the complete `brief` that role receives; a commit
+    decision carries the structured `CommitDecision` the automation
+    applies. The orchestrator node validates the whole decision at once —
+    a missing role, an unknown role, a blank brief, a commit decision
+    without its payload, or a commit chosen while a rebase conflict is
+    unresolved fails the run loudly rather than routing without content.
+    """
+
+    role: Literal["tester", "implementer", "commit"]
+    brief: str | None = Field(default=None, max_length=20_000)
+    commit: CommitDecision | None = None
 
     @field_validator("brief")
     @classmethod
-    def brief_must_have_content(cls, value: str) -> str:
+    def brief_must_have_content(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         stripped = value.strip()
         if not stripped:
             raise ValueError("brief must not be blank")
         return stripped
+
+    @model_validator(mode="after")
+    def payload_matches_role(self) -> DelegateDecision:
+        if self.role == "commit":
+            if self.commit is None:
+                raise ValueError("a commit decision requires its commit payload")
+            if self.brief is not None:
+                raise ValueError("a commit decision carries commit, not a brief")
+        else:
+            if not self.brief:
+                raise ValueError("a delegate decision requires a non-empty brief")
+            if self.commit is not None:
+                raise ValueError("a delegate decision carries a brief, not commit")
+        return self
 
 
 class ReviewFeedback(BaseModel):
@@ -299,12 +358,26 @@ class Interrupt(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
     status: InterruptStatus = InterruptStatus.PENDING
     response: str | None = None
+    # The optional note the human attached to an escalation decision. It is
+    # delivered to the orchestrator's next round when the choice is
+    # Continue — the human's guidance for how the relay should proceed —
+    # and recorded (unused) on Cancel. No other interrupt kind carries one.
+    prompt: str | None = None
     created_at: datetime
     answered_at: datetime | None = None
 
 
 class InterruptResponse(BaseModel):
+    """One answer to an interrupt.
+
+    `response` is the answer itself: free text for the question kinds, one
+    of the listed choices for the decision kinds. `prompt` is the optional
+    note an escalation may carry beside its choice — accepted only for
+    `escalation` interrupts, delivered to the orchestrator on Continue.
+    """
+
     response: str = Field(min_length=1, max_length=20_000)
+    prompt: str | None = Field(default=None, max_length=20_000)
 
 
 class DiffResponse(BaseModel):

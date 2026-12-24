@@ -179,6 +179,13 @@ async def _migrate(conn: aiosqlite.Connection) -> None:
         if column not in existing:
             await conn.execute(f"ALTER TABLE runs ADD COLUMN {column} {sql_type}")
 
+    # The optional note the human may attach to an escalation decision;
+    # delivered to the orchestrator's next round on Continue.
+    cursor = await conn.execute("PRAGMA table_info(interrupts)")
+    interrupt_columns = {row["name"] for row in await cursor.fetchall()}
+    if "prompt" not in interrupt_columns:
+        await conn.execute("ALTER TABLE interrupts ADD COLUMN prompt TEXT")
+
     # The single predefined agent was renamed from "builder" to "implementer".
     # Prefer an existing implementer row if both are present.
     await conn.execute(

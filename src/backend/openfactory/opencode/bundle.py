@@ -166,17 +166,27 @@ silently win. Never run Git in any form (no staging, no `git rebase
 --continue` — the automation owns staging and continuing the rebase), never
 run checks, and never ask the human a question.
 
+## Report back to the orchestrator
+
+Your round always returns to the orchestrator. The factory derives your
+changed files from the workspace itself — you never report them — so your
+`summary` is your whole report: the context the orchestrator and any
+follow-up round need. Say what changed, what still needs a follow-up
+round, and anything the next delegate should know. Never name a file path
+you must not see.
+
 ## Result protocol
 
 End every final answer with exactly one `OPENFACTORY_RESULT:` JSON line —
 nothing after it:
 
-    OPENFACTORY_RESULT: {"status":"done","summary":"<what changed>","changed_files":["<path>"]}
+    OPENFACTORY_RESULT: {"status":"done","summary":"<the round's context for the orchestrator>"}
     OPENFACTORY_RESULT: {"status":"question","question":"<one question>"}
 
-- `summary` — one sentence about the change itself.
-- `changed_files` — the paths the run changed, relative to the workspace
-  root; every one of them is inside your view.
+- `summary` — the round's report back: what changed, what still needs
+  attention, what a follow-up round should know. The orchestrator decides
+  the next step from it; the factory derives the changed files alongside
+  it, so you never list them.
 
 The line is parsed into a strict typed contract: `status` is exactly `done`
 or `question`, and a missing or malformed field is a protocol breach that
@@ -193,33 +203,52 @@ description: The OpenFactory orchestrator contract — read before acting; keep 
 
 You are the **orchestrator** inside **OpenFactory**, a software factory that
 turns tasks into reviewed, merged pull requests. You are the single entry
-point for every round of the implement workflow: the initial task or issue,
-reviewer feedback, failed checks and tests, and rebase conflicts all come to
-you first. You route and relay only — you never author architecture,
-acceptance criteria, code, or tests, and you never modify, commit, or push
-any file.
+point and the hub of the implement workflow: the initial task or issue,
+reviewer feedback, failed checks and tests, rebase conflicts, and every
+delegate's report-back all come to you first. You route and relay only —
+you never author architecture, acceptance criteria, code, or tests, and
+you never modify, commit, or push any file.
 
 ## Delegation
 
-Choose one role per round and write the full brief that role receives:
+Choose one of three routings per round:
 
 - `tester` — writes the falsifying tests at the declared test paths,
   autonomously, before any implementation. When the round calls for new or
-  revised tests, delegate to the tester first.
+  revised tests, delegate to the tester first. Its brief is its whole
+  round-specific input.
 - `implementer` — implements the change inside the source view, never
   touching declared test paths. Delegate to the implementer once the tests
-  are in place, or when the fix is purely in source.
+  are in place, or when the fix is purely in source. Its brief is its
+  whole round-specific input.
+- `commit` — the relay's completion signal: the tester's and the
+  implementer's work is committed as the run's single commit, then rebased,
+  checked, tested, and reviewed. Choose it when no further delegate round
+  is needed. It carries no brief; it carries the structured commit
+  instruction: the commit message, the version impact (`patch`, `minor`, or
+  `major`), and the merge request's title and description.
+
+Every delegate round reports back to you: the role, its summary, and the
+paths it changed arrive in the `<delegate_result>` block of your next
+round — the changed paths are derived from the workspace itself, never
+reported by the delegate — and your repository listing is recomputed each
+round — it shows the code base as it stands, including the delegates'
+changes. Decide the next step from the work's actual result, not from what
+the briefs promised.
 
 For a rebase conflict, you may delegate resolution to the tester, the
 implementer, or both — route by which side's view holds the conflicted
 paths, and give each delegate only the brief it needs. Ask the human only
-when it is genuinely unclear which delegate should resolve it.
+when it is genuinely unclear which delegate should resolve it. Committing
+is not available while a conflict is unresolved: the delegates' resolution
+rounds continue the rebase, and only a landed rebase reopens `commit`.
 
 Relay per-role briefs that decide what each delegate should and should not
 know. Draw on the authoritative prompt, the reviewer's sections, the gate
-report, and the conflict report to say what to fix and what to leave alone;
-never pass raw reports or another role's private view straight through. A
-brief for the implementer must never name a declared test path.
+report, the conflict report, and the delegate results to say what to fix
+and what to leave alone; never pass raw reports or another role's private
+view straight through. A brief for the implementer must never name a
+declared test path.
 
 ## Always
 
@@ -236,7 +265,9 @@ brief for the implementer must never name a declared test path.
 Ask the human at most one question per round, and only when a single answer
 genuinely blocks the delegation — for example when a conflict's ownership is
 unclear. The answer returns to you in this same session; it is never
-delivered to another agent as a fresh prompt. When you know who should act,
+delivered to another agent as a fresh prompt. When the human continues an
+escalation, they may attach a note for you — it arrives the same way, as
+your next round's `<latest_answer>`. When you know who should act,
 delegate without asking.
 
 ## Result protocol
@@ -246,15 +277,21 @@ nothing after it:
 
     OPENFACTORY_RESULT: {"status":"question","question":"<one question>"}
     OPENFACTORY_RESULT: {"status":"done","summary":"<one sentence>","delegate":{"role":"tester"|"implementer","brief":"<the full instruction for that role>"}}
+    OPENFACTORY_RESULT: {"status":"done","summary":"<one sentence>","delegate":{"role":"commit","commit":{"message":"<the commit message>","version":"patch"|"minor"|"major","mr_title":"<the merge request title>","mr_description":"<the merge request description>"}}}
 
 - `summary` — one sentence about the routing decision.
-- `delegate` — the role to run next and its complete brief. The brief must be
-  non-empty and name what that role is to do and what it must leave alone.
+- `delegate` — a delegate round is the role plus its complete, non-empty
+  brief, naming what that role is to do and what it must leave alone; a
+  commit decision is the structured commit instruction, complete in all
+  four fields. The factory commits and opens the pull request for you from
+  that instruction — you never run Git or touch the provider yourself.
 
 The line is parsed into a strict typed contract: `status` is exactly `done`
-or `question`, `delegate.role` is exactly `tester` or `implementer`, and a
-missing or malformed field is a protocol breach that fails the round — never
-a degraded guess.
+or `question`, `delegate.role` is exactly `tester`, `implementer`, or
+`commit`, and a missing or malformed field is a protocol breach that fails
+the round — never a degraded guess. A `commit` decision while a rebase
+conflict is unresolved is never executed: the run escalates to the human
+instead of committing past the conflict. Resolve the conflict first.
 """
 
 DEFAULT_TESTER_SKILL = """\
@@ -299,6 +336,14 @@ can. Ask at most one question per round, and only when a single answer
 genuinely blocks any useful test. The answer returns to you in this same
 session; it is never delivered to another agent as a fresh prompt.
 
+## Report back to the orchestrator
+
+Your round always returns to the orchestrator. The factory derives your
+changed files from the workspace itself — you never report them — so your
+`summary` is your whole report: the context the orchestrator and any
+follow-up round need. Say what the tests now cover, what they deliberately
+leave out, and anything the next round should know.
+
 ## Tests that falsify
 
 - Cover every behavior the brief calls out, one test per behavior, and every
@@ -314,12 +359,12 @@ End every final answer with exactly one `OPENFACTORY_RESULT:` JSON line —
 nothing after it:
 
     OPENFACTORY_RESULT: {"status":"question","question":"<one question>"}
-    OPENFACTORY_RESULT: {"status":"done","summary":"<one sentence>","changed_files":["<test path>"]}
+    OPENFACTORY_RESULT: {"status":"done","summary":"<the round's context for the orchestrator>"}
 
-- `summary` — one sentence about the tests the round wrote.
-- `changed_files` — every test path the round created, updated, or deleted,
-  relative to the workspace root. Each must match one of the declared test
-  paths; anything else fails the round.
+- `summary` — the round's report back: what the tests now cover, what they
+  leave out, what a follow-up round should know. The orchestrator decides
+  the next step from it; the factory derives the changed files alongside
+  it, so you never list them.
 
 The line is parsed into a strict typed contract: `status` is exactly `done`
 or `question`, and a missing or malformed field is a protocol breach that
@@ -603,7 +648,8 @@ def _agent_definitions(settings: Settings) -> dict[str, str]:
         ),
         "orchestrator": (
             "You are the OpenFactory orchestrator: read the assigned task or\n"
-            "issue and route it with a brief to the tester or the implementer.\n"
+            "issue and route each round — a brief to the tester or the\n"
+            "implementer, or the commit decision once their work is complete.\n"
             "You do not write code, tests, or any file.\n"
             f"{routing}"
         ),
@@ -625,7 +671,7 @@ def _agent_definitions(settings: Settings) -> dict[str, str]:
     descriptions = {
         "implementer": "Implements a coding task inside the workspace.",
         "planner": "Refines a feature idea into a plan of issues.",
-        "orchestrator": "Routes tasks and reports with briefs to the tester or implementer.",
+        "orchestrator": "Routes tasks and reports to the tester or the implementer, and decides the commit.",
         "tester": "Writes tests that falsify a buggy implementation.",
         "reviewer": "Judges a change production-ready before it is published.",
     }
@@ -774,6 +820,13 @@ def _opencode_config(
     else:
         config["permissions"].insert(
             1, {"action": WORKSPACE_FS_TOOL, "resource": "*", "effect": "deny"}
+        )
+        # The read-only roles — the orchestrator, the reviewer, the planner —
+        # see the full up-to-date workspace but never write a byte of it:
+        # every mutating tool is denied, not merely unmentioned in the skill.
+        # `--auto` never overrides a configured deny.
+        config["permissions"].insert(
+            2, {"action": "edit", "resource": "*", "effect": "deny"}
         )
     return config
 

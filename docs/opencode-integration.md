@@ -14,7 +14,7 @@ per run — no agent ever continues another agent's conversation.
 
 | Role | OpenCode agent | Model alias | Writes | Result protocol |
 | --- | --- | --- | --- | --- |
-| orchestrator | `factory-orchestrator` | `factory/orchestrator` | nothing (read-only) | `delegate` (`role` + `brief`) |
+| orchestrator | `factory-orchestrator` | `factory/orchestrator` | nothing (read-only) | `delegate` (`role` + `brief`, or `commit` + the structured `CommitDecision`) |
 | tester | `factory-tester` | `factory/tester` | declared test paths only | `changed_files` |
 | implementer | `factory-implementer` | `factory/implementer` | anything except declared test paths | `changed_files` |
 | reviewer | `factory-reviewer` | `factory/reviewer` | nothing (read-only) | `approved` + per-role `feedback` |
@@ -95,15 +95,24 @@ the exact `OPENFACTORY_RESULT:` shapes last. Concretely:
 - **Role views** — the implementer learns the tests are the tester's: every declared
   test path is outside its view, never to be read, written, or named. The tester
   learns the reverse: it writes only at the declared test paths, and the source is
-  deliberately absent from its view. The orchestrator, reviewer, and planner read the full
-  repository and never write.
-- **Round policies** — the orchestrator is the read-only single entry point for every
-  round: it receives raw task/issue text, gate reports, reviewer feedback, and rebase
-  conflicts, chooses one delegate (`tester` or `implementer`) and relays a per-role
-  brief. Delegates work only from that brief (never raw reports) and ask at most one
+  deliberately absent from its view. The orchestrator, reviewer, and planner read the
+  full repository — the orchestrator's and the reviewer's listings are recomputed from
+  the live workspace on every round, so they see every change — and they have no
+  mutating tool at all: every `edit` is denied, no `shell` is ever granted, and the
+  bulk filesystem tool is not injected for them. They never write a byte.
+- **Round policies** — the orchestrator is the read-only hub every round flows
+  through: it receives raw task/issue text, gate reports, reviewer feedback, rebase
+  conflicts, and each delegate's report-back (role, summary, derived changed paths),
+  then routes one of three ways: a delegate round for `tester` or `implementer` with a
+  per-role brief, or `commit` — the relay's completion signal, carrying the commit
+  message, the version impact, and the merge request's title and description. Both
+  delegates work only from that brief (never raw reports, never another delegate's
+  result), always report back to the hub, and ask at most one
   question per round when a single answer genuinely unblocks them. A rebase-conflict
   round is delegated by the orchestrator; the human is asked only when the delegation
-  is unclear. The reviewer judges against the **authoritative prompt** alone — the
+  is unclear, and committing is not an option while the conflict is unresolved — a
+  decision that ignores that escalates to the human instead of executing. The
+  reviewer judges against the **authoritative prompt** alone — the
   original task or issue. The planner's interview and item-balance rules are unchanged
   from before.
 - **The result protocol** — the exact JSON lines for that role (see below).
@@ -242,8 +251,8 @@ The other four definitions share the front-matter shape, each with its own
 description, `model: factory/<alias>`, and a body that names the role and routes
 to the same skill:
 
-- `factory-orchestrator` — "Routes tasks and reports with briefs to the tester or
-  implementer." You do not write code, tests, or any file.
+- `factory-orchestrator` — "Routes tasks and reports to the tester or the
+  implementer, and decides the commit." You do not write code, tests, or any file.
 - `factory-tester` — "Writes tests that falsify a buggy implementation." Only at
   the declared test paths; bulk moves through the injected tool, scoped to those
   paths.
@@ -269,15 +278,21 @@ OPENFACTORY_RESULT: {"status":"question","question":"…"}
 The relay's shapes:
 
 ```text
-# orchestrator — the next delegate and its complete brief
+# orchestrator — a delegate round and its complete brief…
 OPENFACTORY_RESULT: {"status":"done","summary":"…","delegate":{
   "role":"tester"|"implementer","brief":"<the full instruction for that role>"}}
 
-# tester — the test files it created, updated, or deleted
-OPENFACTORY_RESULT: {"status":"done","summary":"…","changed_files":["<declared test path>"]}
+# …or the relay's completion signal, carrying the commit instruction
+OPENFACTORY_RESULT: {"status":"done","summary":"…","delegate":{"role":"commit","commit":{
+  "message":"<the commit message>","version":"patch"|"minor"|"major",
+  "mr_title":"<the merge request title>","mr_description":"<the merge request description>"}}}
 
-# implementer — the source files it changed
-OPENFACTORY_RESULT: {"status":"done","summary":"…","changed_files":["<path>"]}
+# tester — the test files it created, updated, or deleted are derived by
+# the factory from the workspace; the payload carries the summary alone
+OPENFACTORY_RESULT: {"status":"done","summary":"<the round's context for the orchestrator>"}
+
+# implementer — same: the changed files are derived, never reported
+OPENFACTORY_RESULT: {"status":"done","summary":"<the round's context for the orchestrator>"}
 
 # reviewer — the binary verdict; a rejection carries one actionable
 # section per delegate, or the explicit "none"
@@ -285,18 +300,25 @@ OPENFACTORY_RESULT: {"status":"done","approved":true}
 OPENFACTORY_RESULT: {"status":"done","approved":false,"feedback":{"tester":"…","implementer":"…"}}
 ```
 
-- The orchestrator's `delegate` is validated whole: `role` must be `tester` or
-  `implementer` and `brief` must be non-empty; an unshaped decision fails the run
+- The orchestrator's `delegate` is validated whole: `role` must be `tester`,
+  `implementer`, or `commit`; a delegate decision needs a non-empty brief and a commit
+  decision needs its complete commit payload (message, version, merge-request title and
+  description) — an unshaped decision fails the run
   loudly. An implementer brief naming a declared test path also fails the run
-  loudly.
-- The tester's `changed_files` must all match the manifest's declared test
-  globs; anything else fails the round by name. The implementer's must all sit
-  inside its view.
+  loudly, and a `commit` decision while a rebase conflict is unresolved is never
+  executed — it escalates to the human instead of committing past the conflict.
+- The delegates never report changed files: their `done` payload is the summary alone,
+  and the factory derives the round's changed paths from the workspace's before/after
+  diff — validated against the acting role's view (the tester's paths must match a
+  declared test glob; none of the implementer's may) and relayed to the orchestrator
+  beside the summary as the round's `DelegateResult`. The summary is the agent's
+  context for the orchestrator and any follow-up round: what changed, what still needs
+  attention, what the next delegate should know.
 - The reviewer's rejection needs both sections (`tester`, `implementer`); each is
   one actionable instruction for that delegate or the explicit word `none`, and a
   rejection whose every section is `none` — or a verdict without its shape — fails
   the run instead of looping without content. Every rejection re-enters
-  `orchestrator`, which reads the sections and decides the next delegate.
+  `orchestrator`, which reads the sections and decides the next routing.
 
 The planner's shape is the structured plan proposal — `goal_title`, `plan`, and
 `items` (a `title` and a `contribution` each) — which become one filed issue per
@@ -381,12 +403,20 @@ report for the human's escalation decision. Raw output, test paths, and test nam
 reach a delegate — only the orchestrator's brief does.
 
 Failed gates, reviewer rejections, and stopped rebases all spend one attempt on the shared
-`OPENFACTORY_ATTEMPTS` counter (default 3); a clarifying question never does. When the bound
+`OPENFACTORY_ATTEMPTS` counter (default 5); a clarifying question never does. When the bound
 is reached, the `escalation` node pauses on an `escalation` interrupt whose payload names
-the failing loop's `origin` — `checks`, `tests`, `reviewer`, or `conflicts` — and offers
-**Continue** (resetting the count and re-entering `orchestrator` with the same failure
-context) or **Cancel** (which ends the run as `cancelled`). Rebase conflicts go to
-`orchestrator` like any other failure loop, so they can escalate too.
+the failing loop's `origin` — `checks`, `tests`, `reviewer`, `conflicts`, `delegates`, or
+`conflict_ignored` — and offers
+**Continue** (resetting every counter and re-entering `orchestrator` with the same failure
+context) or **Cancel** (which ends the run as `cancelled`), optionally beside the human's
+free-text note for the orchestrator: recorded on the interrupt and delivered to the
+orchestrator's next round on Continue. Rebase conflicts go to
+`orchestrator` like any other failure loop, so they can escalate too. The relay itself is
+bounded the same way: more calls to either delegate than the bound without a commit decision
+escalates with origin `delegates`. And a `commit` decision that ignores an unresolved
+conflict is never executed: the first violation escalates at once with origin
+`conflict_ignored`, uncounted — its Continue is surgical, clearing only the violation flag
+while the counters keep their counts.
 
 Where the checks come from (the repository's saved config first, by name):
 

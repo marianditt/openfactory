@@ -207,7 +207,13 @@ class GraphRunner:
                 message = "cannot resume: the interrupt or its answer is missing"
                 await self._fail(run, message)
                 return
-            graph_input = Command(resume=interrupt.response)
+            resume = interrupt.response
+            if interrupt.kind is InterruptKind.ESCALATION and interrupt.prompt:
+                # The human's optional note rides beside the choice; the
+                # escalation node unpacks it and hands it to the
+                # orchestrator's next round.
+                resume = {"choice": interrupt.response, "prompt": interrupt.prompt}
+            graph_input = Command(resume=resume)
         elif resume_verify:
             # Verification resume never prompts the agent again: the thread
             # is re-entered at `rebase` below, and `attempts` keeps its

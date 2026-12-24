@@ -4,9 +4,11 @@
 
 OpenFactory turns a task or issue into reviewed code — or a feature idea into a plan of
 small, well-scoped issues. You describe the work in the **cockpit**; a pipeline runs a
-team of agents in an isolated workspace — a read-only orchestrator routes each round and
-relays per-role briefs, a tester writes the tests that would falsify the change, an
-implementer codes it, and a reviewer judges the result before anything publishes — and
+team of agents in an isolated workspace — a read-only orchestrator is the hub of every
+round, routing to a tester that writes the tests that would falsify the change, an
+implementer that codes it (both reporting their results back), or, once the work is
+complete, deciding the commit with its message and merge-request title, while a
+reviewer judges the result before anything publishes — and
 brings it back as a diff and a pull request for you to review, or as a set of issues
 filed on your tracker, one per planned step and all sharing the plan's label.
 
@@ -19,16 +21,21 @@ cockpit — so you stay in control without babysitting a terminal.
    resolve, or a feature idea to plan.
 2. **OpenFactory runs it as a relay** — in an isolated workspace, one commit for the
    whole run:
-   - the **orchestrator** is the read-only entry point for every round: it reads the
-     task or issue, failed gate reports, reviewer feedback, and rebase-conflict reports,
-     decides which delegate acts next, and relays a focused brief (it never writes
+   - the **orchestrator** is the read-only hub of every round: it reads the
+     task or issue, failed gate reports, reviewer feedback, rebase-conflict
+     reports, and each delegate's report-back, then routes one of three ways —
+     a brief to a delegate, or the commit decision once the relay's work is
+     complete, carrying the commit message, the version impact, and the
+     merge request's title and description (it never writes
      code, tests, or a plan);
    - the **tester** writes, from the orchestrator's brief alone and before any code
      exists, the tests that would falsify a buggy implementation — and never sees
      the source;
    - the **implementer** codes from its own brief — and never sees a test path, so
      the tests that judge its work are written without it;
-   - the change lands as the run's single commit, is rebased onto the latest base,
+   - both delegates always report their results back to the orchestrator, which
+     decides what happens next — including when the work is committed; the
+     change lands as the run's single commit, is rebased onto the latest base,
      and passes both static-check gates;
    - the **reviewer** judges the diff against the authoritative task or issue; its
      approval is what publishes.

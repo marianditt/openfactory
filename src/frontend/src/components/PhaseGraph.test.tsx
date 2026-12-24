@@ -89,6 +89,16 @@ function walkToCode(): RunEvent[] {
   ];
 }
 
+/** The implementer's result returns to the orchestrator, which commits. */
+function routedToCommit(): RunEvent[] {
+  return [
+    finished("implementer", "Implementation ready"),
+    started("orchestrator", "Routing the round"),
+    finished("orchestrator", "Routed to commit"),
+    started("commit", "Committing"),
+  ];
+}
+
 function renderGraph(events: RunEvent[], run: Run = aRun()) {
   return render(<PhaseGraph events={events} run={run} />);
 }
@@ -101,11 +111,11 @@ function phaseLabels(): string[] {
   );
 }
 
-/** Stream the run forward: Code finishes, Commit begins. */
+/** Stream the run forward: the result returns, the orchestrator commits. */
 function advanceToCommit(view: ReturnType<typeof renderGraph>, base: RunEvent[]): void {
   view.rerender(
     <PhaseGraph
-      events={[...base, finished("implementer", "Implementation ready"), started("commit", "Committing")]}
+      events={[...base, ...routedToCommit()]}
       run={aRun()}
     />,
   );
@@ -182,11 +192,14 @@ describe("PhaseGraph", () => {
       expect(screen.getByRole("button", { name }).getAttribute("aria-expanded")).toBe("false");
     }
 
-    expect(screen.getByText("the implementer works from the relayed brief")).toBeTruthy();
+    expect(
+      screen.getByText("the implementer works from the relayed brief, then reports back"),
+    ).toBeTruthy();
     expect(screen.getByText("running — Implementing")).toBeTruthy();
-    expect(screen.getByText("no open question → Commit")).toBeTruthy();
+    expect(screen.getByText("result returns → Orchestrator")).toBeTruthy();
     expect(screen.getByText("implementer asks → Clarify")).toBeTruthy();
     expect(screen.getByText("conflict → continue rebase → Rebase")).toBeTruthy();
+    expect(screen.getByText("rounds ×N → Escalate")).toBeTruthy();
   });
 
   it("parks a waiting run on the clarify card, its return edge following return_to", () => {
@@ -286,8 +299,7 @@ describe("PhaseGraph", () => {
     renderGraph(
       [
         ...walkToCode(),
-        finished("implementer", "Implementation ready"),
-        started("commit", "Committing"),
+        ...routedToCommit(),
         finished("commit", "Committed"),
         started("rebase", "Rebasing onto latest base"),
         finished("rebase", "Rebased onto the latest base"),
@@ -323,8 +335,7 @@ describe("PhaseGraph", () => {
   it("walks a reviewer rejection back into the relay", () => {
     renderGraph([
       ...walkToCode(),
-      finished("implementer", "Implementation ready"),
-      started("commit", "Committing"),
+      ...routedToCommit(),
       finished("commit", "Committed"),
       started("rebase", "Rebasing onto latest base"),
       finished("rebase", "Rebased onto the latest base"),
@@ -342,7 +353,7 @@ describe("PhaseGraph", () => {
     // the rejection goes back to the orchestrator, which decides the next
     // delegate: the routing round is the run's focus.
     expect(screen.getByRole("button", { name: /^Orchestrator — running/ })).toBeTruthy();
-    expect(screen.getByText("running — round 3 · Routing the round")).toBeTruthy();
+    expect(screen.getByText("running — round 4 · Routing the round")).toBeTruthy();
     // the verdict is spent, its card holds the rejection
     fireEvent.click(screen.getByRole("button", { name: /^Reviewer — done/ }));
     expect(screen.getByText("Agent review → Rejected — routing the round")).toBeTruthy();
@@ -381,8 +392,7 @@ describe("PhaseGraph", () => {
     renderGraph(
       [
         ...walkToCode(),
-        finished("implementer", "Implementation ready"),
-        started("commit", "Committing"),
+        ...routedToCommit(),
         finished("commit", "Committed"),
         started("rebase", "Rebasing onto latest base"),
         finished("rebase", "Rebased onto the latest base"),
@@ -405,7 +415,7 @@ describe("PhaseGraph", () => {
     ).toBe("true");
     expect(
       screen.getByText(
-        "a gate or the reviewer keeps failing — continue the relay or cancel the run",
+        "a gate, the reviewer, recurring conflicts, or a relay that never commits — continue or cancel",
       ),
     ).toBeTruthy();
     expect(screen.getByText("continue → Orchestrator")).toBeTruthy();
@@ -421,8 +431,7 @@ describe("PhaseGraph", () => {
     renderGraph(
       [
         ...walkToCode(),
-        finished("implementer", "Implementation ready"),
-        started("commit", "Committing"),
+        ...routedToCommit(),
         finished("commit", "Committed"),
         started("rebase", "Rebasing onto latest base"),
         finished("rebase", "Rebased onto the latest base"),
@@ -467,8 +476,7 @@ describe("PhaseGraph", () => {
     renderGraph(
       [
         ...walkToCode(),
-        finished("implementer", "Implementation ready"),
-        started("commit", "Committing"),
+        ...routedToCommit(),
         finished("commit", "Committed"),
         // a conflicted rebase emits no finish of its own — only the
         // conflict log and, once the attempts are spent, this decision
@@ -501,8 +509,7 @@ describe("PhaseGraph", () => {
     renderGraph(
       [
         ...walkToCode(),
-        finished("implementer", "Implementation ready"),
-        started("commit", "Committing"),
+        ...routedToCommit(),
         finished("commit", "Committed"),
         started("rebase", "Rebasing onto latest base"),
         finished("rebase", "Rebased onto the latest base"),
@@ -546,8 +553,7 @@ describe("PhaseGraph", () => {
     renderGraph(
       [
         ...walkToCode(),
-        finished("implementer", "Implementation ready"),
-        started("commit", "Committing"),
+        ...routedToCommit(),
         finished("commit", "Committed"),
         started("rebase", "Rebasing onto latest base"),
         finished("rebase", "Rebased onto the latest base"),
@@ -568,8 +574,7 @@ describe("PhaseGraph", () => {
   it("keeps every visit of a retried phase with its round and messages", () => {
     renderGraph([
       ...walkToCode(),
-      finished("implementer", "Implementation ready"),
-      started("commit", "Committing"),
+      ...routedToCommit(),
       finished("commit", "Committed"),
       started("rebase", "Rebasing onto latest base"),
       finished("rebase", "Rebased onto the latest base"),
@@ -618,14 +623,24 @@ describe("PhaseGraph", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Orchestrator — done/ }));
     expect(screen.getByText("delegates to tester → Tester")).toBeTruthy();
     expect(screen.getByText("delegates to implementer → Implementer")).toBeTruthy();
+    expect(screen.getByText("delegates to commit → Commit")).toBeTruthy();
     expect(screen.getByText("orchestrator asks → Clarify")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /^Tester — done/ }));
-    expect(screen.getByText("tests ready → Orchestrator")).toBeTruthy();
-    expect(screen.getByText("tester asks → Clarify")).toBeTruthy();
-    expect(
-      panelOf(screen.getByRole("button", { name: /^Tester — done/ }))?.textContent,
-    ).toContain("conflict → continue rebase → Rebase");
+    const testerPanel = panelOf(screen.getByRole("button", { name: /^Tester — done/ }));
+    expect(testerPanel?.textContent).toContain("result returns → Orchestrator");
+    expect(testerPanel?.textContent).toContain("tester asks → Clarify");
+    expect(testerPanel?.textContent).toContain("conflict → continue rebase → Rebase");
+    expect(testerPanel?.textContent).toContain("rounds ×N → Escalate");
+
+    // the implementer is the run's focus, so its card is already open —
+    // reading it directly, no toggle.
+    const implementerPanel = panelOf(
+      screen.getByRole("button", { name: /^Implementer — running/ }),
+    );
+    expect(implementerPanel?.textContent).toContain("result returns → Orchestrator");
+    expect(implementerPanel?.textContent).toContain("conflict → continue rebase → Rebase");
+    expect(implementerPanel?.textContent).toContain("rounds ×N → Escalate");
 
     fireEvent.click(screen.getByRole("button", { name: /^Checks — pending/ }));
     expect(screen.getByText("checks pass → Tests")).toBeTruthy();
@@ -664,9 +679,15 @@ describe("PhaseGraph", () => {
     expect(screen.getByRole("listitem", { current: "step" }).textContent).toContain("Commit");
     // the new focus opens itself with its details and next steps, and the
     // card the run left behind folds again
-    expect(screen.getByText("one commit for the whole run")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "the orchestrator's commit decision — message, version impact, MR title — lands as the run's one commit",
+      ),
+    ).toBeTruthy();
     expect(screen.getByText("→ Rebase")).toBeTruthy();
-    expect(screen.queryByText("the implementer works from the relayed brief")).toBeNull();
+    expect(
+      screen.queryByText("the implementer works from the relayed brief, then reports back"),
+    ).toBeNull();
   });
 
   it("hands control to the reader on the first manual scroll", () => {
@@ -684,7 +705,11 @@ describe("PhaseGraph", () => {
     // a phase change now updates the cards but never moves the page
     advanceToCommit(view, base);
     expect(scrollIntoView).toHaveBeenCalledTimes(1);
-    expect(screen.getByText("one commit for the whole run")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "the orchestrator's commit decision — message, version impact, MR title — lands as the run's one commit",
+      ),
+    ).toBeTruthy();
 
     // the sticky bar keeps the current phase one tap away
     const bar = screen.getByText("Current").closest("div");

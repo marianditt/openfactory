@@ -9,6 +9,7 @@ from openfactory.agents.base import (
     AgentRole,
     AgentSend,
     ConflictReport,
+    DelegateResult,
 )
 from openfactory.agents.opencode import (
     OpenCodeAgent,
@@ -27,7 +28,7 @@ from openfactory.agents.runtime import (
     looks_rate_limited,
 )
 from openfactory.config import Settings
-from openfactory.models import DelegateDecision
+from openfactory.models import CommitDecision, DelegateDecision
 from openfactory.opencode.bundle import (
     DEFAULT_IMPLEMENTER_SKILL,
     DEFAULT_ORCHESTRATOR_SKILL,
@@ -108,6 +109,42 @@ def test_parses_the_orchestrator_delegate_decision() -> None:
     assert result.payload.delegate == DelegateDecision(
         role="tester", brief="Write the falsifying test."
     )
+
+
+def test_parses_the_orchestrator_commit_decision() -> None:
+    # The relay's completion signal carries the structured commit
+    # instruction — message, version impact, and the merge request's own
+    # title and description — instead of a brief.
+    text = (
+        'OPENFACTORY_RESULT: {"status":"done","summary":"The relay is complete",'
+        '"delegate":{"role":"commit","commit":{'
+        '"message":"Add the report module",'
+        '"version":"minor",'
+        '"mr_title":"Add the report module",'
+        '"mr_description":"Implements the report module with its tests."}}}'
+    )
+    result = parse_result(text, agent=AgentRole.ORCHESTRATOR)
+    assert result.status == "done"
+    assert result.payload.delegate == DelegateDecision(
+        role="commit",
+        commit=CommitDecision(
+            message="Add the report module",
+            version="minor",
+            mr_title="Add the report module",
+            mr_description="Implements the report module with its tests.",
+        ),
+    )
+
+    # A commit decision without its payload is unshaped: the typed done
+    # payload stays incomplete, and the orchestrator node fails the run
+    # loudly instead of committing without content.
+    blank = parse_result(
+        'OPENFACTORY_RESULT: {"status":"done","delegate":{"role":"commit"}}',
+        agent=AgentRole.ORCHESTRATOR,
+    )
+    assert blank.status == "done"
+    assert blank.payload.delegate is None
+    assert not blank.payload.completed()
 
 
 def test_an_unshaped_delegate_decision_degrades_to_none() -> None:
@@ -263,6 +300,56 @@ def test_orchestrate_prompt_carries_the_routing_contract() -> None:
     assert "stopped with conflicts" in conflict.lower()
     assert "app.py" in conflict
     assert "ask the human only when the delegation is unclear" in " ".join(conflict.split()).lower()
+    # Committing is framed as unavailable until the conflicts are resolved.
+    assert "committing is not available" in " ".join(conflict.split()).lower()
+
+
+def test_orchestrate_prompts_carry_the_delegate_report_back() -> None:
+    """The previous delegate's result reaches only the orchestrator's frames.
+
+    The block names the role, its summary, and its changed paths — all the
+    orchestrator ever sees of that round — and appears in the initial frame
+    (the TDD follow-through) and the conflict frame (the resolution
+    report-back). Without a result there is no block at all.
+    """
+    result = DelegateResult(
+        role="tester",
+        summary="Wrote the falsifying tests for the report module.",
+        changed_files=["tests/test_factory_report.py"],
+    )
+
+    initial = orchestrate_prompt("A reporting feature", None, "Files:\n- a.py", result)
+    assert "<delegate_result>" in initial
+    assert "Role: tester" in initial
+    assert "Wrote the falsifying tests for the report module." in initial
+    assert "tests/test_factory_report.py" in initial
+    # The commit routing is framed as the third choice.
+    assert "commit" in initial.lower()
+
+    conflict = orchestrate_conflict_prompt(
+        ConflictReport(base_branch="main", conflicts=["app.py"], output="conflict"),
+        None,
+        "Files:\n- a.py",
+        result,
+    )
+    assert "<delegate_result>" in conflict
+    assert "Role: tester" in conflict
+
+    # No result yet: no block, on any frame.
+    assert "<delegate_result>" not in orchestrate_prompt(
+        "A reporting feature", None, "Files:\n- a.py"
+    )
+    assert "<delegate_result>" not in orchestrate_check_prompt(
+        'Check "lint" failed:\nE501', None, "Files:\n- a.py"
+    )
+    # And a delegate's frame never carries one — the barrier is structural.
+    brief = brief_prompt(
+        "Implement the requested report module in the source view.",
+        None,
+        "Files: a.py",
+        role="implementer",
+    )
+    assert "<delegate_result>" not in brief
 
 
 def test_brief_prompt_frames_delegate_rounds() -> None:
@@ -391,7 +478,12 @@ def test_default_skill_is_self_contained() -> None:
         assert "see the" not in skill
         assert "agent definition" not in skill
     assert '"status":"done"' in DEFAULT_IMPLEMENTER_SKILL
-    assert '"changed_files"' in DEFAULT_IMPLEMENTER_SKILL
+    # The delegates never report changed files: the factory derives them
+    # from the workspace, so the protocol carries the summary alone.
+    assert '"changed_files"' not in DEFAULT_IMPLEMENTER_SKILL
+    assert "the factory derives the changed files" in " ".join(
+        DEFAULT_IMPLEMENTER_SKILL.split()
+    )
     assert '"status":"question"' in DEFAULT_IMPLEMENTER_SKILL
 
 
@@ -463,12 +555,21 @@ def test_the_relay_skills_set_their_role_contracts() -> None:
     assert '"role"' in orchestrator
     assert '"brief"' in orchestrator
     assert "tester" in orchestrator and "implementer" in orchestrator
+    # The three-way routing: commit is the relay's completion signal, and
+    # it is unavailable while a rebase conflict is unresolved.
+    assert '"commit"' in orchestrator
+    assert '"mr_title"' in orchestrator
+    assert "not available while a conflict is unresolved" in orchestrator
+    # The human's escalation note arrives like an answer.
+    assert "note for you" in orchestrator
 
     assert "only at the run's declared test paths" in tester
     assert "workspace_bulk_fs" in tester
     assert "would falsify" in tester
     assert "one question per round" in tester
-    assert '"changed_files"' in tester
+    # The tester never reports changed files: the factory derives them.
+    assert '"changed_files"' not in tester
+    assert "you never report them" in tester
 
     assert "authoritative" in reviewer
     assert "one question per round" in reviewer
@@ -887,6 +988,17 @@ def test_write_bundle_read_only_relay_agents(tmp_path: Path) -> None:
         assert not (workspace / ".opencode/plugins/workspace-fs/index.ts").exists()
         assert not (workspace / ".opencode/workspace-fs.scope.json").exists()
         assert {"action": "workspace_bulk_fs", "resource": "*", "effect": "deny"} in config[
+            "permissions"
+        ]
+        # They see the full up-to-date workspace and never write a byte of
+        # it: every mutating tool is denied, not merely unmentioned in the
+        # skill.
+        assert {"action": "edit", "resource": "*", "effect": "deny"} in config[
+            "permissions"
+        ]
+        # And no shell either: the agent never runs commands — the gate owns
+        # checks, the backend owns git — denied outright like every write.
+        assert {"action": "shell", "resource": "*", "effect": "deny"} in config[
             "permissions"
         ]
 

@@ -121,3 +121,54 @@ async def test_a_clarify_keeps_free_text(api_stack, api_client) -> None:
     assert clarify is not None
     assert clarify.status is InterruptStatus.ANSWERED
     assert clarify.response == "Target the demo module."
+
+
+async def test_an_escalation_accepts_a_note_beside_the_choice(
+    api_stack, api_client
+) -> None:
+    """The escalation alone may carry the human's optional note.
+
+    The note is recorded beside the exact choice and delivered to the
+    orchestrator's next round on Continue. No other decision kind accepts
+    one — a PR review's answer must stay a pure action — and the note
+    never substitutes for the choice itself.
+    """
+    store = api_stack.store
+    run = await store.create_run(RunCreate(task="Add pagination"))
+    review_id, _ = await given_a_review_and_a_question(store, run.id)
+    escalation = await store.create_interrupt(
+        run.id,
+        InterruptKind.ESCALATION,
+        "QA gate keeps failing",
+        body="The agent did not make the checks gate pass 2 attempt(s).",
+        payload={"choices": ["Continue", "Cancel"], "prompt": True},
+    )
+
+    # A note without a valid choice is still refused: the choice is the
+    # action, the note only guides the orchestrator.
+    refused = await api_client.post(
+        f"/api/runs/{run.id}/interrupts/{escalation.id}/respond",
+        json={"response": "just keep going", "prompt": "Fix the lint first"},
+    )
+    assert refused.status_code == 409
+    assert "defined choices" in refused.json()["detail"]
+
+    # The escalation accepts the note beside the exact choice.
+    accepted = await api_client.post(
+        f"/api/runs/{run.id}/interrupts/{escalation.id}/respond",
+        json={"response": "Continue", "prompt": "Delegate the fix to the tester."},
+    )
+    assert accepted.status_code == 200
+    answered = await store.get_interrupt(escalation.id)
+    assert answered is not None
+    assert answered.status is InterruptStatus.ANSWERED
+    assert answered.response == "Continue"
+    assert answered.prompt == "Delegate the fix to the tester."
+
+    # No other decision kind accepts one: the PR review refuses the note.
+    refused_note = await api_client.post(
+        f"/api/runs/{run.id}/interrupts/{review_id}/respond",
+        json={"response": "Leave open", "prompt": "and check the diff"},
+    )
+    assert refused_note.status_code == 409
+    assert "Only an escalation" in refused_note.json()["detail"]

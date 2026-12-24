@@ -94,26 +94,34 @@ const IMPLEMENT: PipelineSpec = {
     {
       id: "orchestrator",
       label: "Orchestrator",
-      hint: "the orchestrator routes every round and relays briefs — read-only",
+      hint: "the hub routes every round — tester, implementer, or commit — read-only, seeing every change",
     },
     {
       id: "tester",
       label: "Tester",
       hint: "the tester writes falsifying tests from the relayed brief — before any code",
     },
-    { id: "implementer", label: "Implementer", hint: "the implementer works from the relayed brief" },
+    {
+      id: "implementer",
+      label: "Implementer",
+      hint: "the implementer works from the relayed brief, then reports back",
+    },
     {
       id: "clarify",
       label: "Clarify",
       hint: "a question from the orchestrator, the tester, the implementer, or the reviewer — your answer returns to whoever asked",
     },
-    { id: "commit", label: "Commit", hint: "one commit for the whole run" },
+    {
+      id: "commit",
+      label: "Commit",
+      hint: "the orchestrator's commit decision — message, version impact, MR title — lands as the run's one commit",
+    },
     { id: "rebase", label: "Rebase", hint: "move it onto the latest base" },
     { id: "checks", label: "Checks", hint: "pre-commit gate" },
     {
       id: "escalation",
       label: "Escalate",
-      hint: "a gate or the reviewer keeps failing — continue the relay or cancel the run",
+      hint: "a gate, the reviewer, recurring conflicts, or a relay that never commits — continue or cancel",
     },
     { id: "tests", label: "Tests", hint: "pre-push gate" },
     {
@@ -161,11 +169,11 @@ const IMPLEMENT: PipelineSpec = {
       condition: "delegates to tester",
     },
     {
-      id: "implementer-commit",
-      from: "implementer",
+      id: "orchestrator-commit",
+      from: "orchestrator",
       to: "commit",
       kind: "rail",
-      condition: "no open question",
+      condition: "delegates to commit",
     },
     { id: "commit-rebase", from: "commit", to: "rebase", kind: "rail" },
     { id: "rebase-checks", from: "rebase", to: "checks", kind: "rail" },
@@ -204,14 +212,22 @@ const IMPLEMENT: PipelineSpec = {
     },
     { id: "merge-done", from: "merge", to: "done", kind: "rail" },
     // Every other transition, drawn through the gutter.
-    // TDD: the tester's round returns to the orchestrator, which then
-    // delegates the implementation with its own brief.
+    // Both delegates always report back to the orchestrator: the result of
+    // each round is what the hub decides the next step from.
     {
       id: "tester-orchestrator",
       from: "tester",
       to: "orchestrator",
       kind: "curve",
-      condition: "tests ready",
+      condition: "result returns",
+      labeled: true,
+    },
+    {
+      id: "implementer-orchestrator",
+      from: "implementer",
+      to: "orchestrator",
+      kind: "curve",
+      condition: "result returns",
       labeled: true,
     },
     {
@@ -354,6 +370,24 @@ const IMPLEMENT: PipelineSpec = {
       to: "escalation",
       kind: "curve",
       condition: "rejected ×N",
+      labeled: true,
+    },
+    // The relay's own bound: too many rounds of one delegate without a
+    // commit decision ask the human instead of looping forever.
+    {
+      id: "tester-escalation",
+      from: "tester",
+      to: "escalation",
+      kind: "curve",
+      condition: "rounds ×N",
+      labeled: true,
+    },
+    {
+      id: "implementer-escalation",
+      from: "implementer",
+      to: "escalation",
+      kind: "curve",
+      condition: "rounds ×N",
       labeled: true,
     },
     {

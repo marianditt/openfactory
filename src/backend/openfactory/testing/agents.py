@@ -22,10 +22,17 @@ from ..agents.base import (
     AgentRole,
     AgentSend,
     ConflictReport,
+    DelegateResult,
     EmitFn,
 )
 from ..config import Settings
-from ..models import DelegateDecision, PlanItem, PlanProposal, ReviewFeedback
+from ..models import (
+    CommitDecision,
+    DelegateDecision,
+    PlanItem,
+    PlanProposal,
+    ReviewFeedback,
+)
 
 
 def _resolve_conflict_markers(text: str) -> str:
@@ -104,10 +111,22 @@ async def _resolve_visible_conflicts(
 
 
 class FakeAgent:
-    """Deterministic implementer for the test factory."""
+    """Deterministic implementer for the test factory.
+
+    Writes its change for real — the graph derives the round's changed
+    files from the workspace, never from the result payload — and never
+    reports changed files. `rogue_files` makes it write paths outside its
+    view, so a test can drive the graph's view guard against actual file
+    changes.
+    """
 
     def __init__(
-        self, settings: Settings, *, ask: bool = True, agent: AgentRole = AgentRole.IMPLEMENTER
+        self,
+        settings: Settings,
+        *,
+        ask: bool = True,
+        rogue_files: list[str] | None = None,
+        agent: AgentRole = AgentRole.IMPLEMENTER,
     ) -> None:
         if not settings.testing:
             raise RuntimeError(
@@ -116,6 +135,7 @@ class FakeAgent:
             )
         self.settings = settings
         self.ask = ask
+        self.rogue_files = list(rogue_files or [])
         self.agent = agent
         # Observability for tests: what the graph actually sent.
         self.opened: list[str] = []
@@ -170,6 +190,8 @@ class FakeAgent:
         assert inp.check_report is None
         assert inp.conflict_report is None
         assert inp.review_feedback is None
+        # Another delegate's result never crosses into this session.
+        assert inp.delegate_result is None
 
         resolution = await _resolve_visible_conflicts(
             inp.workspace, tests=False, emit=emit
@@ -218,15 +240,20 @@ class FakeAgent:
             ),
             encoding="utf-8",
         )
-        changed = ["src/demo/factory_report.py"]
+        for rogue in self.rogue_files:
+            # A deliberate out-of-view write: the graph's guard must catch
+            # the real file change, derived from the workspace diff.
+            target = inp.workspace / rogue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("rogue\n", encoding="utf-8")
+            await self._log(emit, f"Writing {rogue}")
         await self._log(emit, "Change ready.")
         summary = f"Added a generated report module for: {inp.task.strip()}"
         return AgentDone(
             agent=self.agent,
             text="Implemented the requested change.",
-            payload=AgentResultDone(
-                agent=self.agent, summary=summary, changed_files=changed
-            ),
+            # No changed_files: the factory derives them from the workspace.
+            payload=AgentResultDone(agent=self.agent, summary=summary),
         )
 
 
@@ -368,10 +395,14 @@ class FakeOrchestratorAgent:
     """Deterministic orchestrator for the test factory.
 
     Follows the orchestrator's result protocol: optionally one question while
-    no answer has arrived, then one validated delegate decision — the role
-    and the brief that is its whole input. It never writes a file. A test can
+    no answer has arrived, then one validated routing decision — a delegate
+    round for the tester or the implementer, or the commit decision with its
+    structured commit instruction. It never writes a file. Its default chain
+    is TDD then completion: the tester writes the tests, the implementer
+    codes, and once both artifacts exist the relay commits. A test can
     inject an unshaped `delegate` to exercise the orchestrator node's loud
-    validation failure.
+    validation failure, or a full `commit` decision to exercise the commit
+    path.
     """
 
     def __init__(
@@ -405,6 +436,7 @@ class FakeOrchestratorAgent:
         self.sent_reports: list[str | None] = []
         self.sent_conflicts: list[ConflictReport | None] = []
         self.sent_feedback: list[str | None] = []
+        self.sent_delegate_results: list[DelegateResult | None] = []
         self.decisions: list[dict] = []
         self.conflict_rounds = 0
         self.asked = False
@@ -442,6 +474,7 @@ class FakeOrchestratorAgent:
         self.sent_reports.append(inp.check_report)
         self.sent_conflicts.append(inp.conflict_report)
         self.sent_feedback.append(inp.review_feedback)
+        self.sent_delegate_results.append(inp.delegate_result)
         await self._log(emit, "Reading the repository and the round's input…")
         await self._log(emit, f"Repository context: {inp.repo_context or 'empty'}")
 
@@ -476,6 +509,9 @@ class FakeOrchestratorAgent:
             )
 
         if inp.conflict_report:
+            # A stopped rebase: delegate the resolution, never commit — the
+            # graph rejects a commit decision while a conflict is unresolved,
+            # and the delegate's resolution round continues the rebase.
             self.conflict_rounds += 1
             if self.conflict_roles:
                 role = self.conflict_roles[min(self.conflict_rounds - 1, len(self.conflict_roles) - 1)]
@@ -519,16 +555,46 @@ class FakeOrchestratorAgent:
                     f"({target}), preserving the original task."
                 ),
             )
+        elif inp.delegate_result is not None and inp.delegate_result.role == "tester":
+            # TDD follow-through: the tester's round just changed the test
+            # suite, so the implementation follows before anything is
+            # committed. (The brief words it without the declared literal —
+            # an implementer brief may never name it.)
+            decision = DelegateDecision(
+                role=AgentRole.IMPLEMENTER,
+                brief=(
+                    "The tester's round changed the suite that judges this "
+                    "change: implement or adjust the change inside the "
+                    "source view so it meets the new expectations; edit "
+                    "only files inside your view."
+                ),
+            )
         elif not (inp.workspace / "tests" / "test_factory_report.py").exists():
             # TDD: the tester writes the falsifying tests before any code.
             decision = DelegateDecision(role=AgentRole.TESTER, brief=DEFAULT_FAKE_BRIEF)
-        else:
+        elif not (inp.workspace / "src" / "demo" / "factory_report.py").exists():
             decision = DelegateDecision(
                 role=AgentRole.IMPLEMENTER,
                 brief=(
                     "Implement the requested report module inside the source "
                     "view according to the declared acceptance behavior; "
                     "edit only files inside your view."
+                ),
+            )
+        else:
+            # Both delegates have delivered their work: the relay is
+            # complete, so commit it with the structured commit instruction.
+            task_line = inp.task.strip().splitlines()[0][:64] or "the requested change"
+            decision = DelegateDecision(
+                role="commit",
+                commit=CommitDecision(
+                    message=f"Add the report module for: {task_line}",
+                    version="minor",
+                    mr_title=f"Add the report module: {task_line}"[:256],
+                    mr_description=(
+                        "Implements the requested report module with its "
+                        "falsifying tests, as the relay prepared it."
+                    ),
                 ),
             )
         self.decisions.append(decision.model_dump())
@@ -548,9 +614,11 @@ class FakeTesterAgent:
     no answer has arrived, then the falsifying tests written from the
     orchestrator's brief alone — before any implementation exists. The fake's
     one test asserts ``describe()`` mentions OpenFactory, which a buggy
-    implementation of the task fails. A test can inject ``changed_files`` to
-    exercise the tester node's loud validation of paths outside the declared
-    test globs.
+    implementation of the task fails. It writes its tests for real and never
+    reports changed files — the factory derives them from the workspace. A
+    test can inject ``rogue_files`` to make it write paths outside the
+    declared test globs, exercising the tester node's loud view guard
+    against actual file changes.
     """
 
     def __init__(
@@ -558,7 +626,7 @@ class FakeTesterAgent:
         settings: Settings,
         *,
         ask: bool = False,
-        changed_files: list[str] | None = None,
+        rogue_files: list[str] | None = None,
         agent: AgentRole = AgentRole.TESTER,
     ) -> None:
         if not settings.testing:
@@ -569,7 +637,7 @@ class FakeTesterAgent:
             )
         self.settings = settings
         self.ask = ask
-        self.changed_files = changed_files
+        self.rogue_files = list(rogue_files or [])
         self.agent = agent
         self.opened: list[str] = []
         self.closed: list[str] = []
@@ -619,6 +687,8 @@ class FakeTesterAgent:
         assert inp.check_report is None
         assert inp.conflict_report is None
         assert inp.review_feedback is None
+        # Another delegate's result never crosses into this session.
+        assert inp.delegate_result is None
 
         resolution = await _resolve_visible_conflicts(
             inp.workspace, tests=True, emit=emit
@@ -664,19 +734,20 @@ class FakeTesterAgent:
             ),
             encoding="utf-8",
         )
-        changed = (
-            list(self.changed_files)
-            if self.changed_files is not None
-            else ["tests/test_factory_report.py"]
-        )
+        for rogue in self.rogue_files:
+            # A deliberate out-of-glob write: the graph's guard must catch
+            # the real file change, derived from the workspace diff.
+            target = inp.workspace / rogue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("rogue\n", encoding="utf-8")
+            await self._log(emit, f"Writing {rogue}")
         await self._log(emit, "Tests ready.")
         summary = "Wrote the tests that falsify a buggy report module"
         return AgentDone(
             agent=self.agent,
             text="Wrote the falsifying tests.",
-            payload=AgentResultDone(
-                agent=self.agent, summary=summary, changed_files=changed
-            ),
+            # No changed_files: the factory derives them from the workspace.
+            payload=AgentResultDone(agent=self.agent, summary=summary),
         )
 
 

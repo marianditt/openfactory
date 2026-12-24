@@ -38,6 +38,7 @@ function InterruptCard({
   showRunLink?: boolean;
 }) {
   const [answer, setAnswer] = useState("");
+  const [note, setNote] = useState("");
   const respond = useRespond(interrupt.run_id);
   const prUrl = typeof fieldOf(interrupt, "pr_url") === "string"
     ? (fieldOf(interrupt, "pr_url") as string)
@@ -51,9 +52,14 @@ function InterruptCard({
   // into an action. Free text is reserved for the question kinds —
   // `agent_question` and the role-tagged `clarify` — where the answer is
   // consumed by the asking agent's own session rather than matched into an
-  // action.
+  // action. The one exception beside the choices: an escalation may carry
+  // an optional note, delivered to the orchestrator on Continue.
   const isQuestion = interrupt.kind === "agent_question" || interrupt.kind === "clarify";
   const choices = isQuestion ? [] : stringsOf(interrupt, "choices");
+  // The escalation's payload advertises the optional note field; older
+  // backends never set it, and the card simply offers no field.
+  const takesNote =
+    interrupt.kind === "escalation" && fieldOf(interrupt, "prompt") === true;
   // A clarify names who asked: the answer returns to that role's session,
   // so the input says who the human is talking to.
   const asker = typeof fieldOf(interrupt, "agent") === "string"
@@ -66,9 +72,17 @@ function InterruptCard({
   const submit = (value?: string) => {
     const response = (value ?? answer).trim();
     if (!response || respond.isPending) return;
+    const trimmedNote = note.trim();
     respond.mutate(
-      { interruptId: interrupt.id, response },
-      { onSuccess: () => setAnswer("") },
+      {
+        interruptId: interrupt.id,
+        response,
+        ...(trimmedNote ? { prompt: trimmedNote } : {}),
+      },
+      { onSuccess: () => {
+        setAnswer("");
+        setNote("");
+      } },
     );
   };
 
@@ -112,6 +126,18 @@ function InterruptCard({
           {prNumber ? `PR #${prNumber}` : "pull request"}
           <ArrowUpRight className="h-3 w-3" />
         </a>
+      )}
+
+      {takesNote && (
+        <div className="mt-2.5">
+          <Textarea
+            value={note}
+            onChange={(event) => setNote(event.target.value)}
+            rows={2}
+            placeholder="Optional note for the orchestrator (sent with your choice)…"
+            className="border-midnight-600/60 bg-midnight-950/70 text-[12px]"
+          />
+        </div>
       )}
 
       {choices.length > 0 && (

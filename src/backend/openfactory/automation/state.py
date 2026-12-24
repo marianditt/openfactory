@@ -11,8 +11,18 @@ from __future__ import annotations
 
 from typing import TypedDict
 
-from ..agents.base import AgentHandle, ConflictReport
-from ..models import DelegateDecision, IssueLink, PlanProposal, ReviewFeedback
+from ..agents.base import (
+    AgentHandle,
+    ConflictReport,
+    DelegateResult,
+)
+from ..models import (
+    CommitDecision,
+    DelegateDecision,
+    IssueLink,
+    PlanProposal,
+    ReviewFeedback,
+)
 
 
 class RunState(TypedDict, total=False):
@@ -50,16 +60,32 @@ class RunState(TypedDict, total=False):
     # the asking role's own session — the same `send`, the same
     # conversation — so the checkpoint carries the routing across the pause.
     # `question_agent` is both the role and the node: every agent node is
-    # named for the role that runs it.
+    # named for the role that runs it. The escalation's optional note rides
+    # the same channel into the orchestrator's next round.
     question: str | None
     answer: str | None
     question_agent: str | None
     # The orchestrator's validated delegate decision: which role runs next
-    # (`tester` or `implementer`) and the relayed brief that is its whole
-    # input. Validated whole by the `orchestrator` node; no plan or raw
-    # report rides the checkpoint into a delegate's session.
+    # (`tester`, `implementer`, or `commit`) and the relayed brief that is a
+    # delegate's whole input — or, for `commit`, the structured commit
+    # instruction the automation applies. Validated whole by the
+    # `orchestrator` node; no plan or raw report rides the checkpoint into a
+    # delegate's session, and a commit decision never rides past an
+    # unresolved rebase conflict.
     delegate: DelegateDecision | None
     brief: str | None
+    # The structured commit instruction of the orchestrator's `commit`
+    # decision: the commit message, the version impact, and the merge
+    # request's title and description. Stashed by `orchestrator`, applied by
+    # `commit` (message) and `publish` (title/description/version).
+    commit_decision: CommitDecision | None
+    # The last completed delegate round's report-back — which role ran, the
+    # summary the agent authored (its context for the orchestrator and any
+    # follow-up round), and the changed paths the factory derived from the
+    # workspace diff, never reported by the agent. Set by `tester` /
+    # `implementer`, consumed and cleared by the next `orchestrator` round;
+    # no role other than the orchestrator ever receives it.
+    delegate_result: DelegateResult | None
     summary: str | None
     # Files the run changed, as of its latest commit. A gate rebase that
     # rewrites the run commit refreshes them against the moved base so the
@@ -90,11 +116,25 @@ class RunState(TypedDict, total=False):
     # A stopped rebase's conflict report, waiting for the orchestrator to
     # decide which delegate resolves it.
     conflict_report: ConflictReport | None
+    # The orchestrator chose commit while that conflict was unresolved.
+    # The commit is never executed: the flag routes the round to the
+    # escalation at once — first violation, nothing counted — and the
+    # human's Continue clears it with the conflict still in place.
+    conflict_ignored: bool
     # Automatic loop-backs since the run began or the human last chose
     # Continue: failed checks, failed tests, reviewer rejections, and stopped
     # rebases all count. Reaching `attempts` asks the human. A clarifying
     # question never touches this counter.
     attempts: int
+    # Delegate rounds per role since the orchestrator last chose commit (or
+    # the human last chose Continue at an escalation): each completed
+    # tester / implementer round increments its role's counter. Passing the
+    # same `attempts` bound on either counter — above it — escalates: the
+    # orchestrator that never commits cannot loop the relay forever. A
+    # clarifying question never counts; the counters reset the moment the
+    # orchestrator chooses commit.
+    tester_rounds: int
+    implementer_rounds: int
     # The reviewer's binary verdict on the run's diff, set by `reviewer`:
     # true publishes, false re-enters the orchestrator. A question round
     # never touches it — asking is not a verdict.

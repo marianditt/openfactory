@@ -17,7 +17,7 @@ const WORKFLOW_GROUPS: {
     id: "implement",
     label: "Implement workflow",
     description:
-      "Turns a task into code changes, checks, and a pull request. The orchestrator routes each round and relays per-role briefs: the tester writes falsifying tests, the implementer codes, and the reviewer gates.",
+      "Turns a task into code changes, checks, and a pull request. The orchestrator is the hub: it routes each round — the tester writes falsifying tests, the implementer codes, and when both are done it decides the commit with its message, version impact, and MR title — while the reviewer gates the result.",
     agents: ["orchestrator", "tester", "implementer", "reviewer"],
   },
   {

@@ -654,8 +654,22 @@ async def respond(
                 f"({choices}). Free text answers are only for agent questions."
             ),
         )
+    # The optional note is the escalation's alone: it is delivered to the
+    # orchestrator's next round when the choice is Continue. No other
+    # decision kind accepts one — its answer must stay a pure action.
+    prompt = (payload.prompt or "").strip() or None
+    if prompt is not None and interrupt.kind is not InterruptKind.ESCALATION:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Only an escalation decision carries an optional note for "
+                "the orchestrator."
+            ),
+        )
     try:
-        answered = await state.store.answer_interrupt(run_id, interrupt_id, payload.response)
+        answered = await state.store.answer_interrupt(
+            run_id, interrupt_id, payload.response, prompt=prompt
+        )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if answered is None:

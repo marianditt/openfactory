@@ -108,10 +108,10 @@ export const api = {
   events: (id: string) => request<RunEvent[]>(`/runs/${id}/events.json`),
   interrupts: (id: string) => request<Interrupt[]>(`/runs/${id}/interrupts`),
   inbox: () => request<Interrupt[]>("/interrupts?status=pending"),
-  respond: (runId: string, interruptId: string, response: string) =>
+  respond: (runId: string, interruptId: string, response: string, prompt?: string) =>
     request<Interrupt>(`/runs/${runId}/interrupts/${interruptId}/respond`, {
       method: "POST",
-      body: JSON.stringify({ response }),
+      body: JSON.stringify({ response, ...(prompt ? { prompt } : {}) }),
     }),
   cancel: (id: string) => request<Run>(`/runs/${id}/cancel`, { method: "POST" }),
   retry: (id: string) => request<Run>(`/runs/${id}/retry`, { method: "POST" }),

@@ -122,8 +122,12 @@ export function useCreateRun() {
 export function useRespond(runId: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: { interruptId: string; response: string }) =>
-      api.respond(runId!, input.interruptId, input.response),
+    // The note is passed only when there is one, so a plain choice stays a
+    // three-argument call — the escalation's optional guidance is additive.
+    mutationFn: (input: { interruptId: string; response: string; prompt?: string }) =>
+      input.prompt
+        ? api.respond(runId!, input.interruptId, input.response, input.prompt)
+        : api.respond(runId!, input.interruptId, input.response),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["run", runId] });
       void queryClient.invalidateQueries({ queryKey: ["runs"] });

@@ -152,10 +152,12 @@ class Settings(BaseSettings):
     # Bound on automatic retry attempts before the human is asked to continue
     # or cancel. Every automatic loop-back counts: a failed checks gate, a
     # failed tests gate, a reviewer rejection, or a rebase that stops with
-    # conflicts N times. A clarifying question never counts and never
-    # escalates. The default of 3 lets the factory retry twice, then asks on
-    # the third attempt; each human Continue resets the count.
-    attempts: int = Field(default=3, ge=1)
+    # conflicts N times. The same bound also limits the relay itself — more
+    # than N calls to either delegate (the tester, the implementer) without
+    # a commit escalates. A clarifying question never counts and never
+    # escalates. The default of 5 lets the factory retry four times, then
+    # asks on the fifth attempt; each human Continue resets the count.
+    attempts: int = Field(default=5, ge=1)
     # Pre-commit safety limits. The gate runs on a throwaway workspace copy,
     # so these catch what the implementing agent itself leaves behind: a
     # commit that would sweep an unreasonable number of files or an

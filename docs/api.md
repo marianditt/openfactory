@@ -132,7 +132,9 @@ operator switched one, else the connector default). Agent model selection is per
 `/api/agents`.
 `attempts` is the `OPENFACTORY_ATTEMPTS` bound: every automatic loop-back (failed checks,
 failed tests, reviewer rejection, stopped rebase) spends one attempt and the `escalation`
-interrupt asks the human once it is reached; a clarifying question never counts.
+interrupt asks the human once it is reached; the same bound also limits the relay — more
+calls to either delegate than this without a commit decision escalates; a clarifying
+question never counts.
 Static checks are configured per repository via `/api/repo-checks` (discover/edit/save); with
 no saved config, the manifest's `checks:` entries are the whole gate.
 `ready` is true only when a repository and an agent runtime are both connected; `missing` names the
@@ -308,6 +310,8 @@ Answer a pending interrupt. Re-queues the run for resume.
 Request:
 ```jsonc
 { "response": "Yes — add tests too." }
+// An escalation may also carry the human's optional note:
+{ "response": "Continue", "prompt": "Delegate the fix to the tester." }
 ```
 Response: `200` + updated `Interrupt`. `409` if not pending.
 
@@ -318,7 +322,11 @@ Decision interrupts (`pr_review`, `escalation`, `plan_confirm`) take **only one 
 `choices`** (exactly, e.g. `"Reject and close"`, the escalation's `"Continue"` /
 `"Cancel"`, or the plan confirm's `"File the issues"` /
 `"Keep refining"`); anything else is refused with `409` and the interrupt stays pending.
-Free text is never parsed into a merge, close, fail, or file action.
+Free text is never parsed into a merge, close, fail, or file action. The one
+optional companion is `prompt` — the note an `escalation` may carry beside its
+choice (other kinds refuse it with `409`): recorded on the interrupt and
+delivered to the orchestrator's next round when the choice is `Continue`, as the
+human's guidance for how the relay should proceed.
 
 ### `GET /api/runs/{run_id}/diff`
 Unified diff + changed file list for the run's workspace, computed from `base_sha` to the run's

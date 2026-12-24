@@ -150,6 +150,9 @@ def _interrupt_from_row(row: aiosqlite.Row) -> Interrupt:
         payload=json.loads(row["payload"] or "{}"),
         status=InterruptStatus(row["status"]),
         response=row["response"],
+        # Databases created before the escalation prompt carry no column;
+        # tolerate their rows rather than failing every read.
+        prompt=row["prompt"] if "prompt" in row.keys() else None,
         created_at=_dt(row["created_at"]),
         answered_at=_dt(row["answered_at"]),
     )
@@ -600,7 +603,12 @@ class Store:
         return [_interrupt_from_row(row) for row in rows]
 
     async def answer_interrupt(
-        self, run_id: str, interrupt_id: str, response: str
+        self,
+        run_id: str,
+        interrupt_id: str,
+        response: str,
+        *,
+        prompt: str | None = None,
     ) -> Interrupt | None:
         now = utcnow()
         async with self._write_lock, connect(self.db_path) as conn:
@@ -612,10 +620,27 @@ class Store:
                 return None
             if row["status"] != InterruptStatus.PENDING.value:
                 raise ValueError("interrupt is not pending")
-            await conn.execute(
-                "UPDATE interrupts SET status = ?, response = ?, answered_at = ? WHERE id = ?",
-                (InterruptStatus.ANSWERED.value, response, _iso(now), interrupt_id),
-            )
+            # The optional note rides beside the choice (escalations only —
+            # the respond route enforces the kind); a database without the
+            # column yet simply keeps None.
+            if "prompt" in row.keys():
+                await conn.execute(
+                    "UPDATE interrupts SET status = ?, response = ?, prompt = ?, "
+                    "answered_at = ? WHERE id = ?",
+                    (
+                        InterruptStatus.ANSWERED.value,
+                        response,
+                        prompt,
+                        _iso(now),
+                        interrupt_id,
+                    ),
+                )
+            else:
+                await conn.execute(
+                    "UPDATE interrupts SET status = ?, response = ?, "
+                    "answered_at = ? WHERE id = ?",
+                    (InterruptStatus.ANSWERED.value, response, _iso(now), interrupt_id),
+                )
             await conn.commit()
         await self.requeue_for_resume(run_id, interrupt_id)
         return await self.get_interrupt(interrupt_id)

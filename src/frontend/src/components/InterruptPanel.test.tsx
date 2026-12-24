@@ -29,6 +29,7 @@ function anInterrupt(overrides: Partial<Interrupt> = {}): Interrupt {
     payload: {},
     status: "pending",
     response: null,
+    prompt: null,
     created_at: new Date().toISOString(),
     answered_at: null,
     ...overrides,
@@ -160,6 +161,60 @@ describe("InterruptPanel", () => {
     // then the exact choice is posted, never free text
     await waitFor(() =>
       expect(respond).toHaveBeenCalledWith("run_1", "int_review", "Approve and merge"),
+    );
+  });
+
+  it("carries the escalation's optional note beside the choice", async () => {
+    // given a pending escalation that advertises the note field
+    renderPanel([
+      anInterrupt({
+        id: "int_escalation",
+        kind: "escalation",
+        title: "QA gate keeps failing",
+        body: "The agent did not make the checks gate pass 2 attempt(s).",
+        payload: { choices: ["Continue", "Cancel"], destructive: ["Cancel"], prompt: true },
+      }),
+    ]);
+
+    // then the choice buttons are offered beside the optional note field
+    expect(screen.getByRole("button", { name: "Continue" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
+    const note = screen.getByPlaceholderText(
+      "Optional note for the orchestrator (sent with your choice)…",
+    );
+
+    // when the human continues with a note
+    fireEvent.change(note, { target: { value: "Delegate the fix to the tester." } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+
+    // then the exact choice is posted with the note riding beside it
+    await waitFor(() =>
+      expect(respond).toHaveBeenCalledWith(
+        "run_1",
+        "int_escalation",
+        "Continue",
+        "Delegate the fix to the tester.",
+      ),
+    );
+  });
+
+  it("posts an escalation choice without a note as a plain choice", async () => {
+    // given the same escalation, answered without writing a note
+    renderPanel([
+      anInterrupt({
+        id: "int_escalation",
+        kind: "escalation",
+        title: "QA gate keeps failing",
+        body: "The agent did not make the checks gate pass 2 attempt(s).",
+        payload: { choices: ["Continue", "Cancel"], destructive: ["Cancel"], prompt: true },
+      }),
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+
+    // then the call carries no note argument at all
+    await waitFor(() =>
+      expect(respond).toHaveBeenCalledWith("run_1", "int_escalation", "Continue"),
     );
   });
 

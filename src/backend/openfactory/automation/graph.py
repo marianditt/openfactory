@@ -1,6 +1,6 @@
 """The run graph.
 
-    prepare → orchestrator → tester → orchestrator → implementer → commit → rebase → checks → tests → reviewer → publish → pr_review → merge → done
+    prepare → orchestrator ⇄ {tester, implementer} → commit → rebase → checks → tests → reviewer → publish → pr_review → merge → done
 
 A run begins one of three ways: a typed prompt, a verification-only resume
 of a run cancelled at escalation (ADR 0024), or a selected GitHub issue. In
@@ -10,73 +10,104 @@ task label, is the agent prompt; the published PR statically carries
 `Closes #<n>` so the merge closes the issue. That closing link is workflow
 behavior the agent cannot decide away.
 
-`orchestrator` is the single entry point for every round: the initial task
-or issue, reviewer feedback, failed checks/tests, and rebase conflicts all
-arrive here first. It runs the read-only orchestrator, which routes and
-relays only — it never authors architecture, acceptance criteria, code, or
-tests. A done round carries a validated `DelegateDecision` (one of
-`tester` or `implementer`, with a non-empty brief), validated whole so an
-unshaped decision fails the run loudly instead of routing without content.
-A brief bound for the implementer that names a declared test path also
-fails the run loudly. A question pauses through `clarify` and the human's
-answer returns to the orchestrator's own session; only one question per
-round is allowed.
+`orchestrator` is the single entry point and the hub of the relay: the
+initial task or issue, reviewer feedback, failed checks/tests, rebase
+conflicts, and every delegate's report-back all arrive here. It runs the
+read-only orchestrator, which routes and relays only — it never authors
+architecture, acceptance criteria, code, or tests. A done round carries a
+validated `DelegateDecision` naming one of three routings: a delegate round
+for the `tester` or the `implementer` (with the non-empty brief that is
+that role's whole round-specific input), or `commit` — the relay's
+completion signal, carrying the structured `CommitDecision` (commit
+message, version impact, merge-request title and description) that the
+automation, never an agent, applies. A brief bound for the implementer
+that names a declared test path fails the run loudly. A `commit` decision
+while a rebase conflict is unresolved is never executed — the conflict
+must be delegated and the stopped rebase continued first — and instead of
+failing the run it escalates to the human at once, uncounted. A question
+pauses through `clarify` and the human's answer returns
+to the orchestrator's own session; only one question per round is allowed.
 
-Every agent node is named for the role that runs it — `orchestrator`,
-`tester`, `implementer`, `reviewer` — so the phase ids in the event
-stream, the clarify routing, and the roster are one vocabulary. The
-decision selects which delegate runs next in the graph (`tester` →
-`orchestrator` → `implementer`), enforcing TDD: the tester is called
-before the implementer on the initial flow. Each delegate's `send`
-receives only the orchestrator's brief — raw gate reports, reviewer
-feedback, and conflict reports never cross into a delegate's session.
-`tester` writes the tests that would falsify a buggy implementation of
-that brief — before any implementation exists — at the paths the layout
-manifest declares as tests. Its view is the declared test paths and
-nothing else, so no source crosses into its session, and its
-`changed_files` are validated against the same declared globs — a path
-outside them fails the run loudly, naming the path. `implementer` works
-behind the information barrier: every test path the layout manifest
-declares is outside its view — excluded from its repository listing,
-denied to its tools, and never named by a brief or a gate report, which
-reaches only the orchestrator, the human, and the event stream. Both
-delegate views are frozen at `prepare`.
+Both delegates always report back: `tester` and `implementer` run only
+when the orchestrator delegates to them, and every completed round returns
+to `orchestrator` carrying a `DelegateResult` — the role, the summary the
+agent authored, and the changed paths the factory derived from the
+workspace's before/after diff — which is all the orchestrator ever sees of
+that round. No agent reports changed files: the node snapshots the
+workspace before and after each round (factory furniture and git metadata
+excluded), and the derived set is the authority — validated against the
+acting role's view, on done rounds and question rounds alike. The
+exception to the return is the rebase-conflict loop: a resolution round
+ends by continuing the stopped rebase directly (the automation stages the
+resolutions), so a conflict can never be bypassed by a commit — a `commit`
+decision while a conflict is unresolved is not executed, is not counted,
+and escalates to the human on the first violation. `tester` writes the
+tests that would falsify a buggy implementation of the brief — before any
+implementation exists — at the paths the layout manifest declares as tests.
+Its view is the declared test paths and nothing else, so no source crosses
+into its session, and every path it changed — derived, never reported —
+must match a declared test glob or the run fails loudly, naming the path.
+`implementer` works behind the information barrier: every test path the
+layout manifest declares is outside its view — excluded from its
+repository listing, denied to its tools, and never named by a brief or a
+gate report, which reaches only the orchestrator, the human, and the event
+stream — and a derived change at one of those paths fails the run just as
+loudly. Both delegate views are frozen at `prepare`; the orchestrator's
+own listing is the full view, recomputed at every round so it sees the
+code base as it stands, including the delegates' changes.
+
+The relay is bounded per role: each completed tester / implementer round
+increments its role's counter, and passing the same `OPENFACTORY_ATTEMPTS`
+bound on either counter — above it, on the call past the bound's worth of
+rounds — escalates rather than looping forever. The counters reset the
+moment the orchestrator chooses `commit` (and when the human chooses
+Continue at an escalation).
 
 The single run commit is rebased onto the latest selected base before both
-QA gates, so they judge the exact commit that will be published. A
-stopped rebase sends its conflict report to `orchestrator`, which
-delegates resolution to the tester, the implementer, or both in sequence,
-asking a human only when the delegation is unclear. Every automatic
-loop-back — a conflicted rebase, a failed checks gate, a failed tests
-gate, or a reviewer rejection — counts as one attempt on the same
+QA gates, so they judge the exact commit that will be published. The
+orchestrator's commit message rides the git commit; its merge-request
+title and description ride the pull request, beside the recorded version
+impact. A stopped rebase sends its conflict report to `orchestrator`,
+which delegates resolution to the tester, the implementer, or both in
+sequence, asking a human only when the delegation is unclear. Every
+automatic loop-back — a conflicted rebase, a failed checks gate, a failed
+tests gate, or a reviewer rejection — counts as one attempt on the same
 `attempts` counter; a `clarify` never counts. Once `attempts` is reached
 the `escalation` node — a real phase with its own events — raises an
 interrupt carrying the loop's `origin` (a gate's stage label, the
-reviewer, or the conflicts) and its failure feedback, deliberately nothing
-like a clarify's `agent`/`return_to` routing, and lets the human continue
-or cancel. Continue resets the count and re-enters `orchestrator`, which
-re-delegates from its own session's context; then the amended commit moves
-through rebase → checks → tests → reviewer again. A run cancelled at that
-decision can later be resumed for verification only: the runner re-enters
-the checkpointed thread at `rebase` (as if `commit` had just finished)
-with the attempt count kept, so the gates and the reviewer re-run against
-a possibly-fixed base and either publish or escalate again immediately —
-never with another agent fix round. Every node checks for cancellation on
-entry, so no separate guard phase is needed; side effects happen before
-their interrupt, so resuming never repeats a commit or a push;
-failure-loop rounds amend the one run commit.
+reviewer, the conflicts, the relay that never commits, or the orchestrator
+that tried to commit past an unresolved conflict) and its failure
+feedback, deliberately nothing like a clarify's `agent`/`return_to`
+routing, and lets the human continue or cancel — optionally beside a
+free-text note that is delivered to the orchestrator's next round.
+Continue resets every counter and re-enters `orchestrator`, which
+re-delegates from its own session's context; then the amended commit
+moves through rebase → checks → tests → reviewer again. The one surgical
+Continue is a `conflict_ignored` origin: only the violation flag clears,
+the counters keep their counts, and the conflict stays in place. A run
+cancelled at that decision can later be
+resumed for verification only: the runner re-enters the checkpointed
+thread at `rebase` (as if `commit` had just finished) with the attempt
+count kept, so the gates and the reviewer re-run against a possibly-fixed
+base and either publish or escalate again immediately — never with
+another agent fix round. Every node checks for cancellation on entry, so
+no separate guard phase is needed; side effects happen before their
+interrupt, so resuming never repeats a commit or a push; failure-loop
+rounds amend the one run commit.
 
 `reviewer` runs once both gates have passed: the read-only reviewer, with
-the full repository view, judges the run's whole diff against the task or
-issue that asked for it — the authoritative prompt, alone. Its verdict is
-binary. A question pauses through the shared `clarify` and the answer
-returns to the reviewer's own session; asking is never a rejection. A
-rejection validates whole — a `tester` and an `implementer` section, each
-non-empty, not all `none` — and fails the run loudly otherwise. An
-unshaped verdict or an all-`none` rejection is a loop without content, so
-it stops rather than spinning. Approval publishes; providers that do not
-support pull requests stop there, with nothing to publish, and the human
-PR review that follows publishing is `pr_review`.
+the full repository view — its listing recomputed at review time, so it
+sees the whole workspace with all changes — judges the run's whole diff
+against the task or issue that asked for it: the authoritative prompt,
+alone. Its verdict is binary. A question pauses through the shared
+`clarify` and the answer returns to the reviewer's own session; asking is
+never a rejection. A rejection validates whole — a `tester` and an
+`implementer` section, each non-empty, not all `none` — and fails the run
+loudly otherwise. An unshaped verdict or an all-`none` rejection is a
+loop without content, so it stops rather than spinning. Approval
+publishes; providers that do not support pull requests stop there, with
+nothing to publish, and the human PR review that follows publishing is
+`pr_review`.
 
 The agent session itself lives on disk, one instance per (run, agent)
 (see `agents.runtime`); the graph state carries only small typed handles,
@@ -86,6 +117,8 @@ so restarts, interrupts, and idle waits are harmless.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -105,6 +138,7 @@ from ..agents.base import (
     AgentRunner,
     AgentSend,
     ConflictReport,
+    DelegateResult,
 )
 from ..checks import PRECOMMIT, PREPUSH, GateRunner, resolve_checks
 from ..config import Settings
@@ -121,7 +155,7 @@ from ..models import (
     EscalationOrigin,
 )
 from ..store import Store
-from ..views import projected_paths, role_view
+from ..views import is_factory_path, projected_paths, role_view
 from .state import RunState
 
 # Choices offered by the `pr_review` interrupt. Decisions are deterministic
@@ -157,8 +191,11 @@ def _protocol_breach(result: AgentDone, detail: str = "") -> RuntimeError:
     if result.agent == AgentRole.ORCHESTRATOR:
         lead = "the orchestrator returned no usable delegate decision"
         contract = (
-            "the result protocol requires delegate with role 'tester' or "
-            "'implementer' and a non-empty brief"
+            "the result protocol requires delegate with role 'tester', "
+            "'implementer', or 'commit' — a delegate decision carries a "
+            "non-empty brief, and a commit decision carries commit with "
+            "message, version ('patch', 'minor', or 'major'), mr_title, "
+            "and mr_description"
         )
     elif result.agent == AgentRole.REVIEWER:
         lead = "the reviewer returned no usable verdict"
@@ -303,15 +340,99 @@ def _tester_context(workspace: Path, layout: Layout) -> str:
     return "\n\n".join(parts)
 
 
+def _workspace_inventory(workspace: Path) -> dict[str, str]:
+    """The workspace's content fingerprint: repo-relative path → file hash.
+
+    This is the "before" and "after" of a delegate round's diff. Factory
+    furniture never counts: the factory rewrites the OpenCode bundle
+    inside every send and git excludes those paths from the run's commits,
+    so they are not — and can never be — a delegate's change. Git metadata
+    (the out-of-mount git dir, any stray `.git`/`.git-home` inside the
+    tree) is not content either. An unreadable file fingerprints as a
+    sentinel so a readable→unreadable transition still registers.
+    """
+    inventory: dict[str, str] = {}
+    for base, dirs, names in os.walk(workspace, followlinks=False):
+        rel_base = Path(base).relative_to(workspace)
+        prefix = "" if str(rel_base) == "." else f"{rel_base}/"
+        dirs[:] = sorted(
+            d
+            for d in dirs
+            if d not in (".git", ".git-home") and not is_factory_path(f"{prefix}{d}")
+        )
+        for name in names:
+            rel = f"{prefix}{name}"
+            if is_factory_path(rel):
+                continue
+            try:
+                inventory[rel] = hashlib.sha256(
+                    (workspace / rel).read_bytes()
+                ).hexdigest()
+            except OSError:
+                inventory[rel] = "(unreadable)"
+    return inventory
+
+
+def _inventory_changes(before: dict[str, str], after: dict[str, str]) -> list[str]:
+    """The files one round changed: created, updated, or deleted — sorted.
+
+    Compared as a snapshot pair, the diff attributes every change to
+    exactly the round that made it — a git-status diff cannot do that once
+    two delegates have uncommitted work interleaved.
+    """
+    changed = [path for path, digest in after.items() if before.get(path) != digest]
+    deleted = [path for path in before if path not in after]
+    return sorted(changed + deleted)
+
+
+def _view_offenders(
+    workspace: Path, role: AgentRole, changed: list[str]
+) -> tuple[list[str], tuple[str, ...]]:
+    """The changed paths outside one delegate's view, and the view's bounds.
+
+    The declared test globs decide both sides of the barrier from the one
+    registry: every path the tester changed must match one, and no path
+    the implementer changed may. The offenders are real file changes —
+    derived from the workspace, never reported by the agent.
+    """
+    view = role_view(role, parse_layout(workspace))
+    offenders = [path for path in changed if view.owns(path) is None]
+    bounds = view.include if role == AgentRole.TESTER else view.deny
+    return offenders, bounds
+
+
+def _escalation_answer(answer: object) -> tuple[str, str | None]:
+    """The escalation's answer: its choice, and the optional note beside it.
+
+    The runner resumes with the bare choice string, or — when the human
+    attached a note for the orchestrator — a small dict carrying both.
+    Anything unrecognized keeps the non-destructive branch, exactly as
+    prose at the decision always has: free text is never parsed into a
+    cancel.
+    """
+    if isinstance(answer, dict):
+        choice = str(answer.get("choice") or "")
+        prompt = answer.get("prompt")
+        note = str(prompt).strip() if prompt is not None else ""
+        return choice, (note or None)
+    return str(answer), None
+
+
 def _pr_body(state: RunState) -> str:
     """The PR body the workflow writes — the agent never authors it.
 
-    An issue-driven run statically closes its selected issue on merge: the
-    closing reference rides in this body, so merging the PR is what closes
-    the issue, and no agent choice can drop the link.
+    The orchestrator's commit decision supplies the merge request's
+    description and its version impact; the issue-driven closing reference
+    and the factory's signature are workflow behavior no agent choice can
+    drop. A legacy checkpoint without a commit decision falls back to the
+    run summary, as the body always did.
     """
+    decision = state.get("commit_decision")
     parts: list[str] = []
-    if state.get("summary"):
+    if decision:
+        parts.append(decision.mr_description)
+        parts.append(f"Version impact: {decision.version}")
+    elif state.get("summary"):
         parts.append(str(state["summary"]))
     number = issue_number(state.get("issue"))
     if number:
@@ -474,15 +595,22 @@ def build_graph(deps: GraphDeps, checkpointer):
         }
 
     async def orchestrator(state: RunState) -> RunState:
-        """One orchestrator round: a question, or a validated delegate decision.
+        """One orchestrator round: a question, or a validated routing decision.
 
         Every failure loop and every entry point arrives here: the initial
         task, a failed gate's raw report, a reviewer's rejection sections,
-        or a stopped rebase's conflict report. The orchestrator alone sees
-        those raw reports; on a done round the validated brief replaces them
-        in state, so only the brief crosses into the chosen delegate's
-        session. An unshaped decision, or an implementer brief naming a
-        declared test path, fails the run loudly.
+        or a stopped rebase's conflict report — plus, after every delegate
+        round, that delegate's report-back. The orchestrator alone sees
+        those raw inputs and the previous delegate's result; on a done
+        round the validated decision replaces them in state, so only the
+        brief crosses into the chosen delegate's session, and only the
+        structured commit instruction crosses toward `commit`. Its listing
+        is the full view, recomputed from the live workspace every round,
+        so it sees the code base as it stands — including the tester's and
+        the implementer's changes. An unshaped decision or an implementer
+        brief naming a declared test path fails the run loudly; a `commit`
+        decision while a rebase conflict is unresolved is never executed —
+        the round is uncounted and escalates to the human at once.
         """
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Routing the round", {"phase": "orchestrator"})
@@ -492,6 +620,11 @@ def build_graph(deps: GraphDeps, checkpointer):
 
         handle = await deps.orchestrator.open(run_id, emit=agent_emit)
         feedback = state.get("review_feedback")
+        workspace = Path(state["workspace"])
+        # The hub sees the code base as it stands: the full listing is
+        # recomputed every round, so the tester's and the implementer's
+        # changes — files created, moved, deleted — are all in view.
+        repo_context = _repo_context(workspace)
         result = await _send_with_retries(
             deps.orchestrator,
             handle,
@@ -502,9 +635,10 @@ def build_graph(deps: GraphDeps, checkpointer):
                 answer=state.get("answer"),
                 check_report=state.get("check_report"),
                 conflict_report=state.get("conflict_report"),
+                delegate_result=state.get("delegate_result"),
                 review_feedback=feedback.render() if feedback else None,
-                workspace=Path(state["workspace"]),
-                repo_context=state.get("repo_context") or "",
+                workspace=workspace,
+                repo_context=repo_context,
                 run_id=run_id,
             ),
         )
@@ -520,6 +654,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             )
             return {
                 "agent_handles": handles,
+                "repo_context": repo_context,
                 "answer": None,
                 "question": result.question,
                 "question_agent": str(AgentRole.ORCHESTRATOR),
@@ -530,15 +665,64 @@ def build_graph(deps: GraphDeps, checkpointer):
         decision = _validate_done(result).delegate
         assert decision is not None
         if decision.role == AgentRole.IMPLEMENTER:
-            offender = _implementer_brief_test_path(
-                decision.brief, Path(state["workspace"])
-            )
+            offender = _implementer_brief_test_path(decision.brief, workspace)
             if offender:
                 raise RuntimeError(
                     "the orchestrator's implementer brief named a declared "
                     f"test path ({offender}); declared test paths are outside "
                     "the implementer's view and must never be relayed to it"
                 )
+        updates: RunState = {
+            "agent_handles": handles,
+            "repo_context": repo_context,
+            "answer": None,
+            "question": None,
+            "question_agent": None,
+            "delegate": decision,
+            "brief": decision.brief,
+            # The raw reports and the previous delegate's result were
+            # consumed by this round; the session keeps the conversation,
+            # and only the brief rides into the next delegate.
+            "check_report": None,
+            "check_stage": None,
+            "review_feedback": None,
+            "delegate_result": None,
+            # `conflict_report` stays in state through the delegate's
+            # resolution round: `after_implementer` / `after_tester` use it to
+            # route back to `rebase`, which continues the stopped rebase and
+            # clears it. Delegates never receive the report — only the brief.
+            "summary": result.payload.summary or state.get("summary") or state["task"],
+        }
+        if decision.role == "commit":
+            assert decision.commit is not None
+            if state.get("conflict_report"):
+                # Committing past an unresolved conflict is never executed:
+                # the edge is unavailable while the rebase is stopped — the
+                # skill and the conflict round's prompt both say so. A
+                # decision that ignores that is not a run failure and never
+                # a commit: the round is uncounted and the first violation
+                # is the human's to judge, with the conflict still in
+                # place for the orchestrator to delegate properly.
+                updates["delegate"] = None
+                updates["brief"] = None
+                updates["conflict_ignored"] = True
+                await emit(
+                    run_id,
+                    "phase.finished",
+                    "Commit refused — a rebase conflict is unresolved",
+                    {
+                        "phase": "orchestrator",
+                        "status": "conflict_ignored",
+                        "delegate": "commit",
+                    },
+                )
+                return updates
+            # The relay's completion signal: the per-role delegate counters
+            # measured rounds since the last commit, so they reset here —
+            # the next cycle starts its own count.
+            updates["commit_decision"] = decision.commit
+            updates["tester_rounds"] = 0
+            updates["implementer_rounds"] = 0
         await emit(
             run_id,
             "phase.finished",
@@ -547,27 +731,15 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "phase": "orchestrator",
                 "status": "done",
                 "delegate": decision.role,
-                "brief": decision.brief,
+                **({"brief": decision.brief} if decision.brief else {}),
+                **(
+                    {"commit": decision.commit.model_dump(mode="json")}
+                    if decision.commit
+                    else {}
+                ),
             },
         )
-        return {
-            "agent_handles": handles,
-            "answer": None,
-            "question": None,
-            "question_agent": None,
-            "delegate": decision,
-            "brief": decision.brief,
-            # The raw reports were consumed by this round; the session keeps
-            # the conversation, and only the brief rides into the delegate.
-            "check_report": None,
-            "check_stage": None,
-            "review_feedback": None,
-            # `conflict_report` stays in state through the delegate's
-            # resolution round: `after_implementer` / `after_tester` use it to
-            # route back to `rebase`, which continues the stopped rebase and
-            # clears it. Delegates never receive the report — only the brief.
-            "summary": result.payload.summary or state.get("summary") or state["task"],
-        }
+        return updates
 
     async def write_tests(state: RunState) -> RunState:
         """One testing round: a question, or the falsifying tests.
@@ -577,16 +749,23 @@ def build_graph(deps: GraphDeps, checkpointer):
         that brief alone, at the paths the layout manifest declares as tests.
         Its context is frozen at `prepare` and carries only those paths.
         A question pauses through `clarify` and the human's answer returns to
-        this same session. A done round validates every changed path against
-        the declared test globs — a path outside them fails the run loudly,
-        naming it — and the tests ride the run's single commit.
+        this same session. The round's changed files are never the agent's
+        to report: the node diffs the workspace before and after the round,
+        validates every derived change against the declared test globs — a
+        path outside them fails the run loudly, naming it — and a round that
+        only asks is guarded the same way, so a rogue write before the
+        question cannot slip through unattributed. Every done round reports
+        back to the orchestrator: its summary — the context the hub and any
+        follow-up round need — beside the derived changed paths.
         """
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Writing the tests", {"phase": "tester"})
+        workspace = Path(state["workspace"])
 
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
 
+        before = _workspace_inventory(workspace)
         handle = await deps.tester.open(run_id, emit=agent_emit)
         result = await _send_with_retries(
             deps.tester,
@@ -597,7 +776,7 @@ def build_graph(deps: GraphDeps, checkpointer):
                 task=state.get("issue_text") or state["task"],
                 answer=state.get("answer"),
                 brief=state.get("brief"),
-                workspace=Path(state["workspace"]),
+                workspace=workspace,
                 repo_context=state.get("repo_context_tests") or "",
                 run_id=run_id,
             ),
@@ -605,6 +784,20 @@ def build_graph(deps: GraphDeps, checkpointer):
         if isinstance(result, AgentFailure):
             _raise_failure("tester", result)
         handles = with_handle(state, AgentRole.TESTER, handle)
+        changed = _inventory_changes(before, _workspace_inventory(workspace))
+        # Parse-only, never the full validation: `prepare` already judged
+        # the tree, and this re-read happens mid-run, while the run
+        # itself is changing the tree. The declared test globs decide what
+        # the tester may change — anything else, derived from the
+        # workspace rather than reported, fails the run loudly.
+        offenders, bounds = _view_offenders(workspace, AgentRole.TESTER, changed)
+        if offenders:
+            declared = ", ".join(bounds) or "none declared"
+            raise RuntimeError(
+                "the tester's changes must match a declared test glob; "
+                f"outside them: {', '.join(offenders)} "
+                f"(declared test globs: {declared})"
+            )
         if isinstance(result, AgentQuestion):
             await emit(
                 run_id,
@@ -619,26 +812,12 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "question_agent": str(AgentRole.TESTER),
             }
 
-        # Parse-only, never the full validation: `prepare` already judged
-        # the tree, and this re-read happens mid-run, while the run
-        # itself is changing the tree. The declared test globs decide
-        # what the tester may report — anything outside them fails the
-        # run loudly, naming the path and the declared globs.
         done = _validate_done(result)
-        view = role_view(AgentRole.TESTER, parse_layout(Path(state["workspace"])))
-        offenders = [path for path in done.changed_files if view.owns(path) is None]
-        if offenders:
-            declared = ", ".join(view.include) or "none declared"
-            raise RuntimeError(
-                "the tester's changed_files must match a declared test glob; "
-                f"outside them: {', '.join(offenders)} "
-                f"(declared test globs: {declared})"
-            )
         await emit(
             run_id,
             "phase.finished",
             "Tests ready",
-            {"phase": "tester", "status": "done", "tests": list(done.changed_files)},
+            {"phase": "tester", "status": "done", "tests": changed},
         )
         return {
             "agent_handles": handles,
@@ -647,6 +826,18 @@ def build_graph(deps: GraphDeps, checkpointer):
             "question_agent": None,
             "brief": None,
             "delegate": None,
+            # The round's report-back to the orchestrator: the role, the
+            # summary the agent authored, and the paths the factory derived
+            # from the workspace. This is all the orchestrator sees of the
+            # round — the session's conversation never crosses roles.
+            "delegate_result": DelegateResult(
+                role=AgentRole.TESTER,
+                summary=done.summary or "the tests are ready",
+                changed_files=changed,
+            ),
+            # One completed tester round on the per-role counter; the
+            # orchestrator's commit decision (or a human Continue) resets it.
+            "tester_rounds": (state.get("tester_rounds") or 0) + 1,
         }
 
     async def clarify(state: RunState) -> RunState:
@@ -677,12 +868,28 @@ def build_graph(deps: GraphDeps, checkpointer):
         return {"answer": str(answer)}
 
     async def implementer(state: RunState) -> RunState:
+        """One implementing round: a question, or the code change.
+
+        The implementer codes from the orchestrator's relayed brief alone,
+        behind the information barrier: every declared test path is outside
+        its view. Like the tester, the round's changed files are never the
+        agent's to report — the node diffs the workspace before and after
+        the round, and a derived change at a declared test path (or any
+        path outside the implementer's view) fails the run loudly; a round
+        that only asks is guarded the same way. Every done round reports
+        back to the orchestrator — its summary, the context the hub and
+        any follow-up round need, beside the derived changed paths — and
+        the round always returns there so the orchestrator can decide what
+        happens next.
+        """
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Implementing", {"phase": "implementer"})
+        workspace = Path(state["workspace"])
 
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
 
+        before = _workspace_inventory(workspace)
         handle = await deps.agent.open(run_id, emit=agent_emit)
         result = await _send_with_retries(
             deps.agent,
@@ -693,7 +900,7 @@ def build_graph(deps: GraphDeps, checkpointer):
                 task=state.get("issue_text") or state["task"],
                 answer=state.get("answer"),
                 brief=state.get("brief"),
-                workspace=Path(state["workspace"]),
+                workspace=workspace,
                 repo_context=state.get("repo_context_blind") or "",
                 run_id=run_id,
             ),
@@ -705,6 +912,20 @@ def build_graph(deps: GraphDeps, checkpointer):
             if isinstance(result, AgentQuestion)
             else None
         )
+        changed = _inventory_changes(before, _workspace_inventory(workspace))
+        # The barrier's backstop on real file changes: no derived change
+        # may sit at a declared test path — the tests are the tester's,
+        # and the implementer's view denies every one of them.
+        offenders, bounds = _view_offenders(
+            workspace, AgentRole.IMPLEMENTER, changed
+        )
+        if offenders:
+            declared = ", ".join(bounds) or "none declared"
+            raise RuntimeError(
+                "the implementer's changes must stay inside its view; at "
+                f"declared test paths: {', '.join(offenders)} "
+                f"(declared test globs: {declared})"
+            )
         await emit(
             run_id,
             "phase.finished",
@@ -714,14 +935,29 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "status": "question" if question else "done",
             },
         )
-        return {
+        updates: RunState = {
             "agent_handles": with_handle(state, AgentRole.IMPLEMENTER, handle),
-            "summary": result.payload.summary if isinstance(result, AgentDone) else result.text or "Change implemented",
             "question": question,
             "question_agent": str(AgentRole.IMPLEMENTER) if question else None,
             "brief": None,
             "delegate": None,
         }
+        if question is None:
+            done = _validate_done(result)
+            # The round's report-back to the orchestrator: the role, the
+            # summary the agent authored, and the paths the factory derived
+            # from the workspace. This is all the orchestrator sees of the
+            # round — the session's conversation never crosses roles.
+            updates["delegate_result"] = DelegateResult(
+                role=AgentRole.IMPLEMENTER,
+                summary=done.summary or "the change is implemented",
+                changed_files=changed,
+            )
+            # One completed implementer round on the per-role counter; the
+            # orchestrator's commit decision (or a human Continue) resets it.
+            updates["implementer_rounds"] = (state.get("implementer_rounds") or 0) + 1
+            updates["summary"] = done.summary or state.get("summary") or "Change implemented"
+        return updates
 
     def _conflict_report_of(result: RebaseResult) -> ConflictReport:
         return ConflictReport(
@@ -984,8 +1220,10 @@ def build_graph(deps: GraphDeps, checkpointer):
     async def reviewer(state: RunState) -> RunState:
         """One reviewer round: a question, or the binary verdict.
 
-        The reviewer is read-only, with the full repository view, and
-        judges the run's diff against the authoritative prompt — the task
+        The reviewer is read-only, with the full repository view — its
+        listing recomputed at review time, so it sees the whole workspace
+        with all changes — and judges the run's diff against the
+        authoritative prompt — the task
         or issue alone, with no brief or report in its session. A question
         pauses through `clarify` and the answer returns to this same session;
         asking is never a rejection. A done round is binary: approval
@@ -1004,6 +1242,11 @@ def build_graph(deps: GraphDeps, checkpointer):
         diff, _files = await provider_for(state).diff(
             Path(state["workspace"]), state.get("base_sha")
         )
+        # The reviewer sees the whole workspace with all changes: the diff
+        # of everything the run changed, plus the full listing recomputed
+        # here — after the delegates and the rebase — so nothing the relay
+        # did is outside its view.
+        repo_context = _repo_context(Path(state["workspace"]))
         result = await _send_with_retries(
             deps.reviewer,
             handle,
@@ -1014,7 +1257,7 @@ def build_graph(deps: GraphDeps, checkpointer):
                 answer=state.get("answer"),
                 diff=diff,
                 workspace=Path(state["workspace"]),
-                repo_context=state.get("repo_context") or "",
+                repo_context=repo_context,
                 run_id=run_id,
             ),
         )
@@ -1091,37 +1334,73 @@ def build_graph(deps: GraphDeps, checkpointer):
         }
 
     async def escalation(state: RunState) -> RunState:
-        """A failure loop reached the attempt bound: the human decides.
+        """A failure loop reached its bound, or the orchestrator ignored a
+        conflict: the human decides.
 
         The node is a real phase with its own events, and its interrupt
         names its `origin` — the failing gate's stage label, the reviewer,
-        or the rebase conflicts — carrying that loop's failure feedback:
-        the gate's report, the rejection's sections, or the conflict
-        report. That is deliberately nothing like a clarify's routing: an
-        escalation parks the whole run on one decision, never one role's
-        session. The answer is one of the listed choices (buttons in the
-        cockpit; the respond API refuses anything else).
+        the rebase conflicts, the relay that kept delegating without
+        committing, or the orchestrator that tried to commit past an
+        unresolved conflict — carrying that loop's failure feedback. That
+        is deliberately nothing like a clarify's routing: an escalation
+        parks the whole run on one decision, never one role's session. The
+        answer is one of the listed choices (buttons in the cockpit; the
+        respond API refuses anything else), optionally beside a free-text
+        note for the orchestrator — the human's guidance, delivered to the
+        orchestrator's next round when the choice is Continue.
 
-        Continue behaves as if the human were not in the loop: the attempt
-        count resets and `orchestrator` re-runs with the same failure
-        context, just as a below-bound loop would, then the amended commit
-        moves through rebase → checks → tests → reviewer again. No feedback
-        is synthesized and no relay is statically selected: the orchestrator
-        decides. Cancel ends the run as cancelled at escalation, which keeps
-        it eligible to resume later for verification only.
+        Continue behaves as if the human were not in the loop: every
+        counter — the shared attempts and the per-role delegate rounds —
+        resets and `orchestrator` re-runs with the same failure context,
+        just as a below-bound loop would, then the amended commit moves
+        through rebase → checks → tests → reviewer again. No feedback is
+        synthesized and no relay is statically selected: the orchestrator
+        decides. The one surgical exception is a `conflict_ignored`
+        Continue: the decision was about the conflict, not about buying
+        another batch of attempts, so only the violation flag clears and
+        the counters keep their counts. Cancel ends the run as cancelled
+        at escalation, which keeps it eligible to resume later for
+        verification only.
         """
         run_id = state["run_id"]
         report = state.get("check_report") or ""
         stage_of_failure = state.get("check_stage")
         feedback = state.get("review_feedback")
         attempts = state.get("attempts") or 0
+        tester_rounds = state.get("tester_rounds") or 0
+        implementer_rounds = state.get("implementer_rounds") or 0
         payload: dict = {
             "kind": "escalation",
             "choices": list(GATE_CHOICES),
             "destructive": list(GATE_DESTRUCTIVE),
+            # The escalation alone may carry the human's optional note.
+            "prompt": True,
         }
         conflict = state.get("conflict_report")
-        if conflict is not None and not stage_of_failure and not report and feedback is None:
+        if state.get("conflict_ignored"):
+            # The orchestrator tried to commit past an unresolved conflict.
+            # First violation, nothing counted: the conflict is still in
+            # place, and the human decides whether the orchestrator gets
+            # another round at delegating its resolution.
+            origin = EscalationOrigin.CONFLICT_IGNORED
+            assert conflict is not None
+            paths = ", ".join(conflict.conflicts) or "(none reported)"
+            payload["title"] = "The orchestrator ignored the conflict"
+            payload["question"] = (
+                "The orchestrator chose to commit while the rebase still has "
+                "unresolved conflicts — committing is not available until "
+                "they are resolved and the rebase has continued. Continue "
+                "with the orchestrator (it should delegate the resolution), "
+                "or cancel the run?\n\n"
+                f"Conflicted paths: {paths}\n\n"
+                f"{conflict.output.strip()[:_REPORT_IN_EVENT]}"
+            )
+            cancel_detail = (
+                "the orchestrator tried to commit past unresolved rebase "
+                f"conflicts ({paths}):\n"
+                f"{conflict.output.strip()[:_REPORT_IN_EVENT]}"
+            )
+        elif conflict is not None and not stage_of_failure and not report and feedback is None:
             origin = EscalationOrigin.CONFLICTS
             paths = ", ".join(conflict.conflicts) or "(none reported)"
             payload["title"] = "Rebase conflicts keep recurring"
@@ -1134,6 +1413,26 @@ def build_graph(deps: GraphDeps, checkpointer):
             cancel_detail = (
                 f"the rebase conflicted {attempts} time(s):\n"
                 f"{conflict.output.strip()[:_REPORT_IN_EVENT]}"
+            )
+        elif (
+            not stage_of_failure
+            and not report
+            and feedback is None
+            and max(tester_rounds, implementer_rounds) > settings.attempts
+        ):
+            origin = EscalationOrigin.DELEGATES
+            payload["title"] = "The relay never commits"
+            payload["question"] = (
+                "The orchestrator has called the tester "
+                f"{tester_rounds} time(s) and the implementer "
+                f"{implementer_rounds} time(s) since the last commit — past "
+                f"the {settings.attempts}-round bound. Continue with "
+                "the orchestrator, or cancel the run?"
+            )
+            cancel_detail = (
+                f"the orchestrator delegated {tester_rounds} tester "
+                f"round(s) and {implementer_rounds} implementer round(s) "
+                "without committing"
             )
         elif stage_of_failure or report or feedback is None:
             stage = stage_of_failure or PRECOMMIT
@@ -1172,7 +1471,8 @@ def build_graph(deps: GraphDeps, checkpointer):
             {"phase": "escalation", "origin": str(origin)},
         )
         answer = interrupt(payload)
-        if str(answer) == GATE_CANCEL:
+        choice, human_prompt = _escalation_answer(answer)
+        if choice == GATE_CANCEL:
             raise RunCancelled(
                 f"cancelled by user at the {origin} escalation: {cancel_detail}"
             )
@@ -1180,27 +1480,61 @@ def build_graph(deps: GraphDeps, checkpointer):
             run_id,
             "phase.finished",
             "Continuing after repeated failures",
-            {"phase": "escalation", "decision": GATE_CONTINUE, "origin": str(origin)},
+            {
+                "phase": "escalation",
+                "decision": GATE_CONTINUE,
+                "origin": str(origin),
+                **({"prompt": True} if human_prompt else {}),
+            },
         )
+        if origin is EscalationOrigin.CONFLICT_IGNORED:
+            # Surgical: the decision was about the conflict, not about
+            # buying another batch of attempts — only the violation flag
+            # clears (the conflict stays for the orchestrator to delegate),
+            # and the human's optional note reaches the next round.
+            return {
+                "conflict_ignored": False,
+                "answer": human_prompt,
+            }
         # The orchestrator re-delegates from its own session's context; the
         # failure feedback stays in state for this one Continue and is spent
-        # when `orchestrator` consumes it.
-        return {"attempts": 0}
+        # when `orchestrator` consumes it. Every counter resets — the shared
+        # attempts and the per-role delegate rounds — so Continue buys a full
+        # cycle, whatever loop reached the bound. The human's optional note
+        # rides the answer channel into the orchestrator's next round.
+        return {
+            "attempts": 0,
+            "tester_rounds": 0,
+            "implementer_rounds": 0,
+            "answer": human_prompt,
+        }
 
     async def commit(state: RunState) -> RunState:
+        """Commit the relay's work — the tester's and the implementer's files.
+
+        Reached only through the orchestrator's `commit` decision, whose
+        structured `CommitDecision` the automation applies: its message
+        rides the git commit (a fix cycle amends the single run commit
+        with a fresh message), and its version impact is recorded here.
+        The merge-request title and description ride on to `publish`.
+        """
         run_id = state["run_id"]
         amend = bool(state.get("commit_sha"))
+        decision = state.get("commit_decision")
+        message = decision.message if decision else f"OpenFactory: {state['task'][:60]}"
         await emit(
             run_id,
             "phase.started",
             "Amending" if amend else "Committing",
-            {"phase": "commit", "amend": amend},
+            {
+                "phase": "commit",
+                "amend": amend,
+                **({"version": decision.version} if decision else {}),
+            },
         )
         workspace = Path(state["workspace"])
         provider = provider_for(state)
-        branch, sha = await provider.commit(
-            workspace, f"OpenFactory: {state['task'][:60]}", amend=amend
-        )
+        branch, sha = await provider.commit(workspace, message, amend=amend)
         diff, files = await provider.diff(workspace, state.get("base_sha"))
         await emit(
             run_id,
@@ -1211,6 +1545,8 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "amend": amend,
                 "branch": branch,
                 "commit_sha": sha,
+                "message": message,
+                **({"version": decision.version} if decision else {}),
                 "files": files,
                 "diff": diff[:200_000],
             },
@@ -1219,6 +1555,11 @@ def build_graph(deps: GraphDeps, checkpointer):
             "branch": branch,
             "commit_sha": sha,
             "changed_files": files,
+            # The commit decision is spent: the structured instruction rides
+            # on in `commit_decision` (publish reads it), but no routing
+            # decision outlives the node that executed it.
+            "delegate": None,
+            "brief": None,
         }
 
     async def publish(state: RunState) -> RunState:
@@ -1227,7 +1568,15 @@ def build_graph(deps: GraphDeps, checkpointer):
             return {}
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Publishing branch", {"phase": "publish"})
-        title = state["task"].strip().splitlines()[0][:72] or "OpenFactory change"
+        # The orchestrator's commit decision owns the merge request's title
+        # (the description rides in the body); without one — a legacy
+        # checkpoint — the task's first line is the title, as it always was.
+        decision = state.get("commit_decision")
+        title = (
+            decision.mr_title
+            if decision
+            else state["task"].strip().splitlines()[0][:72] or "OpenFactory change"
+        )
         pr = await provider.publish(
             Path(state["workspace"]),
             repo_ref=state.get("repo"),
@@ -1364,25 +1713,59 @@ def build_graph(deps: GraphDeps, checkpointer):
         return {}
 
     def after_orchestrator(state: RunState) -> str:
+        """The hub's exits: ask, either delegate, commit — or the commit the
+        graph refused because a conflict is unresolved, which goes straight
+        to the human, uncounted."""
         if state.get("question"):
             return "clarify"
+        if state.get("conflict_ignored"):
+            return "escalation"
         decision = state.get("delegate")
-        if decision is not None and decision.role == AgentRole.TESTER:
+        if decision is None:
+            return "implementer"
+        if decision.role == AgentRole.TESTER:
             return "tester"
+        if decision.role == "commit":
+            return "commit"
         return "implementer"
+
+    def _delegate_rounds_exhausted(state: RunState) -> bool:
+        """One role's delegate rounds passed the bound since the last commit.
+
+        The per-role counters are the relay's own bound: an orchestrator
+        that never chooses commit cannot loop the delegates forever. Each
+        role gets the full bound's worth of rounds — the escalation fires
+        only above it, on the call that past it. A clarifying question
+        never counted, and the counters reset the moment the orchestrator
+        chose commit.
+        """
+        return max(
+            state.get("tester_rounds") or 0,
+            state.get("implementer_rounds") or 0,
+        ) > settings.attempts
 
     def after_tester(state: RunState) -> str:
         if state.get("question"):
             return "clarify"
-        # A conflict resolution round continues the rebase; the normal TDD
-        # flow returns to the orchestrator so it can delegate to the
-        # implementer with its own brief.
+        # The relay's own bound: too many tester rounds since the last
+        # commit parks the run on the human instead of looping forever.
+        if _delegate_rounds_exhausted(state):
+            return "escalation"
+        # A conflict resolution round continues the rebase — a commit can
+        # never bypass an unresolved conflict; the normal flow returns to
+        # the orchestrator, carrying the round's report-back.
         return "rebase" if state.get("conflict_report") else "orchestrator"
 
     def after_implementer(state: RunState) -> str:
         if state.get("question"):
             return "clarify"
-        return "rebase" if state.get("conflict_report") else "commit"
+        if _delegate_rounds_exhausted(state):
+            return "escalation"
+        # Exactly like the tester: a conflict resolution round continues
+        # the rebase, and every other round reports back to the
+        # orchestrator, which decides what happens next — including
+        # committing the relay's work.
+        return "rebase" if state.get("conflict_report") else "orchestrator"
 
     def after_clarify(state: RunState) -> str:
         """The answer returns to the asking role's own node."""
@@ -1459,17 +1842,33 @@ def build_graph(deps: GraphDeps, checkpointer):
     graph.add_conditional_edges(
         "orchestrator",
         after_orchestrator,
-        {"clarify": "clarify", "tester": "tester", "implementer": "implementer"},
+        {
+            "clarify": "clarify",
+            "tester": "tester",
+            "implementer": "implementer",
+            "commit": "commit",
+            "escalation": "escalation",
+        },
     )
     graph.add_conditional_edges(
         "tester",
         after_tester,
-        {"clarify": "clarify", "rebase": "rebase", "orchestrator": "orchestrator"},
+        {
+            "clarify": "clarify",
+            "escalation": "escalation",
+            "rebase": "rebase",
+            "orchestrator": "orchestrator",
+        },
     )
     graph.add_conditional_edges(
         "implementer",
         after_implementer,
-        {"clarify": "clarify", "rebase": "rebase", "commit": "commit"},
+        {
+            "clarify": "clarify",
+            "escalation": "escalation",
+            "rebase": "rebase",
+            "orchestrator": "orchestrator",
+        },
     )
     graph.add_conditional_edges(
         "clarify",

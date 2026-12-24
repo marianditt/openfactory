@@ -6,10 +6,15 @@ OpenFactory keeps a sharp line between the **production factory** and the **test
   issue-tracker connectors (GitHub by default). It never constructs a fake agent, a demo
   repository, or a simulated run.
 - The test factory lives in `openfactory.testing`: a deterministic `FakeAgent` (the
-  implementer), `FakePlannerAgent`, and the relay fakes — `FakeOrchestratorAgent`,
-  `FakeTesterAgent`, `FakeReviewerAgent` — plus a `FakeGate` for the checks stages, a
-  `FixtureRepoProvider`, a `FakeIssueTracker`, and an explicit installer. These refuse to
-  construct unless `Settings(testing=True)` is set.
+  implementer), `FakePlannerAgent`, and the relay fakes — `FakeOrchestratorAgent`
+  (whose default chain is TDD then completion: tester → implementer → commit, with
+  the structured `CommitDecision`; never commit while a rebase conflict is
+  unresolved), `FakeTesterAgent`, `FakeReviewerAgent` — plus a `FakeGate` for the
+  checks stages, a `FixtureRepoProvider`, a `FakeIssueTracker`, and an explicit
+  installer. The delegate fakes write their changes for real — the graph derives
+  each round's changed files from the workspace — and their `rogue_files` parameter
+  writes out-of-view paths so the view guards are exercised against actual file
+  changes. They refuse to construct unless `Settings(testing=True)` is set.
 - `OPENFACTORY_TESTING=1` is the only switch that enables the test factory. Production startup
   never registers the fixture provider or the fake tracker, and never imports the fake agents.
 

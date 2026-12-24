@@ -90,13 +90,33 @@ class ConflictReport(BaseModel):
     output: str = ""
 
 
+class DelegateResult(BaseModel):
+    """What one completed delegate round reports back to the orchestrator.
+
+    Both delegates — the tester and the implementer — always route back to
+    the orchestrator, and this is the whole record of their round that
+    crosses: which role ran, the summary the agent authored (the context
+    the orchestrator and any follow-up round need), and the paths the
+    factory derived from the workspace's before/after diff — the agent
+    never reports changed files; the diff is the authority. The
+    orchestrator needs exactly this much to decide the next step — another
+    delegate round, or committing the work — and nothing else from the
+    delegate's session ever crosses roles.
+    """
+
+    role: Literal["tester", "implementer"]
+    summary: str = Field(min_length=1, max_length=20_000)
+    changed_files: list[str] = Field(default_factory=list)
+
+
 class AgentSend(BaseModel):
     """The typed input to one agent send.
 
     The graph constructs one of these per round. Every field is validated at
     the boundary, and the information barrier is structural: `brief` is the
     only round-specific payload a delegate sees, while raw check reports,
-    reviewer feedback, and conflict reports go to the orchestrator alone.
+    reviewer feedback, conflict reports, and the previous delegate's result
+    go to the orchestrator alone.
     """
 
     task: str
@@ -105,6 +125,9 @@ class AgentSend(BaseModel):
     conflict_report: ConflictReport | None = None
     brief: str | None = None
     review_feedback: str | None = None
+    # The previous delegate round's report-back — the only trace of that
+    # round the orchestrator receives, and one no other role may see.
+    delegate_result: DelegateResult | None = None
     diff: str | None = None
     workspace: Path
     repo_context: str
@@ -121,15 +144,18 @@ class AgentSend(BaseModel):
                     "conflict_report": None,
                     "brief": None,
                     "review_feedback": None,
+                    "delegate_result": None,
                 }
             )
         # Delegates (tester, implementer) and the planner receive only the
-        # relayed brief and their clarification answer — never raw reports.
+        # relayed brief and their clarification answer — never raw reports
+        # and never another delegate's result.
         return self.model_copy(
             update={
                 "check_report": None,
                 "conflict_report": None,
                 "review_feedback": None,
+                "delegate_result": None,
                 "diff": None,
             }
         )

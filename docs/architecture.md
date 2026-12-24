@@ -17,7 +17,10 @@ for how the pieces fit together.
   **reviewer** relay of the implement workflow, and the **planner** of the plan workflow. Each
   role has its own skill (its complete, factory-owned contract), its own model alias, its own
   view of the workspace, and its own persistent session per run — no agent ever continues
-  another agent's conversation.
+  another agent's conversation. The orchestrator is the relay's hub: both delegates run only
+  when it routes to them, every completed round reports back to it, and it alone decides when
+  the relay's work is committed. The orchestrator and the reviewer read the full, up-to-date
+  workspace — every change included, no `.git` — and never write a byte of it.
 - **Interrupt** — a typed request for human input. The implement workflow rides three kinds:
   `clarify` (a role-tagged question whose answer returns to the asking agent), the decision kinds (`escalation`, `plan_confirm`, `pr_review`)
   (the escalation Continue/Cancel), and `pr_review`. The plan workflow keeps `agent_question` for
@@ -159,7 +162,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
 2. Backend inserts a `queued` run and emits `run.created`.
 3. Worker claims it (atomically `queued → running`) and emits `run.status` + `phase.started`.
 4. LangGraph runs the implement graph
-   `prepare → orchestrator → tester → orchestrator → implementer → commit → rebase → checks → tests → reviewer → publish → pr_review → merge → done`
+   `prepare → orchestrator ⇄ {tester, implementer} → commit → rebase → checks → tests → reviewer → publish → pr_review → merge → done`
    (with `clarify` and `escalation` as the pause points between). Every node checks cancellation
    on entry, so there is no separate guard phase. For an issue-driven run, `prepare` pulls the
    issue's content with the backend-owned token — the agents have no GitHub access — and that
@@ -171,25 +174,51 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    glob. From the same registry it freezes one repository listing per view: the full listing for
    the read-only roles, the listing minus every declared test path for the implementer, and the
    declared test paths alone (plus the scaffold directories they anchor under) for the tester.
-5. `orchestrator` — the read-only **orchestrator** is the single entry point for every round:
-   it reads the task or issue, failed gate reports, reviewer feedback, and rebase-conflict
-   reports, and returns a validated `DelegateDecision` (`role`: `tester` or `implementer`, and
-   a non-empty `brief`). An unshaped decision, a blank brief, or an implementer brief naming
-   a declared test path fails the run loudly. The orchestrator routes and relays only — it
-   never authors architecture, acceptance criteria, code, or tests. A fresh change delegates
-   to the tester first, then to the implementer on TDD order, one delegate per round. Raw
-   reports reach only the orchestrator, the human's decision, and the event stream.
+5. `orchestrator` — the read-only **orchestrator** is the hub every round flows
+   through: it receives the task or issue, failed gate reports, reviewer feedback,
+   rebase-conflict reports, and — after every delegate round — that delegate's
+   report-back (its role, the summary the agent authored, and its changed paths
+   as the factory derived them from the workspace's before/after diff), beside a
+   repository listing recomputed from the live workspace each round, so it sees
+   the code base as it stands, including the tester's and the implementer's
+   changes. It returns a validated `DelegateDecision` naming one of three
+   routings: a delegate round for `tester` or `implementer` (with a non-empty
+   brief that is that role's whole round-specific input), or `commit` — the
+   relay's completion signal, carrying the structured `CommitDecision` (commit
+   message, `patch`/`minor`/`major` version impact, merge-request title and
+   description) that the automation, never an agent, applies. The orchestrator
+   routes and relays only — it never authors architecture, acceptance criteria,
+   code, or tests. An unshaped decision or an implementer brief naming a declared
+   test path fails the run loudly. A `commit` decision while a rebase conflict
+   is unresolved is never executed: the round is uncounted and escalates to the
+   human at once (origin `conflict_ignored`) — the conflict stays in place for
+   the orchestrator to delegate properly. A fresh change delegates to the tester
+   first, then to the implementer, on TDD order; when both delegates' work is
+   complete, the orchestrator commits it. Raw reports and delegate results
+   reach only the orchestrator, the human's decision, and the event stream.
 6. `tester` — the **tester** writes, from the orchestrator's brief alone and before any
    implementation exists, the tests that would falsify a buggy implementation of it: it
    creates, updates, and deletes test files at the paths the manifest declares as tests. Its
-   repository listing carries only those paths, so no source crosses into its session; a
-   `changed_files` entry outside the declared globs fails the run, naming the path. The tests
-   it writes ride the run's single commit like any other workspace change, and its round
-   returns to `orchestrator`, which relays the implementer's brief.
+   repository listing carries only those paths, so no source crosses into its session.
+   Its changed files are never its to report: the node diffs the workspace before and
+   after the round (factory-managed furniture excluded) and validates the derived set
+   against the declared test globs — a path outside them fails the run loudly, naming
+   it — and a round that only asks is guarded the same way, so a rogue write before
+   the question cannot slip through. The tests ride the run's single commit like any
+   other workspace change, and every completed round reports back to `orchestrator`:
+   its summary — the context the hub and any follow-up round need — beside the
+   derived changed paths. A conflict-resolution round is the one exception to the
+   return: it ends by continuing the stopped rebase directly (the automation stages
+   the resolutions), so no commit can bypass an unresolved conflict.
 7. `implementer` — the **implementer** codes from its own relayed brief, behind the information
    barrier: every declared test path is outside its view — excluded from its listing, denied
    to its tools, and never named by a gate report (see the security model). Its prompt carries
    only the brief; the orchestrator's and tester's conversations never cross roles with it.
+   Its changed files are derived from the same before/after diff — never reported — and a
+   derived change at a declared test path (outside its view) fails the run loudly, the
+   mirror of the tester's guard. Like the tester, every completed round returns to
+   `orchestrator` with its summary and the derived changed paths — the implementer never
+   commits its own work; the orchestrator decides when the relay's work is complete.
 8. Any relay agent — orchestrator, tester, implementer, or reviewer — may ask **at most one
    question per round**. The `clarify` node calls LangGraph `interrupt()` with `kind: clarify`, the
    question, `agent` (who asked), and `return_to` (the asking role's node); the run becomes
@@ -199,13 +228,19 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    with `Command(resume=answer)`; `clarify` routes the answer back to the asking role's own
    session — the same send, the same conversation — and the answer appears only in that agent's
    next prompt. A clarify never escalates and never counts as an attempt.
-10. `commit` records branch/sha and diff. The first round creates the run's single
-    commit — the tester's and the implementer's files in one commit; every failure-loop relay
-    amends it, so the published branch always shows one commit.
+10. `commit` records branch/sha and diff, reached only through the orchestrator's `commit`
+    decision. Its instruction is the automation's to apply: the commit message rides the git
+    commit, the version impact is recorded in the event stream and the PR body, and the
+    merge-request title and description ride on to `publish`. The first decision creates the
+    run's single commit — the tester's and the implementer's files in one commit; every
+    failure-loop relay amends it, so the published branch always shows one commit.
 11. `rebase` moves that commit onto the latest selected base before either gate.
     If conflicts occur, the stopped rebase is left in place and the raw `ConflictReport` goes
     to `orchestrator`, which delegates resolution to the tester, the implementer, or both in
-    sequence and writes each delegate's brief. The human is asked through a role-tagged
+    sequence and writes each delegate's brief — a `commit` decision is not an option while
+    the conflict is unresolved: the skill and the conflict round's prompt say so, and a
+    decision that ignores it escalates to the human instead of executing. The human is asked
+    through a role-tagged
     `clarify` interrupt (`agent: "orchestrator"`, `return_to: "orchestrator"`) only when the
     delegation is unclear. Each resolution round returns here to continue the rebase
     (no git commands/questions for the delegate); automation stages/continues the rebase.
@@ -224,15 +259,26 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       sanitized report (the failing checks and at most the non-test source paths and lines they
       flag, failing closed) is what the human's decision sees, and the unsanitized report stays
       with the human and the event stream.
-    - When the shared `attempts` counter reaches `OPENFACTORY_ATTEMPTS` (default 3), an
+    - When the shared `attempts` counter reaches `OPENFACTORY_ATTEMPTS` (default 5), an
       `escalation` node — a real phase with its own events — raises an interrupt carrying the loop's `origin` —
-      `checks`, `tests`, `reviewer`, or `conflicts` — and that loop's failure feedback,
-      offering **Continue** or **Cancel**. Every automatic loop-back counts: a failed gate,
-      a reviewer rejection, or a stopped rebase; a clarifying question never does.
-      Continue behaves as if the human were not in the loop: the count resets and the run
+      `checks`, `tests`, `reviewer`, `conflicts`, `delegates`, or `conflict_ignored` — and that loop's failure feedback,
+      offering **Continue** or **Cancel**, optionally beside the human's free-text note for the
+      orchestrator (recorded on the interrupt, delivered to the orchestrator's next round on
+      Continue). Every automatic loop-back counts: a failed gate,
+      a reviewer rejection, or a stopped rebase; a clarifying question never does. The relay
+      itself is bounded the same way: each completed tester / implementer round increments its
+      role's counter, and more calls to either delegate than the bound without a commit
+      decision escalates with origin `delegates` — an orchestrator that never commits cannot
+      loop the relay forever. The per-role counters reset the moment the orchestrator chooses
+      `commit`. A `commit` decision that ignores an unresolved rebase conflict is never
+      executed: the first violation escalates at once with origin `conflict_ignored`,
+      with nothing counted.
+      Continue behaves as if the human were not in the loop: every counter resets and the run
       re-enters `orchestrator` with the already-sanitized report or the reviewer's own sections,
-      then the amended commit moves through rebase → checks → tests → reviewer again.
-      Cancel ends the run as `cancelled`, not `failed`.
+      then the amended commit moves through rebase → checks → tests → reviewer again. The one
+      surgical exception is a `conflict_ignored` Continue — only the violation flag clears,
+      the counters keep their counts, and the conflict stays in place for the orchestrator to
+      delegate. Cancel ends the run as `cancelled`, not `failed`.
     - A run cancelled at that decision can later be **resumed for verification only**
       (`POST /api/runs/{id}/resume-verification`, the cockpit's **Resume checks** button): the
       checkpointed thread re-enters at `rebase` *as if `commit` had just finished*, so the run
@@ -245,7 +291,9 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
     - A fix always re-commits (amends), re-rebases and re-runs both gates, so `tests` failures are
       fixed from the same fresh state as `checks` failures.
 13. `reviewer` — once both gates pass, the read-only **reviewer** judges the run's diff
-    against the authoritative prompt alone — the task or issue that asked for it. The verdict
+    against the authoritative prompt alone — the task or issue that asked for it. Its listing
+    is the full view, recomputed at review time, so it sees the whole workspace with all
+    changes; no brief, report, or delegate conversation crosses into its session. The verdict
     is binary. Approval publishes — the reviewer is a quality gate for the human PR review,
     not a publish alternative — and providers without pull requests end at `done` with the
     approved work as the run's whole deliverable. A rejection carries structured feedback with
@@ -259,7 +307,9 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
     at the bound the run escalates, and the human's Continue re-enters `orchestrator`.
 14. For pull-request providers, `publish` pushes the branch and opens a PR. The backend owns the
     token; the job workspace was cloned from a local mirror and never had credentials. The PR
-    body is workflow-written, never agent-authored: an issue-driven run's body statically carries
+    title and body are workflow-written from the orchestrator's commit decision — the
+    merge-request title, the description, the recorded version impact — never agent-authored
+    at the provider: an issue-driven run's body statically carries
     `Closes #<n>`, so merging the PR is what closes the selected issue.
 15. When `OPENFACTORY_PR_REVIEW=1`, `pr_review` raises a `pr_review` interrupt. Approving resumes the
     graph and merges; rejecting closes the PR on the provider; leaving it open ends the run
@@ -378,7 +428,7 @@ All human input is an interrupt with a `kind`:
 | --- | --- | --- | --- |
 | `clarify` | any relay agent — orchestrator, tester, implementer, or reviewer — via the `clarify` node | question, `agent` (who asked), `return_to` (the asking role's node) | free-text answer, returned to the asking agent's own session |
 | `agent_question` | the planner (plan workflow's interview) | question text | free-text answer (consumed by the agent) |
-| `escalation` | the implement workflow's `escalation` node | the failing loop's `origin` (`checks`, `tests`, `reviewer`, or `conflicts`) with its failure feedback | choice buttons only |
+| `escalation` | the implement workflow's `escalation` node | the failing loop's `origin` (`checks`, `tests`, `reviewer`, `conflicts`, `delegates`, or `conflict_ignored`) with its failure feedback, and the optional-note flag | choice buttons + optional note |
 | `plan_confirm` | the plan workflow's `confirm` node | the proposed plan, rendered as the question | choice buttons only |
 | `pr_review` | the `pr_review` node | PR link/number, summary, branch + choices | approve+merge / reject+close / leave open buttons |
 
@@ -391,11 +441,22 @@ the asking agent and never matched into an action.
 
 The escalation decision is the one place the implement workflow hands the loop to the human.
 Failed gates, reviewer rejections, and stopped rebases all spend one attempt on the same counter;
-when it reaches `OPENFACTORY_ATTEMPTS` (default 3), the `escalation` node raises an `escalation`
-whose payload names the loop's `origin` — `checks`, `tests`, `reviewer`, or `conflicts` — and
-offers **Continue** or **Cancel** (Cancel is the destructive choice). A clarify never counts.
+when it reaches `OPENFACTORY_ATTEMPTS` (default 5), the `escalation` node raises an `escalation`
+whose payload names the loop's `origin` — `checks`, `tests`, `reviewer`, `conflicts`,
+`delegates`, or `conflict_ignored` — and offers **Continue** or **Cancel** (Cancel is the
+destructive choice), optionally beside the human's free-text note for the orchestrator: the
+note is recorded on the interrupt and delivered to the orchestrator's next round when the
+choice is Continue — the human's guidance for how the relay should proceed, never a
+substitute for the choice itself. A clarify never counts.
+The relay carries its own bound on the same threshold: each delegate role counts
+its completed rounds since the last commit decision, and more calls to either than the bound
+escalate with origin `delegates` — an orchestrator that never commits cannot loop the relay
+forever. A `commit` decision that ignores an unresolved rebase conflict is never executed
+and never fails the run: the first violation escalates at once with origin
+`conflict_ignored`, uncounted, and the human's Continue clears only the violation flag —
+the surgical exception to the full counter reset every other origin's Continue takes.
 Continue behaves as if the human
-were not in the loop: the count resets and the relay re-runs, then the amended commit moves
+were not in the loop: every counter resets and the relay re-runs, then the amended commit moves
 through rebase → checks → tests → reviewer again — the same cycle with the same rules, so
 Continue is loop-like rather than a one-off reprieve. Cancel ends the run as `cancelled`. One
 cancelled run is not dead: the cockpit offers **Resume checks**, a verification-only resume that
@@ -450,16 +511,28 @@ The agents are untrusted. Layered controls:
     role from the `apps:` registry: the read-only roles — the orchestrator, the reviewer, and
     the planner on plan runs — see the full tree; the implementer's listing omits every declared
     test path; the tester's carries the declared test paths alone (plus the directories they
-    anchor under, scaffolded so it can create new tests). Each role's prompt carries its own
+    anchor under, scaffolded so it can create new tests). The delegates' listings stay frozen,
+    while the orchestrator's and the reviewer's are recomputed from the live workspace on
+    every round — they see every change, and their mutating tools are denied outright
+    (`edit` on anything), so both read the full up-to-date workspace and never write a byte
+    of it. Each role's prompt carries its own
     listing, and the same declared globs become that role's OpenCode permission
     `read`/`edit` denies — the implementer cannot even read a declared test path, and the
-    narrow views cannot read the manifest that names their bounds. The tester's reported
-    `changed_files` are validated against its declared globs: a path outside them fails the run
-    by name. Gate reports cross the barrier only through the sanitizer (`reports`): a failing
+    narrow views cannot read the manifest that names their bounds. The read-only roles —
+    the orchestrator, the reviewer, and the planner — have no mutating tool at all: `edit`
+    on anything, `shell` on anything, and the injected bulk filesystem tool are all denied
+    outright. The barrier's backstop runs on real file changes: each delegate round's
+    changed files are derived from a before/after snapshot of the workspace (factory
+    furniture and git metadata excluded — the factory rewrites the bundle inside every
+    send, and git excludes those paths from the run's commits), and the derived set is
+    validated against the acting role's view — every path the tester changed must match a
+    declared test glob, and no path the implementer changed may — on done rounds and
+    question rounds alike, failing the run loudly by name. Gate reports cross the barrier
+    only through the sanitizer (`reports`): a failing
     check reaches the implementer as the check's name and the non-test source paths and lines
     it flags, and the filter fails closed. Nothing one agent says is visible to another —
-    sessions are per (run, agent), and reviewer feedback reaches the relay as one
-    actionable section per role.
+    sessions are per (run, agent), a delegate's report-back reaches only the orchestrator, and
+    reviewer feedback reaches the relay as one actionable section per role.
 7. **OpenCode permissions** — explicit deny for `shell` (the agent never runs
    commands; the gate owns checks, the backend owns git), plus
    `external_directory`, `.git/**`, factory-managed config, pushes, and

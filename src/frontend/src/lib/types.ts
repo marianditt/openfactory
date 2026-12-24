@@ -34,10 +34,20 @@ export type AgentQuestionPayload = Record<string, never>;
 
 /** The payload of the implement workflow's escalation decision. */
 export interface EscalationPayload {
-  /** Which failure loop reached the attempt bound. */
-  origin: "checks" | "tests" | "reviewer" | "conflicts";
+  /** Which failure loop reached the bound, or the orchestrator's ignored
+   * conflict. */
+  origin:
+    | "checks"
+    | "tests"
+    | "reviewer"
+    | "conflicts"
+    | "delegates"
+    | "conflict_ignored";
   choices: string[];
   destructive: string[];
+  /** Present exactly when the decision accepts the human's optional note
+   * for the orchestrator (delivered on Continue). */
+  prompt?: boolean;
 }
 
 /** The payload of the plan workflow's file-or-refine decision. */
@@ -128,6 +138,10 @@ export interface Interrupt {
     | PrReviewPayload;
   status: InterruptStatus;
   response: string | null;
+  // The optional note the human attached to an escalation decision —
+  // recorded beside the choice, delivered to the orchestrator on Continue.
+  // Null on every other kind and on rows written by an older backend.
+  prompt: string | null;
   created_at: string;
   answered_at: string | null;
 }
