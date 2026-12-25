@@ -248,6 +248,9 @@ async def test_start_upgrade_stages_the_stack_through_the_writable_mount(
     assert helper[0] == "/usr/bin/docker"
     assert f"OPENFACTORY_COMPOSE_FILE={host / 'compose.yaml'}" in helper
     assert f"OPENFACTORY_PROJECT_DIR={host}" in helper
+    # `${PWD}` in the release Compose file must resolve to the host state
+    # dir so the recreated stack can drive another cockpit upgrade.
+    assert f"PWD={host}" in helper
     assert f"{host}:{host}" in helper  # the state directory bind mount
 
 

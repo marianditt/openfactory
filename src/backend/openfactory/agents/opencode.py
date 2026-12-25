@@ -114,7 +114,7 @@ def orchestrate_prompt(
         in it, and the repository context reflects every change made so far.
         Consider everything said so far, then decide the next step.
 
-        End with the OPENFACTORY_RESULT line.
+        Make the OPENFACTORY_RESULT line your entire final message.
         """
     )
 
@@ -148,10 +148,12 @@ def orchestrate_check_prompt(
         {answer or "No clarification was needed."}
         </latest_answer>
 
-        Relay only what the chosen delegate needs: if it is the implementer,
-        never name a declared test path. This continues the session.
+        Relay only what the chosen delegate needs: declared paths may be
+        named as pointers, but never paste source content into a tester
+        brief or test content into an implementer brief. This continues
+        the session.
 
-        End with the OPENFACTORY_RESULT line.
+        Make the OPENFACTORY_RESULT line your entire final message.
         """
     )
 
@@ -181,10 +183,11 @@ def orchestrate_rejection_prompt(
         {answer or "No clarification was needed."}
         </latest_answer>
 
-        Relay only what the chosen delegate needs; never name a declared test
-        path in an implementer brief. This continues the session.
+        Relay only what the chosen delegate needs; declared paths may be
+        named as pointers, but never paste test content into an implementer
+        brief. This continues the session.
 
-        End with the OPENFACTORY_RESULT line.
+        Make the OPENFACTORY_RESULT line your entire final message.
         """
     )
 
@@ -227,10 +230,11 @@ def orchestrate_conflict_prompt(
         {answer or "No clarification was needed."}
         </latest_answer>
 
-        Relay only what the chosen delegate needs; never name a declared test
-        path in an implementer brief. This continues the session.
+        Relay only what the chosen delegate needs; declared paths may be
+        named as pointers, but never paste test content into an implementer
+        brief. This continues the session.
 
-        End with the OPENFACTORY_RESULT line.
+        Make the OPENFACTORY_RESULT line your entire final message.
         """
     )
 
@@ -266,7 +270,7 @@ def brief_prompt(
 
         {barrier}
 
-        End with the OPENFACTORY_RESULT line.
+        Make the OPENFACTORY_RESULT line your entire final message.
         """
     )
 
@@ -296,7 +300,7 @@ def plan_prompt(task: str, answer: str | None, repo_context: str) -> str:
         This continues an interview: earlier questions and answers are already
         in the session. Consider everything said so far.
 
-        End with the OPENFACTORY_RESULT line.
+        Make the OPENFACTORY_RESULT line your entire final message.
         """
     )
 
@@ -335,7 +339,7 @@ def review_prompt(
 
         The task is authoritative. Judge the change as it sits in the code.
 
-        End with the OPENFACTORY_RESULT line.
+        Make the OPENFACTORY_RESULT line your entire final message.
         """
     )
 

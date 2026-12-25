@@ -303,11 +303,11 @@ OPENFACTORY_RESULT: {"status":"done","approved":false,"feedback":{"tester":"…"
 - The orchestrator's `delegate` is validated whole: `role` must be `tester`,
   `implementer`, or `commit`; a delegate decision needs a non-empty brief and a commit
   decision needs its complete commit payload (message, version, merge-request title and
-  description) — an unshaped decision fails the run
-  loudly. A brief may name relevant paths (including declared test paths for the
-  implementer or source paths for the tester); only file *content* is gated by the
-  role views. A `commit` decision while a rebase conflict is unresolved is never
-  executed — it escalates to the human instead of committing past the conflict.
+  description) — an unshaped decision is never guessed into a routing. A brief may
+  name relevant paths (including declared test paths for the implementer or source paths
+  for the tester); only file *content* is gated by the role views. A `commit` decision
+  while a rebase conflict is unresolved is never executed — it escalates to the human
+  instead of committing past the conflict.
 - The delegates never report changed files: their `done` payload is the summary alone,
   and the factory derives the round's changed paths from the workspace's before/after
   diff — validated against the acting role's view (the tester's paths must match a
@@ -319,8 +319,8 @@ OPENFACTORY_RESULT: {"status":"done","approved":false,"feedback":{"tester":"…"
   attention, what the next delegate should know.
 - The reviewer's rejection needs both sections (`tester`, `implementer`); each is
   one actionable instruction for that delegate or the explicit word `none`, and a
-  rejection whose every section is `none` — or a verdict without its shape — fails
-  the run instead of looping without content. Every rejection re-enters
+  rejection whose every section is `none` — or a verdict without its shape — is
+  rejected instead of looping without content. Every valid rejection re-enters
   `orchestrator`, which reads the sections and decides the next routing.
 
 The planner's shape is the structured plan proposal — `goal_title`, `plan`, and
@@ -328,10 +328,19 @@ The planner's shape is the structured plan proposal — `goal_title`, `plan`, an
 item with a GitHub-safe grouping label derived from the goal title.
 
 The driver parses the **last** occurrence of `OPENFACTORY_RESULT:` (falling back to the last fenced
-JSON block). The parsed line becomes a typed `AgentResult` whose `done` payload is validated against
-the role's Pydantic model — the same contract the graph enforces — so an unshaped decision, verdict,
-or proposal fails the run loudly at the node that consumes it. Malformed output degrades gracefully
-only for the plain working roles: the implementer treats the whole reply as a summary.
+JSON block). A deeply nested decision whose only flaw is a dropped closing brace is completed
+structurally — never by inventing a field or a value — and the parsed line becomes a typed
+`AgentResult` whose `done` payload is validated against the role's Pydantic model, the same
+contract the graph enforces. Malformed output degrades gracefully only for the plain working
+roles: the implementer treats the whole reply as a summary.
+
+For a structured role (orchestrator, reviewer), a done result that still fails its contract
+gets **one correction round in that role's own session**: the exact violation and the closed
+set of valid options are delivered as the next round's `<latest_answer>`, keeping the round's
+original input and conversation intact. No degraded decision is ever substituted. If the
+second round also fails, the run escalates with origin `protocol_breach` — uncounted and
+surgical on Continue, which returns to the role that breached with the human's optional
+note rather than failing the run.
 
 The graph maps `status=question` from any agent into a LangGraph `interrupt()`. On
 resume the answer is passed back into the **asking agent's own session** — the
@@ -402,18 +411,18 @@ A failed gate loops back to `orchestrator`: the raw report reaches only the orch
 the human's decision, and the event stream. The orchestrator relays a fresh brief to the
 delegate that should fix it, and the rounds amend the single run commit, re-rebase and
 re-run both gates. Every check runs (no early exit); failures are aggregated into a short
-report for the human's escalation decision. Raw output, test paths, and test names never
-reach a delegate — only the orchestrator's brief does.
+report for the human's escalation decision. Raw output and file content never
+reach a delegate — only the orchestrator's brief does, and it may name paths as
+pointers.
 
 Failed gates, reviewer rejections, and stopped rebases all spend one attempt on the shared
 `OPENFACTORY_ATTEMPTS` counter (default 5); a clarifying question never does. When the bound
 is reached, the `escalation` node pauses on an `escalation` interrupt whose payload names
 the failing loop's `origin` — `checks`, `tests`, `reviewer`, `conflicts`, `delegates`,
-`conflict_ignored`, or `view_violation` — and offers
+`conflict_ignored`, `view_violation`, or `protocol_breach` — and offers
 **Continue** (resetting every counter and re-entering `orchestrator` with the same failure
 context) or **Cancel** (which ends the run as `cancelled`), optionally beside the human's
-free-text note for the orchestrator: recorded on the interrupt and delivered to the
-orchestrator's next round on Continue. Rebase conflicts go to
+free-text note: recorded on the interrupt and delivered to the next round on Continue. Rebase conflicts go to
 `orchestrator` like any other failure loop, so they can escalate too. The relay itself is
 bounded the same way: more calls to either delegate than the bound without a commit decision
 escalates with origin `delegates`. And a `commit` decision that ignores an unresolved
@@ -421,7 +430,10 @@ conflict is never executed: the first violation escalates at once with origin
 `conflict_ignored`, uncounted — its Continue is surgical, clearing only the violation flag
 while the counters keep their counts. A delegate whose real file changes cross its role
 view escalates the same way, at once and uncounted, with origin `view_violation`; its
-Continue clears only the violation flag with the offending files still in place.
+Continue clears only the violation flag with the offending files still in place. A role
+that still cannot produce a valid decision after its in-session correction escalates with
+origin `protocol_breach`, also uncounted; its Continue clears only the breach flag and
+returns to that role (`orchestrator` or `reviewer`) with the human's note.
 
 Where the checks come from (the repository's saved config first, by name):
 

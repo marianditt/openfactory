@@ -87,8 +87,8 @@ prepare → orchestrator ⇄ {tester, implementer} → commit → rebase → che
   `delegates` — the orchestrator that never commits cannot loop the relay
   forever. The counters reset the moment the orchestrator chooses `commit`
   (and when the human chooses Continue at an escalation, which resets
-  every counter — the surgical `conflict_ignored` Continue above being
-  the one exception).
+  every counter — the surgical violation Continues being the exception;
+  see ADR 0032).
 - **The bound is 5.** `OPENFACTORY_ATTEMPTS` defaults to 5 (was 3): the
   factory retries four times, then asks on the fifth attempt — the same
   threshold for the gates, the reviewer, the conflicts, and the relay.

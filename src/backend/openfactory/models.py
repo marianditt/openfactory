@@ -118,6 +118,22 @@ class EscalationOrigin(StrEnum):
     # are never accepted: the first violation escalates at once, with
     # nothing counted.
     VIEW_VIOLATION = "view_violation"
+    # A role could not produce a decision that satisfies its closed option
+    # set even after one in-session correction. No degraded decision is
+    # ever substituted and the run never fails: the human decides.
+    PROTOCOL_BREACH = "protocol_breach"
+
+
+class ProtocolBreach(BaseModel):
+    """One role's unusable decision after its in-session correction round.
+
+    The factory never guesses a decision from a malformed line and never
+    fails the run over one: this small record carries the role's contract
+    violation into the escalation, where the human decides what to do.
+    """
+
+    role: str
+    detail: str
 
 
 class ViewViolation(BaseModel):

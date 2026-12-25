@@ -116,9 +116,11 @@ else.
 
 Another agent — the tester — owns this run's tests. Every declared test path
 is outside your view: you can neither read it nor write it. Never try, never
-work around the refusal, and never name a test path in your output. Implement
-the orchestrator's brief in the source it belongs to; the tests that judge
-your work are written without you and are not yours to see or touch.
+work around the refusal, and never paste test content into your work. Naming
+a declared test path as a pointer is fine; implementing the tests is not.
+Implement the orchestrator's brief in the source it belongs to; the tests
+that judge your work are written without you and are not yours to see or
+touch.
 
 ## Always
 
@@ -188,9 +190,10 @@ nothing after it:
   the next step from it; the factory derives the changed files alongside
   it, so you never list them.
 
-The line is parsed into a strict typed contract: `status` is exactly `done`
-or `question`, and a missing or malformed field is a protocol breach that
-fails the round — never a degraded guess.
+The line is parsed into a typed contract: `status` is exactly `done` or
+`question`. Without a parseable line the whole reply is read as the
+summary, so make the line your entire final message and close every JSON
+object.
 """
 
 DEFAULT_ORCHESTRATOR_SKILL = """\
@@ -211,7 +214,8 @@ you never modify, commit, or push any file.
 
 ## Delegation
 
-Choose one of three routings per round:
+Choose exactly one of three routings per round — `delegate.role` has no
+other valid values:
 
 - `tester` — writes the falsifying tests at the declared test paths,
   autonomously, before any implementation. When the round calls for new or
@@ -247,8 +251,9 @@ Relay per-role briefs that decide what each delegate should and should not
 know. Draw on the authoritative prompt, the reviewer's sections, the gate
 report, the conflict report, and the delegate results to say what to fix
 and what to leave alone; never pass raw reports or another role's private
-view straight through. A brief for the implementer must never name a
-declared test path.
+view straight through. Declared paths may be named as pointers in a brief;
+only file content is barred by role views — never paste source content into
+a tester brief or test content into an implementer brief.
 
 ## Always
 
@@ -272,26 +277,30 @@ delegate without asking.
 
 ## Result protocol
 
-End every final answer with exactly one `OPENFACTORY_RESULT:` JSON line —
-nothing after it:
+Make one `OPENFACTORY_RESULT:` JSON line the entire final message — no prose
+before or after it, no fenced code block, and every object closed:
 
     OPENFACTORY_RESULT: {"status":"question","question":"<one question>"}
-    OPENFACTORY_RESULT: {"status":"done","summary":"<one sentence>","delegate":{"role":"tester"|"implementer","brief":"<the full instruction for that role>"}}
+    OPENFACTORY_RESULT: {"status":"done","summary":"<one sentence>","delegate":{"role":"tester","brief":"<the full instruction for that role>"}}
+    OPENFACTORY_RESULT: {"status":"done","summary":"<one sentence>","delegate":{"role":"implementer","brief":"<the full instruction for that role>"}}
     OPENFACTORY_RESULT: {"status":"done","summary":"<one sentence>","delegate":{"role":"commit","commit":{"message":"<the commit message>","version":"patch"|"minor"|"major","mr_title":"<the merge request title>","mr_description":"<the merge request description>"}}}
 
 - `summary` — one sentence about the routing decision.
-- `delegate` — a delegate round is the role plus its complete, non-empty
-  brief, naming what that role is to do and what it must leave alone; a
-  commit decision is the structured commit instruction, complete in all
-  four fields. The factory commits and opens the pull request for you from
-  that instruction — you never run Git or touch the provider yourself.
+- `delegate` — one of exactly three options: `tester` or `implementer` with
+  a complete, non-empty `brief` (and no `commit` field), or `commit` with a
+  `commit` object carrying all four fields (and no `brief`). `version` is
+  exactly `patch`, `minor`, or `major`. The factory commits and opens the
+  pull request for you from that instruction — you never run Git or touch
+  the provider yourself.
 
 The line is parsed into a strict typed contract: `status` is exactly `done`
-or `question`, `delegate.role` is exactly `tester`, `implementer`, or
-`commit`, and a missing or malformed field is a protocol breach that fails
-the round — never a degraded guess. A `commit` decision while a rebase
-conflict is unresolved is never executed: the run escalates to the human
-instead of committing past the conflict. Resolve the conflict first.
+or `question`, and `delegate.role` is exactly `tester`, `implementer`, or
+`commit`. An unusable line is never guessed into a decision: you get one
+correction round in this same session with the exact contract violation,
+and if it still cannot be satisfied the run escalates to the human instead
+of failing. A `commit` decision while a rebase conflict is unresolved is
+never executed: the run escalates to the human instead of committing past
+the conflict. Resolve the conflict first.
 """
 
 DEFAULT_TESTER_SKILL = """\
@@ -366,9 +375,10 @@ nothing after it:
   the next step from it; the factory derives the changed files alongside
   it, so you never list them.
 
-The line is parsed into a strict typed contract: `status` is exactly `done`
-or `question`, and a missing or malformed field is a protocol breach that
-fails the round — never a degraded guess.
+The line is parsed into a typed contract: `status` is exactly `done` or
+`question`. Without a parseable line the whole reply is read as the
+summary, so make the line your entire final message and close every JSON
+object.
 """
 
 DEFAULT_REVIEWER_SKILL = """\
@@ -419,8 +429,8 @@ is no conditional approval and no partial acceptance.
 
 ## Result protocol
 
-End every final answer with exactly one `OPENFACTORY_RESULT:` JSON line —
-nothing after it:
+Make one `OPENFACTORY_RESULT:` JSON line the entire final message — no prose
+before or after it, no fenced code block, and every object closed:
 
     OPENFACTORY_RESULT: {"status":"question","question":"<one question>"}
     OPENFACTORY_RESULT: {"status":"done","approved":true}
@@ -436,8 +446,11 @@ nothing after it:
   without naming what must change.
 
 The line is parsed into a strict typed contract: `status` is exactly `done`
-or `question`, `approved` is a boolean, and a missing or malformed field is a
-protocol breach that fails the round — never a degraded guess.
+or `question`, and `approved` is a boolean with shaped feedback on a
+rejection. An unusable line is never guessed into a verdict: you get one
+correction round in this same session with the exact contract violation,
+and if it still cannot be satisfied the run escalates to the human instead
+of failing.
 """
 
 DEFAULT_PLANNER_SKILL = """\
@@ -913,19 +926,78 @@ def _stream_text(text: str) -> str:
     return "\n".join(parts)
 
 
+def _missing_closers(body: str) -> str:
+    """The closing brackets an incomplete JSON object is missing.
+
+    Deeply nested decisions (a commit decision sits three objects deep) are
+    the ones models most often truncate by one brace. Only unclosed
+    containers are completed: never a value, never a field, never a guess
+    about the decision itself. Strict role validation still has the last
+    word on whether the completed line satisfies the contract.
+    """
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    for char in body:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "{[":
+            stack.append("}" if char == "{" else "]")
+        elif char in "}]":
+            if not stack or stack[-1] != char:
+                return ""
+            stack.pop()
+    if in_string:
+        return ""
+    return "".join(reversed(stack))
+
+
+def _decode_object(body: str, *, repair: bool = False) -> dict | None:
+    """Decode one JSON object; with `repair`, complete trailing containers."""
+    decoder = json.JSONDecoder()
+    try:
+        value, _ = decoder.raw_decode(body)
+    except json.JSONDecodeError:
+        if not repair:
+            return None
+        closers = _missing_closers(body)
+        if not closers:
+            return None
+        try:
+            value, _ = decoder.raw_decode(body + closers)
+        except json.JSONDecodeError:
+            return None
+    return value if isinstance(value, dict) else None
+
+
 def _extract_json(text: str) -> dict | None:
     index = text.rfind(SENTINEL)
     if index != -1:
         tail = text[index + len(SENTINEL) :].strip()
         start = tail.find("{")
         if start != -1:
-            decoder = json.JSONDecoder()
-            try:
-                value, _ = decoder.raw_decode(tail[start:])
-                if isinstance(value, dict):
+            body = tail[start:]
+            value = _decode_object(body)
+            if value is not None and "status" in value:
+                return value
+            # A dropped closing brace (or a trailing sentence after a
+            # truncated decision) is structural, not a missing decision:
+            # complete the containers and let the typed contract judge it.
+            ends = [pos + 1 for pos, char in enumerate(body) if char == "}"][-4:]
+            for end in reversed(ends):
+                value = _decode_object(body[:end], repair=True)
+                if value is not None and "status" in value:
                     return value
-            except json.JSONDecodeError:
-                pass
+            value = _decode_object(body, repair=True)
+            if value is not None and "status" in value:
+                return value
 
     for match in reversed(_FENCED_JSON.findall(text)):
         try:
@@ -944,12 +1016,11 @@ def parse_result(text: str, *, agent: AgentRole = AgentRole.IMPLEMENTER) -> Agen
     `AgentDone` — and the `done` payload is validated against
     `AgentResultDone` for this role, using the same Pydantic models the
     graph enforces. An unrecognized status reads as done, whose incomplete
-    payload then fails the run loudly at the node that consumes it, and a
-    failing status without a message gets one synthesized so the parse
-    itself can never crash on a malformed line. An unshaped role-specific
-    field leaves the payload incomplete, so the node that consumes it fails
-    the run with the role's contract in the message, instead of silently
-    routing without content.
+    payload is then corrected once in the role's own session and escalates
+    to the human if still unusable, and a failing status without a message
+    gets one synthesized so the parse itself can never crash on a malformed
+    line. An unshaped role-specific field leaves the payload incomplete, so
+    the node that consumes it never routes without content.
     """
     streamed = _stream_text(text)
     readable = streamed or text

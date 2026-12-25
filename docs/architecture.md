@@ -188,7 +188,9 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    message, `patch`/`minor`/`major` version impact, merge-request title and
    description) that the automation, never an agent, applies. The orchestrator
    routes and relays only — it never authors architecture, acceptance criteria,
-   code, or tests. An unshaped decision fails the run loudly. A brief may name
+   code, or tests. An unshaped decision gets one correction round in that role's
+   own session, then escalates to the human rather than failing the run — no
+   decision is ever guessed from a malformed line. A brief may name
    relevant paths (including test or source paths) as pointers; only file
    content is gated by role views, not path mentions. A `commit` decision while
    a rebase conflict is unresolved is never executed: the round is uncounted and
@@ -214,7 +216,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    the resolutions), so no commit can bypass an unresolved conflict.
 7. `implementer` — the **implementer** codes from its own relayed brief, behind the information
    barrier: every declared test path is outside its view — excluded from its listing, denied
-   to its tools, and never named by a gate report (see the security model). Its prompt carries
+   to its tools, and named by a gate report only as a path pointer, never as file content (see the security model). Its prompt carries
    only the brief; the orchestrator's and tester's conversations never cross roles with it.
    Its changed files are derived from the same before/after diff — never reported — and a
    derived change at a declared test path (outside its view) escalates to the human at
@@ -263,11 +265,10 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       with the human and the event stream.
     - When the shared `attempts` counter reaches `OPENFACTORY_ATTEMPTS` (default 5), an
       `escalation` node — a real phase with its own events — raises an interrupt carrying the loop's `origin` —
-      `checks`, `tests`, `reviewer`, `conflicts`, `delegates`, `conflict_ignored`, or
-      `view_violation` — and that loop's failure feedback,
-      offering **Continue** or **Cancel**, optionally beside the human's free-text note for the
-      orchestrator (recorded on the interrupt, delivered to the orchestrator's next round on
-      Continue). Every automatic loop-back counts: a failed gate,
+      `checks`, `tests`, `reviewer`, `conflicts`, `delegates`, `conflict_ignored`,
+      `view_violation`, or `protocol_breach` — and that loop's failure feedback,
+      offering **Continue** or **Cancel**, optionally beside the human's free-text note (recorded
+      on the interrupt, delivered to the next round on Continue). Every automatic loop-back counts: a failed gate,
       a reviewer rejection, or a stopped rebase; a clarifying question never does. The relay
       itself is bounded the same way: each completed tester / implementer round increments its
       role's counter, and more calls to either delegate than the bound without a commit
@@ -278,13 +279,14 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       with nothing counted. A delegate's derived file changes outside its role view (source
       content from the tester, test content from the implementer) are never accepted either:
       the first such violation escalates at once with origin `view_violation`, with nothing
-      counted.
+      counted. A structured role whose decision still fails its closed contract after one
+      in-session correction escalates at once with origin `protocol_breach`, also uncounted.
       Continue behaves as if the human were not in the loop: every counter resets and the run
       re-enters `orchestrator` with the already-sanitized report or the reviewer's own sections,
       then the amended commit moves through rebase → checks → tests → reviewer again. The
-      surgical exception is a violation Continue (`conflict_ignored` or `view_violation`) —
-      only the violation flag clears, the counters keep their counts, and the offending
-      conflict or files stay in place for the orchestrator to direct away. Cancel ends the
+      surgical exception is a violation Continue (`conflict_ignored`, `view_violation`, or
+      `protocol_breach`) — only the violation flag clears, the counters keep their counts, and
+      Continue returns to the role that needs to act (`orchestrator`, or the breaching role). Cancel ends the
       run as `cancelled`, not `failed`.
     - A run cancelled at that decision can later be **resumed for verification only**
       (`POST /api/runs/{id}/resume-verification`, the cockpit's **Resume checks** button): the
@@ -306,7 +308,8 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
     approved work as the run's whole deliverable. A rejection carries structured feedback with
     one actionable section per delegate — `tester`, `implementer`, with the explicit `none`
     where a delegate has nothing to address; an all-`none` rejection, or a verdict without its
-    shape, fails the run loudly instead of looping without content. Every rejection re-enters
+    shape, is corrected once in the reviewer's own session and then escalates to the human
+    instead of looping without content. Every rejection re-enters
     `orchestrator`, which reads the sections and delegates accordingly; the rounds amend the
     single commit, rebase, and re-run both gates before the reviewer judges again, and the
     feedback is spent once the relay completes at `implementer`. A rejection counts as one attempt
@@ -435,7 +438,7 @@ All human input is an interrupt with a `kind`:
 | --- | --- | --- | --- |
 | `clarify` | any relay agent — orchestrator, tester, implementer, or reviewer — via the `clarify` node | question, `agent` (who asked), `return_to` (the asking role's node) | free-text answer, returned to the asking agent's own session |
 | `agent_question` | the planner (plan workflow's interview) | question text | free-text answer (consumed by the agent) |
-| `escalation` | the implement workflow's `escalation` node | the failing loop's `origin` (`checks`, `tests`, `reviewer`, `conflicts`, `delegates`, `conflict_ignored`, or `view_violation`) with its failure feedback, and the optional-note flag | choice buttons + optional note |
+| `escalation` | the implement workflow's `escalation` node | the failing loop's `origin` (`checks`, `tests`, `reviewer`, `conflicts`, `delegates`, `conflict_ignored`, `view_violation`, or `protocol_breach`) with its failure feedback, and the optional-note flag | choice buttons + optional note |
 | `plan_confirm` | the plan workflow's `confirm` node | the proposed plan, rendered as the question | choice buttons only |
 | `pr_review` | the `pr_review` node | PR link/number, summary, branch + choices | approve+merge / reject+close / leave open buttons |
 
@@ -450,11 +453,11 @@ The escalation decision is the one place the implement workflow hands the loop t
 Failed gates, reviewer rejections, and stopped rebases all spend one attempt on the same counter;
 when it reaches `OPENFACTORY_ATTEMPTS` (default 5), the `escalation` node raises an `escalation`
 whose payload names the loop's `origin` — `checks`, `tests`, `reviewer`, `conflicts`,
-`delegates`, `conflict_ignored`, or `view_violation` — and offers **Continue** or **Cancel** (Cancel is the
-destructive choice), optionally beside the human's free-text note for the orchestrator: the
-note is recorded on the interrupt and delivered to the orchestrator's next round when the
-choice is Continue — the human's guidance for how the relay should proceed, never a
-substitute for the choice itself. A clarify never counts.
+`delegates`, `conflict_ignored`, `view_violation`, or `protocol_breach` — and offers **Continue**
+or **Cancel** (Cancel is the destructive choice), optionally beside the human's free-text note:
+the note is recorded on the interrupt and delivered to the next round when the choice is
+Continue — the human's guidance for how the role should proceed, never a substitute for the
+choice itself. A clarify never counts.
 The relay carries its own bound on the same threshold: each delegate role counts
 its completed rounds since the last commit decision, and more calls to either than the bound
 escalate with origin `delegates` — an orchestrator that never commits cannot loop the relay
@@ -464,7 +467,9 @@ and never fails the run: the first violation escalates at once with origin
 the surgical exception to the full counter reset every other origin's Continue takes.
 A delegate whose derived changes cross its role view is never accepted either: the first
 violation escalates at once with origin `view_violation`, uncounted, with the same surgical
-Continue.
+Continue. A role whose decision still fails its closed contract after one in-session
+correction escalates with origin `protocol_breach`, also uncounted, and its Continue returns
+to that role with the human's note.
 Continue behaves as if the human
 were not in the loop: every counter resets and the relay re-runs, then the amended commit moves
 through rebase → checks → tests → reviewer again — the same cycle with the same rules, so

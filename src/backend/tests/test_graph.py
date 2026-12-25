@@ -1126,11 +1126,13 @@ async def test_orchestrator_question_round_returns_to_orchestrator(
         assert values["commit_decision"] is not None
 
 
-async def test_unshaped_delegate_decisions_fail_the_run(settings: Settings) -> None:
+async def test_unshaped_delegate_decisions_escalate_instead_of_failing(
+    settings: Settings,
+) -> None:
     """The result protocol is a contract: a decision without its shape —
-    an unknown role, or a missing or empty brief — fails the run loudly at
-    `orchestrator`, before any delegate round, instead of routing without
-    content."""
+    an unknown role, or a missing or empty brief — is never guessed into a
+    routing. After one in-session correction it escalates to the human,
+    uncounted, rather than failing the run."""
     settings.ensure_dirs()
     store = Store(settings.db_path)
     await store.init()
@@ -1148,18 +1150,27 @@ async def test_unshaped_delegate_decisions_fail_the_run(settings: Settings) -> N
             assert claimed is not None
             await runner.execute(claimed)
 
-            failed = await store.get_run(run.id)
-            assert failed is not None
-            assert failed.status is RunStatus.FAILED
-            assert "no usable delegate decision" in (failed.error or "")
+            parked = await store.get_run(run.id)
+            assert parked is not None
+            assert parked.status is RunStatus.NEEDS_INPUT
+            pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+            assert [item.kind.value for item in pending] == ["escalation"]
+            assert pending[0].payload["origin"] == "protocol_breach"
+            assert "no usable delegate decision" in (pending[0].body or "")
+            assert len(orchestrator.sent_answers) == 2
+            assert "no usable delegate decision" in (orchestrator.sent_answers[1] or "")
             events = await store.list_events(run.id)
             phases = {
                 event.data.get("phase")
                 for event in events
                 if event.type == "phase.started"
             }
-            assert phases == {"prepare", "orchestrator"}
-            assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
+            assert phases == {"prepare", "orchestrator", "escalation"}
+            snapshot = await runner.graph.aget_state(
+                {"configurable": {"thread_id": run.id}}
+            )
+            assert (snapshot.values or {}).get("attempts", 0) == 0
+            assert (snapshot.values or {}).get("protocol_breach") is not None
 
 
 async def test_an_implementer_brief_naming_a_test_path_is_relayed(
@@ -3475,13 +3486,16 @@ async def test_an_unclear_rejection_asks_the_human_then_delegates(
         ]
 
 
-async def test_a_rejection_without_content_fails_the_run(settings: Settings) -> None:
-    """A rejection that names nothing to change fails the run loudly.
+async def test_a_rejection_without_content_escalates_instead_of_failing(
+    settings: Settings,
+) -> None:
+    """A rejection that names nothing to change is never routed.
 
     The rejection validates whole, like the orchestrator's decision: an
     all-`none` rejection is a loop without content, and a missing section
-    is a feedback shape the relay cannot route. Both fail the run at the
-    review, before any relay round runs, instead of silently looping.
+    is a feedback shape the relay cannot route. Both get one correction
+    round in the reviewer's session, then escalate to the human rather than
+    failing the run or looping without content.
     """
     settings.ensure_dirs()
     store = Store(settings.db_path)
@@ -3501,7 +3515,8 @@ async def test_a_rejection_without_content_fails_the_run(settings: Settings) -> 
                         "implementer": "none",
                     },
                 }
-            ],
+            ]
+            * 2,
         )
         runner = GraphRunner(
             settings,
@@ -3516,18 +3531,20 @@ async def test_a_rejection_without_content_fails_the_run(settings: Settings) -> 
         assert claimed is not None
         await runner.execute(claimed)
 
-        failed = await store.get_run(run.id)
-        assert failed is not None
-        assert failed.status is RunStatus.FAILED
-        assert "at least one feedback section must be actionable" in (failed.error or "")
-        # The failure belongs to the review: the run died at the judgment,
-        # and no relay round followed it.
+        parked = await store.get_run(run.id)
+        assert parked is not None
+        assert parked.status is RunStatus.NEEDS_INPUT
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["escalation"]
+        assert pending[0].payload["origin"] == "protocol_breach"
+        assert "at least one feedback section must be actionable" in (pending[0].body or "")
+        assert len(blank.sent_answers) == 2
+        assert "at least one feedback section must be actionable" in (blank.sent_answers[1] or "")
         order = _phase_order(await store.list_events(run.id))
-        assert order[-1] == "reviewer"
-        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
+        assert order[-1] == "escalation"
 
         # The missing-section rejection: the feedback shape the relay
-        # cannot route fails the same way, naming the section.
+        # cannot route escalates the same way, naming the section.
         lopsided = FakeReviewerAgent(
             settings,
             script=[
@@ -3535,7 +3552,8 @@ async def test_a_rejection_without_content_fails_the_run(settings: Settings) -> 
                     "approved": False,
                     "feedback": {"implementer": "Fix the summary's wording."},
                 }
-            ],
+            ]
+            * 2,
         )
         second_runner = GraphRunner(
             settings,
@@ -3551,19 +3569,25 @@ async def test_a_rejection_without_content_fails_the_run(settings: Settings) -> 
         assert claimed.id == second.id
         await second_runner.execute(claimed)
 
-        failed_again = await store.get_run(second.id)
-        assert failed_again is not None
-        assert failed_again.status is RunStatus.FAILED
-        assert "'tester' and an 'implementer' section" in (failed_again.error or "")
-        assert "none" in (failed_again.error or "")
+        parked_again = await store.get_run(second.id)
+        assert parked_again is not None
+        assert parked_again.status is RunStatus.NEEDS_INPUT
+        pending_again = await store.list_interrupts(second.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending_again] == ["escalation"]
+        assert pending_again[0].payload["origin"] == "protocol_breach"
+        assert "'tester' and an 'implementer' section" in (pending_again[0].body or "")
+        assert "none" in (pending_again[0].body or "")
 
 
-async def test_a_verdict_without_its_shape_fails_the_run(settings: Settings) -> None:
-    """A done round without the protocol's verdict fails the run loudly.
+async def test_a_verdict_without_its_shape_escalates_instead_of_failing(
+    settings: Settings,
+) -> None:
+    """A done round without the protocol's verdict never fails the run.
 
     The verdict is binary and shaped: a round that ends done but carries
-    no `approved` boolean is a result-protocol breach, and the run fails
-    at the review rather than guessing what the reviewer meant.
+    no `approved` boolean is a result-protocol breach, corrected once in
+    the reviewer's session and then handed to the human rather than
+    guessing what the reviewer meant.
     """
     settings.ensure_dirs()
     store = Store(settings.db_path)
@@ -3573,7 +3597,9 @@ async def test_a_verdict_without_its_shape_fails_the_run(settings: Settings) -> 
     class VerdictlessReviewer(FakeReviewerAgent):
         """A reviewer whose round ends without the protocol's verdict."""
 
-        async def send(self, handle, **kwargs):  # noqa: ARG002
+        async def send(self, handle, *, request, emit):  # noqa: ARG002
+            inp = request.for_role(self.agent)
+            self.sent_answers.append(inp.answer)
             return malformed_result(
                 {"agent": "reviewer"}, agent=AgentRole.REVIEWER, summary="I read the change."
             )
@@ -3594,11 +3620,165 @@ async def test_a_verdict_without_its_shape_fails_the_run(settings: Settings) -> 
         assert claimed is not None
         await runner.execute(claimed)
 
-        failed = await store.get_run(run.id)
-        assert failed is not None
-        assert failed.status is RunStatus.FAILED
-        assert "no usable verdict" in (failed.error or "")
+        parked = await store.get_run(run.id)
+        assert parked is not None
+        assert parked.status is RunStatus.NEEDS_INPUT
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["escalation"]
+        assert pending[0].payload["origin"] == "protocol_breach"
+        assert "no usable verdict" in (pending[0].body or "")
+        assert len(reviewer.sent_answers) == 2
+        assert "no usable verdict" in (reviewer.sent_answers[1] or "")
+
+
+async def test_a_correction_round_repairs_a_breach_in_session(
+    settings: Settings,
+) -> None:
+    """One malformed round is corrected in the same session, not escalated.
+
+    The correction prompt carries the exact contract violation into the
+    orchestrator's next `<latest_answer>`; the role keeps its session and
+    its round's original input, and a valid decision on the second send
+    routes the run exactly as if the first line had been well-formed. No
+    escalation, nothing counted.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+
+    class FlakyOrchestrator(FakeOrchestratorAgent):
+        """A relay whose first line is unshaped and whose second is valid."""
+
+        async def send(
+            self, handle, *, request, emit
+        ):
+            result = await super().send(handle, request=request, emit=emit)
+            if len(self.sent_answers) == 1:
+                return malformed_result(
+                    {"role": "implementer"}, agent=self.agent, summary="Delegated the round"
+                )
+            return result
+
+    orchestrator = FlakyOrchestrator(settings)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings,
+            store,
+            recorder,
+            FakeAgent(settings, ask=False),
+            checkpointer,
+            orchestrator=orchestrator,
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        # The correction answered the breach: no interrupt exists, the run
+        # ran on through the whole relay chain, and the first round's task
+        # context reached the correction round.
         assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
+        assert orchestrator.sent_answers[0] is None
+        assert "no usable delegate decision" in (orchestrator.sent_answers[1] or "")
+        assert orchestrator.sent_tasks[0] == orchestrator.sent_tasks[1]
+        snapshot = await runner.graph.aget_state(
+            {"configurable": {"thread_id": run.id}}
+        )
+        assert (snapshot.values or {}).get("protocol_breach") is None
+        order = _phase_order(await store.list_events(run.id))
+        assert "escalation" not in order
+        assert order[0] == "prepare"
+
+
+async def test_a_protocol_breach_escalation_continue_is_surgical(
+    settings: Settings,
+) -> None:
+    """A protocol-breach Continue returns to the breaching role, not the hub.
+
+    The human's choice clears only the breach flag and keeps every count;
+    the optional note is delivered to the breaching role's next round, and
+    a role that breaches again re-escalates with nothing counted. Cancel
+    ends the run as cancelled, never failed.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+
+    class VerdictlessReviewer(FakeReviewerAgent):
+        """A reviewer that never produces the protocol's verdict."""
+
+        async def send(self, handle, *, request, emit):  # noqa: ARG002
+            inp = request.for_role(self.agent)
+            self.sent_answers.append(inp.answer)
+            return malformed_result(
+                {"agent": "reviewer"}, agent=AgentRole.REVIEWER, summary="I read the change."
+            )
+
+    reviewer = VerdictlessReviewer(settings)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings,
+            store,
+            recorder,
+            FakeAgent(settings, ask=False),
+            checkpointer,
+            reviewer=reviewer,
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["escalation"]
+        assert pending[0].payload["origin"] == "protocol_breach"
+        assert pending[0].payload.get("prompt") is True
+        snapshot = await runner.graph.aget_state(
+            {"configurable": {"thread_id": run.id}}
+        )
+        assert (snapshot.values or {}).get("protocol_breach") is not None
+        assert (snapshot.values or {}).get("attempts", 0) == 0
+
+        # Continue with a note: only the flag clears, the note reaches the
+        # reviewer's next round — and rides along inside the correction
+        # round that follows, never replacing the human's guidance — and
+        # the reviewer breaches again, right back to the human, still with
+        # nothing counted.
+        note = "Approve only if the diff matches the task; otherwise reject."
+        await store.answer_interrupt(run.id, pending[0].id, "Continue", prompt=note)
+        rounds_before = len(reviewer.sent_answers)
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["escalation"]
+        assert pending[0].payload["origin"] == "protocol_breach"
+        resumed_answers = reviewer.sent_answers[rounds_before:]
+        assert len(resumed_answers) == 2
+        assert note in (resumed_answers[0] or "")
+        assert note in (resumed_answers[1] or "")
+        assert "no usable verdict" in (resumed_answers[1] or "")
+        assert all(note not in (answer or "") for answer in reviewer.sent_answers[:rounds_before])
+        snapshot = await runner.graph.aget_state(
+            {"configurable": {"thread_id": run.id}}
+        )
+        assert (snapshot.values or {}).get("attempts", 0) == 0
+        order = _phase_order(await store.list_events(run.id))
+        assert order[-1] == "escalation"
+        assert order[-2] == "reviewer"
+
+        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+        cancelled = await store.get_run(run.id)
+        assert cancelled is not None
+        assert cancelled.status is RunStatus.CANCELLED
 
 
 async def test_a_reviewer_question_returns_to_the_reviewer(settings: Settings) -> None:

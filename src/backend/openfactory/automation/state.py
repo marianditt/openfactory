@@ -21,6 +21,7 @@ from ..models import (
     DelegateDecision,
     IssueLink,
     PlanProposal,
+    ProtocolBreach,
     ReviewFeedback,
     ViewViolation,
 )
@@ -128,6 +129,16 @@ class RunState(TypedDict, total=False):
     # escalation at once — nothing counted — and the human's Continue
     # clears only this flag with the offending files still in place.
     view_violation: ViewViolation | None
+    # A role's done payload could not satisfy its closed decision contract
+    # even after one in-session correction. Nothing is guessed and the run
+    # never fails: this record routes straight to the escalation — first
+    # violation, nothing counted — and the human's Continue clears only
+    # this flag, returning to the role that breached.
+    protocol_breach: ProtocolBreach | None
+    # Where a surgical escalation Continue returns: the role that breached
+    # the result protocol (`orchestrator` or `reviewer`), rather than always
+    # the hub. Every other escalation returns to `orchestrator`.
+    escalation_return: str | None
     # Automatic loop-backs since the run began or the human last chose
     # Continue: failed checks, failed tests, reviewer rejections, and stopped
     # rebases all count. Reaching `attempts` asks the human. A clarifying

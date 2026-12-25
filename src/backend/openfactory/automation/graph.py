@@ -20,13 +20,16 @@ for the `tester` or the `implementer` (with the non-empty brief that is
 that role's whole round-specific input), or `commit` — the relay's
 completion signal, carrying the structured `CommitDecision` (commit
 message, version impact, merge-request title and description) that the
-automation, never an agent, applies. A brief bound for the implementer
-that names a declared test path fails the run loudly. A `commit` decision
-while a rebase conflict is unresolved is never executed — the conflict
-must be delegated and the stopped rebase continued first — and instead of
-failing the run it escalates to the human at once, uncounted. A question
-pauses through `clarify` and the human's answer returns
-to the orchestrator's own session; only one question per round is allowed.
+automation, never an agent, applies. A brief may name declared test paths
+as pointers; only file content crosses no role view. A decision that
+cannot satisfy the closed option set gets one correction round in the
+same session, then escalates to the human rather than failing the run —
+nothing is ever guessed from a malformed line. A `commit` decision while
+a rebase conflict is unresolved is never executed — the conflict must be
+delegated and the stopped rebase continued first — and instead of failing
+the run it escalates to the human at once, uncounted. A question pauses
+through `clarify` and the human's answer returns to the orchestrator's
+own session; only one question per round is allowed.
 
 Both delegates always report back: `tester` and `implementer` run only
 when the orchestrator delegates to them, and every completed round returns
@@ -46,13 +49,12 @@ tests that would falsify a buggy implementation of the brief — before any
 implementation exists — at the paths the layout manifest declares as tests.
 Its view is the declared test paths and nothing else, so no source crosses
 into its session, and every path it changed — derived, never reported —
-must match a declared test glob or the run fails loudly, naming the path.
-`implementer` works behind the information barrier: every test path the
-layout manifest declares is outside its view — excluded from its
-repository listing, denied to its tools, and never named by a brief or a
-gate report, which reaches only the orchestrator, the human, and the event
-stream — and a derived change at one of those paths fails the run just as
-loudly. Both delegate views are frozen at `prepare`; the orchestrator's
+must match a declared test glob or the run escalates to the human, naming
+the path. `implementer` works behind the information barrier: every test
+path the layout manifest declares is outside its view — excluded from its
+repository listing, denied to its tools, and gated by content, not by path
+mentions — and a derived change at one of those paths escalates to the
+human just as well. Both delegate views are frozen at `prepare`; the orchestrator's
 own listing is the full view, recomputed at every round so it sees the
 code base as it stands, including the delegates' changes.
 
@@ -75,16 +77,18 @@ tests gate, or a reviewer rejection — counts as one attempt on the same
 `attempts` counter; a `clarify` never counts. Once `attempts` is reached
 the `escalation` node — a real phase with its own events — raises an
 interrupt carrying the loop's `origin` (a gate's stage label, the
-reviewer, the conflicts, the relay that never commits, or the orchestrator
-that tried to commit past an unresolved conflict) and its failure
-feedback, deliberately nothing like a clarify's `agent`/`return_to`
-routing, and lets the human continue or cancel — optionally beside a
-free-text note that is delivered to the orchestrator's next round.
+reviewer, the conflicts, the relay that never commits, an orchestrator
+that tried to commit past an unresolved conflict, a delegate that crossed
+its role view, or a role whose decision broke the result protocol) and
+its failure feedback, deliberately nothing like a clarify's
+`agent`/`return_to` routing, and lets the human continue or cancel —
+optionally beside a free-text note that is delivered to the next round.
 Continue resets every counter and re-enters `orchestrator`, which
 re-delegates from its own session's context; then the amended commit
-moves through rebase → checks → tests → reviewer again. The one surgical
-Continue is a `conflict_ignored` origin: only the violation flag clears,
-the counters keep their counts, and the conflict stays in place. A run
+moves through rebase → checks → tests → reviewer again. The surgical
+Continues (`conflict_ignored`, `view_violation`, `protocol_breach`) clear
+only the violation flag, keep the counters, and return to the role that
+needs to act. A run
 cancelled at that decision can later be
 resumed for verification only: the runner re-enters the checkpointed
 thread at `rebase` (as if `commit` had just finished) with the attempt
@@ -152,6 +156,7 @@ from ..models import (
     GATE_DESTRUCTIVE,
     CheckSpec,
     EscalationOrigin,
+    ProtocolBreach,
     ViewViolation,
 )
 from ..store import Store
@@ -233,6 +238,22 @@ def _validate_done(result: AgentDone) -> AgentResultDone:
     if not payload.completed():
         raise _protocol_breach(result)
     return payload
+
+
+def _validated_decision(result: AgentDone) -> AgentResultDone:
+    """The role's complete decision, including the reviewer's binary verdict.
+
+    A structured role has a closed set of valid decisions: one of the
+    orchestrator's three routes, or the reviewer's approval / shaped
+    rejection. Anything else is a protocol breach, never a degraded guess.
+    """
+    done = _validate_done(result)
+    if done.agent == AgentRole.REVIEWER:
+        if done.approved is None:
+            raise _protocol_breach(result)
+        if not done.approved and done.feedback is None:
+            raise _protocol_breach(result, "rejected the change without shaped feedback")
+    return done
 
 
 def _raise_failure(role: str, failure: AgentFailure) -> None:
@@ -491,6 +512,68 @@ def build_graph(deps: GraphDeps, checkpointer):
                 await asyncio.sleep(wait)
         return result
 
+    async def _send_validated_round(
+        runner: AgentRunner,
+        handle: AgentHandle,
+        emit_fn,
+        *,
+        phase: str,
+        request: AgentSend,
+    ) -> tuple[AgentResult, str | None]:
+        """One decision round, with a single in-session correction on breach.
+
+        The role keeps its own session and its full context, so a malformed
+        line can be corrected without losing the round's input or guessing a
+        decision from partial wire data. The correction prompt states the
+        exact contract violation and the closed set of valid options; if the
+        second round still fails the contract, the caller parks the run on
+        the human instead of failing it.
+        """
+        result = await _send_with_retries(
+            runner, handle, emit_fn, phase=phase, request=request
+        )
+        if not isinstance(result, AgentDone):
+            return result, None
+        try:
+            _validated_decision(result)
+            return result, None
+        except RuntimeError as exc:
+            detail = str(exc)
+            await emit_fn(
+                "log",
+                f"The {phase}'s decision did not satisfy the result protocol; "
+                "requesting one correction round.",
+                {"stream": "system", "phase": phase},
+            )
+            correction = (
+                "Your previous final answer did not satisfy the result protocol:\n"
+                f"{detail}\n\n"
+                "Reply with a single valid OPENFACTORY_RESULT line and nothing "
+                "else. Choose exactly one of the options in your role contract, "
+                "include every required field, close every JSON object, or ask "
+                "the human one focused question with a valid question line."
+            )
+            # A human note riding in `<latest_answer>` (a surgical Continue)
+            # stays in context: the correction is appended below it, never
+            # replaces the human's guidance.
+            answer = (
+                f"{request.answer}\n\n{correction}" if request.answer else correction
+            )
+            retried = await _send_with_retries(
+                runner,
+                handle,
+                emit_fn,
+                phase=phase,
+                request=request.model_copy(update={"answer": answer}),
+            )
+            if not isinstance(retried, AgentDone):
+                return retried, None
+            try:
+                _validated_decision(retried)
+            except RuntimeError as breach:
+                return retried, str(breach)
+            return retried, None
+
     async def prepare(state: RunState) -> RunState:
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Preparing workspace", {"phase": "prepare"})
@@ -578,10 +661,11 @@ def build_graph(deps: GraphDeps, checkpointer):
         structured commit instruction crosses toward `commit`. Its listing
         is the full view, recomputed from the live workspace every round,
         so it sees the code base as it stands — including the tester's and
-        the implementer's changes. An unshaped decision fails the run
-        loudly; a `commit` decision while a rebase conflict is unresolved
-        is never executed — the round is uncounted and escalates to the
-        human at once.
+        the implementer's changes. An unshaped decision gets one correction
+        round in this same session, then escalates to the human rather than
+        failing the run; a `commit` decision while a rebase conflict is
+        unresolved is never executed — the round is uncounted and escalates
+        to the human at once.
         """
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Routing the round", {"phase": "orchestrator"})
@@ -596,7 +680,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         # recomputed every round, so the tester's and the implementer's
         # changes — files created, moved, deleted — are all in view.
         repo_context = _repo_context(workspace)
-        result = await _send_with_retries(
+        result, breach = await _send_validated_round(
             deps.orchestrator,
             handle,
             agent_emit,
@@ -614,6 +698,21 @@ def build_graph(deps: GraphDeps, checkpointer):
             ),
         )
         handles = with_handle(state, AgentRole.ORCHESTRATOR, handle)
+        if breach is not None:
+            # Neither round produced a decision from the closed set. No
+            # delegate is selected and no decision is guessed: the human
+            # gets the contract violation and decides whether to continue
+            # with the orchestrator or cancel. Nothing is counted.
+            return {
+                "agent_handles": handles,
+                "repo_context": repo_context,
+                "answer": None,
+                "question": None,
+                "question_agent": None,
+                "delegate": None,
+                "brief": None,
+                "protocol_breach": ProtocolBreach(role="orchestrator", detail=breach),
+            }
         if isinstance(result, AgentFailure):
             _raise_failure("orchestrator", result)
         if isinstance(result, AgentQuestion):
@@ -633,7 +732,8 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "brief": None,
             }
 
-        decision = _validate_done(result).delegate
+        assert isinstance(result, AgentDone)
+        decision = _validated_decision(result).delegate
         assert decision is not None
         updates: RunState = {
             "agent_handles": handles,
@@ -1225,7 +1325,8 @@ def build_graph(deps: GraphDeps, checkpointer):
         publishes, and a rejection validates whole — both delegate sections
         present, at least one actionable — before re-entering `orchestrator`,
         counting as one attempt on the shared counter. An unshaped verdict
-        fails the run loudly.
+        gets one correction round in this same session, then escalates to
+        the human rather than failing the run.
         """
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Agent review", {"phase": "reviewer"})
@@ -1242,7 +1343,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         # here — after the delegates and the rebase — so nothing the relay
         # did is outside its view.
         repo_context = _repo_context(Path(state["workspace"]))
-        result = await _send_with_retries(
+        result, breach = await _send_validated_round(
             deps.reviewer,
             handle,
             agent_emit,
@@ -1259,6 +1360,14 @@ def build_graph(deps: GraphDeps, checkpointer):
         if isinstance(result, AgentFailure):
             _raise_failure("reviewer", result)
         handles = with_handle(state, AgentRole.REVIEWER, handle)
+        if breach is not None:
+            return {
+                "agent_handles": handles,
+                "answer": None,
+                "question": None,
+                "question_agent": None,
+                "protocol_breach": ProtocolBreach(role="reviewer", detail=breach),
+            }
         if isinstance(result, AgentQuestion):
             await emit(
                 run_id,
@@ -1273,13 +1382,8 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "question_agent": str(AgentRole.REVIEWER),
             }
 
-        done = _validate_done(result)
-        if done.approved is None:
-            raise RuntimeError(
-                "the reviewer returned no usable verdict; the result "
-                "protocol requires approved true or false "
-                f"(summary: {result.payload.summary or result.text or 'none'})"
-            )
+        assert isinstance(result, AgentDone)
+        done = _validated_decision(result)
         if done.approved:
             await emit(
                 run_id,
@@ -1297,13 +1401,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             }
 
         feedback = done.feedback
-        if feedback is None:
-            raise RuntimeError(
-                "the reviewer rejected the change without shaped feedback; "
-                "the result protocol requires feedback with a 'tester' and an "
-                "'implementer' section "
-                f"(summary: {result.payload.summary or result.text or 'none'})"
-            )
+        assert feedback is not None
         attempts = (state.get("attempts") or 0) + 1
         await emit(
             run_id,
@@ -1329,21 +1427,22 @@ def build_graph(deps: GraphDeps, checkpointer):
         }
 
     async def escalation(state: RunState) -> RunState:
-        """A failure loop reached its bound, or the orchestrator ignored a
-        conflict, or a delegate crossed its role view: the human decides.
+        """A failure loop reached its bound, or a role broke a rule: the
+        human decides.
 
         The node is a real phase with its own events, and its interrupt
         names its `origin` — the failing gate's stage label, the reviewer,
         the rebase conflicts, the relay that kept delegating without
         committing, the orchestrator that tried to commit past an
-        unresolved conflict, or a delegate whose real file changes crossed
-        its role view — carrying that loop's failure feedback. That
-        is deliberately nothing like a clarify's routing: an escalation
-        parks the whole run on one decision, never one role's session. The
-        answer is one of the listed choices (buttons in the cockpit; the
-        respond API refuses anything else), optionally beside a free-text
-        note for the orchestrator — the human's guidance, delivered to the
-        orchestrator's next round when the choice is Continue.
+        unresolved conflict, a delegate whose real file changes crossed
+        its role view, or a role whose decision could not satisfy its
+        closed result protocol — carrying that loop's failure feedback.
+        That is deliberately nothing like a clarify's routing: an
+        escalation parks the whole run on one decision, never one role's
+        session. The answer is one of the listed choices (buttons in the
+        cockpit; the respond API refuses anything else), optionally beside
+        a free-text note — the human's guidance, delivered to the next
+        round when the choice is Continue.
 
         Continue behaves as if the human were not in the loop: every
         counter — the shared attempts and the per-role delegate rounds —
@@ -1352,9 +1451,10 @@ def build_graph(deps: GraphDeps, checkpointer):
         through rebase → checks → tests → reviewer again. No feedback is
         synthesized and no relay is statically selected: the orchestrator
         decides. The surgical exception is a violation Continue
-        (`conflict_ignored` or `view_violation`): the decision was about
-        the violation, not about buying another batch of attempts, so only
-        the violation flag clears and the counters keep their counts.
+        (`conflict_ignored`, `view_violation`, or `protocol_breach`): the
+        decision was about the violation, not about buying another batch
+        of attempts, so only the violation flag clears and the counters
+        keep their counts.
         Cancel ends the run as cancelled
         at escalation, which keeps it eligible to resume later for
         verification only.
@@ -1375,7 +1475,26 @@ def build_graph(deps: GraphDeps, checkpointer):
         }
         conflict = state.get("conflict_report")
         violation = state.get("view_violation")
-        if violation is not None:
+        breach = state.get("protocol_breach")
+        if breach is not None:
+            # The role could not produce a decision from its closed option
+            # set even after one correction in its own session. No decision
+            # is guessed and the run never fails: the human gets the exact
+            # contract violation and decides whether to continue with that
+            # role or cancel, with nothing counted.
+            origin = EscalationOrigin.PROTOCOL_BREACH
+            payload["title"] = f"The {breach.role} could not make a valid decision"
+            payload["question"] = (
+                f"The {breach.role} returned an unusable result even after one "
+                "correction round. No decision was guessed and no round was "
+                f"counted. Continue with the {breach.role}, or cancel the run?\n\n"
+                f"{breach.detail[:_REPORT_IN_EVENT]}"
+            )
+            cancel_detail = (
+                f"the {breach.role} could not satisfy the result protocol:\n"
+                f"{breach.detail[:_REPORT_IN_EVENT]}"
+            )
+        elif violation is not None:
             # A delegate's derived changes crossed its role view: source
             # content from the tester, test content from the implementer.
             # First violation, nothing counted: the offending files are
@@ -1508,6 +1627,16 @@ def build_graph(deps: GraphDeps, checkpointer):
                 **({"prompt": True} if human_prompt else {}),
             },
         )
+        if origin is EscalationOrigin.PROTOCOL_BREACH:
+            # Surgical: return to the role whose decision breached the
+            # contract, with the human's optional note in `<latest_answer>`.
+            # Nothing is counted and no decision is synthesized.
+            assert breach is not None
+            return {
+                "protocol_breach": None,
+                "escalation_return": breach.role,
+                "answer": human_prompt,
+            }
         if origin is EscalationOrigin.CONFLICT_IGNORED:
             # Surgical: the decision was about the conflict, not about
             # buying another batch of attempts — only the violation flag
@@ -1515,6 +1644,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             # and the human's optional note reaches the next round.
             return {
                 "conflict_ignored": False,
+                "escalation_return": None,
                 "answer": human_prompt,
             }
         if origin is EscalationOrigin.VIEW_VIOLATION:
@@ -1524,6 +1654,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             # the next round.
             return {
                 "view_violation": None,
+                "escalation_return": None,
                 "answer": human_prompt,
             }
         # The orchestrator re-delegates from its own session's context; the
@@ -1536,6 +1667,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             "attempts": 0,
             "tester_rounds": 0,
             "implementer_rounds": 0,
+            "escalation_return": None,
             "answer": human_prompt,
         }
 
@@ -1744,11 +1876,11 @@ def build_graph(deps: GraphDeps, checkpointer):
 
     def after_orchestrator(state: RunState) -> str:
         """The hub's exits: ask, either delegate, commit — or the commit the
-        graph refused because a conflict is unresolved, which goes straight
-        to the human, uncounted."""
+        graph refused because a conflict is unresolved, or an unusable
+        decision, both of which go straight to the human, uncounted."""
         if state.get("question"):
             return "clarify"
-        if state.get("conflict_ignored"):
+        if state.get("conflict_ignored") or state.get("protocol_breach"):
             return "escalation"
         decision = state.get("delegate")
         if decision is None:
@@ -1823,6 +1955,8 @@ def build_graph(deps: GraphDeps, checkpointer):
         """The verdict's exits: ask, publish, orchestrator, or escalate."""
         if state.get("question"):
             return "clarify"
+        if state.get("protocol_breach"):
+            return "escalation"
         if state.get("review_approved"):
             provider = provider_for(state)
             if provider.supports_pull_requests and state.get("repo"):
@@ -1832,9 +1966,10 @@ def build_graph(deps: GraphDeps, checkpointer):
             return "escalation"
         return "orchestrator"
 
-    def after_escalation(state: RunState) -> str:  # noqa: ARG001 - interface signature
-        """Continue re-enters the orchestrator; Cancel raised in the node."""
-        return "orchestrator"
+    def after_escalation(state: RunState) -> str:
+        """Continue re-enters the breaching role, or the orchestrator; Cancel
+        raised in the node."""
+        return state.get("escalation_return") or "orchestrator"
 
     def after_rebase(state: RunState) -> str:
         """A stopped rebase goes to the orchestrator; a landed one to checks.
@@ -1946,7 +2081,9 @@ def build_graph(deps: GraphDeps, checkpointer):
         },
     )
     graph.add_conditional_edges(
-        "escalation", after_escalation, {"orchestrator": "orchestrator"}
+        "escalation",
+        after_escalation,
+        {"orchestrator": "orchestrator", "reviewer": "reviewer"},
     )
     graph.add_edge("publish", "pr_review")
     graph.add_conditional_edges(

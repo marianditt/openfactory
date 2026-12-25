@@ -238,6 +238,13 @@ def _upgrade_helper_command(
         ("OPENFACTORY_PROJECT_DIR", os.environ.get("OPENFACTORY_PROJECT_DIR") or state),
         ("OPENFACTORY_COMPOSE_FILE", compose_file),
         ("OPENFACTORY_ENV_FILE", env_file),
+        # The release Compose file interpolates `${PWD}` for the backend's
+        # host project directory. Inside the helper container PWD defaults to
+        # its working directory (/app), so a second cockpit-driven upgrade
+        # would recreate the stack with OPENFACTORY_PROJECT_DIR=/app and lose
+        # the host state path the helper needs to mount next time. Pass the
+        # host state dir as PWD so repeated upgrades stay anchored.
+        ("PWD", state),
     ):
         command.extend(["-e", f"{name}={value}"])
     command.extend(

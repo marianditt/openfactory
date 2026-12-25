@@ -35,7 +35,8 @@ export type AgentQuestionPayload = Record<string, never>;
 /** The payload of the implement workflow's escalation decision. */
 export interface EscalationPayload {
   /** Which failure loop reached the bound, the orchestrator's ignored
-   * conflict, or a delegate's role-view violation. */
+   * conflict, a delegate's role-view violation, or a role's unusable
+   * decision. */
   origin:
     | "checks"
     | "tests"
@@ -43,7 +44,8 @@ export interface EscalationPayload {
     | "conflicts"
     | "delegates"
     | "conflict_ignored"
-    | "view_violation";
+    | "view_violation"
+    | "protocol_breach";
   choices: string[];
   destructive: string[];
   /** Present exactly when the decision accepts the human's optional note

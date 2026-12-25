@@ -47,8 +47,9 @@ prepare → orchestrator → tester → orchestrator → implementer → commit 
 - **A delegate decision is validated as a whole.** The orchestrator's typed
   done payload carries `delegate` — `role` (`tester` or `implementer`) and a
   non-empty `brief`. An unshaped decision,
-  an unknown role, or a blank brief fails the run loudly instead of routing with
-  missing content. A brief may name paths (including declared test paths for the
+  an unknown role, or a blank brief is never guessed into a routing: the role
+  gets one correction round in its own session, then the run escalates to the
+  human with origin `protocol_breach`, uncounted. A brief may name paths (including declared test paths for the
   implementer or source paths for the tester) to point at relevant locations;
   only file *content* is gated by the role view, not path mentions in the brief.
 - **TDD order and one delegate per round.** The orchestrator delegates to the
@@ -65,7 +66,8 @@ prepare → orchestrator → tester → orchestrator → implementer → commit 
 - **Reviewer rejection sections become `tester` and `implementer`.** A rejection
   carries one actionable section per delegate and the explicit `none` where a
   delegate has nothing to address; an all-`none` rejection or an unshaped verdict
-  fails the run loudly. Every rejection re-enters `orchestrator`, which reads the
+  is corrected once in the reviewer's own session and then escalates to the human
+  with origin `protocol_breach`, never failing the run. Every rejection re-enters `orchestrator`, which reads the
   sections and delegates accordingly. Gate failures, rejections, and stopped rebases
   all spend one attempt on the shared `OPENFACTORY_ATTEMPTS` counter, so escalation
   remains the single place the human buys another cycle (`checks`, `tests`,

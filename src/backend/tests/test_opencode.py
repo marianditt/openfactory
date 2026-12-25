@@ -136,8 +136,8 @@ def test_parses_the_orchestrator_commit_decision() -> None:
     )
 
     # A commit decision without its payload is unshaped: the typed done
-    # payload stays incomplete, and the orchestrator node fails the run
-    # loudly instead of committing without content.
+    # payload stays incomplete, so the orchestrator never commits without
+    # content and instead corrects or escalates.
     blank = parse_result(
         'OPENFACTORY_RESULT: {"status":"done","delegate":{"role":"commit"}}',
         agent=AgentRole.ORCHESTRATOR,
@@ -147,10 +147,55 @@ def test_parses_the_orchestrator_commit_decision() -> None:
     assert not blank.payload.completed()
 
 
+def test_structural_repair_completes_a_truncated_commit_decision() -> None:
+    """A dropped closing brace never degrades a real commit decision to prose.
+
+    This is the exact shape of the production orchestrator line that failed a
+    run: a prose summary, then a complete deeply nested commit object that
+    closed the commit and delegate objects but omitted the root's `}`. Only
+    the missing delimiter is completed; no field or value is invented.
+    """
+    line = (
+        'OPENFACTORY_RESULT: {"status":"done",'
+        '"summary":"Route the completed implementation to commit as a minor change.",'
+        '"delegate":{"role":"commit","commit":{'
+        '"message":"Add the position-configurable quality gate",'
+        '"version":"minor",'
+        '"mr_title":"Add the quality gate between commit and review",'
+        '"mr_description":"Adds an optional third QA gate (`sonar`) that runs '
+        'sonar-scanner in the existing gate sandbox before the reviewer."}}'
+    )
+    result = parse_result("Summary of the round.\n" + line, agent=AgentRole.ORCHESTRATOR)
+    assert result.status == "done"
+    assert result.payload.delegate == DelegateDecision(
+        role="commit",
+        commit=CommitDecision(
+            message="Add the position-configurable quality gate",
+            version="minor",
+            mr_title="Add the quality gate between commit and review",
+            mr_description=(
+                "Adds an optional third QA gate (`sonar`) that runs "
+                "sonar-scanner in the existing gate sandbox before the reviewer."
+            ),
+        ),
+    )
+
+    # Repair only closes containers: a decision missing a required field is
+    # still incomplete and can never be acted on.
+    truncated = parse_result(
+        'OPENFACTORY_RESULT: {"status":"done","delegate":{"role":"commit","commit":{'
+        '"message":"Add the gate","version":"minor","mr_title":"Add the gate"}}',
+        agent=AgentRole.ORCHESTRATOR,
+    )
+    assert truncated.status == "done"
+    assert truncated.payload.delegate is None
+    assert not truncated.payload.completed()
+
+
 def test_an_unshaped_delegate_decision_degrades_to_none() -> None:
     # A non-object delegate field leaves the typed done payload incomplete;
-    # the orchestrator node fails the run loudly instead of routing without
-    # content.
+    # the orchestrator never routes without content — the round is corrected
+    # once in-session and escalates to the human if still unusable.
     result = parse_result(
         'OPENFACTORY_RESULT: {"status":"done","delegate":"tester"}',
         agent=AgentRole.ORCHESTRATOR,
@@ -214,8 +259,9 @@ def test_a_failing_status_without_a_message_still_parses() -> None:
 
 def test_an_unknown_status_reads_as_done_and_fails_validation_downstream() -> None:
     # A status outside the closed set cannot exist on a typed result; it
-    # parses as done, whose incomplete payload then fails the run loudly at
-    # the consuming node.
+    # parses as done, whose incomplete payload is then corrected once
+    # in-session and escalates to the human at the consuming node if still
+    # unusable.
     weird = parse_result('OPENFACTORY_RESULT: {"status":"banana"}', agent=AgentRole.ORCHESTRATOR)
     assert weird.status == "done"
     assert not weird.payload.completed()
@@ -286,7 +332,7 @@ def test_orchestrate_prompt_carries_the_routing_contract() -> None:
     assert "static checks failed" in check.lower()
     assert "E501" in check
     assert "raw gate output" not in check.lower()
-    assert "never name a declared test path" in check.lower()
+    assert "declared paths may be named as pointers" in " ".join(check.split()).lower()
 
     rejection = orchestrate_rejection_prompt("tester: tighten the test\nimplementer: none", None, "Files:\n- a.py")
     assert "reviewer rejected" in rejection.lower()
@@ -428,7 +474,7 @@ def test_rejection_prompt_frames_orchestrator_round() -> None:
     assert "Cover the report module's error behavior." in prompt
     assert "Files: a.py" in prompt
     assert "OPENFACTORY_RESULT" in prompt
-    assert "never name a declared test path" in " ".join(prompt.split()).lower()
+    assert "declared paths may be named as pointers" in " ".join(prompt.split()).lower()
 
 
 def test_orchestrate_conflict_prompt_carries_the_resolution_contract() -> None:
@@ -466,7 +512,7 @@ def test_default_implementer_skill_sets_the_factory_policy() -> None:
     assert "Do **not** run static checks" in DEFAULT_IMPLEMENTER_SKILL
     assert "The tests are the tester's" in skill
     assert "outside your view" in skill
-    assert "never name a test path in your output" in skill
+    assert "Naming a declared test path as a pointer is fine" in skill
     assert "OPENFACTORY_RESULT:" in DEFAULT_IMPLEMENTER_SKILL
 
 
@@ -560,6 +606,13 @@ def test_the_relay_skills_set_their_role_contracts() -> None:
     assert '"commit"' in orchestrator
     assert '"mr_title"' in orchestrator
     assert "not available while a conflict is unresolved" in orchestrator
+    # The decision is a closed option set: the line is the entire final
+    # message, an unusable line is corrected once in-session, and a
+    # persistent breach escalates instead of failing the run.
+    assert "exactly one of three routings" in orchestrator
+    assert "entire final message" in orchestrator
+    assert "one correction round" in orchestrator
+    assert "escalates to the human" in orchestrator
     # The human's escalation note arrives like an answer.
     assert "note for you" in orchestrator
 
@@ -577,6 +630,11 @@ def test_the_relay_skills_set_their_role_contracts() -> None:
     assert '"tester"' in reviewer
     assert '"implementer"' in reviewer
     assert "never reject without naming what must change" in reviewer
+    # The verdict is a closed option set with the same correction round
+    # and human escalation as the relay's decision.
+    assert "entire final message" in reviewer
+    assert "one correction round" in reviewer
+    assert "escalates to the human" in reviewer
 
 
 def test_write_bundle_injects_the_builtin_skill_not_an_operator_file(
@@ -1334,7 +1392,7 @@ async def test_agent_send_rejection_sections_select_the_orchestrator_prompt(
     assert "The reviewer rejected the change" in prompt
     assert "tester: none" in prompt
     assert "implementer: Cover the report module's error behavior." in prompt
-    assert "never name a declared test path" in " ".join(prompt.split()).lower()
+    assert "declared paths may be named as pointers" in " ".join(prompt.split()).lower()
 
 async def test_agent_send_embeds_the_relayed_brief_in_the_implementers_prompt(
     tmp_path: Path,
