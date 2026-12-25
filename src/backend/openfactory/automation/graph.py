@@ -148,7 +148,7 @@ from ..config import Settings
 from ..connectors.github import issue_number
 from ..connectors.repos import RebaseResult, RepoProvider, get_repo_provider
 from ..events import EventRecorder
-from ..layout import Layout, glob_matches, load_layout, parse_layout
+from ..layout import load_layout, parse_layout
 from ..models import (
     GATE_CANCEL,
     GATE_CHOICES,
@@ -159,8 +159,14 @@ from ..models import (
     ProtocolBreach,
     ViewViolation,
 )
+from ..opencode.dossier import append_outbox_facts
 from ..store import Store
-from ..views import is_factory_path, projected_paths, role_view
+from ..views import (
+    is_factory_path,
+    repo_listing,
+    role_view,
+    tester_listing,
+)
 from .state import RunState
 
 # Choices offered by the `pr_review` interrupt. Decisions are deterministic
@@ -282,54 +288,6 @@ class GraphDeps:
     # (run, agent), like every role.
     reviewer: AgentRunner
     gate: GateRunner
-
-
-def _repo_context(workspace: Path, hidden: tuple[str, ...] = ()) -> str:
-    """The repository listing and README shared into agent prompts.
-
-    ``hidden`` globs remove every matching path from the listing: a role
-    that must not see the tests — the implementer, whose view denies
-    every declared test glob — must not learn their names here either.
-    """
-    readme = ""
-    for name in ("README.md", "README.rst", "README.txt"):
-        candidate = workspace / name
-        if candidate.is_file():
-            readme = candidate.read_text(encoding="utf-8", errors="replace")[:4000]
-            break
-    files: list[str] = []
-    for path in sorted(workspace.rglob("*")):
-        if ".git" in path.parts or len(files) >= 120:
-            continue
-        if path.is_file():
-            rel = str(path.relative_to(workspace))
-            if any(glob_matches(glob, rel) for glob in hidden):
-                continue
-            files.append(rel)
-    listing = "\n".join(files)
-    return f"Files:\n{listing}\n\nREADME:\n{readme}".strip()
-
-
-def _tester_context(workspace: Path, layout: Layout) -> str:
-    """The tester's repository listing: the declared test paths alone.
-
-    The same declared globs that bound the tester's view bound this
-    listing: every file it names is a test path the tester may touch,
-    and nothing else crosses — no source, no README, not even the
-    manifest that names the bounds. The scaffold directories its globs
-    are anchored under are named alongside, so the tester can create
-    new tests where they are declared even where none exist yet.
-    """
-    view = role_view(AgentRole.TESTER, layout)
-    files = projected_paths(workspace, layout, AgentRole.TESTER)
-    listing = "\n".join(files) or "(no test files exist yet — write the first ones)"
-    parts = [f"Files:\n{listing}"]
-    if view.scaffold:
-        parts.append(
-            "Scaffolded test directories (create new tests there):\n"
-            + "\n".join(f"- {rel}" for rel in view.scaffold)
-        )
-    return "\n\n".join(parts)
 
 
 def _workspace_inventory(workspace: Path) -> dict[str, str]:
@@ -546,25 +504,21 @@ def build_graph(deps: GraphDeps, checkpointer):
                 {"stream": "system", "phase": phase},
             )
             correction = (
-                "Your previous final answer did not satisfy the result protocol:\n"
                 f"{detail}\n\n"
                 "Reply with a single valid OPENFACTORY_RESULT line and nothing "
                 "else. Choose exactly one of the options in your role contract, "
                 "include every required field, close every JSON object, or ask "
                 "the human one focused question with a valid question line."
             )
-            # A human note riding in `<latest_answer>` (a surgical Continue)
-            # stays in context: the correction is appended below it, never
-            # replaces the human's guidance.
-            answer = (
-                f"{request.answer}\n\n{correction}" if request.answer else correction
-            )
+            # The correction rides the next inbox as its own section — never
+            # in the human's voice — while a human note riding in the answer
+            # (a surgical Continue) stays beside it, never replaced.
             retried = await _send_with_retries(
                 runner,
                 handle,
                 emit_fn,
                 phase=phase,
-                request=request.model_copy(update={"answer": answer}),
+                request=request.model_copy(update={"correction": correction}),
             )
             if not isinstance(retried, AgentDone):
                 return retried, None
@@ -607,7 +561,7 @@ def build_graph(deps: GraphDeps, checkpointer):
                     ],
                 },
             )
-        context = _repo_context(workspace)
+        context = repo_listing(workspace)
         # The implementer never sees the tests: the same declared globs
         # that bound the tester's view hide every test path from the
         # implementer's listing, so its rounds carry the blind context.
@@ -616,8 +570,8 @@ def build_graph(deps: GraphDeps, checkpointer):
         # roles that keep the full view, and all three are frozen here —
         # one pass, one contract.
         hidden = role_view(AgentRole.IMPLEMENTER, layout).deny
-        blind_context = _repo_context(workspace, hidden) if hidden else context
-        tester_context = _tester_context(workspace, layout)
+        blind_context = repo_listing(workspace, hidden) if hidden else context
+        tester_context = tester_listing(workspace, layout)
         # The issue entry point: the workflow — never the agent — pulls the
         # selected issue with the backend-owned token, and the content becomes
         # the agent prompt. Only text crosses toward the session, and a
@@ -679,7 +633,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         # The hub sees the code base as it stands: the full listing is
         # recomputed every round, so the tester's and the implementer's
         # changes — files created, moved, deleted — are all in view.
-        repo_context = _repo_context(workspace)
+        repo_context = repo_listing(workspace)
         result, breach = await _send_validated_round(
             deps.orchestrator,
             handle,
@@ -850,6 +804,14 @@ def build_graph(deps: GraphDeps, checkpointer):
             _raise_failure("tester", result)
         handles = with_handle(state, AgentRole.TESTER, handle)
         changed = _inventory_changes(before, _workspace_inventory(workspace))
+        # The round's outbox archive gains the paths the factory derived —
+        # the agent never reports changed files itself (ADR 0033).
+        append_outbox_facts(
+            workspace,
+            str(AgentRole.TESTER),
+            "Changed files (derived by the factory)",
+            changed,
+        )
         # Parse-only, never the full validation: `prepare` already judged
         # the tree, and this re-read happens mid-run, while the run
         # itself is changing the tree. The declared test globs decide what
@@ -993,6 +955,14 @@ def build_graph(deps: GraphDeps, checkpointer):
             else None
         )
         changed = _inventory_changes(before, _workspace_inventory(workspace))
+        # The round's outbox archive gains the paths the factory derived —
+        # the agent never reports changed files itself (ADR 0033).
+        append_outbox_facts(
+            workspace,
+            str(AgentRole.IMPLEMENTER),
+            "Changed files (derived by the factory)",
+            changed,
+        )
         # The barrier's backstop on real file changes: no derived change
         # may sit at a declared test path — the tests are the tester's,
         # and the implementer's view denies every one of them. Such a
@@ -1342,7 +1312,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         # of everything the run changed, plus the full listing recomputed
         # here — after the delegates and the rebase — so nothing the relay
         # did is outside its view.
-        repo_context = _repo_context(Path(state["workspace"]))
+        repo_context = repo_listing(Path(state["workspace"]))
         result, breach = await _send_validated_round(
             deps.reviewer,
             handle,

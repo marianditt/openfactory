@@ -143,6 +143,7 @@ class FakeAgent:
         self.closed_runs: list[str] = []
         self.sent_reports: list[str | None] = []
         self.sent_answers: list[str | None] = []
+        self.sent_corrections: list[str | None] = []
         self.sent_briefs: list[str | None] = []
         self.sent_tasks: list[str] = []
         self.sent_contexts: list[str] = []
@@ -176,6 +177,7 @@ class FakeAgent:
         inp = request.for_role(self.agent)
         self.sent_reports.append(inp.check_report)
         self.sent_answers.append(inp.answer)
+        self.sent_corrections.append(inp.correction)
         self.sent_briefs.append(inp.brief)
         self.sent_tasks.append(inp.task)
         self.sent_contexts.append(inp.repo_context)
@@ -281,6 +283,7 @@ class FakePlannerAgent:
         self.closed: list[str] = []
         self.closed_runs: list[str] = []
         self.sent_answers: list[str | None] = []
+        self.sent_corrections: list[str | None] = []
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
         await emit("log", message, {"stream": "agent", **data})
@@ -308,6 +311,7 @@ class FakePlannerAgent:
     ) -> AgentResult:
         inp = request.for_role(self.agent)
         self.sent_answers.append(inp.answer)
+        self.sent_corrections.append(inp.correction)
         await self._log(emit, "Reading the repository and the idea…")
         await self._log(emit, f"Repository context: {inp.repo_context or 'empty'}")
 
@@ -432,6 +436,7 @@ class FakeOrchestratorAgent:
         self.closed_runs: list[str] = []
         self.sent_tasks: list[str] = []
         self.sent_answers: list[str | None] = []
+        self.sent_corrections: list[str | None] = []
         self.sent_contexts: list[str] = []
         self.sent_reports: list[str | None] = []
         self.sent_conflicts: list[ConflictReport | None] = []
@@ -470,6 +475,7 @@ class FakeOrchestratorAgent:
         inp = request.for_role(self.agent)
         self.sent_tasks.append(inp.task)
         self.sent_answers.append(inp.answer)
+        self.sent_corrections.append(inp.correction)
         self.sent_contexts.append(inp.repo_context)
         self.sent_reports.append(inp.check_report)
         self.sent_conflicts.append(inp.conflict_report)
@@ -644,6 +650,7 @@ class FakeTesterAgent:
         self.closed_runs: list[str] = []
         self.sent_tasks: list[str] = []
         self.sent_answers: list[str | None] = []
+        self.sent_corrections: list[str | None] = []
         self.sent_briefs: list[str | None] = []
         self.sent_contexts: list[str] = []
         self.sent_conflicts: list[ConflictReport | None] = []
@@ -677,6 +684,7 @@ class FakeTesterAgent:
         inp = request.for_role(self.agent)
         self.sent_tasks.append(inp.task)
         self.sent_answers.append(inp.answer)
+        self.sent_corrections.append(inp.correction)
         self.sent_briefs.append(inp.brief)
         self.sent_contexts.append(inp.repo_context)
         self.sent_conflicts.append(inp.conflict_report)
@@ -797,6 +805,7 @@ class FakeReviewerAgent:
         self.closed_runs: list[str] = []
         self.sent_tasks: list[str] = []
         self.sent_answers: list[str | None] = []
+        self.sent_corrections: list[str | None] = []
         self.sent_briefs: list[str | None] = []
         self.sent_diffs: list[str | None] = []
         self.sent_contexts: list[str] = []
@@ -828,6 +837,7 @@ class FakeReviewerAgent:
         inp = request.for_role(self.agent)
         self.sent_tasks.append(inp.task)
         self.sent_answers.append(inp.answer)
+        self.sent_corrections.append(inp.correction)
         self.sent_briefs.append(inp.brief)
         self.sent_diffs.append(inp.diff)
         self.sent_contexts.append(inp.repo_context)

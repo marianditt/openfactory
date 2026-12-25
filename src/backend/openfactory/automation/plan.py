@@ -46,7 +46,8 @@ from ..connectors.repos import get_repo_provider
 from ..events import EventRecorder
 from ..models import IssueLink, PlanItem, PlanProposal
 from ..store import Store
-from .graph import RunCancelled, _repo_context
+from ..views import repo_listing
+from .graph import RunCancelled
 from .state import RunState
 
 # Choices offered by the `confirm` decision. The human answers with one of
@@ -164,7 +165,7 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
         workspace = (settings.workspaces_dir / run_id).resolve()
         provider = get_repo_provider(settings, state.get("repo"))
         base_sha = await provider.prepare(workspace, state.get("repo"))
-        context = _repo_context(workspace)
+        context = repo_listing(workspace)
         await store.update_run(run_id, base_sha=base_sha)
         await emit(
             run_id,

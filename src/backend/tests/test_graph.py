@@ -1158,7 +1158,12 @@ async def test_unshaped_delegate_decisions_escalate_instead_of_failing(
             assert pending[0].payload["origin"] == "protocol_breach"
             assert "no usable delegate decision" in (pending[0].body or "")
             assert len(orchestrator.sent_answers) == 2
-            assert "no usable delegate decision" in (orchestrator.sent_answers[1] or "")
+            # The correction rides its own inbox section, never the human's
+            # answer channel: two sends, two corrections, the breach text in
+            # the second.
+            assert len(orchestrator.sent_corrections) == 2
+            assert "no usable delegate decision" in (orchestrator.sent_corrections[1] or "")
+            assert orchestrator.sent_corrections[0] is None
             events = await store.list_events(run.id)
             phases = {
                 event.data.get("phase")
@@ -3539,7 +3544,11 @@ async def test_a_rejection_without_content_escalates_instead_of_failing(
         assert pending[0].payload["origin"] == "protocol_breach"
         assert "at least one feedback section must be actionable" in (pending[0].body or "")
         assert len(blank.sent_answers) == 2
-        assert "at least one feedback section must be actionable" in (blank.sent_answers[1] or "")
+        # The correction rides its own inbox section (ADR 0033), never the
+        # human's answer channel.
+        assert len(blank.sent_corrections) == 2
+        assert "at least one feedback section must be actionable" in (blank.sent_corrections[1] or "")
+        assert blank.sent_corrections[0] is None
         order = _phase_order(await store.list_events(run.id))
         assert order[-1] == "escalation"
 
@@ -3600,6 +3609,7 @@ async def test_a_verdict_without_its_shape_escalates_instead_of_failing(
         async def send(self, handle, *, request, emit):  # noqa: ARG002
             inp = request.for_role(self.agent)
             self.sent_answers.append(inp.answer)
+            self.sent_corrections.append(inp.correction)
             return malformed_result(
                 {"agent": "reviewer"}, agent=AgentRole.REVIEWER, summary="I read the change."
             )
@@ -3628,7 +3638,10 @@ async def test_a_verdict_without_its_shape_escalates_instead_of_failing(
         assert pending[0].payload["origin"] == "protocol_breach"
         assert "no usable verdict" in (pending[0].body or "")
         assert len(reviewer.sent_answers) == 2
-        assert "no usable verdict" in (reviewer.sent_answers[1] or "")
+        # The correction rides its own inbox section, never the answer.
+        assert len(reviewer.sent_corrections) == 2
+        assert "no usable verdict" in (reviewer.sent_corrections[1] or "")
+        assert reviewer.sent_corrections[0] is None
 
 
 async def test_a_correction_round_repairs_a_breach_in_session(
@@ -3636,11 +3649,11 @@ async def test_a_correction_round_repairs_a_breach_in_session(
 ) -> None:
     """One malformed round is corrected in the same session, not escalated.
 
-    The correction prompt carries the exact contract violation into the
-    orchestrator's next `<latest_answer>`; the role keeps its session and
-    its round's original input, and a valid decision on the second send
-    routes the run exactly as if the first line had been well-formed. No
-    escalation, nothing counted.
+    The correction carries the exact contract violation into the
+    orchestrator's next inbox, as its own section; the role keeps its
+    session and its round's original input, and a valid decision on the
+    second send routes the run exactly as if the first line had been
+    well-formed. No escalation, nothing counted.
     """
     settings.ensure_dirs()
     store = Store(settings.db_path)
@@ -3681,7 +3694,8 @@ async def test_a_correction_round_repairs_a_breach_in_session(
         # context reached the correction round.
         assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
         assert orchestrator.sent_answers[0] is None
-        assert "no usable delegate decision" in (orchestrator.sent_answers[1] or "")
+        assert "no usable delegate decision" in (orchestrator.sent_corrections[1] or "")
+        assert orchestrator.sent_corrections[0] is None
         assert orchestrator.sent_tasks[0] == orchestrator.sent_tasks[1]
         snapshot = await runner.graph.aget_state(
             {"configurable": {"thread_id": run.id}}
@@ -3713,6 +3727,7 @@ async def test_a_protocol_breach_escalation_continue_is_surgical(
         async def send(self, handle, *, request, emit):  # noqa: ARG002
             inp = request.for_role(self.agent)
             self.sent_answers.append(inp.answer)
+            self.sent_corrections.append(inp.correction)
             return malformed_result(
                 {"agent": "reviewer"}, agent=AgentRole.REVIEWER, summary="I read the change."
             )
@@ -3762,7 +3777,13 @@ async def test_a_protocol_breach_escalation_continue_is_surgical(
         assert len(resumed_answers) == 2
         assert note in (resumed_answers[0] or "")
         assert note in (resumed_answers[1] or "")
-        assert "no usable verdict" in (resumed_answers[1] or "")
+        resumed_corrections = reviewer.sent_corrections[rounds_before:]
+        # The note keeps riding the answer while the breach text rides the
+        # correction section of the same inbox — the human's guidance is
+        # never replaced by the factory's.
+        assert len(resumed_corrections) == 2
+        assert "no usable verdict" in (resumed_corrections[1] or "")
+        assert resumed_corrections[0] is None
         assert all(note not in (answer or "") for answer in reviewer.sent_answers[:rounds_before])
         snapshot = await runner.graph.aget_state(
             {"configurable": {"thread_id": run.id}}

@@ -2,6 +2,13 @@
 
 How OpenFactory drives headless OpenCode inside a sandbox, and how each agent talks back.
 
+Every round's information travels as files — the **run dossier** under
+`.openfactory/run/` in the workspace (ADR 0033): the shared `prompt.md`, a
+per-role `view.md`, a per-role `memory.md`, and one `NNNN-inbox.md` /
+`NNNN-outbox.md` pair per round. The argv prompt is constant boilerplate
+that names the inbox file, so no payload can ever hit the exec argument
+limit; the `OPENFACTORY_RESULT:` line remains the decision protocol.
+
 Based on OpenCode **V2** docs (`opencode.ai/docs`). Verify against
 <https://opencode.ai/docs/> when upgrading.
 
@@ -43,7 +50,7 @@ opencode run \
   --session <id> \      # continue this session, or create it on first use
   --agent factory-implementer \   # any of the five factory-* agents
   --model factory/implementer \  # the role's stable gateway alias
-  "<prompt>"
+  "<frame>"             # constant: names the round's inbox file (ADR 0033)
 ```
 
 `--format json` gives NDJSON we can persist as logs. We parse the final answer for a sentinel
@@ -64,7 +71,20 @@ AGENTS.md
 .opencode/skills/openfactory/SKILL.md       # the selected role's built-in skill
 .opencode/plugins/workspace-fs/index.ts     # implementer/tester only
 .opencode/workspace-fs.scope.json           # implementer/tester only
+.openfactory/run/                           # the run dossier (ADR 0033)
+  prompt.md                                 # the original prompt — every role
+  orchestrator/peers/{README,tester,implementer}.md   # hub only
+  <role>/view.md                            # role-projected listing, per send
+  <role>/memory.md                          # agent-written, per run
+  <role>/frames/NNNN-inbox.md               # written before the send
+  <role>/frames/NNNN-outbox.md              # written after, from the result
 ```
+
+The dossier is rewritten per send for the acting role only (the frame
+files accumulate as the run's immutable record), is read-denied per
+foreign role in `opencode.json`, and never reaches git: `.openfactory/`
+rides the repository exclude and `is_factory_path` keeps it out of the
+changed-files derivation.
 
 One workspace serves one run, so the bundle's `default_agent` and skill are tailored
 to the role that is about to run (the send command also passes `--agent` explicitly);
@@ -84,7 +104,8 @@ picker; the only operator decision per agent is its model.
 
 Each skill is the only place a policy or a protocol shape lives. The skills are
 self-contained — nothing in them refers to another document — and ordered general to
-specific: identity and always-rules first, the role's view and round policies next,
+specific: identity and always-rules first, **the dossier** (the role's files and its
+memory protocol), the role's view and round policies next,
 the exact `OPENFACTORY_RESULT:` shapes last. Concretely:
 
 - **Identity and boundaries** — who the agent is inside OpenFactory, what the
@@ -92,17 +113,30 @@ the exact `OPENFACTORY_RESULT:` shapes last. Concretely:
   filing the issues), the sandbox's deliberate limits, the factory-managed files it
   must never touch, and the standard for its own output: professional, concise,
   relevant only.
+- **The dossier (ADR 0033)** — "Your files": where the round arrives (the inbox file
+  the frame names), where the original prompt lives (`prompt.md` — every role's
+  context; a delegate's instruction is always its brief), the recomputed `view.md`,
+  the immutable frames as the look-back record, and the **memory protocol**: one
+  `memory.md` per role, per run, fully replaced every round — keep what matters,
+  drop what doesn't, correct what was wrong — strictly private, the only file the
+  agent may write, rebuildable from the previous outbox, and always outranked by the
+  current round. The orchestrator additionally carries `peers/` — the tester's and
+  implementer's own contracts, verbatim — and reads one before relaying to that role;
+  the reviewer is a black box in both directions and its contract never crosses out.
 - **Role views** — the implementer learns the tests are the tester's: every declared
-  test path is outside its view, never to be read, written, or named. The tester
+  test path is outside its view, never to be read or written (naming one as a
+  pointer is fine). The tester
   learns the reverse: it writes only at the declared test paths, and the source is
   deliberately absent from its view. The orchestrator, reviewer, and planner read the
-  full repository — the orchestrator's and the reviewer's listings are recomputed from
-  the live workspace on every round, so they see every change — and they have no
-  mutating tool at all: every `edit` is denied, no `shell` is ever granted, and the
-  bulk filesystem tool is not injected for them. They never write a byte.
+  full repository — every role's listing is recomputed from
+  the live workspace on every round, so they see every change — and the read-only
+  roles have no
+  mutating tool at all: every `edit` is denied but their own memory file, no `shell`
+  is ever granted, and the bulk filesystem tool is not injected for them.
 - **Round policies** — the orchestrator is the read-only hub every round flows
-  through: it receives raw task/issue text, gate reports, reviewer feedback, rebase
-  conflicts, and each delegate's report-back (role, summary, derived changed paths),
+  through: its inbox receives the raw task/issue text, gate reports, reviewer feedback,
+  rebase conflicts, and each delegate's report-back (role, summary, derived changed
+  paths) — never another role's session —
   then routes one of three ways: a delegate round for `tester` or `implementer` with a
   per-role brief, or `commit` — the relay's completion signal, carrying the commit
   message, the version impact, and the merge request's title and description. Both
@@ -113,8 +147,8 @@ the exact `OPENFACTORY_RESULT:` shapes last. Concretely:
   is unclear, and committing is not an option while the conflict is unresolved — a
   decision that ignores that escalates to the human instead of executing. The
   reviewer judges against the **authoritative prompt** alone — the
-  original task or issue. The planner's interview and item-balance rules are unchanged
-  from before.
+  original task or issue, beside the run's diff in its inbox. The planner's interview
+  and item-balance rules are unchanged from before.
 - **The result protocol** — the exact JSON lines for that role (see below).
 
 The always-visible files around the skill only route to it — they never restate it:
@@ -336,7 +370,8 @@ roles: the implementer treats the whole reply as a summary.
 
 For a structured role (orchestrator, reviewer), a done result that still fails its contract
 gets **one correction round in that role's own session**: the exact violation and the closed
-set of valid options are delivered as the next round's `<latest_answer>`, keeping the round's
+set of valid options are delivered as a **protocol-correction section of the next round's
+inbox** — factory voice, never the human's reply section — keeping the round's
 original input and conversation intact. No degraded decision is ever substituted. If the
 second round also fails, the run escalates with origin `protocol_breach` — uncounted and
 surgical on Continue, which returns to the role that breached with the human's optional
@@ -344,8 +379,9 @@ note rather than failing the run.
 
 The graph maps `status=question` from any agent into a LangGraph `interrupt()`. On
 resume the answer is passed back into the **asking agent's own session** — the
-`clarify` node routes on the role tag the interrupt carries, so the answer joins
-that agent's conversation and no other agent ever sees it. This keeps OpenCode
+`clarify` node routes on the role tag the interrupt carries, so the answer joins the
+next round's inbox as its "The human's reply" section and
+that agent's conversation alone. This keeps OpenCode
 one-shot per send while still supporting human-in-the-loop through the cockpit.
 
 ## Persistent sessions

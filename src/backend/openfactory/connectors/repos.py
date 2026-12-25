@@ -36,12 +36,16 @@ GIT_IDENTITY = (
     "user.email=openfactory@localhost",
 )
 
+# The run dossier (`.openfactory/run/`, ADR 0033) is factory machinery
+# inside the workspace: the git exclude keeps `git add -A` from ever
+# staging it, exactly like the injected OpenCode bundle beside it.
 _EXCLUDE_LINES = (
     ".git-home/\n"
     "opencode.json\n"
     "opencode.jsonc\n"
     ".opencode/\n"
     "AGENTS.md\n"
+    ".openfactory/\n"
 )
 
 # The message `rebase` stamps on the stash that holds a run's uncommitted

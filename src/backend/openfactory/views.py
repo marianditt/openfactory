@@ -252,6 +252,69 @@ def projected_paths(root: Path, layout: Layout, role: str) -> list[str]:
     ]
 
 
+# Paths the repository listing never names. The injected OpenCode bundle
+# and the run dossier (`.openfactory/run/`) are machinery, not repository
+# content — without this the dossier's accumulating frame files would crowd
+# a 120-entry listing until the repository itself disappeared from it. The
+# layout manifest is deliberately absent: it is the repository's own file,
+# and naming it (never reading it) is allowed for every role.
+_LISTING_HIDDEN_TOP = frozenset({".git", ".git-home", ".opencode", ".openfactory"})
+_LISTING_HIDDEN_FILES = frozenset({"opencode.json", "opencode.jsonc", "AGENTS.md"})
+
+
+def repo_listing(workspace: Path, hidden: tuple[str, ...] = ()) -> str:
+    """The repository listing and README shared into an agent's view file.
+
+    ``hidden`` globs remove every matching path from the listing: a role
+    that must not see the tests — the implementer, whose view denies
+    every declared test glob — must not learn their names here either.
+    Factory-injected artifacts (the bundle, the run dossier, git scratch)
+    are never listed: they are the machinery around the run, not content.
+    """
+    readme = ""
+    for name in ("README.md", "README.rst", "README.txt"):
+        candidate = workspace / name
+        if candidate.is_file():
+            readme = candidate.read_text(encoding="utf-8", errors="replace")[:4000]
+            break
+    files: list[str] = []
+    for path in sorted(workspace.rglob("*")):
+        if len(files) >= 120:
+            continue
+        if not path.is_file():
+            continue
+        rel = str(path.relative_to(workspace))
+        if rel in _LISTING_HIDDEN_FILES or PurePosixPath(rel).parts[0] in _LISTING_HIDDEN_TOP:
+            continue
+        if any(glob_matches(glob, rel) for glob in hidden):
+            continue
+        files.append(rel)
+    listing = "\n".join(files)
+    return f"Files:\n{listing}\n\nREADME:\n{readme}".strip()
+
+
+def tester_listing(workspace: Path, layout: Layout) -> str:
+    """The tester's repository listing: the declared test paths alone.
+
+    The same declared globs that bound the tester's view bound this
+    listing: every file it names is a test path the tester may touch,
+    and nothing else crosses — no source, no README, not even the
+    manifest that names the bounds. The scaffold directories its globs
+    are anchored under are named alongside, so the tester can create
+    new tests where they are declared even where none exist yet.
+    """
+    view = role_view(AgentRole.TESTER, layout)
+    files = projected_paths(workspace, layout, AgentRole.TESTER)
+    listing = "\n".join(files) or "(no test files exist yet — write the first ones)"
+    parts = [f"Files:\n{listing}"]
+    if view.scaffold:
+        parts.append(
+            "Scaffolded test directories (create new tests there):\n"
+            + "\n".join(f"- {rel}" for rel in view.scaffold)
+        )
+    return "\n\n".join(parts)
+
+
 @dataclass(frozen=True)
 class Projection:
     """One materialized role view, ready to mount and to merge back.

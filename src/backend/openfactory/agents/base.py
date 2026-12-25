@@ -129,6 +129,12 @@ class AgentSend(BaseModel):
     # round the orchestrator receives, and one no other role may see.
     delegate_result: DelegateResult | None = None
     diff: str | None = None
+    # A factory-generated protocol correction for the role whose previous
+    # result line failed its contract (ADR 0032). It rides the inbox like
+    # the human's answer does, but it is never from the human: the graph
+    # sets it immediately before the target role's own correction send,
+    # so no other role's runner ever receives it.
+    correction: str | None = None
     workspace: Path
     repo_context: str
     run_id: str = ""
