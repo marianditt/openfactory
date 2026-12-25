@@ -767,15 +767,16 @@ async def test_tester_question_round_returns_to_the_tester(settings: Settings) -
         assert agent.sent_answers == [None]
 
 
-async def test_tester_changes_outside_the_declared_globs_fail_the_run(
+async def test_tester_changes_outside_the_declared_globs_escalate(
     settings: Settings,
 ) -> None:
     """The declared test globs bound what the tester may change.
 
     The changed files are derived from the workspace — the tester never
     reports them — so a rogue write to a path no declared glob names is
-    caught from the real file change: the run fails loudly, naming the
-    path and the declared globs, before any code round runs.
+    caught from the real file change: the round is never accepted and the
+    first violation escalates to the human, uncounted, before any code round
+    runs.
     """
     settings.ensure_dirs()
     store = Store(settings.db_path)
@@ -793,32 +794,53 @@ async def test_tester_changes_outside_the_declared_globs_fail_the_run(
         assert claimed is not None
         await runner.execute(claimed)
 
-        failed = await store.get_run(run.id)
-        assert failed is not None
-        assert failed.status is RunStatus.FAILED
-        assert "src/demo/rogue.py" in (failed.error or "")
-        assert "tests/**" in (failed.error or "")
+        paused = await store.get_run(run.id)
+        assert paused is not None
+        assert paused.status is RunStatus.NEEDS_INPUT
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["escalation"]
+        assert pending[0].payload["origin"] == "view_violation"
+        assert "src/demo/rogue.py" in (pending[0].body or "")
+        assert "tests/**" in (pending[0].body or "")
 
-        # The failure belongs to the testing phase: no code round ran, and
-        # no interrupt was left open.
+        snapshot = await runner.graph.aget_state(
+            {"configurable": {"thread_id": run.id}}
+        )
+        assert (snapshot.values or {}).get("attempts", 0) == 0
+        assert (snapshot.values or {}).get("tester_rounds", 0) == 0
+        violation = (snapshot.values or {}).get("view_violation")
+        assert violation is not None
+        assert violation.role == "tester"
+        assert violation.offenders == ["src/demo/rogue.py"]
+
+        # The violation belongs to the testing phase: no code round ran.
         events = await store.list_events(run.id)
         phases = {
             event.data.get("phase") for event in events if event.type == "phase.started"
         }
-        assert phases == {"prepare", "orchestrator", "tester"}
-        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
+        assert phases == {"prepare", "orchestrator", "tester", "escalation"}
         assert agent.opened == []
 
+        # Cancel ends the run as cancelled, not failed.
+        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+        cancelled = await store.get_run(run.id)
+        assert cancelled is not None
+        assert cancelled.status is RunStatus.CANCELLED
+        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
 
-async def test_an_implementer_change_at_a_test_path_fails_the_run(
+
+async def test_an_implementer_change_at_a_test_path_escalates(
     settings: Settings,
 ) -> None:
     """The implementer's side of the barrier, enforced on real changes.
 
     The implementer's changed files are derived from the workspace — never
-    reported — and a derived change at a declared test path fails the run
-    loudly: the tests are the tester's, and no file change may cross the
-    barrier even when the tool denies were bypassed.
+    reported — and a derived change at a declared test path is never
+    accepted: the first violation escalates to the human at once, with
+    nothing counted, even when the tool denies were bypassed.
     """
     settings.ensure_dirs()
     store = Store(settings.db_path)
@@ -843,31 +865,42 @@ async def test_an_implementer_change_at_a_test_path_fails_the_run(
         assert claimed is not None
         await runner.execute(claimed)
 
-        failed = await store.get_run(run.id)
-        assert failed is not None
-        assert failed.status is RunStatus.FAILED
-        assert "tests/test_greeting.py" in (failed.error or "")
-        assert "tests/**" in (failed.error or "")
+        paused = await store.get_run(run.id)
+        assert paused is not None
+        assert paused.status is RunStatus.NEEDS_INPUT
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["escalation"]
+        assert pending[0].payload["origin"] == "view_violation"
+        assert "tests/test_greeting.py" in (pending[0].body or "")
+        assert "tests/**" in (pending[0].body or "")
 
-        # The failure belongs to the code round: nothing was committed and
-        # no interrupt was left open.
+        snapshot = await runner.graph.aget_state(
+            {"configurable": {"thread_id": run.id}}
+        )
+        assert (snapshot.values or {}).get("attempts", 0) == 0
+        assert (snapshot.values or {}).get("implementer_rounds", 0) == 0
+        violation = (snapshot.values or {}).get("view_violation")
+        assert violation is not None
+        assert violation.role == "implementer"
+        assert violation.offenders == ["tests/test_greeting.py"]
+
         events = await store.list_events(run.id)
         phases = {
             event.data.get("phase") for event in events if event.type == "phase.started"
         }
-        assert phases == {"prepare", "orchestrator", "tester", "implementer"}
+        assert phases == {"prepare", "orchestrator", "tester", "implementer", "escalation"}
         assert "commit" not in phases
-        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
 
 
-async def test_a_rogue_write_before_a_question_is_caught_too(
+async def test_a_rogue_write_before_a_question_escalates_too(
     settings: Settings,
 ) -> None:
     """A round that only asks is guarded the same way.
 
     The question path diffs the workspace too: a rogue write made before
     the agent asks its question cannot slip through unattributed — the
-    guard fires on the real file change, exactly as on a done round.
+    guard fires on the real file change, exactly as on a done round, and
+    escalates to the human instead of failing the run.
     """
     settings.ensure_dirs()
     store = Store(settings.db_path)
@@ -905,11 +938,101 @@ async def test_a_rogue_write_before_a_question_is_caught_too(
         assert claimed is not None
         await runner.execute(claimed)
 
-        failed = await store.get_run(run.id)
-        assert failed is not None
-        assert failed.status is RunStatus.FAILED
-        assert "src/demo/rogue.py" in (failed.error or "")
-        # The run died at the testing phase — the question never paused it.
+        paused = await store.get_run(run.id)
+        assert paused is not None
+        assert paused.status is RunStatus.NEEDS_INPUT
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["escalation"]
+        assert pending[0].payload["origin"] == "view_violation"
+        assert "src/demo/rogue.py" in (pending[0].body or "")
+        # The question never paused the run; the violation did.
+        assert agent.opened == []
+
+
+async def test_a_view_violation_escalation_continue_is_surgical(
+    settings: Settings,
+) -> None:
+    """A view-violation Continue clears only that flag, like a conflict.
+
+    Every violation is the human's to judge: nothing is counted, the
+    offending files stay in place, and the orchestrator gets another round
+    to direct them away. Cancel ends the run as cancelled, not failed.
+    """
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    recorder = EventRecorder(store, EventBus())
+
+    class RepeatRogue(FakeAgent):
+        writes = 0
+
+        async def send(self, handle, *, request, emit):
+            await super().send(handle, request=request, emit=emit)
+            self.writes += 1
+            rogue = request.workspace / "tests" / "test_greeting.py"
+            rogue.write_text(f"rogue {self.writes}\n", encoding="utf-8")
+            await self._log(emit, f"Writing {rogue.relative_to(request.workspace)}")
+            return AgentDone(
+                agent=self.agent,
+                text="Implemented the requested change.",
+                payload=AgentResultDone(
+                    agent=self.agent, summary="Implemented the requested change"
+                ),
+            )
+
+    orchestrator = FakeOrchestratorAgent(
+        settings,
+        delegate={"role": "implementer", "brief": "Implement inside the source view."},
+    )
+    agent = RepeatRogue(settings, ask=False)
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings,
+            store,
+            recorder,
+            agent,
+            checkpointer,
+            orchestrator=orchestrator,
+        )
+        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["escalation"]
+        assert pending[0].payload["origin"] == "view_violation"
+        snapshot = await runner.graph.aget_state(
+            {"configurable": {"thread_id": run.id}}
+        )
+        assert (snapshot.values or {}).get("attempts", 0) == 0
+        assert (snapshot.values or {}).get("implementer_rounds", 0) == 0
+        assert (snapshot.values or {}).get("view_violation") is not None
+
+        # Continue re-enters the orchestrator; the still-roguish implementer
+        # violates again, so the human is asked again with nothing counted.
+        await store.answer_interrupt(run.id, pending[0].id, "Continue")
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert [item.kind.value for item in pending] == ["escalation"]
+        assert pending[0].payload["origin"] == "view_violation"
+        snapshot = await runner.graph.aget_state(
+            {"configurable": {"thread_id": run.id}}
+        )
+        assert (snapshot.values or {}).get("attempts", 0) == 0
+        assert (snapshot.values or {}).get("implementer_rounds", 0) == 0
+        assert (snapshot.values or {}).get("view_violation") is not None
+
+        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
+        resumed = await store.claim_next()
+        assert resumed is not None
+        await runner.execute(resumed)
+        cancelled = await store.get_run(run.id)
+        assert cancelled is not None
+        assert cancelled.status is RunStatus.CANCELLED
         assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
 
 
@@ -1039,26 +1162,50 @@ async def test_unshaped_delegate_decisions_fail_the_run(settings: Settings) -> N
             assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
 
 
-async def test_an_implementer_brief_naming_a_test_path_fails_the_run(
+async def test_an_implementer_brief_naming_a_test_path_is_relayed(
     settings: Settings,
 ) -> None:
-    """An implementer brief may never leak a declared test path.
+    """Path mentions in a brief are pointers, not content leaks.
 
-    The orchestrator sees the full repository and knows the declared test
-    paths, but the implementer's view denies them. A brief that names one
-    fails the run loudly at `orchestrator`, before the implementer's session
-    can read it.
+    The orchestrator sees the full repository and may name declared test
+    paths in an implementer brief (or source paths in a tester brief). Only
+    file *content* is gated by the role views, so mentioning a test path does
+    not fail the run or park it on the human.
     """
     settings.ensure_dirs()
     store = Store(settings.db_path)
     await store.init()
     recorder = EventRecorder(store, EventBus())
-    orchestrator = FakeOrchestratorAgent(
-        settings,
-        delegate={
-            "role": "implementer",
-            "brief": "Update tests/test_greeting.py to cover the new behavior.",
-        },
+    brief = "Update tests/test_greeting.py to cover the new behavior."
+
+    class OnceThenCommit(FakeOrchestratorAgent):
+        calls = 0
+
+        async def send(self, handle, *, request, emit):
+            self.calls += 1
+            if self.calls == 1:
+                return await super().send(handle, request=request, emit=emit)
+            await self._log(emit, "The work is done; committing it.")
+            return AgentDone(
+                agent=AgentRole.ORCHESTRATOR,
+                text="Committing the relay's work.",
+                payload=AgentResultDone(
+                    agent=AgentRole.ORCHESTRATOR,
+                    summary="Committed the relay's work",
+                    delegate=DelegateDecision(
+                        role="commit",
+                        commit=CommitDecision(
+                            message="Add the report module",
+                            version="patch",
+                            mr_title="Add the report module",
+                            mr_description="The relay's completed work.",
+                        ),
+                    ),
+                ),
+            )
+
+    orchestrator = OnceThenCommit(
+        settings, delegate={"role": "implementer", "brief": brief}
     )
     agent = FakeAgent(settings, ask=False)
 
@@ -1076,17 +1223,11 @@ async def test_an_implementer_brief_naming_a_test_path_fails_the_run(
         assert claimed is not None
         await runner.execute(claimed)
 
-        failed = await store.get_run(run.id)
-        assert failed is not None
-        assert failed.status is RunStatus.FAILED
-        assert "test path" in (failed.error or "")
-        assert "tests/test_greeting.py" in (failed.error or "")
-        events = await store.list_events(run.id)
-        phases = {
-            event.data.get("phase") for event in events if event.type == "phase.started"
-        }
-        assert phases == {"prepare", "orchestrator"}
-        assert agent.opened == []
+        finished = await store.get_run(run.id)
+        assert finished is not None
+        assert finished.status is RunStatus.SUCCEEDED
+        assert agent.sent_briefs == [brief]
+        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
 
 
 async def test_a_commit_decision_during_an_unresolved_conflict_escalates(

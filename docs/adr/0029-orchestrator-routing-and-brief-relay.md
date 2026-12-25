@@ -48,9 +48,9 @@ prepare → orchestrator → tester → orchestrator → implementer → commit 
   done payload carries `delegate` — `role` (`tester` or `implementer`) and a
   non-empty `brief`. An unshaped decision,
   an unknown role, or a blank brief fails the run loudly instead of routing with
-  missing content. A brief bound for the implementer that names a declared test
-  path also fails the run loudly: the implementer cannot see those paths, so an
-  implementer brief must not name one.
+  missing content. A brief may name paths (including declared test paths for the
+  implementer or source paths for the tester) to point at relevant locations;
+  only file *content* is gated by the role view, not path mentions in the brief.
 - **TDD order and one delegate per round.** The orchestrator delegates to the
   tester before the implementer on a fresh change: `orchestrator → tester →
   orchestrator → implementer`. Each node's decision names one delegate; when both must act,

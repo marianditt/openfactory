@@ -119,7 +119,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
-import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -153,6 +152,7 @@ from ..models import (
     GATE_DESTRUCTIVE,
     CheckSpec,
     EscalationOrigin,
+    ViewViolation,
 )
 from ..store import Store
 from ..views import is_factory_path, projected_paths, role_view
@@ -170,8 +170,6 @@ PR_REVIEW_CHOICES = [PR_REVIEW_APPROVE, PR_REVIEW_REJECT, PR_REVIEW_LEAVE_OPEN]
 # Which listed choices perform a destructive action. The cockpit styles
 # exactly these as danger buttons — it never guesses from the label text.
 PR_REVIEW_DESTRUCTIVE = [PR_REVIEW_REJECT]
-
-_PATH_TOKEN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./\-]*")
 
 _REPORT_IN_EVENT = 2000
 
@@ -242,33 +240,6 @@ def _raise_failure(role: str, failure: AgentFailure) -> None:
     if failure.status == "rate_limited":
         raise RuntimeError(failure.error or f"the {role} stayed rate-limited; try again later")
     raise RuntimeError(failure.error or f"the {role} failed")
-
-
-def _implementer_brief_test_path(brief: str, workspace: Path) -> str | None:
-    """The declared test path an implementer brief names, if any.
-
-    The orchestrator may read the whole repository and knows the declared
-    test paths, but the implementer's view hides them all: relaying a brief
-    that names one would leak a path the implementer must not see or touch.
-    Every path-like token in the brief is checked against the implementer's
-    role view, and so is the literal prefix of every declared test glob.
-    """
-    view = role_view(AgentRole.IMPLEMENTER, parse_layout(workspace))
-    if not view.deny:
-        return None
-    for token in _PATH_TOKEN.findall(brief):
-        candidate = token.strip("./")
-        if "/" not in candidate and not candidate.endswith(
-            (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".test", ".spec")
-        ):
-            continue
-        if view.owns(candidate) is None:
-            return candidate
-    for glob in view.deny:
-        literal = glob.split("*", 1)[0].rstrip("/")
-        if len(literal) >= 3 and literal in brief:
-            return literal
-    return None
 
 
 @dataclass
@@ -607,10 +578,10 @@ def build_graph(deps: GraphDeps, checkpointer):
         structured commit instruction crosses toward `commit`. Its listing
         is the full view, recomputed from the live workspace every round,
         so it sees the code base as it stands — including the tester's and
-        the implementer's changes. An unshaped decision or an implementer
-        brief naming a declared test path fails the run loudly; a `commit`
-        decision while a rebase conflict is unresolved is never executed —
-        the round is uncounted and escalates to the human at once.
+        the implementer's changes. An unshaped decision fails the run
+        loudly; a `commit` decision while a rebase conflict is unresolved
+        is never executed — the round is uncounted and escalates to the
+        human at once.
         """
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Routing the round", {"phase": "orchestrator"})
@@ -664,14 +635,6 @@ def build_graph(deps: GraphDeps, checkpointer):
 
         decision = _validate_done(result).delegate
         assert decision is not None
-        if decision.role == AgentRole.IMPLEMENTER:
-            offender = _implementer_brief_test_path(decision.brief, workspace)
-            if offender:
-                raise RuntimeError(
-                    "the orchestrator's implementer brief named a declared "
-                    f"test path ({offender}); declared test paths are outside "
-                    "the implementer's view and must never be relayed to it"
-                )
         updates: RunState = {
             "agent_handles": handles,
             "repo_context": repo_context,
@@ -687,6 +650,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             "check_stage": None,
             "review_feedback": None,
             "delegate_result": None,
+            "view_violation": None,
             # `conflict_report` stays in state through the delegate's
             # resolution round: `after_implementer` / `after_tester` use it to
             # route back to `rebase`, which continues the stopped rebase and
@@ -752,9 +716,10 @@ def build_graph(deps: GraphDeps, checkpointer):
         this same session. The round's changed files are never the agent's
         to report: the node diffs the workspace before and after the round,
         validates every derived change against the declared test globs — a
-        path outside them fails the run loudly, naming it — and a round that
-        only asks is guarded the same way, so a rogue write before the
-        question cannot slip through unattributed. Every done round reports
+        path outside them is never accepted and escalates to the human at
+        once, with nothing counted, naming it — and a round that only asks
+        is guarded the same way, so a rogue write before the question cannot
+        slip through unattributed. Every done round reports
         back to the orchestrator: its summary — the context the hub and any
         follow-up round need — beside the derived changed paths.
         """
@@ -789,15 +754,29 @@ def build_graph(deps: GraphDeps, checkpointer):
         # the tree, and this re-read happens mid-run, while the run
         # itself is changing the tree. The declared test globs decide what
         # the tester may change — anything else, derived from the
-        # workspace rather than reported, fails the run loudly.
+        # workspace rather than reported, is never accepted: the round is
+        # uncounted and escalates to the human at once.
         offenders, bounds = _view_offenders(workspace, AgentRole.TESTER, changed)
         if offenders:
-            declared = ", ".join(bounds) or "none declared"
-            raise RuntimeError(
-                "the tester's changes must match a declared test glob; "
-                f"outside them: {', '.join(offenders)} "
-                f"(declared test globs: {declared})"
+            await emit(
+                run_id,
+                "phase.finished",
+                "Changes refused — outside the tester's view",
+                {"phase": "tester", "status": "view_violation", "offenders": offenders},
             )
+            return {
+                "agent_handles": handles,
+                "answer": None,
+                "question": None,
+                "question_agent": None,
+                "brief": None,
+                "delegate": None,
+                "view_violation": ViewViolation(
+                    role=str(AgentRole.TESTER),
+                    offenders=offenders,
+                    bounds=list(bounds),
+                ),
+            }
         if isinstance(result, AgentQuestion):
             await emit(
                 run_id,
@@ -875,7 +854,8 @@ def build_graph(deps: GraphDeps, checkpointer):
         its view. Like the tester, the round's changed files are never the
         agent's to report — the node diffs the workspace before and after
         the round, and a derived change at a declared test path (or any
-        path outside the implementer's view) fails the run loudly; a round
+        path outside the implementer's view) is never accepted and
+        escalates to the human at once, with nothing counted; a round
         that only asks is guarded the same way. Every done round reports
         back to the orchestrator — its summary, the context the hub and
         any follow-up round need, beside the derived changed paths — and
@@ -915,17 +895,32 @@ def build_graph(deps: GraphDeps, checkpointer):
         changed = _inventory_changes(before, _workspace_inventory(workspace))
         # The barrier's backstop on real file changes: no derived change
         # may sit at a declared test path — the tests are the tester's,
-        # and the implementer's view denies every one of them.
+        # and the implementer's view denies every one of them. Such a
+        # change is never accepted: the round is uncounted and escalates
+        # to the human at once.
         offenders, bounds = _view_offenders(
             workspace, AgentRole.IMPLEMENTER, changed
         )
         if offenders:
-            declared = ", ".join(bounds) or "none declared"
-            raise RuntimeError(
-                "the implementer's changes must stay inside its view; at "
-                f"declared test paths: {', '.join(offenders)} "
-                f"(declared test globs: {declared})"
+            await emit(
+                run_id,
+                "phase.finished",
+                "Changes refused — outside the implementer's view",
+                {"phase": "implementer", "status": "view_violation", "offenders": offenders},
             )
+            return {
+                "agent_handles": with_handle(state, AgentRole.IMPLEMENTER, handle),
+                "answer": None,
+                "question": None,
+                "question_agent": None,
+                "brief": None,
+                "delegate": None,
+                "view_violation": ViewViolation(
+                    role=str(AgentRole.IMPLEMENTER),
+                    offenders=offenders,
+                    bounds=list(bounds),
+                ),
+            }
         await emit(
             run_id,
             "phase.finished",
@@ -1335,13 +1330,14 @@ def build_graph(deps: GraphDeps, checkpointer):
 
     async def escalation(state: RunState) -> RunState:
         """A failure loop reached its bound, or the orchestrator ignored a
-        conflict: the human decides.
+        conflict, or a delegate crossed its role view: the human decides.
 
         The node is a real phase with its own events, and its interrupt
         names its `origin` — the failing gate's stage label, the reviewer,
         the rebase conflicts, the relay that kept delegating without
-        committing, or the orchestrator that tried to commit past an
-        unresolved conflict — carrying that loop's failure feedback. That
+        committing, the orchestrator that tried to commit past an
+        unresolved conflict, or a delegate whose real file changes crossed
+        its role view — carrying that loop's failure feedback. That
         is deliberately nothing like a clarify's routing: an escalation
         parks the whole run on one decision, never one role's session. The
         answer is one of the listed choices (buttons in the cockpit; the
@@ -1355,10 +1351,11 @@ def build_graph(deps: GraphDeps, checkpointer):
         just as a below-bound loop would, then the amended commit moves
         through rebase → checks → tests → reviewer again. No feedback is
         synthesized and no relay is statically selected: the orchestrator
-        decides. The one surgical exception is a `conflict_ignored`
-        Continue: the decision was about the conflict, not about buying
-        another batch of attempts, so only the violation flag clears and
-        the counters keep their counts. Cancel ends the run as cancelled
+        decides. The surgical exception is a violation Continue
+        (`conflict_ignored` or `view_violation`): the decision was about
+        the violation, not about buying another batch of attempts, so only
+        the violation flag clears and the counters keep their counts.
+        Cancel ends the run as cancelled
         at escalation, which keeps it eligible to resume later for
         verification only.
         """
@@ -1377,7 +1374,31 @@ def build_graph(deps: GraphDeps, checkpointer):
             "prompt": True,
         }
         conflict = state.get("conflict_report")
-        if state.get("conflict_ignored"):
+        violation = state.get("view_violation")
+        if violation is not None:
+            # A delegate's derived changes crossed its role view: source
+            # content from the tester, test content from the implementer.
+            # First violation, nothing counted: the offending files are
+            # still in the workspace, and the human decides whether the
+            # orchestrator gets another round to direct their removal.
+            origin = EscalationOrigin.VIEW_VIOLATION
+            paths = ", ".join(violation.offenders) or "(none reported)"
+            bounds = ", ".join(violation.bounds) or "none declared"
+            payload["title"] = f"The {violation.role} crossed its role view"
+            payload["question"] = (
+                f"The {violation.role} changed files outside its view — "
+                "test content and source content must not cross roles. "
+                "Nothing was committed and no round was counted. Continue "
+                "with the orchestrator (it should direct the offending "
+                "changes away), or cancel the run?\n\n"
+                f"Offending paths: {paths}\n\n"
+                f"Role bounds ({violation.role}): {bounds}"
+            )
+            cancel_detail = (
+                f"the {violation.role} changed files outside its view "
+                f"({paths})"
+            )
+        elif state.get("conflict_ignored"):
             # The orchestrator tried to commit past an unresolved conflict.
             # First violation, nothing counted: the conflict is still in
             # place, and the human decides whether the orchestrator gets
@@ -1494,6 +1515,15 @@ def build_graph(deps: GraphDeps, checkpointer):
             # and the human's optional note reaches the next round.
             return {
                 "conflict_ignored": False,
+                "answer": human_prompt,
+            }
+        if origin is EscalationOrigin.VIEW_VIOLATION:
+            # Surgical, like the conflict violation: the offending files
+            # stay in the workspace for the orchestrator to direct away,
+            # nothing is counted, and the human's optional note reaches
+            # the next round.
+            return {
+                "view_violation": None,
                 "answer": human_prompt,
             }
         # The orchestrator re-delegates from its own session's context; the
@@ -1745,6 +1775,8 @@ def build_graph(deps: GraphDeps, checkpointer):
         ) > settings.attempts
 
     def after_tester(state: RunState) -> str:
+        if state.get("view_violation"):
+            return "escalation"
         if state.get("question"):
             return "clarify"
         # The relay's own bound: too many tester rounds since the last
@@ -1757,6 +1789,8 @@ def build_graph(deps: GraphDeps, checkpointer):
         return "rebase" if state.get("conflict_report") else "orchestrator"
 
     def after_implementer(state: RunState) -> str:
+        if state.get("view_violation"):
+            return "escalation"
         if state.get("question"):
             return "clarify"
         if _delegate_rounds_exhausted(state):

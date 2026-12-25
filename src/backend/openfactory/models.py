@@ -113,6 +113,24 @@ class EscalationOrigin(StrEnum):
     # unresolved. Committing past a conflict is never executed: the first
     # such violation escalates at once, with nothing counted.
     CONFLICT_IGNORED = "conflict_ignored"
+    # A delegate's real file changes crossed its role view: test content
+    # from the implementer or source content from the tester. The changes
+    # are never accepted: the first violation escalates at once, with
+    # nothing counted.
+    VIEW_VIOLATION = "view_violation"
+
+
+class ViewViolation(BaseModel):
+    """One delegate's derived changes outside its role view.
+
+    The graph derives the changes from the workspace diff — the agent never
+    reports them — and carries this small record into the escalation, where
+    the human judges what to do next.
+    """
+
+    role: str
+    offenders: list[str]
+    bounds: list[str]
 
 
 class RunCreate(BaseModel):

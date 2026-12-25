@@ -304,14 +304,17 @@ OPENFACTORY_RESULT: {"status":"done","approved":false,"feedback":{"tester":"…"
   `implementer`, or `commit`; a delegate decision needs a non-empty brief and a commit
   decision needs its complete commit payload (message, version, merge-request title and
   description) — an unshaped decision fails the run
-  loudly. An implementer brief naming a declared test path also fails the run
-  loudly, and a `commit` decision while a rebase conflict is unresolved is never
+  loudly. A brief may name relevant paths (including declared test paths for the
+  implementer or source paths for the tester); only file *content* is gated by the
+  role views. A `commit` decision while a rebase conflict is unresolved is never
   executed — it escalates to the human instead of committing past the conflict.
 - The delegates never report changed files: their `done` payload is the summary alone,
   and the factory derives the round's changed paths from the workspace's before/after
   diff — validated against the acting role's view (the tester's paths must match a
-  declared test glob; none of the implementer's may) and relayed to the orchestrator
-  beside the summary as the round's `DelegateResult`. The summary is the agent's
+  declared test glob; none of the implementer's may). A derived change outside the
+  role's view is never accepted: the round is uncounted and escalates to the human at
+  once with origin `view_violation`, rather than failing the run. Accepted paths are
+  relayed to the orchestrator beside the summary as the round's `DelegateResult`. The summary is the agent's
   context for the orchestrator and any follow-up round: what changed, what still needs
   attention, what the next delegate should know.
 - The reviewer's rejection needs both sections (`tester`, `implementer`); each is
@@ -405,8 +408,8 @@ reach a delegate — only the orchestrator's brief does.
 Failed gates, reviewer rejections, and stopped rebases all spend one attempt on the shared
 `OPENFACTORY_ATTEMPTS` counter (default 5); a clarifying question never does. When the bound
 is reached, the `escalation` node pauses on an `escalation` interrupt whose payload names
-the failing loop's `origin` — `checks`, `tests`, `reviewer`, `conflicts`, `delegates`, or
-`conflict_ignored` — and offers
+the failing loop's `origin` — `checks`, `tests`, `reviewer`, `conflicts`, `delegates`,
+`conflict_ignored`, or `view_violation` — and offers
 **Continue** (resetting every counter and re-entering `orchestrator` with the same failure
 context) or **Cancel** (which ends the run as `cancelled`), optionally beside the human's
 free-text note for the orchestrator: recorded on the interrupt and delivered to the
@@ -416,7 +419,9 @@ bounded the same way: more calls to either delegate than the bound without a com
 escalates with origin `delegates`. And a `commit` decision that ignores an unresolved
 conflict is never executed: the first violation escalates at once with origin
 `conflict_ignored`, uncounted — its Continue is surgical, clearing only the violation flag
-while the counters keep their counts.
+while the counters keep their counts. A delegate whose real file changes cross its role
+view escalates the same way, at once and uncounted, with origin `view_violation`; its
+Continue clears only the violation flag with the offending files still in place.
 
 Where the checks come from (the repository's saved config first, by name):
 

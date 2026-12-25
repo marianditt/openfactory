@@ -61,7 +61,9 @@ prepare → orchestrator ⇄ {tester, implementer} → commit → rebase → che
   commits) and the derived set is the authority, validated against the
   acting role's view on done rounds and question rounds alike: every path
   the tester changed must match a declared test glob, and none of the
-  implementer's may — a violation fails the run loudly, naming the path.
+  implementer's may — a violation is never accepted: the round is uncounted
+  and escalates to the human at once with origin `view_violation`, naming the
+  path, rather than failing the run.
   The one exception to the return keeps the rebase safe: a conflict
   resolution round ends by continuing the stopped rebase directly (the
   automation stages the resolutions).

@@ -22,6 +22,7 @@ from ..models import (
     IssueLink,
     PlanProposal,
     ReviewFeedback,
+    ViewViolation,
 )
 
 
@@ -121,6 +122,12 @@ class RunState(TypedDict, total=False):
     # escalation at once — first violation, nothing counted — and the
     # human's Continue clears it with the conflict still in place.
     conflict_ignored: bool
+    # A delegate's derived file changes crossed its role view (source
+    # content from the tester, test content from the implementer). The
+    # round is never accepted: the violation routes straight to the
+    # escalation at once — nothing counted — and the human's Continue
+    # clears only this flag with the offending files still in place.
+    view_violation: ViewViolation | None
     # Automatic loop-backs since the run began or the human last chose
     # Continue: failed checks, failed tests, reviewer rejections, and stopped
     # rebases all count. Reaching `attempts` asks the human. A clarifying

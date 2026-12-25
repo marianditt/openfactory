@@ -188,11 +188,12 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    message, `patch`/`minor`/`major` version impact, merge-request title and
    description) that the automation, never an agent, applies. The orchestrator
    routes and relays only — it never authors architecture, acceptance criteria,
-   code, or tests. An unshaped decision or an implementer brief naming a declared
-   test path fails the run loudly. A `commit` decision while a rebase conflict
-   is unresolved is never executed: the round is uncounted and escalates to the
-   human at once (origin `conflict_ignored`) — the conflict stays in place for
-   the orchestrator to delegate properly. A fresh change delegates to the tester
+   code, or tests. An unshaped decision fails the run loudly. A brief may name
+   relevant paths (including test or source paths) as pointers; only file
+   content is gated by role views, not path mentions. A `commit` decision while
+   a rebase conflict is unresolved is never executed: the round is uncounted and
+   escalates to the human at once (origin `conflict_ignored`) — the conflict
+   stays in place for the orchestrator to delegate properly. A fresh change delegates to the tester
    first, then to the implementer, on TDD order; when both delegates' work is
    complete, the orchestrator commits it. Raw reports and delegate results
    reach only the orchestrator, the human's decision, and the event stream.
@@ -202,8 +203,9 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    repository listing carries only those paths, so no source crosses into its session.
    Its changed files are never its to report: the node diffs the workspace before and
    after the round (factory-managed furniture excluded) and validates the derived set
-   against the declared test globs — a path outside them fails the run loudly, naming
-   it — and a round that only asks is guarded the same way, so a rogue write before
+   against the declared test globs — a path outside them is never accepted and
+   escalates to the human at once, uncounted, naming it — and a round that only asks
+   is guarded the same way, so a rogue write before
    the question cannot slip through. The tests ride the run's single commit like any
    other workspace change, and every completed round reports back to `orchestrator`:
    its summary — the context the hub and any follow-up round need — beside the
@@ -215,8 +217,8 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    to its tools, and never named by a gate report (see the security model). Its prompt carries
    only the brief; the orchestrator's and tester's conversations never cross roles with it.
    Its changed files are derived from the same before/after diff — never reported — and a
-   derived change at a declared test path (outside its view) fails the run loudly, the
-   mirror of the tester's guard. Like the tester, every completed round returns to
+   derived change at a declared test path (outside its view) escalates to the human at
+   once, uncounted, the mirror of the tester's guard. Like the tester, every completed round returns to
    `orchestrator` with its summary and the derived changed paths — the implementer never
    commits its own work; the orchestrator decides when the relay's work is complete.
 8. Any relay agent — orchestrator, tester, implementer, or reviewer — may ask **at most one
@@ -261,7 +263,8 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       with the human and the event stream.
     - When the shared `attempts` counter reaches `OPENFACTORY_ATTEMPTS` (default 5), an
       `escalation` node — a real phase with its own events — raises an interrupt carrying the loop's `origin` —
-      `checks`, `tests`, `reviewer`, `conflicts`, `delegates`, or `conflict_ignored` — and that loop's failure feedback,
+      `checks`, `tests`, `reviewer`, `conflicts`, `delegates`, `conflict_ignored`, or
+      `view_violation` — and that loop's failure feedback,
       offering **Continue** or **Cancel**, optionally beside the human's free-text note for the
       orchestrator (recorded on the interrupt, delivered to the orchestrator's next round on
       Continue). Every automatic loop-back counts: a failed gate,
@@ -272,13 +275,17 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       loop the relay forever. The per-role counters reset the moment the orchestrator chooses
       `commit`. A `commit` decision that ignores an unresolved rebase conflict is never
       executed: the first violation escalates at once with origin `conflict_ignored`,
-      with nothing counted.
+      with nothing counted. A delegate's derived file changes outside its role view (source
+      content from the tester, test content from the implementer) are never accepted either:
+      the first such violation escalates at once with origin `view_violation`, with nothing
+      counted.
       Continue behaves as if the human were not in the loop: every counter resets and the run
       re-enters `orchestrator` with the already-sanitized report or the reviewer's own sections,
-      then the amended commit moves through rebase → checks → tests → reviewer again. The one
-      surgical exception is a `conflict_ignored` Continue — only the violation flag clears,
-      the counters keep their counts, and the conflict stays in place for the orchestrator to
-      delegate. Cancel ends the run as `cancelled`, not `failed`.
+      then the amended commit moves through rebase → checks → tests → reviewer again. The
+      surgical exception is a violation Continue (`conflict_ignored` or `view_violation`) —
+      only the violation flag clears, the counters keep their counts, and the offending
+      conflict or files stay in place for the orchestrator to direct away. Cancel ends the
+      run as `cancelled`, not `failed`.
     - A run cancelled at that decision can later be **resumed for verification only**
       (`POST /api/runs/{id}/resume-verification`, the cockpit's **Resume checks** button): the
       checkpointed thread re-enters at `rebase` *as if `commit` had just finished*, so the run
@@ -428,7 +435,7 @@ All human input is an interrupt with a `kind`:
 | --- | --- | --- | --- |
 | `clarify` | any relay agent — orchestrator, tester, implementer, or reviewer — via the `clarify` node | question, `agent` (who asked), `return_to` (the asking role's node) | free-text answer, returned to the asking agent's own session |
 | `agent_question` | the planner (plan workflow's interview) | question text | free-text answer (consumed by the agent) |
-| `escalation` | the implement workflow's `escalation` node | the failing loop's `origin` (`checks`, `tests`, `reviewer`, `conflicts`, `delegates`, or `conflict_ignored`) with its failure feedback, and the optional-note flag | choice buttons + optional note |
+| `escalation` | the implement workflow's `escalation` node | the failing loop's `origin` (`checks`, `tests`, `reviewer`, `conflicts`, `delegates`, `conflict_ignored`, or `view_violation`) with its failure feedback, and the optional-note flag | choice buttons + optional note |
 | `plan_confirm` | the plan workflow's `confirm` node | the proposed plan, rendered as the question | choice buttons only |
 | `pr_review` | the `pr_review` node | PR link/number, summary, branch + choices | approve+merge / reject+close / leave open buttons |
 
@@ -443,7 +450,7 @@ The escalation decision is the one place the implement workflow hands the loop t
 Failed gates, reviewer rejections, and stopped rebases all spend one attempt on the same counter;
 when it reaches `OPENFACTORY_ATTEMPTS` (default 5), the `escalation` node raises an `escalation`
 whose payload names the loop's `origin` — `checks`, `tests`, `reviewer`, `conflicts`,
-`delegates`, or `conflict_ignored` — and offers **Continue** or **Cancel** (Cancel is the
+`delegates`, `conflict_ignored`, or `view_violation` — and offers **Continue** or **Cancel** (Cancel is the
 destructive choice), optionally beside the human's free-text note for the orchestrator: the
 note is recorded on the interrupt and delivered to the orchestrator's next round when the
 choice is Continue — the human's guidance for how the relay should proceed, never a
@@ -455,6 +462,9 @@ forever. A `commit` decision that ignores an unresolved rebase conflict is never
 and never fails the run: the first violation escalates at once with origin
 `conflict_ignored`, uncounted, and the human's Continue clears only the violation flag —
 the surgical exception to the full counter reset every other origin's Continue takes.
+A delegate whose derived changes cross its role view is never accepted either: the first
+violation escalates at once with origin `view_violation`, uncounted, with the same surgical
+Continue.
 Continue behaves as if the human
 were not in the loop: every counter resets and the relay re-runs, then the amended commit moves
 through rebase → checks → tests → reviewer again — the same cycle with the same rules, so
