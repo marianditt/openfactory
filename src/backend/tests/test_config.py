@@ -169,3 +169,19 @@ def test_relay_models_follow_the_connector_and_their_envs(
     assert compat.tester_model_id == "gpt-4o"
     assert compat.reviewer_model_id == "gpt-4.1"
     assert compat.planner_model_id == "gpt-4.1-mini"
+
+
+def test_every_mounted_directory_maps_to_its_host_path(tmp_path: Path) -> None:
+    """A containerized backend mounts views and sessions from the agents dir."""
+    settings = Settings(
+        _env_file=None,
+        workspaces_dir=tmp_path / "ws",
+        agents_dir=tmp_path / "agents",
+        host_workspaces_dir=Path("/host/ws"),
+        host_agents_dir=Path("/host/agents"),
+    )
+    assert settings.host_path_for(tmp_path / "ws" / "run") == Path("/host/ws/run")
+    assert settings.host_path_for(tmp_path / "agents" / "run" / "tester" / "view") == Path(
+        "/host/agents/run/tester/view"
+    )
+    assert settings.host_path_for(tmp_path / "other") == tmp_path / "other"

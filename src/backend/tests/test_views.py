@@ -18,14 +18,12 @@ from openfactory.agents.base import AgentRole
 from openfactory.layout import Layout, LayoutError, load_layout, parse_layout
 from openfactory.paths import MANIFEST_NAME
 from openfactory.views import (
-    COMMIT,
-    GATE,
-    CopyBack,
     ViewError,
     copy_back,
     is_factory_path,
     project,
     projected_paths,
+    repo_listing,
     role_view,
     workspace_scope,
 )
@@ -76,24 +74,15 @@ def test_every_role_gets_the_view_the_manifest_grants(tmp_path: Path) -> None:
     assert implementer.read_only is False
     assert implementer.include == ("**",)
     assert implementer.deny == ("tests/**", "src/demo/**/*_test.go")
-    assert not implementer.is_full()
     assert implementer.owns("tests/test_app.py") is None
     assert implementer.owns("src/demo/new_test.go") is None
     assert implementer.owns("src/demo/app.py") == "**"
     assert implementer.owns("README.md") == "**"
 
-    # The automation phases keep the full view: checks and commits judge
-    # the workspace exactly as it is.
-    for role in (GATE, COMMIT):
-        view = role_view(role, layout)
-        assert view.is_full()
-        assert view.read_only is False
-        assert view.include == ("**",)
-        assert view.deny == ()
-
     for role in (AgentRole.PLANNER, AgentRole.ORCHESTRATOR, AgentRole.REVIEWER):
         view = role_view(role, layout)
-        assert view.is_full()
+        assert view.include == ("**",)
+        assert view.deny == ()
         assert view.read_only is True
 
     with pytest.raises(ViewError, match="unknown factory role"):
@@ -133,7 +122,6 @@ def test_project_materializes_the_tester_view(tmp_path: Path) -> None:
 
     projection = project(root, layout, AgentRole.TESTER, target)
 
-    assert projection.full is False
     assert projection.view == target
     assert projection.content == (
         "tests/test_app.py",
@@ -157,17 +145,21 @@ def test_project_materializes_the_tester_view(tmp_path: Path) -> None:
     assert not (target / "README.md").exists()
 
 
-def test_full_views_project_the_workspace_itself(tmp_path: Path) -> None:
+def test_read_only_views_carry_everything_but_the_factorys_files(tmp_path: Path) -> None:
     root, layout = _workspace(tmp_path)
+    (root / "AGENTS.md").write_text("the repository's own instructions\n", encoding="utf-8")
 
-    # The read-only roles keep the unprojected workspace; the implementer
-    # no longer does — its view hides the tests, so it materializes.
     for role in (AgentRole.PLANNER, AgentRole.ORCHESTRATOR, AgentRole.REVIEWER):
-        projection = project(root, layout, role, tmp_path / "unused")
-        assert projection.full is True
-        assert projection.view == root
-        assert projection.content == ()
-        assert copy_back(projection) == CopyBack()
+        projection = project(root, layout, role, tmp_path / "views" / role)
+        assert projection.content == (
+            "README.md",
+            "src/demo/app.py",
+            "src/demo/util.py",
+            "tests/test_app.py",
+            "tests/unit/test_util.py",
+        )
+        assert (projection.view / MANIFEST_NAME).is_file()
+        assert not (projection.view / "AGENTS.md").exists()
 
 
 def test_project_materializes_the_implementer_view(tmp_path: Path) -> None:
@@ -183,7 +175,6 @@ def test_project_materializes_the_implementer_view(tmp_path: Path) -> None:
 
     projection = project(root, layout, AgentRole.IMPLEMENTER, target)
 
-    assert projection.full is False
     assert projection.view == target
     assert "README.md" in projection.content
     assert "src/demo/app.py" in projection.content
@@ -194,33 +185,7 @@ def test_project_materializes_the_implementer_view(tmp_path: Path) -> None:
     assert not (target / "tests" / "test_app.py").exists()
 
 
-def test_copy_back_rejects_a_test_path_from_the_implementer(tmp_path: Path) -> None:
-    """A test path the round smuggled into its view never crosses back.
-
-    The implementer's own directory could hold a file at a denied path
-    (nothing stopped the round from creating one there), but the merge
-    validates every changed path against the view *before* applying
-    anything — so the whole round is refused and the workspace keeps
-    the tester's tests exactly as they were.
-    """
-    root, layout = _workspace(tmp_path)
-    projection = project(root, layout, AgentRole.IMPLEMENTER, tmp_path / "views" / "implementer")
-
-    (projection.view / "src" / "demo" / "app.py").write_text("APP = 2\n", encoding="utf-8")
-    smuggled = projection.view / "tests" / "test_app.py"
-    smuggled.parent.mkdir(parents=True, exist_ok=True)
-    smuggled.write_text("from demo.app import APP  # smuggled\n", encoding="utf-8")
-
-    with pytest.raises(ViewError, match="outside them"):
-        copy_back(projection)
-
-    assert (root / "src" / "demo" / "app.py").read_text(encoding="utf-8") == "APP = 1\n"
-    assert (root / "tests" / "test_app.py").read_text(encoding="utf-8") == (
-        "from demo.app import APP\n"
-    )
-
-
-def test_copy_back_merges_only_owned_changes(tmp_path: Path) -> None:
+def test_copy_back_merges_the_rounds_changes(tmp_path: Path) -> None:
     root, layout = _workspace(tmp_path)
     projection = project(root, layout, AgentRole.TESTER, tmp_path / "views" / "tester")
 
@@ -234,10 +199,8 @@ def test_copy_back_merges_only_owned_changes(tmp_path: Path) -> None:
     )
     (projection.view / "tests" / "unit" / "test_util.py").unlink()
 
-    merged = copy_back(projection)
+    copy_back(projection)
 
-    assert sorted(merged.copied) == ["tests/test_app.py", "tests/unit/test_new.py"]
-    assert merged.deleted == ("tests/unit/test_util.py",)
     assert (root / "tests" / "test_app.py").read_text(encoding="utf-8").endswith(
         "# edited\n"
     )
@@ -247,26 +210,109 @@ def test_copy_back_merges_only_owned_changes(tmp_path: Path) -> None:
     assert (root / "src" / "demo" / "app.py").read_text(encoding="utf-8") == "APP = 1\n"
 
 
-def test_copy_back_fails_closed_on_a_path_outside_the_view(tmp_path: Path) -> None:
+def test_copy_back_shows_the_graph_a_change_outside_the_view(tmp_path: Path) -> None:
+    """The merge judges nothing: the graph's diff does, so it must see it all."""
     root, layout = _workspace(tmp_path)
     projection = project(root, layout, AgentRole.TESTER, tmp_path / "views" / "tester")
+    (projection.view / "src" / "demo" / "evil.py").write_text("EVIL = 1\n", encoding="utf-8")
 
-    # A change smuggled outside the view — the whole merge is refused, and
-    # the legitimate change beside it never lands either: nothing is applied.
-    # (The smuggled file hides inside the scaffolded directory the view
-    # itself created for the colocated glob.)
-    (projection.view / "tests" / "test_app.py").write_text("edited\n", encoding="utf-8")
-    smuggled = projection.view / "src" / "demo" / "evil.py"
-    smuggled.parent.mkdir(parents=True, exist_ok=True)
-    smuggled.write_text("EVIL = 1\n", encoding="utf-8")
+    copy_back(projection)
 
-    with pytest.raises(ViewError, match="outside them"):
+    assert (root / "src" / "demo" / "evil.py").is_file()
+
+
+def test_copy_back_replaces_a_directory_with_a_file_and_back(tmp_path: Path) -> None:
+    root, layout = _workspace(tmp_path)
+    projection = project(root, layout, AgentRole.TESTER, tmp_path / "views" / "tester")
+    (projection.view / "tests" / "unit" / "test_util.py").unlink()
+    (projection.view / "tests" / "unit").rmdir()
+    (projection.view / "tests" / "unit").write_text("now a file\n", encoding="utf-8")
+    (projection.view / "tests" / "test_app.py").unlink()
+    (projection.view / "tests" / "test_app.py").mkdir()
+    (projection.view / "tests" / "test_app.py" / "test_x.py").write_text("X = 1\n", encoding="utf-8")
+
+    copy_back(projection)
+
+    assert (root / "tests" / "unit").read_text(encoding="utf-8") == "now a file\n"
+    assert (root / "tests" / "test_app.py" / "test_x.py").is_file()
+
+
+def test_links_out_of_the_workspace_never_enter_a_view(tmp_path: Path) -> None:
+    """The repository is untrusted: its links may name any file on the host.
+
+    Following one would copy the backend's own file into the agent's view;
+    recreating it would let the agent read the container's secrets.
+    """
+    root, layout = _workspace(tmp_path)
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    (secret / "key").write_text("SECRET", encoding="utf-8")
+    (root / "file-link").symlink_to(secret / "key")
+    (root / "dir-link").symlink_to(secret)
+    (root / "chain").symlink_to("file-link")
+    (root / "loop").symlink_to("loop")
+    (root / "inner").symlink_to("src/demo/app.py")
+    (root / "inner-dir").symlink_to("src")
+
+    projection = project(root, layout, AgentRole.REVIEWER, tmp_path / "views" / "reviewer")
+
+    for name in ("file-link", "dir-link", "chain", "loop"):
+        assert name not in projection.content
+        assert not (projection.view / name).is_symlink()
+        assert not (projection.view / name).exists()
+    # Links that stay inside keep working, as links.
+    assert (projection.view / "inner").readlink() == Path("src/demo/app.py")
+    assert (projection.view / "inner-dir" / "demo" / "app.py").is_file()
+
+    # Nothing the view left out reads as a deletion, and nothing is followed.
+    copy_back(projection)
+    assert (root / "file-link").is_symlink()
+    assert (root / "dir-link").is_symlink()
+    assert (root / "inner").is_symlink()
+
+
+def test_copy_back_never_writes_outside_the_workspace(tmp_path: Path) -> None:
+    root, layout = _workspace(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "victim").write_text("untouched", encoding="utf-8")
+    (root / "dir-link").symlink_to(outside)
+    (root / "file-link").symlink_to(outside / "victim")
+
+    # A file where the workspace holds an outside link replaces the link.
+    projection = project(root, layout, AgentRole.IMPLEMENTER, tmp_path / "views" / "a")
+    (projection.view / "file-link").write_text("mine", encoding="utf-8")
+    copy_back(projection)
+    assert not (root / "file-link").is_symlink()
+    assert (outside / "victim").read_text(encoding="utf-8") == "untouched"
+
+    # A file below an outside directory link is refused, whole round first.
+    projection = project(root, layout, AgentRole.IMPLEMENTER, tmp_path / "views" / "b")
+    (projection.view / "README.md").write_text("changed", encoding="utf-8")
+    (projection.view / "dir-link").mkdir()
+    (projection.view / "dir-link" / "planted").write_text("x", encoding="utf-8")
+    with pytest.raises(ViewError, match="leave the workspace"):
+        copy_back(projection)
+    assert not (outside / "planted").exists()
+    assert (root / "README.md").read_text(encoding="utf-8") == "the repository readme\n"
+
+    # A link the round itself created is refused.
+    projection = project(root, layout, AgentRole.IMPLEMENTER, tmp_path / "views" / "c")
+    (projection.view / "planted-link").symlink_to("/etc/passwd")
+    with pytest.raises(ViewError, match="leave the workspace"):
         copy_back(projection)
 
-    assert (root / "tests" / "test_app.py").read_text(encoding="utf-8") == (
-        "from demo.app import APP\n"
-    )
-    assert not (root / "src" / "demo" / "evil.py").exists()
+
+def test_the_listing_never_follows_a_link_out_of_the_workspace(tmp_path: Path) -> None:
+    root, _layout = _workspace(tmp_path)
+    (tmp_path / "backend.env").write_text("TOKEN=hunter2", encoding="utf-8")
+    (root / "README.md").unlink()
+    (root / "README.md").symlink_to(tmp_path / "backend.env")
+
+    listing = repo_listing(root)
+
+    assert "hunter2" not in listing
+    assert "README.md" not in listing.split("README:")[0]
 
 
 def test_copy_back_never_crosses_factory_files(tmp_path: Path) -> None:
@@ -278,10 +324,8 @@ def test_copy_back_never_crosses_factory_files(tmp_path: Path) -> None:
     (projection.view / "opencode.json").write_text('{"tampered": true}\n', encoding="utf-8")
     (projection.view / MANIFEST_NAME).write_text("apps: {}\n", encoding="utf-8")
 
-    merged = copy_back(projection)
+    copy_back(projection)
 
-    assert merged.copied == ()
-    assert merged.deleted == ()
     assert (root / MANIFEST_NAME).read_text(encoding="utf-8").startswith(
         "apiVersion: openfactory/v1\n"
     )

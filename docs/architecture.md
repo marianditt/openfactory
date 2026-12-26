@@ -215,8 +215,8 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    return: it ends by continuing the stopped rebase directly (the automation stages
    the resolutions), so no commit can bypass an unresolved conflict.
 7. `implementer` — the **implementer** codes from its own relayed brief, behind the information
-   barrier: every declared test path is outside its view — excluded from its listing, denied
-   to its tools, and named by a gate report only as a path pointer, never as file content (see the security model). Its prompt carries
+   barrier: every declared test path is outside its view — excluded from its listing, absent
+   from its container, and named by a gate report only as a path pointer, never as file content (see the security model). Its prompt carries
    only the brief; the orchestrator's and tester's conversations never cross roles with it.
    Its changed files are derived from the same before/after diff — never reported — and a
    derived change at a declared test path (outside its view) escalates to the human at
@@ -531,15 +531,14 @@ The agents are untrusted. Layered controls:
     every round — they see every change, and their mutating tools are denied outright
     (`edit` on anything), so both read the full up-to-date workspace and never write a byte
     of it. Each role's prompt carries its own
-    listing, and the same declared globs become that role's OpenCode permission
-    `read`/`edit` denies — the implementer cannot even read a declared test path, and the
-    narrow views cannot read the manifest that names their bounds. The read-only roles —
-    the orchestrator, the reviewer, and the planner — have no mutating tool at all: `edit`
-    on anything, `shell` on anything, and the injected bulk filesystem tool are all denied
-    outright. The barrier's backstop runs on real file changes: each delegate round's
+    listing, and the container mounts a directory holding exactly that view, never the
+    workspace itself (ADR 0034): a declared test path does not exist for the implementer,
+    whatever its tools can do, and neither does the manifest that names it. Symlinks that lead
+    out of the workspace are left out. The read-only roles have no mutating tool at all: only
+    `read`, `glob`, and `grep` are allowed. After each send the round's changes are merged into
+    the workspace. The barrier's backstop runs on real file changes: each delegate round's
     changed files are derived from a before/after snapshot of the workspace (factory
-    furniture and git metadata excluded — the factory rewrites the bundle inside every
-    send, and git excludes those paths from the run's commits), and the derived set is
+    furniture and git metadata excluded), and the derived set is
     validated against the acting role's view — every path the tester changed must match a
     declared test glob, and no path the implementer changed may — on done rounds and
     question rounds alike, failing the run loudly by name. Gate reports cross the barrier
@@ -548,11 +547,11 @@ The agents are untrusted. Layered controls:
     it flags, and the filter fails closed. Nothing one agent says is visible to another —
     sessions are per (run, agent), a delegate's report-back reaches only the orchestrator, and
     reviewer feedback reaches the relay as one actionable section per role.
-7. **OpenCode permissions** — explicit deny for `shell` (the agent never runs
-   commands; the gate owns checks, the backend owns git), plus
-   `external_directory`, `.git/**`, factory-managed config, pushes, and
-   network tools. `--auto` resolves any remaining `ask` to allow, while
-   configured `deny` rules still win. The container and the git-dir split are
+7. **OpenCode permissions** — an allow-list: everything is denied, then `read`, `glob`, and
+   `grep` are allowed, plus `edit` and the bulk file tool for the implementer and the tester.
+   There is no shell (the gate owns checks, the backend owns git), no network tool, and no
+   tool a later OpenCode release adds; `--auto` never overrides a deny. The container, the
+   role's view, and the git-dir split are
    the real boundaries; permissions are defense in depth — and the agent image
    contains no shell to run anything with even if one leaked through. The
    factory-injected `workspace_bulk_fs` tool adds workspace-relative,
@@ -593,7 +592,8 @@ workspace/commit/diff path is the same.
 
 ## 9. OpenCode integration
 
-Per job the backend writes a factory-owned bundle into the workspace: `opencode.json`
+Per send the backend writes a factory-owned bundle into the role's view (never into the
+workspace, so a repository's own files of the same name stay untouched): `opencode.json`
 (providers → the backend's gateway, permissions, model/agent defaults),
 `.opencode/agents/*.md` (one definition per role, all five shipped), the selected role's
 built-in skill under `.opencode/skills/openfactory/SKILL.md`, the workspace-scoped bulk

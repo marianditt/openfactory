@@ -38,13 +38,10 @@ GIT_IDENTITY = (
 
 # The run dossier (`.openfactory/run/`, ADR 0033) is factory machinery
 # inside the workspace: the git exclude keeps `git add -A` from ever
-# staging it, exactly like the injected OpenCode bundle beside it.
+# staging it. The injected agent bundle needs no such line: it is written
+# into the role's view and never into the workspace.
 _EXCLUDE_LINES = (
     ".git-home/\n"
-    "opencode.json\n"
-    "opencode.jsonc\n"
-    ".opencode/\n"
-    "AGENTS.md\n"
     ".openfactory/\n"
 )
 

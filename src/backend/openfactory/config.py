@@ -491,25 +491,16 @@ class Settings(BaseSettings):
                 f"unknown factory agent {agent!r} (choose from {sorted(ids)})"
             ) from None
 
-    def host_workspace_for(self, local_workspace: Path) -> Path:
-        """Map a container-side workspace path to the host path Docker must mount."""
-        if self.host_workspaces_dir is None:
-            return local_workspace.resolve()
-        try:
-            rel = local_workspace.resolve().relative_to(self.workspaces_dir.resolve())
-        except ValueError:
-            return local_workspace.resolve()
-        return (self.host_workspaces_dir / rel).resolve()
-
-    def host_agent_dir_for(self, local_agent_dir: Path) -> Path:
-        """Map a container-side session-directory path to the host mount path."""
-        if self.host_agents_dir is None:
-            return local_agent_dir.resolve()
-        try:
-            rel = local_agent_dir.resolve().relative_to(self.agents_dir.resolve())
-        except ValueError:
-            return local_agent_dir.resolve()
-        return (self.host_agents_dir / rel).resolve()
+    def host_path_for(self, local: Path) -> Path:
+        """Map a path the backend sees to the host path Docker must mount."""
+        resolved = local.resolve()
+        for base, host in (
+            (self.workspaces_dir, self.host_workspaces_dir),
+            (self.agents_dir, self.host_agents_dir),
+        ):
+            if host is not None and resolved.is_relative_to(base.resolve()):
+                return (host / resolved.relative_to(base.resolve())).resolve()
+        return resolved
 
 
 def get_settings() -> Settings:

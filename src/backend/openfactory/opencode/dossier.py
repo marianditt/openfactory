@@ -32,11 +32,11 @@ limit again. Everything else is files:
   reviewer is deliberately absent: how it judges is a black box in both
   directions.
 
-Privacy is structural and enforced twice: a role's frames, view, and
-memory live under its own directory only, the factory writes no other
-role's directory during a send, and the generated OpenCode config
-read-denies every foreign role's directory while allowing edit on
-exactly the own memory file. ``.openfactory/`` is a factory path in
+Privacy is structural: the dossier stays in the run's workspace, which no
+agent ever mounts. A send copies the shared prompt and the acting role's own
+directory into that role's view (``publish_round``) and takes nothing but the
+memory file back (``collect_memory``), so a foreign role's frames, view, and
+memory do not exist inside the container. ``.openfactory/`` is a factory path in
 every existing sense — excluded from derived changes and view checks,
 and kept out of the run's commits by the repository exclude file.
 """
@@ -44,6 +44,7 @@ and kept out of the run's commits by the repository exclude file.
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 from ..agents.base import (
@@ -54,7 +55,7 @@ from ..agents.base import (
     AgentRole,
     AgentSend,
 )
-from ..layout import Layout, LayoutError, parse_layout
+from ..layout import parse_layout
 from ..views import repo_listing, role_view, tester_listing
 from .bundle import FACTORY_AGENT_SKILLS
 
@@ -167,6 +168,21 @@ def prepare_round(workspace: Path, agent: str, request: AgentSend) -> int:
     return round_no
 
 
+def publish_round(workspace: Path, role: str, view: Path) -> None:
+    """Copy the shared prompt and the role's own dossier into its view."""
+    source, target = workspace / DOSSIER_DIR, view / DOSSIER_DIR
+    target.mkdir(parents=True)
+    shutil.copy2(source / "prompt.md", target / "prompt.md")
+    shutil.copytree(source / str(role), target / str(role))
+
+
+def collect_memory(workspace: Path, role: str, view: Path) -> None:
+    """Take the round's memory file back: the one dossier file agents write."""
+    written = agent_dir(view, role) / "memory.md"
+    if written.is_file() and not written.is_symlink():
+        shutil.copyfile(written, agent_dir(workspace, role) / "memory.md")
+
+
 def write_prompt_md(workspace: Path, task: str) -> None:
     """The original prompt behind the run — every role's context."""
     target = workspace / DOSSIER_DIR / "prompt.md"
@@ -179,20 +195,15 @@ def write_view_md(workspace: Path, role: str) -> None:
 
     The projection matches the role's view exactly: full for the
     read-only roles, blind to every declared test path for the
-    implementer, the declared test paths alone for the tester. Like
-    ``_tool_scope``, the layout re-read is parse-only — ``prepare``
-    validated the tree, and this happens mid-run while the run changes
-    it; a manifest broken mid-flight degrades to the empty registry.
+    implementer, the declared test paths alone for the tester. The
+    layout re-read is parse-only: ``prepare`` validated the tree, and this
+    happens mid-run while the run changes it.
     """
-    try:
-        layout = parse_layout(workspace)
-    except LayoutError:
-        layout = Layout(apps=())
     if role == AgentRole.TESTER:
-        body = tester_listing(workspace, layout)
+        body = tester_listing(workspace, parse_layout(workspace))
     elif role == AgentRole.IMPLEMENTER:
-        hidden = role_view(AgentRole.IMPLEMENTER, layout).deny
-        body = repo_listing(workspace, tuple(hidden)) if hidden else repo_listing(workspace)
+        hidden = role_view(AgentRole.IMPLEMENTER, parse_layout(workspace)).deny
+        body = repo_listing(workspace, hidden)
     else:
         body = repo_listing(workspace)
     target = agent_dir(workspace, role) / "view.md"

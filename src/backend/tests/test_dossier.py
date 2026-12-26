@@ -8,9 +8,10 @@ factory artifacts, the permission rules that scope the dossier per role,
 and the git exclude that keeps it out of the run's commits.
 """
 
-import json
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from openfactory.agents.base import (
     AgentDone,
@@ -20,10 +21,10 @@ from openfactory.agents.base import (
     AgentRole,
     AgentSend,
 )
-from openfactory.config import Settings
+from openfactory.layout import LayoutError
 from openfactory.models import DelegateDecision
 from openfactory.opencode import dossier
-from openfactory.opencode.bundle import FACTORY_AGENT_SKILLS, write_bundle
+from openfactory.opencode.bundle import FACTORY_AGENT_SKILLS
 from openfactory.views import is_factory_path, repo_listing
 
 
@@ -278,14 +279,13 @@ def test_view_md_projects_each_roles_view(tmp_path: Path) -> None:
     assert "Scaffolded test directories" in tests
     assert "src/demo/app.py" not in tests
 
-    # A manifest broken mid-run degrades to the empty registry — parse
-    # only, exactly like the bulk tool's scope, never a mid-run crash.
+    # A manifest broken mid-run names no barrier: the delegates' listing
+    # fails instead of showing what it can no longer tell apart.
     (workspace / "openfactory.yaml").write_text("apps: [\n", encoding="utf-8")
-    dossier.write_view_md(workspace, "tester")
-    degraded = (workspace / dossier.DOSSIER_DIR / "tester" / "view.md").read_text(
-        encoding="utf-8"
-    )
-    assert "no test files exist yet" in degraded
+    dossier.write_view_md(workspace, "orchestrator")
+    for role in ("implementer", "tester"):
+        with pytest.raises(LayoutError):
+            dossier.write_view_md(workspace, role)
 
 
 def test_repo_listing_skips_factory_artifacts_but_keeps_the_manifest(
@@ -322,42 +322,25 @@ def test_repo_listing_skips_factory_artifacts_but_keeps_the_manifest(
 # ── privacy and git isolation ───────────────────────────────────────────────
 
 
-def test_write_bundle_scopes_the_dossier_per_role(tmp_path: Path) -> None:
-    """Foreign roles' directories are unreadable; the own memory file is the
-    one writable path under the dossier — carved out after every deny, so
-    last-match-wins grants exactly that and nothing else."""
-    settings = Settings(_env_file=None)
-    roles = ("implementer", "tester", "orchestrator", "reviewer", "planner")
-    for agent in roles:
-        workspace = tmp_path / f"ws-{agent}"
-        workspace.mkdir()
-        write_bundle(workspace, settings, agent=agent)
-        config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
-        permissions = config["permissions"]
-        denies = {
-            (entry["action"], entry["resource"])
-            for entry in permissions
-            if entry["effect"] == "deny"
-        }
-        for other in roles:
-            if other != agent:
-                assert ("read", f".openfactory/run/{other}/**") in denies
-        assert ("edit", ".openfactory/**") in denies
-        memory_allow = {
-            "action": "edit",
-            "resource": f".openfactory/run/{agent}/memory.md",
-            "effect": "allow",
-        }
-        assert memory_allow in permissions
-        # Ordered rules, last match wins: the allow must follow the denies.
-        assert permissions.index(memory_allow) > next(
-            i
-            for i, entry in enumerate(permissions)
-            if (entry["action"], entry["resource"]) == ("edit", ".openfactory/**")
-        )
-        if agent in ("orchestrator", "reviewer", "planner"):
-            blanket = {"action": "edit", "resource": "*", "effect": "deny"}
-            assert permissions.index(memory_allow) > permissions.index(blanket)
+def test_a_view_carries_only_the_roles_own_dossier(tmp_path: Path) -> None:
+    """The prompt and the own directory cross into the view; only the memory
+    file comes back."""
+    workspace, view = tmp_path / "ws", tmp_path / "view"
+    workspace.mkdir()
+    view.mkdir()
+    dossier.prepare_round(workspace, "tester", _request(workspace, brief="Cover it."))
+    dossier.prepare_round(workspace, "implementer", _request(workspace, brief="Build it."))
+
+    dossier.publish_round(workspace, "implementer", view)
+
+    run = view / dossier.DOSSIER_DIR
+    assert sorted(path.name for path in run.iterdir()) == ["implementer", "prompt.md"]
+    (run / "implementer" / "memory.md").write_text("R1: learned", encoding="utf-8")
+    (run / "implementer" / "view.md").write_text("tampered", encoding="utf-8")
+    dossier.collect_memory(workspace, "implementer", view)
+    own = workspace / dossier.DOSSIER_DIR / "implementer"
+    assert (own / "memory.md").read_text(encoding="utf-8") == "R1: learned"
+    assert "tampered" not in (own / "view.md").read_text(encoding="utf-8")
 
 
 def test_the_repository_exclude_keeps_the_dossier_out_of_commits(

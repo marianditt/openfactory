@@ -1,5 +1,6 @@
 import json
 from datetime import UTC, datetime, timedelta
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import pytest
@@ -263,6 +264,15 @@ def test_degrades_to_prose() -> None:
     done = parse_result("Implemented it.")
     assert done.status == "done"
     assert done.payload.summary == "Implemented it."
+
+
+def _effect(permissions: list[dict], action: str, resource: str = "src/app.py") -> str:
+    """What the ordered rules decide for one call: the last match wins."""
+    return [
+        rule["effect"]
+        for rule in permissions
+        if fnmatchcase(action, rule["action"]) and fnmatchcase(resource, rule["resource"])
+    ][-1]
 
 
 def _request(tmp_path: Path, **kwargs) -> AgentSend:
@@ -770,26 +780,43 @@ def test_write_bundle_lists_every_agent_in_the_picker(tmp_path: Path) -> None:
     assert models["reviewer"]["name"] == "Factory Reviewer"
 
 
-def test_write_bundle_denies_shell_and_network_tools(tmp_path: Path) -> None:
-    """The agent never gets a shell or web access; the gate owns checks, the
-    backend owns git, and `--auto` never overrides a configured deny."""
-    settings = Settings(_env_file=None)
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    write_bundle(workspace, settings)
+def test_only_the_tools_a_role_needs_are_allowed(tmp_path: Path) -> None:
+    """Everything else is denied, including tools a later release may add.
 
-    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
-    permissions = config["permissions"]
-    denies = {
-        (entry["action"], entry["resource"])
-        for entry in permissions
-        if entry["effect"] == "deny"
-    }
-    assert ("shell", "*") in denies, "the blanket shell deny must be present"
-    assert ("webfetch", "*") in denies
-    assert ("websearch", "*") in denies
-    # Ordered rules: the broad allow stays first, denies after it win.
-    assert permissions[0] == {"action": "*", "resource": "*", "effect": "allow"}
+    `execute` runs code that can reach the network, and OpenCode exposes a
+    scheduler and session control beside it; none was on the old deny list.
+    """
+    settings = Settings(_env_file=None)
+    for agent in AgentRole:
+        workspace = tmp_path / agent
+        workspace.mkdir()
+        write_bundle(workspace, settings, agent=agent)
+        config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+        rules = config["permissions"]
+        writes = "allow" if agent in ("implementer", "tester") else "deny"
+
+        for tool in ("read", "glob", "grep"):
+            assert _effect(rules, tool) == "allow"
+        assert _effect(rules, "edit") == writes
+        assert _effect(rules, "workspace_bulk_fs") == writes
+        for tool in (
+            "shell",
+            "webfetch",
+            "websearch",
+            "execute",
+            "subagent",
+            "question",
+            "skill",
+            "automation_create",
+            "external_directory",
+            "a_tool_of_a_later_release",
+        ):
+            assert _effect(rules, tool) == "deny"
+        # The one writable dossier file is the role's own memory.
+        run = ".openfactory/run"
+        assert _effect(rules, "edit", f"{run}/{agent}/memory.md") == "allow"
+        assert _effect(rules, "edit", f"{run}/{agent}/view.md") == "deny"
+        assert _effect(rules, "edit", f"{run}/prompt.md") == "deny"
 
 
 def test_write_bundle_injects_the_workspace_fs_tool(tmp_path: Path) -> None:
@@ -992,9 +1019,6 @@ def test_write_bundle_planner_agent(tmp_path: Path) -> None:
     # The planner is read-only; the bulk mutation tool is not in its bundle.
     assert not (workspace / ".opencode/plugins/workspace-fs/index.ts").exists()
     assert not (workspace / ".opencode/workspace-fs.scope.json").exists()
-    assert {"action": "workspace_bulk_fs", "resource": "*", "effect": "deny"} in config[
-        "permissions"
-    ]
 
 
 def test_write_bundle_tester_agent(tmp_path: Path) -> None:
@@ -1056,20 +1080,6 @@ def test_write_bundle_read_only_relay_agents(tmp_path: Path) -> None:
         # denied even if a model tries it anyway.
         assert not (workspace / ".opencode/plugins/workspace-fs/index.ts").exists()
         assert not (workspace / ".opencode/workspace-fs.scope.json").exists()
-        assert {"action": "workspace_bulk_fs", "resource": "*", "effect": "deny"} in config[
-            "permissions"
-        ]
-        # They see the full up-to-date workspace and never write a byte of
-        # it: every mutating tool is denied, not merely unmentioned in the
-        # skill.
-        assert {"action": "edit", "resource": "*", "effect": "deny"} in config[
-            "permissions"
-        ]
-        # And no shell either: the agent never runs commands — the gate owns
-        # checks, the backend owns git — denied outright like every write.
-        assert {"action": "shell", "resource": "*", "effect": "deny"} in config[
-            "permissions"
-        ]
 
 
 def test_write_bundle_ships_every_agent_definition(tmp_path: Path) -> None:
@@ -1157,7 +1167,7 @@ async def test_agent_send_uses_the_operators_model_choice(tmp_path: Path) -> Non
 
     # The chosen model rides the switch namespace behind the stable alias.
 
-    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    config = json.loads((agent.runtime.view_dir("run_1", "implementer") / "opencode.json").read_text(encoding="utf-8"))
     switched = config["providers"]["factory"]["models"]["implementer"]
     assert switched["modelID"] == "switch/kimi-k3"
     # And the session key covers every agent's alias plus the switched model.
@@ -1192,7 +1202,7 @@ async def test_agent_send_without_an_override_keeps_the_default(tmp_path: Path) 
         emit=_quiet,
     )
 
-    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    config = json.loads((agent.runtime.view_dir("run_1", "implementer") / "opencode.json").read_text(encoding="utf-8"))
     switched = config["providers"]["factory"]["models"]["implementer"]
     assert switched["modelID"] == "implementer"
 
@@ -1243,7 +1253,7 @@ async def test_agent_send_planner_uses_the_planner_role(tmp_path: Path) -> None:
     assert '"status": "question"' in outbox_body
     assert "the human" in outbox_body
 
-    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    config = json.loads((agent.runtime.view_dir("run_1", "planner") / "opencode.json").read_text(encoding="utf-8"))
     assert config["default_agent"] == "factory-planner"
 
 
@@ -1284,7 +1294,7 @@ async def test_agent_send_planner_binds_the_operators_choice(tmp_path: Path) -> 
         {"title": "Add a report", "contribution": "Add factory_report.py"}
     ]
 
-    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    config = json.loads((agent.runtime.view_dir("run_1", "planner") / "opencode.json").read_text(encoding="utf-8"))
     models = config["providers"]["factory"]["models"]
     assert models["planner"]["modelID"] == "switch/haiku-cheap"
     assert models["implementer"]["modelID"] == "implementer"
@@ -1340,7 +1350,7 @@ async def test_agent_send_orchestrator_uses_the_orchestrator_role(tmp_path: Path
     assert (peers / "implementer.md").is_file()
     assert not (peers / "reviewer.md").exists()
 
-    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    config = json.loads((agent.runtime.view_dir("run_1", "orchestrator") / "opencode.json").read_text(encoding="utf-8"))
     assert config["default_agent"] == "factory-orchestrator"
 
 
@@ -1992,7 +2002,7 @@ async def test_agent_send_scopes_the_bulk_tool_to_the_declared_view(
     allow minus every declared test path — and the same globs deny
     read and edit in the OpenCode permissions, so no tool the agent
     brings can reach what the view hides. A manifest broken mid-run
-    fails closed — the tester may touch nothing rather than everything.
+    fails closed: neither delegate runs without its barrier.
     """
     keys = _StubKeys()
     sandbox = _StubSandbox(
@@ -2026,7 +2036,7 @@ async def test_agent_send_scopes_the_bulk_tool_to_the_declared_view(
     )
 
     scope = json.loads(
-        (workspace / ".opencode" / "workspace-fs.scope.json").read_text(encoding="utf-8")
+        (tester.runtime.view_dir("run_1", "tester") / ".opencode" / "workspace-fs.scope.json").read_text(encoding="utf-8")
     )
     assert scope["role"] == "tester"
     assert scope["read_only"] is False
@@ -2055,7 +2065,7 @@ async def test_agent_send_scopes_the_bulk_tool_to_the_declared_view(
         run_id="run_2",
     )
     scope = json.loads(
-        (workspace / ".opencode" / "workspace-fs.scope.json").read_text(encoding="utf-8")
+        (implementer.runtime.view_dir("run_2") / ".opencode" / "workspace-fs.scope.json").read_text(encoding="utf-8")
     )
     assert scope["role"] == "implementer"
     assert scope["allow"] == ["**"]
@@ -2064,7 +2074,7 @@ async def test_agent_send_scopes_the_bulk_tool_to_the_declared_view(
     assert scope["deny"][0] == "tests/**"
     for protected in (".git/**", ".opencode/**", "AGENTS.md", "openfactory.yaml"):
         assert protected in scope["deny"]
-    config = json.loads((workspace / "opencode.json").read_text(encoding="utf-8"))
+    config = json.loads((implementer.runtime.view_dir("run_2") / "opencode.json").read_text(encoding="utf-8"))
     assert {"action": "read", "resource": "tests/**", "effect": "deny"} in config[
         "permissions"
     ]
@@ -2085,11 +2095,11 @@ async def test_agent_send_scopes_the_bulk_tool_to_the_declared_view(
         "permissions"
     ]
 
-    # A manifest the run itself broke: the tester's tool fails closed,
-    # granting nothing instead of defaulting to everything.
+    # A manifest the run itself broke: there is no barrier to build a view
+    # from, so the round fails without starting a container.
     (workspace / "openfactory.yaml").write_text("apps: [\n", encoding="utf-8")
     handle = await tester.open("run_3", emit=_quiet)
-    await _agent_send(
+    broken = await _agent_send(
         tester,
         handle,
         task="Cover the report module",
@@ -2100,10 +2110,9 @@ async def test_agent_send_scopes_the_bulk_tool_to_the_declared_view(
         emit=_quiet,
         run_id="run_3",
     )
-    scope = json.loads(
-        (workspace / ".opencode" / "workspace-fs.scope.json").read_text(encoding="utf-8")
-    )
-    assert scope["allow"] == []
+    assert broken.status == "error"
+    assert "could not read openfactory.yaml" in broken.error
+    assert len(sandbox.calls) == 2
 
 
 async def test_agent_send_conflict_report_selects_the_orchestrator_prompt(
@@ -2320,3 +2329,72 @@ async def test_fake_planner_accepts_the_conflict_contract_argument(
 
 async def _quiet(*args, **kwargs) -> None:  # noqa: ARG001
     return None
+
+
+class _WorkingSandbox(_StubSandbox):
+    """A sandbox whose agent edits what it can see, then ends as scripted."""
+
+    async def run(self, workspace, command, **kwargs):
+        self.seen = sorted(
+            str(path.relative_to(workspace)) for path in workspace.rglob("*") if path.is_file()
+        )
+        (workspace / "src" / "demo" / "app.py").write_text("x = 2\n", encoding="utf-8")
+        memory = workspace / ".openfactory" / "run" / "implementer" / "memory.md"
+        memory.write_text("R1: raised x", encoding="utf-8")
+        return await super().run(workspace, command, **kwargs)
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+async def test_the_agent_works_in_its_view_and_only_its_changes_return(
+    tmp_path: Path, returncode: int
+) -> None:
+    """The container mounts the role's view, so what it hides cannot leak.
+
+    The tests were once hidden by tool rules alone, which the search tool
+    ignored. The factory's files live in the view too: a repository's own
+    `AGENTS.md` used to be overwritten in the workspace and committed. A
+    failed round keeps its edits for the retry.
+    """
+    workspace = tmp_path / "workspace"
+    for rel, content in {
+        "src/demo/app.py": "x = 1\n",
+        "tests/test_app.py": "HIDDEN = True\n",
+        "AGENTS.md": "the repository's own\n",
+        "opencode.json": '{"theirs": true}',
+        ".opencode/plugins/theirs.ts": "theirs",
+        "openfactory.yaml": "apiVersion: openfactory/v1\napps:\n  demo:\n"
+        "    path: src/demo\n    tests:\n      - tests/**\n",
+    }.items():
+        (workspace / rel).parent.mkdir(parents=True, exist_ok=True)
+        (workspace / rel).write_text(content, encoding="utf-8")
+    settings = _settings(tmp_path)
+    sandbox = _WorkingSandbox(settings, [SandboxResult(returncode, "", "", [])])
+    agent = OpenCodeAgent(settings)
+    agent.runtime = AgentRuntime(settings, keys=_StubKeys(), sandbox=sandbox)
+    handle = await agent.open("run_1", emit=_quiet)
+
+    await _agent_send(
+        agent,
+        handle,
+        task="Raise x",
+        answer=None,
+        check_report=None,
+        brief="Raise x.",
+        workspace=workspace,
+        repo_context="",
+        emit=_quiet,
+        run_id="run_1",
+    )
+
+    assert sandbox.calls[0]["workspace"] == agent.runtime.view_dir("run_1")
+    assert "src/demo/app.py" in sandbox.seen
+    assert not {"tests/test_app.py", "openfactory.yaml", ".opencode/plugins/theirs.ts"} & set(
+        sandbox.seen
+    )
+    assert (workspace / "src/demo/app.py").read_text(encoding="utf-8") == "x = 2\n"
+    assert (workspace / "tests/test_app.py").read_text(encoding="utf-8") == "HIDDEN = True\n"
+    assert (workspace / "AGENTS.md").read_text(encoding="utf-8") == "the repository's own\n"
+    assert (workspace / "opencode.json").read_text(encoding="utf-8") == '{"theirs": true}'
+    run = workspace / ".openfactory" / "run" / "implementer"
+    assert (run / "memory.md").read_text(encoding="utf-8") == "R1: raised x"
+    assert "R1: raised x" in (run / "frames" / "0001-outbox.md").read_text(encoding="utf-8")

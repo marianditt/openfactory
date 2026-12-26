@@ -21,7 +21,9 @@ restarts, interrupts, and idle waits are harmless:
 Layout (backend side), per (run, agent):
 
     <agents_dir>/<run_id>/<agent>/session   # mounted into sandboxes at
-                                          # /home/agent/.local/share/opencode
+                                          # /opencode-session
+    <agents_dir>/<run_id>/<agent>/view      # the role's projected workspace,
+                                          # rebuilt per send, mounted at /workspace
     <agents_dir>/<run_id>/<agent>/meta.json  # backend-private, mode 0600, never
                                           # mounted: session id, run id, the agent,
                                           # per-instance key and its expiry
@@ -212,6 +214,10 @@ class AgentRuntime:
     def session_dir(self, instance_id: str, agent: str = AgentRole.IMPLEMENTER) -> Path:
         return self.instance_dir(instance_id, agent) / "session"
 
+    def view_dir(self, instance_id: str, agent: str = AgentRole.IMPLEMENTER) -> Path:
+        """Where the agent's view of the workspace is materialized per send."""
+        return self.instance_dir(instance_id, agent) / "view"
+
     def _meta_path(self, instance_id: str, agent: str = AgentRole.IMPLEMENTER) -> Path:
         return self.instance_dir(instance_id, agent) / "meta.json"
 
@@ -272,7 +278,7 @@ class AgentRuntime:
         self,
         handle: AgentHandle,
         command: list[str],
-        workspace: Path,
+        view: Path,
         *,
         run_id: str = "",
         emit: EmitFn | None = None,
@@ -280,8 +286,8 @@ class AgentRuntime:
     ) -> SendOutcome:
         """Run one sandboxed send that continues the session.
 
-        A fresh container is started per send: it mounts the workspace and the
-        instance's session store, and carries labels identifying the run and
+        A fresh container is started per send: it mounts the role's view and
+        the instance's session store, and carries labels identifying the run and
         instance so the startup reconciler can clean up strays.
         """
         instance_id = handle.instance_id
@@ -295,9 +301,7 @@ class AgentRuntime:
             )
 
         key = await self._fresh_key(instance_id, meta)
-        host_session = self.settings.host_agent_dir_for(
-            self.session_dir(instance_id, agent)
-        )
+        host_session = self.settings.host_path_for(self.session_dir(instance_id, agent))
         labels = {
             # The run label stays the run id alone: cancel sweeps and stray
             # removal key on it, never on the agent that happened to run.
@@ -310,7 +314,7 @@ class AgentRuntime:
 
         async def attempt() -> SandboxResult:
             return await self.sandbox.run(
-                workspace,
+                view,
                 command,
                 run_id=run_id or instance_id,
                 on_line=on_line,

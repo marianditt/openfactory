@@ -124,7 +124,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -164,6 +163,7 @@ from ..models import (
 from ..opencode.dossier import append_outbox_facts
 from ..store import Store
 from ..views import (
+    all_files,
     is_factory_path,
     repo_listing,
     role_view,
@@ -296,32 +296,23 @@ def _workspace_inventory(workspace: Path) -> dict[str, str]:
     """The workspace's content fingerprint: repo-relative path → file hash.
 
     This is the "before" and "after" of a delegate round's diff. Factory
-    furniture never counts: the factory rewrites the OpenCode bundle
-    inside every send and git excludes those paths from the run's commits,
-    so they are not — and can never be — a delegate's change. Git metadata
-    (the out-of-mount git dir, any stray `.git`/`.git-home` inside the
-    tree) is not content either. An unreadable file fingerprints as a
-    sentinel so a readable→unreadable transition still registers.
+    furniture never counts: no delegate's change to it ever leaves the
+    delegate's view. Git metadata (the out-of-mount git dir, any stray
+    `.git`/`.git-home` inside the tree) is not content either. A symlink
+    fingerprints as its target's name and is never followed: the repository
+    may point it at anything. An unreadable file fingerprints as a sentinel
+    so a readable→unreadable transition still registers.
     """
     inventory: dict[str, str] = {}
-    for base, dirs, names in os.walk(workspace, followlinks=False):
-        rel_base = Path(base).relative_to(workspace)
-        prefix = "" if str(rel_base) == "." else f"{rel_base}/"
-        dirs[:] = sorted(
-            d
-            for d in dirs
-            if d not in (".git", ".git-home") and not is_factory_path(f"{prefix}{d}")
-        )
-        for name in names:
-            rel = f"{prefix}{name}"
-            if is_factory_path(rel):
-                continue
-            try:
-                inventory[rel] = hashlib.sha256(
-                    (workspace / rel).read_bytes()
-                ).hexdigest()
-            except OSError:
-                inventory[rel] = "(unreadable)"
+    for rel in all_files(workspace):
+        if is_factory_path(rel):
+            continue
+        entry = workspace / rel
+        try:
+            content = str(entry.readlink()).encode() if entry.is_symlink() else entry.read_bytes()
+            inventory[rel] = hashlib.sha256(content).hexdigest()
+        except OSError:
+            inventory[rel] = "(unreadable)"
     return inventory
 
 

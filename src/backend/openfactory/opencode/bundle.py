@@ -889,23 +889,29 @@ def _opencode_config(
         "model": settings.implementer_model,
         "default_agent": OPENCODE_AGENTS.get(agent, "factory-implementer"),
         "update": "disable",
+        # Everything is denied, then the few tools a role needs are allowed:
+        # OpenCode grows new tools with every release (scheduling, session
+        # and worktree control, code execution), and a list of denies would
+        # hand each of them to the agents until someone noticed. `--auto`
+        # never overrides a deny. The role's view is not enforced here — what
+        # a role may not see is absent from its container.
         "permissions": [
-            {"action": "*", "resource": "*", "effect": "allow"},
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "read", "resource": "*", "effect": "allow"},
+            {"action": "glob", "resource": "*", "effect": "allow"},
+            {"action": "grep", "resource": "*", "effect": "allow"},
+            *(
+                [
+                    {"action": "edit", "resource": "*", "effect": "allow"},
+                    {"action": WORKSPACE_FS_TOOL, "resource": "*", "effect": "allow"},
+                ]
+                if agent in WORKSPACE_FS_AGENTS
+                else []
+            ),
             {"action": "external_directory", "resource": "*", "effect": "deny"},
-            {"action": "read", "resource": ".git/**", "effect": "deny"},
-            {"action": "edit", "resource": ".git/**", "effect": "deny"},
             {"action": "edit", "resource": ".opencode/**", "effect": "deny"},
             {"action": "edit", "resource": "opencode.json", "effect": "deny"},
-            {"action": "edit", "resource": "opencode.jsonc", "effect": "deny"},
-            {"action": "webfetch", "resource": "*", "effect": "deny"},
-            {"action": "websearch", "resource": "*", "effect": "deny"},
-            # The agent never needs a shell: the gate owns checks, the backend
-            # owns git, and the minimal agent image ships no toolchain anyway.
-            # `--auto` never overrides a configured deny, so this holds even
-            # when a model tries to "just quickly" run a command.
-            {"action": "shell", "resource": "*", "effect": "deny"},
-            {"action": "shell", "resource": "git push *", "effect": "deny"},
-            {"action": "shell", "resource": "sudo *", "effect": "deny"},
+            {"action": "edit", "resource": "AGENTS.md", "effect": "deny"},
         ],
         "providers": {
             "factory": {
@@ -920,8 +926,8 @@ def _opencode_config(
             }
         },
     }
-    # The information barrier, whenever this role's view carries one: every
-    # denied path is unreadable and unwritable.
+    # The view already hides these paths; the denies keep a role from creating
+    # a file where one it cannot see may exist.
     for resource in _denied_resources(denied_paths or []):
         config["permissions"].append(
             {"action": "read", "resource": resource, "effect": "deny"}
@@ -948,38 +954,8 @@ def _opencode_config(
     config["permissions"].append(
         {"action": "read", "resource": "opencode.jsonc", "effect": "deny"}
     )
-    if agent in WORKSPACE_FS_AGENTS:
-        # The tool is auto-discovered from .opencode/plugins/ in the generated
-        # workspace. It registers no commands, MCP servers, or network/shell
-        # capabilities; its bounds come from the scope file, not from the model.
-        config["permissions"].insert(
-            1, {"action": WORKSPACE_FS_TOOL, "resource": "*", "effect": "allow"}
-        )
-    else:
-        config["permissions"].insert(
-            1, {"action": WORKSPACE_FS_TOOL, "resource": "*", "effect": "deny"}
-        )
-        # The read-only roles — the orchestrator, the reviewer, the planner —
-        # see the full up-to-date workspace but never write a byte of it:
-        # every mutating tool is denied, not merely unmentioned in the skill.
-        # `--auto` never overrides a configured deny.
-        config["permissions"].insert(
-            2, {"action": "edit", "resource": "*", "effect": "deny"}
-        )
-    # The run dossier (ADR 0033): one directory per role under
-    # `.openfactory/run/`, beside the shared prompt. A role reads the prompt
-    # and its own directory; every other role's directory — frames, view,
-    # memory — is denied, so the dossier's privacy is enforced by the config
-    # on top of the factory never writing another role's directory during
-    # this send. The deny-then-allow pair at the end grants exactly one
-    # writable path, the role's own memory file — for the read-only roles it
-    # carves that single exception out of the blanket edit deny, and for the
-    # delegates it bars everything else under `.openfactory/`.
-    for other in AGENT_MODEL_LABELS:
-        if other != agent:
-            config["permissions"].append(
-                {"action": "read", "resource": f".openfactory/run/{other}/**", "effect": "deny"}
-            )
+    # The dossier in the view (ADR 0033) is the shared prompt and this role's
+    # own directory. Exactly one path in it is writable: the role's memory.
     config["permissions"].append(
         {"action": "edit", "resource": ".openfactory/**", "effect": "deny"}
     )
@@ -997,7 +973,7 @@ def write_bundle(
     agent: str = "implementer",
     workspace_tool_scope: dict | None = None,
 ) -> None:
-    """Inject the factory-managed OpenCode bundle into `workspace`.
+    """Inject the factory-managed OpenCode bundle into a role's fresh view.
 
     ``agent`` selects whose built-in skill the workspace carries — one
     workspace serves one run of one role, while every agent's definition
@@ -1034,13 +1010,6 @@ def write_bundle(
         )
         plugin_target.parent.mkdir(parents=True, exist_ok=True)
         plugin_target.write_text(workspace_fs_plugin_source(), encoding="utf-8")
-    else:
-        # A workspace is rewritten on every send; never leave a tool behind
-        # for a read-only role that inherited a previous bundle.
-        scope_target.unlink(missing_ok=True)
-        plugin_target.unlink(missing_ok=True)
-        if plugin_target.parent.is_dir() and not any(plugin_target.parent.iterdir()):
-            plugin_target.parent.rmdir()
     for relative, content in _agent_files(settings, agent).items():
         target = workspace / relative
         target.parent.mkdir(parents=True, exist_ok=True)

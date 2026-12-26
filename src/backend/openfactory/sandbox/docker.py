@@ -392,7 +392,7 @@ class DockerSandbox:
     ) -> SandboxResult:
         if os.geteuid() == 0:
             self._chown_tree(workspace)
-        host_workspace = self.settings.host_workspace_for(workspace)
+        host_workspace = self.settings.host_path_for(workspace)
         # One run now performs several sends and gate rounds; a short unique
         # suffix keeps container names collision-free across them.
         name = name or _safe_name(f"openfactory-job-{run_id}-{uuid.uuid4().hex[:8]}")
@@ -510,7 +510,7 @@ class DindSidecar:
         Returns the `DOCKER_HOST` value the gate's check containers use.
         """
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        host_data = self.settings.host_workspace_for(self.data_dir)
+        host_data = self.settings.host_path_for(self.data_dir)
         argv = [
             shutil.which("docker") or "docker",
             "run",

@@ -23,12 +23,11 @@ from ..layout import Layout, LayoutError, parse_layout
 from ..opencode import dossier
 from ..opencode.bundle import (
     OPENCODE_AGENTS,
-    WORKSPACE_FS_AGENTS,
     parse_result,
     write_bundle,
 )
 from ..sandbox import SandboxError
-from ..views import workspace_scope
+from ..views import READ_ONLY_ROLES, ViewError, copy_back, project, workspace_scope
 from .base import (
     AgentFailure,
     AgentHandle,
@@ -100,25 +99,26 @@ class OpenCodeAgent:
     async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
         return await self.runtime.open(run_id, emit=emit, agent=self.agent)
 
-    def _tool_scope(self, workspace: Path) -> dict | None:
-        """The bulk tool's bounds for this role, from the layout manifest.
+    def _layout(self, workspace: Path) -> Layout:
+        """The declared layout this role's view is derived from.
 
-        The same declared globs that bound the role's view bound the tool,
-        so no selector can reach through the view. Parsing alone — never
-        the full validation — because `prepare` already validated the
-        tree and this re-read happens mid-run, while the run itself is
-        changing the tree. A manifest broken mid-flight degrades to the
-        empty registry, which is the no-contract view: the tester may
-        touch nothing, and the implementer keeps the full view — exactly
-        the view a workspace that declares no tests grants it.
+        Parsing alone — never the full validation — because `prepare`
+        already validated the tree and this re-read happens mid-run, while
+        the run itself is changing it. The read-only roles see everything
+        whatever the manifest says, so a manifest broken mid-run (a rebase
+        conflict inside it) never stops the hub from routing the repair. The
+        writing roles' barrier *is* the manifest: without it there is no
+        view to build, and the error propagates.
         """
-        if self.agent not in WORKSPACE_FS_AGENTS:
-            return None
         try:
-            layout = parse_layout(workspace)
+            return parse_layout(workspace)
         except LayoutError:
-            layout = Layout(apps=())
-        return workspace_scope(self.agent, layout)
+            if self.agent in READ_ONLY_ROLES:
+                return Layout(apps=())
+            raise
+
+    def _failure(self, exc: Exception) -> AgentFailure:
+        return AgentFailure(status="error", agent=self.agent, error=str(exc), text=str(exc))
 
     async def send(
         self,
@@ -135,17 +135,10 @@ class OpenCodeAgent:
         model_id = await self._model_id()
         alias = str(self.agent)
         orchestrator = self.agent == AgentRole.ORCHESTRATOR
-        # This agent's alias binding only: every other agent's entry keeps
-        # its default, so a switch never rewrites the whole picker. The
-        # bulk tool's scope rides along, generated from the workspace's
-        # own layout manifest.
-        write_bundle(
-            input.workspace,
-            self.settings,
-            model_bindings={alias: model_id} if model_id else None,
-            agent=self.agent,
-            workspace_tool_scope=self._tool_scope(input.workspace),
-        )
+        try:
+            layout = self._layout(input.workspace)
+        except LayoutError as exc:
+            return self._failure(exc)
         # The dossier carries the round: the run's prompt, the recomputed
         # view, the seeded memory, the orchestrator's peers, and the inbox
         # file that is the round's whole input — the most specific field
@@ -154,6 +147,26 @@ class OpenCodeAgent:
         # report-back. The argv prompt is constant-size boilerplate, so no
         # payload can ever hit the exec argument limit again.
         round_no = dossier.prepare_round(input.workspace, alias, input)
+        # The container mounts the role's materialized view, never the
+        # workspace: what the view hides does not exist for the agent. The
+        # factory's own files live in the view alone, so they can never
+        # replace a file the repository tracks under the same name.
+        view = project(
+            input.workspace,
+            layout,
+            self.agent,
+            self.runtime.view_dir(handle.instance_id, self.agent),
+        )
+        dossier.publish_round(input.workspace, alias, view.view)
+        # This agent's alias binding only: every other agent's entry keeps
+        # its default, so a switch never rewrites the whole picker.
+        write_bundle(
+            view.view,
+            self.settings,
+            model_bindings={alias: model_id} if model_id else None,
+            agent=self.agent,
+            workspace_tool_scope=workspace_scope(self.agent, layout),
+        )
         command = self._command(
             OPENCODE_AGENTS[self.agent],
             self.settings.model_alias_for(self.agent),
@@ -205,21 +218,24 @@ class OpenCodeAgent:
             outcome = await self.runtime.send(
                 handle,
                 command,
-                input.workspace,
+                view.view,
                 run_id=input.run_id or handle.instance_id,
                 emit=emit,
                 on_line=on_line,
             )
         except (AgentRuntimeError, SandboxError) as exc:
-            result: AgentResult = AgentFailure(
-                status="error", agent=self.agent, error=str(exc), text=str(exc)
-            )
-            dossier.write_outbox(input.workspace, alias, round_no, result)
-            return result
-
-        if outcome.stderr.strip():
-            await emit("log", outcome.stderr.strip()[-4000:], {"stream": "stderr"})
-        result = self._result(outcome, errors)
+            result: AgentResult = self._failure(exc)
+        else:
+            if outcome.stderr.strip():
+                await emit("log", outcome.stderr.strip()[-4000:], {"stream": "stderr"})
+            result = self._result(outcome, errors)
+        # Whatever the round wrote crosses back even when it failed: a retry
+        # rebuilds the view from the workspace and must find the work done.
+        dossier.collect_memory(input.workspace, alias, view.view)
+        try:
+            copy_back(view)
+        except (ViewError, OSError) as exc:
+            result = self._failure(exc)
         # The outbox is the round's archive — what the agent sent, where it
         # went, and the memory it left behind — written by the factory from
         # the parsed result, never by the agent.

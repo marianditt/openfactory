@@ -58,7 +58,10 @@ opencode run \
 
 ## Injected bundle
 
-Per job, written into the cloned workspace before the container starts:
+Per send, written into the role's view — the directory the container mounts at
+`/workspace` (ADR 0034) — before the container starts. The workspace itself is never
+mounted, and a repository's own `AGENTS.md`, `opencode.json`, or `.opencode/` is neither
+shown to the agent nor changed:
 
 ```
 opencode.json
@@ -71,7 +74,7 @@ AGENTS.md
 .opencode/skills/openfactory/SKILL.md       # the selected role's built-in skill
 .opencode/plugins/workspace-fs/index.ts     # implementer/tester only
 .opencode/workspace-fs.scope.json           # implementer/tester only
-.openfactory/run/                           # the run dossier (ADR 0033)
+.openfactory/run/                           # the run dossier (ADR 0033), kept in the workspace
   prompt.md                                 # the original prompt — every role
   orchestrator/peers/{README,tester,implementer}.md   # hub only
   <role>/view.md                            # role-projected listing, per send
@@ -81,14 +84,15 @@ AGENTS.md
 ```
 
 The dossier is rewritten per send for the acting role only (the frame
-files accumulate as the run's immutable record), is read-denied per
-foreign role in `opencode.json`, and never reaches git: `.openfactory/`
+files accumulate as the run's immutable record). A view receives only `prompt.md`
+and the acting role's own directory, and only `memory.md` is taken back. The dossier
+never reaches git: `.openfactory/`
 rides the repository exclude and `is_factory_path` keeps it out of the
 changed-files derivation.
 
-One workspace serves one run, so the bundle's `default_agent` and skill are tailored
+A view serves one send of one role, so the bundle's `default_agent` and skill are tailored
 to the role that is about to run (the send command also passes `--agent` explicitly);
-every agent definition ships in every workspace, and the flag selects which one runs.
+every agent definition ships in every view, and the flag selects which one runs.
 `AGENTS.md` is agent-agnostic on purpose: it is the same route to the skill for every
 role.
 
@@ -189,7 +193,7 @@ The tool accepts `operation` (`move`, `copy`, `delete`, `rename`), `selectors`
   them.
 
 The orchestrator, reviewer, and planner receive no plugin at all, and their config
-denies the tool explicitly. This tool is only written into factory-run workspaces.
+does not allow the tool. This tool is only written into factory-run views.
 It is not an operator config tool and is irrelevant to the session driving the
 factory.
 
@@ -202,22 +206,18 @@ factory.
   "default_agent": "factory-implementer",   // the role this workspace runs
   "update": "disable",
   "permissions": [
-    { "action": "*", "resource": "*", "effect": "allow" },
-    { "action": "external_directory", "resource": "*", "effect": "deny" },
-    { "action": "read", "resource": ".git/**", "effect": "deny" },
-    { "action": "edit", "resource": ".git/**", "effect": "deny" },
-    { "action": "edit", "resource": ".opencode/**", "effect": "deny" },
-    { "action": "edit", "resource": "opencode.json", "effect": "deny" },
-    { "action": "edit", "resource": "opencode.jsonc", "effect": "deny" },
-    { "action": "webfetch", "resource": "*", "effect": "deny" },
-    { "action": "websearch", "resource": "*", "effect": "deny" },
-    { "action": "shell", "resource": "*", "effect": "deny" },
-    { "action": "shell", "resource": "git push *", "effect": "deny" },
-    { "action": "shell", "resource": "sudo *", "effect": "deny" }
-    // …plus, for the narrow views, a read *and* edit deny per declared
-    // test glob (implementer) or per non-test path (tester), and denies
-    // on the files that carry those bounds: the manifest, the scope
-    // file, and this config itself.
+    { "action": "*", "resource": "*", "effect": "deny" },
+    { "action": "read", "resource": "*", "effect": "allow" },
+    { "action": "glob", "resource": "*", "effect": "allow" },
+    { "action": "grep", "resource": "*", "effect": "allow" },
+    // implementer and tester only:
+    { "action": "edit", "resource": "*", "effect": "allow" },
+    { "action": "workspace_bulk_fs", "resource": "*", "effect": "allow" },
+    // every role:
+    { "action": "external_directory", "resource": "*", "effect": "deny" }
+    // …then edit denies on the factory's own files, a read and edit deny per
+    // declared test glob for the implementer, and one edit allow for the
+    // role's own memory file.
   ],
   "providers": {
     "factory": {
@@ -247,16 +247,12 @@ Notes:
 - Every role's alias is present; each `modelID` binds to the connector default or
   to `switch/<model>` when the operator switched that agent's model at runtime.
   OpenCode keeps sending `factory/<alias>`; only the binding changes.
-- `permissions` is ordered; the **last matching rule wins**, so broad `allow` comes first and
-  specific `deny` rules follow. The blanket `shell` deny holds even under `--auto`, which never
-  overrides a configured deny: the agent never runs commands — the gate owns checks, the backend
-  owns git, and the minimal agent image contains no shell anyway.
-- The role-view denies are generated from the same manifest globs as everything
-  else, with brace alternations expanded so no matcher widens them. The files that
-  name those bounds — the layout manifest, the bulk tool's scope file, this config
-  — are unreadable to the narrow views alongside them: the bounds are policy, not
-  content, and a single read would hand the role the very paths it must not see.
-- Default OpenCode policy allows `external_directory` access; we must deny it explicitly.
+- `permissions` is ordered; the **last matching rule wins**, so the blanket deny comes first and
+  the few allowed tools follow. It holds even under `--auto`, and a tool added by a later
+  OpenCode release stays denied. OpenCode offers `opencode_worktree_remove` regardless; a view
+  has no git metadata, so there is no worktree for it to remove.
+- The permissions do not carry the information barrier: a hidden path is absent from the view.
+  The per-path denies only stop a role from creating a file where one it cannot see may exist.
 - The container network is the real egress boundary (the agent network is internal — no internet
   route); permissions are defense in depth. ripgrep ships in the image, so OpenCode's grep tool
   never needs its on-demand download.
