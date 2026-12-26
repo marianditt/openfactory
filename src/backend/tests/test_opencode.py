@@ -533,7 +533,8 @@ def test_default_skill_is_self_contained() -> None:
     # The delegates never report changed files: the factory derives them
     # from the workspace, so the protocol carries the summary alone.
     assert '"changed_files"' not in DEFAULT_IMPLEMENTER_SKILL
-    assert "the factory derives the changed files" in " ".join(
+    # The derivation fact lives once, in Report back.
+    assert "The factory derives your changed files" in " ".join(
         DEFAULT_IMPLEMENTER_SKILL.split()
     )
     assert '"status":"question"' in DEFAULT_IMPLEMENTER_SKILL
@@ -601,7 +602,11 @@ def test_the_relay_skills_set_their_role_contracts() -> None:
     reviewer = " ".join(DEFAULT_REVIEWER_SKILL.split())
 
     assert "route and relay only" in orchestrator.lower()
-    assert "never author architecture, acceptance criteria, code, or tests" in orchestrator.lower()
+    # The provenance rule: briefs pass along and sharpen what already
+    # exists — requirements, design, code, and tests are never the hub's
+    # to invent.
+    assert "it never adds requirements, design, code, or tests of your own" in orchestrator.lower()
+    assert "organize, extract, and sharpen" in orchestrator.lower()
     assert "delegate" in orchestrator.lower()
     assert "one question per round" in orchestrator
     assert '"role"' in orchestrator

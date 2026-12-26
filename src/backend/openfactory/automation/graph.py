@@ -13,8 +13,10 @@ behavior the agent cannot decide away.
 `orchestrator` is the single entry point and the hub of the relay: the
 initial task or issue, reviewer feedback, failed checks/tests, rebase
 conflicts, and every delegate's report-back all arrive here. It runs the
-read-only orchestrator, which routes and relays only — it never authors
-architecture, acceptance criteria, code, or tests. A done round carries a
+read-only orchestrator, which routes and relays only: its briefs organize,
+extract, and sharpen what the prompt, the reports, and the reviewer's
+sections already say — requirements, design, code, or tests are never
+the hub's to invent. A done round carries a
 validated `DelegateDecision` naming one of three routings: a delegate round
 for the `tester` or the `implementer` (with the non-empty brief that is
 that role's whole round-specific input), or `commit` — the relay's
