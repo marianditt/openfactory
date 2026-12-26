@@ -335,23 +335,23 @@ def test_copy_back_never_crosses_factory_files(tmp_path: Path) -> None:
 def test_workspace_scope_is_the_view_in_tool_form(tmp_path: Path) -> None:
     _root, layout = _workspace(tmp_path)
 
+    # Nobody may create git metadata, the factory's files, or a file that would
+    # steer a coding-agent program.
+    protected = workspace_scope(AgentRole.REVIEWER, layout)["deny"]
+    assert {".git/**", ".openfactory/**", MANIFEST_NAME, "**/AGENTS.md", "**/.claude/**"} <= set(
+        protected
+    )
     # The tool's bounds are the same declared globs the projection carries.
     assert workspace_scope(AgentRole.TESTER, layout) == {
-        "role": AgentRole.TESTER,
-        "read_only": False,
         "allow": ["tests/**", "src/demo/**/*_test.go"],
-        "deny": [],
+        "deny": protected,
     }
     # The implementer's bulk selectors meet the same barrier: the full
     # allow, minus every declared test path.
     assert workspace_scope(AgentRole.IMPLEMENTER, layout) == {
-        "role": AgentRole.IMPLEMENTER,
-        "read_only": False,
         "allow": ["**"],
-        "deny": ["tests/**", "src/demo/**/*_test.go"],
+        "deny": ["tests/**", "src/demo/**/*_test.go", *protected],
     }
-    for role in (AgentRole.PLANNER, AgentRole.ORCHESTRATOR, AgentRole.REVIEWER):
-        assert workspace_scope(role, layout)["read_only"] is True
 
 
 def test_a_view_that_grants_nothing_grants_the_tool_nothing(tmp_path: Path) -> None:

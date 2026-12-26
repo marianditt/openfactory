@@ -19,20 +19,22 @@ same declared globs so no role can bypass its view through bulk selectors:
 A view is more than a listing. ``project`` materializes it as the
 directory the agent sandbox mounts — the workspace itself is never mounted,
 so what a view hides does not exist for the agent, whatever its tools can
-do. ``copy_back`` merges the round's written changes into the workspace,
-where the graph judges them against the view; ``workspace_scope`` hands
-``write_bundle`` the same allow/deny paths for the injected
-``workspace_bulk_fs`` tool.
+do. Files that would steer a coding-agent program (`REPO_FILES`) are left out
+of every view and never change. ``copy_back`` merges the round's written changes into the workspace,
+where the graph judges them against the view; ``workspace_scope`` gives the
+factory's bulk file tool the same paths.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from .agents.base import AgentRole
+from .harnesses import REPO_FILES
 from .layout import Layout, glob_matches
 from .paths import MANIFEST_NAME
 
@@ -43,17 +45,10 @@ READ_ONLY_ROLES = frozenset({AgentRole.PLANNER, AgentRole.ORCHESTRATOR, AgentRol
 # directory prefix ends at the first of them.
 _WILDCARDS = "*?[{"
 
-# Top-level names the factory owns outright: git metadata, the injected
-# OpenCode bundle, the state directory. They are never a role's content.
-_FACTORY_TOP = frozenset({".git", ".git-home", ".opencode", ".openfactory"})
-# Files the factory writes beside the repository's own content. The layout
-# manifest rides along into every projected view that hides nothing it
-# names — it is the shared contract that names the view's bounds — while
-# never counting as a change a role could own. A view that hides what the
-# manifest names (the implementer's) does not carry it at all.
-_FACTORY_FILES = frozenset(
-    {"opencode.json", "opencode.jsonc", "AGENTS.md", MANIFEST_NAME}
-)
+# Never a role's content: git metadata and the factory's own directory at the
+# top, and the shared layout contract. The manifest rides along into every view
+# that hides nothing it names; the implementer's does not carry it at all.
+_FACTORY_TOP = frozenset({".git", ".git-home", ".openfactory"})
 
 
 class ViewError(RuntimeError):
@@ -70,7 +65,9 @@ def is_factory_path(rel: str | Path) -> bool:
     parts = PurePosixPath(text).parts
     if not parts:
         return True
-    return parts[0] in _FACTORY_TOP or text in _FACTORY_FILES
+    return (
+        parts[0] in _FACTORY_TOP or text == MANIFEST_NAME or not REPO_FILES.isdisjoint(parts)
+    )
 
 
 def _scaffold_prefix(glob: str) -> str:
@@ -169,19 +166,16 @@ def role_view(role: str, layout: Layout) -> RoleView:
 def workspace_scope(role: str, layout: Layout) -> dict:
     """The bulk filesystem tool's policy for one role.
 
-    The dict is ``write_bundle``'s ``workspace_tool_scope`` shape: the
-    same allow/deny paths the projection carries, so the tool cannot
-    bypass the view it came from. An empty ``allow`` is meaningful — a
+    The same allow/deny paths the projection carries, so the tool cannot
+    bypass the view it came from, plus the paths no agent may create. An empty ``allow`` is meaningful — a
     repo that declares no tests hands the tester nothing to touch — so
     it must survive as an empty list, never widen into a default.
     """
     view = role_view(role, layout)
-    return {
-        "role": role,
-        "read_only": view.read_only,
-        "allow": list(view.include),
-        "deny": list(view.deny),
-    }
+    protected = [f"{name}/**" for name in _FACTORY_TOP] + [MANIFEST_NAME]
+    for name in REPO_FILES:
+        protected += [f"**/{name}", f"**/{name}/**"]
+    return {"allow": list(view.include), "deny": [*view.deny, *sorted(protected)]}
 
 
 def all_files(root: Path) -> list[str]:
@@ -200,6 +194,37 @@ def all_files(root: Path) -> list[str]:
         for name in [*names, *links]:
             files.append(str(Path(base, name).relative_to(root)))
     return sorted(files)
+
+
+def inventory(workspace: Path) -> dict[str, str]:
+    """The workspace's content fingerprint: repo-relative path to file hash.
+
+    This is the "before" and "after" of a round's diff. Factory-managed paths
+    never count: no agent's change to them ever leaves its view. A symlink
+    fingerprints as its target's name and is never followed: the repository
+    may point it at anything.
+    """
+    found: dict[str, str] = {}
+    for rel in all_files(workspace):
+        if is_factory_path(rel):
+            continue
+        entry = workspace / rel
+        try:
+            content = str(entry.readlink()).encode() if entry.is_symlink() else entry.read_bytes()
+            found[rel] = hashlib.sha256(content).hexdigest()
+        except OSError:
+            found[rel] = "(unreadable)"
+    return found
+
+
+def inventory_changes(before: dict[str, str], after: dict[str, str]) -> list[str]:
+    """The files one round changed: created, updated, or deleted, sorted.
+
+    A snapshot pair attributes every change to exactly the round that made it,
+    which a git-status diff cannot do once two agents have uncommitted work.
+    """
+    changed = [path for path, digest in after.items() if before.get(path) != digest]
+    return sorted([*changed, *(path for path in before if path not in after)])
 
 
 def _stays_inside(root: Path, path: Path, *, strict: bool = True) -> bool:
@@ -242,16 +267,6 @@ def projected_paths(root: Path, layout: Layout, role: str) -> list[str]:
     ]
 
 
-# Paths the repository listing never names. The injected OpenCode bundle
-# and the run dossier (`.openfactory/run/`) are machinery, not repository
-# content — without this the dossier's accumulating frame files would crowd
-# a 120-entry listing until the repository itself disappeared from it. The
-# layout manifest is deliberately absent: it is the repository's own file,
-# and naming it (never reading it) is allowed for every role.
-_LISTING_HIDDEN_TOP = frozenset({".git", ".git-home", ".opencode", ".openfactory"})
-_LISTING_HIDDEN_FILES = frozenset({"opencode.json", "opencode.jsonc", "AGENTS.md"})
-
-
 def repo_listing(workspace: Path, hidden: tuple[str, ...] = ()) -> str:
     """The repository listing and README shared into an agent's view file.
 
@@ -274,7 +289,9 @@ def repo_listing(workspace: Path, hidden: tuple[str, ...] = ()) -> str:
         if not path.is_file() or not _stays_inside(workspace, path):
             continue
         rel = str(path.relative_to(workspace))
-        if rel in _LISTING_HIDDEN_FILES or PurePosixPath(rel).parts[0] in _LISTING_HIDDEN_TOP:
+        # Machinery is not content; the layout manifest is the repository's own
+        # file, and naming it (never reading it) is allowed for every role.
+        if is_factory_path(rel) and rel != MANIFEST_NAME:
             continue
         if any(glob_matches(glob, rel) for glob in hidden):
             continue

@@ -290,19 +290,13 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         assert pending[0].payload["agent"] == "implementer"
         assert pending[0].payload["return_to"] == "implementer"
 
-        # The checkpoint carries the routing across the pause: which role's
-        # session asked, and its handle under that role's key, alongside the
-        # handles of every role the relay already used.
+        # The checkpoint carries the routing across the pause: which role
+        # asked.
         values = (
             await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
         ).values
         assert values["question"] == "Should I add a unit test for the new module?"
         assert values["question_agent"] == "implementer"
-        assert values["agent_handles"]["orchestrator"].agent == "orchestrator"
-        assert values["agent_handles"]["tester"].agent == "tester"
-        keyed = values["agent_handles"]["implementer"]
-        assert keyed.session_id == f"ses_fake_{run.id}"
-        assert keyed.agent == "implementer"
 
         await store.answer_interrupt(run.id, pending[0].id, "Yes, add a test")
 
@@ -320,9 +314,9 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         # The answer returned to the asking role's session: the same fake
         # session took the task, asked, and took the answer — and the
         # routing is spent once the round completes.
-        assert agent.opened == [run.id, run.id]
+        assert agent.sent_runs == [run.id, run.id]
         assert agent.sent_answers == [None, "Yes, add a test"]
-        assert agent.closed == [run.id]
+        assert agent.closed_runs == [run.id]
         values = (
             await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
         ).values
@@ -742,7 +736,6 @@ async def test_tester_question_round_returns_to_the_tester(settings: Settings) -
             await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
         ).values
         assert values["question_agent"] == "tester"
-        assert values["agent_handles"]["tester"].agent == "tester"
         workspace = settings.workspaces_dir / run.id
         assert not (workspace / "tests" / "test_factory_report.py").exists()
 
@@ -759,7 +752,7 @@ async def test_tester_question_round_returns_to_the_tester(settings: Settings) -
 
         # The answer returned to the asking role's session: the same fake
         # tester session asked, then took the answer and wrote the tests.
-        assert tester.opened == [run.id, run.id]
+        assert tester.sent_runs == [run.id, run.id]
         assert tester.sent_answers == [None, answer]
         assert (workspace / "tests" / "test_factory_report.py").exists()
         # The implementer never saw the tester's Q&A: its single round
@@ -819,7 +812,7 @@ async def test_tester_changes_outside_the_declared_globs_escalate(
             event.data.get("phase") for event in events if event.type == "phase.started"
         }
         assert phases == {"prepare", "orchestrator", "tester", "escalation"}
-        assert agent.opened == []
+        assert agent.sent_runs == []
 
         # Cancel ends the run as cancelled, not failed.
         await store.answer_interrupt(run.id, pending[0].id, "Cancel")
@@ -908,7 +901,7 @@ async def test_a_rogue_write_before_a_question_escalates_too(
     recorder = EventRecorder(store, EventBus())
 
     class RogueBeforeQuestion(FakeTesterAgent):
-        async def send(self, handle, *, request, emit):
+        async def send(self, *, request, emit):
             inp = request.for_role(self.agent)
             if not inp.answer:
                 target = inp.workspace / "src" / "demo" / "rogue.py"
@@ -919,7 +912,7 @@ async def test_a_rogue_write_before_a_question_escalates_too(
                     agent=self.agent,
                     question="Should the tests import the module through its public package path?",
                 )
-            return await super().send(handle, request=request, emit=emit)
+            return await super().send(request=request, emit=emit)
 
     rogue = RogueBeforeQuestion(settings)
     agent = FakeAgent(settings, ask=False)
@@ -946,7 +939,7 @@ async def test_a_rogue_write_before_a_question_escalates_too(
         assert pending[0].payload["origin"] == "view_violation"
         assert "src/demo/rogue.py" in (pending[0].body or "")
         # The question never paused the run; the violation did.
-        assert agent.opened == []
+        assert agent.sent_runs == []
 
 
 async def test_a_view_violation_escalation_continue_is_surgical(
@@ -966,8 +959,8 @@ async def test_a_view_violation_escalation_continue_is_surgical(
     class RepeatRogue(FakeAgent):
         writes = 0
 
-        async def send(self, handle, *, request, emit):
-            await super().send(handle, request=request, emit=emit)
+        async def send(self, *, request, emit):
+            await super().send(request=request, emit=emit)
             self.writes += 1
             rogue = request.workspace / "tests" / "test_greeting.py"
             rogue.write_text(f"rogue {self.writes}\n", encoding="utf-8")
@@ -1089,7 +1082,6 @@ async def test_orchestrator_question_round_returns_to_orchestrator(
         assert values["question_agent"] == "orchestrator"
         assert values["delegate"] is None
         assert values["brief"] is None
-        assert values["agent_handles"]["orchestrator"].agent == "orchestrator"
 
         await store.answer_interrupt(run.id, pending[0].id, answer)
 
@@ -1106,7 +1098,7 @@ async def test_orchestrator_question_round_returns_to_orchestrator(
         # fake orchestrator session asked, took the answer, and delegated —
         # then ran one orchestration round after each delegate before
         # committing the relay's work.
-        assert orchestrator.opened == [run.id, run.id, run.id, run.id]
+        assert orchestrator.sent_runs == [run.id, run.id, run.id, run.id]
         assert orchestrator.sent_answers == [None, answer, None, None]
         # Neither delegate saw the orchestrator's Q&A.
         assert tester.sent_answers == [None]
@@ -1197,10 +1189,10 @@ async def test_an_implementer_brief_naming_a_test_path_is_relayed(
     class OnceThenCommit(FakeOrchestratorAgent):
         calls = 0
 
-        async def send(self, handle, *, request, emit):
+        async def send(self, *, request, emit):
             self.calls += 1
             if self.calls == 1:
-                return await super().send(handle, request=request, emit=emit)
+                return await super().send(request=request, emit=emit)
             await self._log(emit, "The work is done; committing it.")
             return AgentDone(
                 agent=AgentRole.ORCHESTRATOR,
@@ -1271,7 +1263,7 @@ async def test_a_commit_decision_during_an_unresolved_conflict_escalates(
     class CommittingThroughConflict(FakeOrchestratorAgent):
         """Follows the default relay, but answers a conflict with commit."""
 
-        async def send(self, handle, **kwargs):
+        async def send(self, **kwargs):
             request = kwargs["request"]
             if request.for_role(AgentRole.ORCHESTRATOR).conflict_report is not None:
                 await self._log(
@@ -1294,7 +1286,7 @@ async def test_a_commit_decision_during_an_unresolved_conflict_escalates(
                         ),
                     ),
                 )
-            return await super().send(handle, **kwargs)
+            return await super().send(**kwargs)
 
     orchestrator = CommittingThroughConflict(settings)
     gate = RecordingGate(settings, provider.order)
@@ -1494,10 +1486,10 @@ async def test_checks_failure_feeds_report_back_to_the_orchestrator(
         # The failed gate looped back through orchestrator → implementer →
         # orchestrator → commit, reattaching each role's own session; the
         # tester's initial round was spent.
-        assert orchestrator.opened == [run.id] * 5
-        assert tester.opened == [run.id]
-        assert agent.opened == [run.id, run.id]
-        assert agent.closed == [run.id]
+        assert orchestrator.sent_runs == [run.id] * 5
+        assert tester.sent_runs == [run.id]
+        assert agent.sent_runs == [run.id, run.id]
+        assert agent.closed_runs == [run.id]
         order = [
             event.data["phase"]
             for event in events
@@ -1647,7 +1639,7 @@ async def test_checks_exhaustion_escalates_then_cancel_cancels(settings: Setting
         assert cancelled_run.status is RunStatus.CANCELLED
         assert cancelled_run.error == "cancelled by user"
         # The cancel path closes the session and leaves no pending decision.
-        assert agent.closed == [run.id]
+        assert agent.closed_runs == [run.id]
         assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
 
 
@@ -1789,7 +1781,7 @@ async def test_the_relay_that_never_commits_escalates_at_the_delegate_bound(
         cancelled = await store.get_run(run.id)
         assert cancelled is not None
         assert cancelled.status is RunStatus.CANCELLED
-        assert agent.closed == [run.id]
+        assert agent.closed_runs == [run.id]
 
 
 async def test_continue_resets_the_attempt_count(settings: Settings) -> None:
@@ -1872,7 +1864,7 @@ async def test_cancelled_escalation_can_resume_verification(settings: Settings) 
 
         # Manual resume verification: no code round, just rebase/checks/tests.
         gate.fail_times = 0
-        opens_before = len(agent.opened)
+        opens_before = len(agent.sent_runs)
         await store.requeue_for_verification(run.id)
         queued = await store.claim_next()
         assert queued is not None
@@ -1883,7 +1875,7 @@ async def test_cancelled_escalation_can_resume_verification(settings: Settings) 
         assert finished is not None
         assert finished.status is RunStatus.SUCCEEDED
         # No new code/fix round was sent (no agent session opened for code).
-        assert len(agent.opened) == opens_before
+        assert len(agent.sent_runs) == opens_before
         events = await store.list_events(run.id)
         types = [e.type for e in events]
         assert "run.resumed_verification" in types
@@ -1913,7 +1905,7 @@ async def test_resume_verification_failure_escalates_immediately(settings: Setti
         await runner.execute(resumed)
         assert (await store.get_run(run.id)).status is RunStatus.CANCELLED
 
-        opens_before = len(agent.opened)
+        opens_before = len(agent.sent_runs)
         await store.requeue_for_verification(run.id)
         queued = await store.claim_next()
         assert queued is not None
@@ -1923,7 +1915,7 @@ async def test_resume_verification_failure_escalates_immediately(settings: Setti
         assert paused is not None
         assert paused.status is RunStatus.NEEDS_INPUT
         # No code prompt; escalated directly.
-        assert len(agent.opened) == opens_before
+        assert len(agent.sent_runs) == opens_before
         pending2 = await store.list_interrupts(run.id, InterruptStatus.PENDING)
         assert len(pending2) == 1
         assert pending2[0].kind is InterruptKind.ESCALATION
@@ -2311,7 +2303,7 @@ async def test_reviewer_escalation_cancel_cancels_the_run(settings: Settings) ->
         assert cancelled is not None
         assert cancelled.status is RunStatus.CANCELLED
         assert cancelled.error == "cancelled by user"
-        assert agent.closed == [run.id]
+        assert agent.closed_runs == [run.id]
         assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
         # The Resume-verifications option survives a reviewer origin too.
         assert await store.escalation_cancel_eligible(run.id) is True
@@ -2360,7 +2352,7 @@ async def test_verification_resume_reviewer_rejection_escalates_immediately(
         # kept count means the reviewer's rejection is past the threshold
         # — and no agent round runs before the decision.
         gate.fail_times = 0
-        opens_before = len(agent.opened)
+        opens_before = len(agent.sent_runs)
         await store.requeue_for_verification(run.id)
         queued = await store.claim_next()
         assert queued is not None
@@ -2370,7 +2362,7 @@ async def test_verification_resume_reviewer_rejection_escalates_immediately(
         paused = await store.get_run(run.id)
         assert paused is not None
         assert paused.status is RunStatus.NEEDS_INPUT
-        assert len(agent.opened) == opens_before
+        assert len(agent.sent_runs) == opens_before
         pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
         assert len(pending) == 1
         # The new decision names the loop that failed this time.
@@ -2433,7 +2425,7 @@ async def test_failed_run_closes_the_session(settings: Settings) -> None:
         assert failed_run is not None
         assert failed_run.status is RunStatus.FAILED
         # The runner closes the session when the graph raises.
-        assert agent.closed == [run.id]
+        assert agent.closed_runs == [run.id]
 
 
 async def test_cancel_requested_before_execution_stops_before_prepare(
@@ -2466,7 +2458,7 @@ async def test_cancel_requested_before_execution_stops_before_prepare(
         # The entry check stopped the run before any send, and the session was
         # still closed on the cancel path.
         assert agent.sent_reports == []
-        assert agent.closed == [run.id]
+        assert agent.closed_runs == [run.id]
 
 
 async def test_cancel_interrupts_a_run_stuck_inside_a_node(settings: Settings) -> None:
@@ -2511,7 +2503,7 @@ async def test_cancel_interrupts_a_run_stuck_inside_a_node(settings: Settings) -
         assert cancelled.status is RunStatus.CANCELLED
         assert cancelled.error == "cancelled by user"
         # The stuck send never finished, but the session was still closed.
-        assert agent.closed == [run.id]
+        assert agent.closed_runs == [run.id]
         # The sweep followed: whatever instance the run opened, opened but
         # never checkpointed, is gone with the run.
         assert agent.closed_runs == [run.id]
@@ -2556,7 +2548,6 @@ async def test_cancel_wins_over_a_pending_question(settings: Settings) -> None:
         # The graph reached its question, but the run is cancelled instead of
         # parked in needs_input with a pending interrupt.
         assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
-        assert agent.closed == [run.id]
         assert agent.closed_runs == [run.id]
 
 
@@ -2683,7 +2674,7 @@ async def test_rebase_conflict_in_a_fix_round_resolves_before_checks(
     assert agent.sent_briefs[-1] == orchestrator.decisions[-1]["brief"]
     # The session was reattached for the conflict round, on top of the two
     # code rounds (initial + fix).
-    assert agent.opened == [run_id, run_id, run_id]
+    assert agent.sent_runs == [run_id, run_id, run_id]
     # The marked file was resolved in place: markers gone, both sides kept.
     readme = (settings.workspaces_dir / run_id / "README.md").read_text(encoding="utf-8")
     assert "<<<<<<<" not in readme
@@ -2807,7 +2798,7 @@ async def test_unresolved_rebase_conflicts_escalate(
     ended = await store.get_run(run_id)
     assert ended is not None
     assert ended.status is RunStatus.CANCELLED
-    assert agent.closed == [run_id]
+    assert agent.closed_runs == [run_id]
 
 
 async def test_rebase_conflict_orchestrator_question_returns_to_orchestrator(
@@ -2833,7 +2824,7 @@ async def test_rebase_conflict_orchestrator_question_returns_to_orchestrator(
             super().__init__(*args, **kwargs)
             self.asked = False
 
-        async def send(self, handle, **kwargs):
+        async def send(self, **kwargs):
             request = kwargs["request"]
             if request.conflict_report and not self.asked:
                 self.asked = True
@@ -2841,7 +2832,7 @@ async def test_rebase_conflict_orchestrator_question_returns_to_orchestrator(
                     agent=AgentRole.ORCHESTRATOR,
                     question="Which agent should resolve the rebase conflict?",
                 )
-            return await super().send(handle, **kwargs)
+            return await super().send(**kwargs)
 
     orchestrator = QuestioningOrchestrator(settings)
     agent = FakeAgent(settings, ask=False)
@@ -2952,8 +2943,8 @@ async def test_mixed_rebase_conflicts_go_to_both_delegates_in_sequence(
         if conflict is not None
     ]
     assert [decision["role"] for decision in conflict_decisions] == ["tester", "implementer"]
-    assert tester.opened == [run_id, run_id]
-    assert agent.opened == [run_id, run_id]
+    assert tester.sent_runs == [run_id, run_id]
+    assert agent.sent_runs == [run_id, run_id]
     assert [report for report in tester.sent_conflicts if report] == []
     assert [report for report in agent.sent_conflicts if report] == []
     readme = (settings.workspaces_dir / run_id / "README.md").read_text(encoding="utf-8")
@@ -2987,7 +2978,7 @@ async def test_rebase_failure_fails_the_run(settings: Settings) -> None:
     assert "the base branch 'gone' does not exist" in (failed.error or "")
     assert provider.order == ["rebase"]
     assert await store.list_interrupts(run_id, InterruptStatus.PENDING) == []
-    assert agent.closed == [run_id]
+    assert agent.closed_runs == [run_id]
 
 
 async def test_checks_stage_rebase_move_is_reflected_in_the_diff(
@@ -3217,7 +3208,7 @@ async def test_reviewer_approval_gates_publication(settings: Settings) -> None:
         assert "tests/test_greeting.py" in reviewer.sent_contexts[0]
         # The graph owns the reviewer's session cleanup on success, like
         # every role's.
-        assert reviewer.closed == [run.id]
+        assert agent.closed_runs == [run.id]
 
 
 async def test_an_implementer_rejection_routes_through_the_orchestrator(
@@ -3429,7 +3420,7 @@ async def test_an_unclear_rejection_asks_the_human_then_delegates(
             super().__init__(*args, **kwargs)
             self.asked = False
 
-        async def send(self, handle, **kwargs):
+        async def send(self, **kwargs):
             request = kwargs["request"]
             if request.review_feedback and not request.answer and not self.asked:
                 self.asked = True
@@ -3437,7 +3428,7 @@ async def test_an_unclear_rejection_asks_the_human_then_delegates(
                     agent=AgentRole.ORCHESTRATOR,
                     question="Which agent should answer the rejection?",
                 )
-            return await super().send(handle, **kwargs)
+            return await super().send(**kwargs)
 
     orchestrator = QuestioningOnRejection(settings)
     reviewer = FakeReviewerAgent(settings, script=[{"approved": False}])
@@ -3606,7 +3597,7 @@ async def test_a_verdict_without_its_shape_escalates_instead_of_failing(
     class VerdictlessReviewer(FakeReviewerAgent):
         """A reviewer whose round ends without the protocol's verdict."""
 
-        async def send(self, handle, *, request, emit):  # noqa: ARG002
+        async def send(self, *, request, emit):  # noqa: ARG002
             inp = request.for_role(self.agent)
             self.sent_answers.append(inp.answer)
             self.sent_corrections.append(inp.correction)
@@ -3664,9 +3655,9 @@ async def test_a_correction_round_repairs_a_breach_in_session(
         """A relay whose first line is unshaped and whose second is valid."""
 
         async def send(
-            self, handle, *, request, emit
+            self, *, request, emit
         ):
-            result = await super().send(handle, request=request, emit=emit)
+            result = await super().send(request=request, emit=emit)
             if len(self.sent_answers) == 1:
                 return malformed_result(
                     {"role": "implementer"}, agent=self.agent, summary="Delegated the round"
@@ -3724,7 +3715,7 @@ async def test_a_protocol_breach_escalation_continue_is_surgical(
     class VerdictlessReviewer(FakeReviewerAgent):
         """A reviewer that never produces the protocol's verdict."""
 
-        async def send(self, handle, *, request, emit):  # noqa: ARG002
+        async def send(self, *, request, emit):  # noqa: ARG002
             inp = request.for_role(self.agent)
             self.sent_answers.append(inp.answer)
             self.sent_corrections.append(inp.correction)
@@ -3868,9 +3859,9 @@ async def test_a_reviewer_question_returns_to_the_reviewer(settings: Settings) -
         # The answer returned to the reviewer's own session: the same fake
         # session judged twice, the second round with the answer in it,
         # and the routing is spent once the verdict lands.
-        assert reviewer.opened == [run.id, run.id]
+        assert reviewer.sent_runs == [run.id, run.id]
         assert reviewer.sent_answers == [None, answer]
-        assert reviewer.closed == [run.id]
+        assert agent.closed_runs == [run.id]
 
         order = _phase_order(await store.list_events(run.id))
         assert order.count("reviewer") == 2

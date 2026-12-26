@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from openfactory.agents import dossier
 from openfactory.agents.base import (
     AgentDone,
     AgentFailure,
@@ -20,11 +21,12 @@ from openfactory.agents.base import (
     AgentResultDone,
     AgentRole,
     AgentSend,
+    ConflictReport,
+    DelegateResult,
 )
+from openfactory.agents.skills import AGENT_SKILLS
 from openfactory.layout import LayoutError
 from openfactory.models import DelegateDecision
-from openfactory.opencode import dossier
-from openfactory.opencode.bundle import FACTORY_AGENT_SKILLS
 from openfactory.views import is_factory_path, repo_listing
 
 
@@ -189,9 +191,9 @@ def test_peers_carry_the_delegates_contracts_only(tmp_path: Path) -> None:
         "tester.md",
         "implementer.md",
     }
-    assert (peers / "tester.md").read_text(encoding="utf-8") == FACTORY_AGENT_SKILLS["tester"]
+    assert (peers / "tester.md").read_text(encoding="utf-8") == AGENT_SKILLS["tester"]
     assert (peers / "implementer.md").read_text(encoding="utf-8") == (
-        FACTORY_AGENT_SKILLS["implementer"]
+        AGENT_SKILLS["implementer"]
     )
     assert not (peers / "reviewer.md").exists()
     assert "black box" not in (peers / "README.md").read_text(encoding="utf-8").lower()
@@ -374,3 +376,251 @@ def test_the_repository_exclude_keeps_the_dossier_out_of_commits(
     ).stdout
     assert "src/app.py" in staged
     assert ".openfactory" not in staged
+
+
+# ── inbox ───────────────────────────────────────────────────────────────────
+
+
+def test_the_prompt_is_short_and_names_the_role_the_skill_and_the_inbox() -> None:
+    """A round's input travels as files, so no input can hit the exec limit."""
+    prompt = dossier.frame_prompt("orchestrator", 7)
+    assert prompt.startswith("You are the OpenFactory orchestrator.")
+    assert dossier.SKILL_FILE in prompt
+    assert ".openfactory/run/orchestrator/frames/0007-inbox.md" in prompt
+    assert len(prompt) < 500
+
+
+def test_a_fresh_conversation_is_told_where_its_history_is(tmp_path: Path) -> None:
+    """After a switch to another model nothing is left of the conversation."""
+    dossier.prepare_round(tmp_path, "implementer", _request(tmp_path, brief="B"), newcomer=True)
+    dossier.prepare_round(tmp_path, "implementer", _request(tmp_path, brief="B"), newcomer=True)
+    frames = tmp_path / dossier.DOSSIER_DIR / "implementer" / "frames"
+    assert "You are taking over" not in (frames / "0001-inbox.md").read_text(encoding="utf-8")
+    assert "You are taking over" in (frames / "0002-inbox.md").read_text(encoding="utf-8")
+
+
+def test_unfinished_work_is_listed_for_the_next_attempt(tmp_path: Path) -> None:
+    inbox = dossier.write_inbox(
+        tmp_path, "implementer", 1, _request(tmp_path, brief="B", unfinished=["src/a.py"])
+    ).read_text(encoding="utf-8")
+    assert "Unfinished work" in inbox
+    assert "- `src/a.py`" in inbox
+
+
+def test_frames_carry_no_timestamps_only_round_numbers(tmp_path: Path) -> None:
+    """The round number in the filename and header is the only ordering mark."""
+    inbox = dossier.write_inbox(tmp_path, "tester", 3, _request(tmp_path, brief="Write tests."))
+    assert inbox.name == "0003-inbox.md"
+    body = inbox.read_text(encoding="utf-8")
+    assert body.splitlines()[0] == "# Inbox — round 3 — tester"
+    assert "T" not in body.splitlines()[0]  # no timestamp fragment rides the header
+
+
+def test_round_numbers_count_each_inbox_on_disk(tmp_path: Path) -> None:
+    """The frames directory is the round counter — every send of the role
+    writes exactly one inbox, corrections and clarifications included."""
+    assert dossier.next_round(tmp_path, "orchestrator") == 1
+    dossier.write_inbox(tmp_path, "orchestrator", 1, _request(tmp_path))
+    assert dossier.next_round(tmp_path, "orchestrator") == 2
+    dossier.write_inbox(tmp_path, "orchestrator", 7, _request(tmp_path))
+    assert dossier.next_round(tmp_path, "orchestrator") == 8
+    # Each role counts its own frames alone.
+    assert dossier.next_round(tmp_path, "tester") == 1
+
+
+def test_delegate_inboxes_carry_the_brief_and_the_reply(tmp_path: Path) -> None:
+    inbox = dossier.write_inbox(
+        tmp_path,
+        "tester",
+        1,
+        _request(
+            tmp_path,
+            brief="Write the falsifying tests for the report module.",
+            answer="Cover the demo module",
+        ),
+    )
+    text = inbox.read_text(encoding="utf-8")
+    assert "## The brief" in text
+    assert "Write the falsifying tests for the report module." in text
+    assert "## The human's reply" in text
+    assert "Cover the demo module" in text
+    # The protocol lives in the skill alone; the inbox frames the round.
+    assert "OPENFACTORY_RESULT" not in text
+    # No reply: the section is absent entirely, and the task never crosses
+    # into a delegate's inbox — the brief is the instruction, prompt.md
+    # the context around it.
+    plain = dossier.write_inbox(
+        tmp_path, "implementer", 2, _request(tmp_path, brief="Implement the module.")
+    )
+    body = plain.read_text(encoding="utf-8")
+    assert "## The human's reply" not in body
+    assert "A reporting feature" not in body
+
+
+def test_orchestrator_inboxes_carry_the_routing_contract(tmp_path: Path) -> None:
+    task = dossier.write_inbox(tmp_path, "orchestrator", 1, _request(tmp_path))
+    body = task.read_text(encoding="utf-8")
+    assert "## Task" in body
+    assert "A reporting feature" in body
+    assert "delegate to the tester or the implementer" in " ".join(body.split()).lower()
+
+    check = dossier.write_inbox(
+        tmp_path, "orchestrator", 2, _request(tmp_path, check_report='Check "lint" failed:\nE501')
+    )
+    body = check.read_text(encoding="utf-8")
+    assert "## Check report" in body
+    assert "E501" in body
+    assert "static checks failed" in body.lower()
+    assert "declared paths may be named as pointers" in " ".join(body.split()).lower()
+
+    rejection = dossier.write_inbox(
+        tmp_path,
+        "orchestrator",
+        3,
+        _request(tmp_path, review_feedback="tester: tighten the test\nimplementer: none"),
+    )
+    body = rejection.read_text(encoding="utf-8")
+    assert "## Review feedback" in body
+    assert "reviewer rejected" in body.lower()
+    assert "tester: tighten the test" in body
+
+    conflict = dossier.write_inbox(
+        tmp_path,
+        "orchestrator",
+        4,
+        _request(
+            tmp_path,
+            conflict_report=ConflictReport(
+                base_branch="main",
+                base_sha="abc",
+                head_sha="def",
+                conflicts=["app.py"],
+                output="conflict",
+            ),
+        ),
+    )
+    body = conflict.read_text(encoding="utf-8")
+    assert "## Rebase conflict" in body
+    assert "Base branch: main" in body
+    assert "abc" in body
+    assert "def" in body
+    assert "app.py" in body
+    assert "committing is not available" in " ".join(body.split()).lower()
+
+
+def test_conflict_inbox_falls_back_gracefully_on_missing_fields(tmp_path: Path) -> None:
+    inbox = dossier.write_inbox(
+        tmp_path, "orchestrator", 1, _request(tmp_path, conflict_report=ConflictReport())
+    )
+    body = " ".join(inbox.read_text(encoding="utf-8").split())
+    assert "Base branch: the configured base branch" in body
+    assert "unknown" in body
+    assert "- (none reported)" in body
+    assert "The rebase reported no further diagnostics." in body
+
+
+def test_orchestrator_inboxes_carry_the_delegate_report_back(tmp_path: Path) -> None:
+    """The previous delegate's result reaches only the orchestrator's inboxes.
+
+    The section names the role, its summary, and its changed paths — all the
+    orchestrator ever sees of that round — and appears on every round type.
+    Without a result there is no section, and a delegate's inbox never
+    carries one: the barrier is structural.
+    """
+    result = DelegateResult(
+        role="tester",
+        summary="Wrote the falsifying tests for the report module.",
+        changed_files=["tests/test_factory_report.py"],
+    )
+
+    initial = dossier.write_inbox(
+        tmp_path, "orchestrator", 1, _request(tmp_path, delegate_result=result)
+    )
+    body = initial.read_text(encoding="utf-8")
+    assert "## The previous delegate round" in body
+    assert "Role: tester" in body
+    assert "Wrote the falsifying tests for the report module." in body
+    assert "tests/test_factory_report.py" in body
+
+    conflict = dossier.write_inbox(
+        tmp_path,
+        "orchestrator",
+        2,
+        _request(
+            tmp_path,
+            conflict_report=ConflictReport(base_branch="main", conflicts=["app.py"]),
+            delegate_result=result,
+        ),
+    )
+    assert "## The previous delegate round" in conflict.read_text(encoding="utf-8")
+
+    bare = dossier.write_inbox(tmp_path, "orchestrator", 3, _request(tmp_path))
+    assert "## The previous delegate round" not in bare.read_text(encoding="utf-8")
+
+    brief = dossier.write_inbox(
+        tmp_path, "implementer", 1, _request(tmp_path, brief="Implement the module.")
+    )
+    assert "## The previous delegate round" not in brief.read_text(encoding="utf-8")
+
+
+def test_reviewer_inbox_carries_the_diff_and_the_authoritative_prompt(
+    tmp_path: Path,
+) -> None:
+    diff = "diff --git a/src/demo/factory_report.py b/src/demo/factory_report.py"
+    inbox = dossier.write_inbox(tmp_path, "reviewer", 3, _request(tmp_path, diff=diff))
+    body = inbox.read_text(encoding="utf-8")
+
+    assert "## The run's diff" in body
+    assert diff in body
+    assert "authoritative" in body
+    # No brief, gate report, or delegate conversation crosses in.
+    assert "## The brief" not in body
+    assert "## Check report" not in body
+    assert "## The previous delegate round" not in body
+
+    plain = dossier.write_inbox(tmp_path, "reviewer", 4, _request(tmp_path, diff=""))
+    assert "(the run changed nothing)" in plain.read_text(encoding="utf-8")
+
+
+def test_planner_inbox_carries_the_interview_rounds(tmp_path: Path) -> None:
+    first = dossier.write_inbox(tmp_path, "planner", 1, _request(tmp_path))
+    body = first.read_text(encoding="utf-8")
+    assert "## The idea" in body
+    assert "A reporting feature" in body
+    assert "begins your interview" in body
+
+    second = dossier.write_inbox(
+        tmp_path, "planner", 2, _request(tmp_path, answer="Target the demo area")
+    )
+    body = second.read_text(encoding="utf-8")
+    assert "## The human's reply" in body
+    assert "Target the demo area" in body
+    assert "## The idea" in body
+
+
+def test_correction_rides_its_own_inbox_section(tmp_path: Path) -> None:
+    """A protocol correction is factory voice, never the human's (ADR 0032).
+
+    The original round's input follows the correction, and a human note
+    riding the answer keeps its own section beside it.
+    """
+    inbox = dossier.write_inbox(
+        tmp_path,
+        "orchestrator",
+        2,
+        _request(
+            tmp_path,
+            correction=(
+                "no usable delegate decision\n\n"
+                "Reply with a single valid OPENFACTORY_RESULT line."
+            ),
+            answer="A note from the human",
+        ),
+    )
+    body = inbox.read_text(encoding="utf-8")
+    assert "## Protocol correction" in body
+    assert "no usable delegate decision" in body
+    assert "## The human's reply" in body
+    assert "A note from the human" in body
+    assert "## Task" in body
+    assert body.index("## Protocol correction") < body.index("## The human's reply")

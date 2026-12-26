@@ -16,6 +16,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from openfactory.accounts import Accounts
 from openfactory.api.routes import router
 from openfactory.config import Settings
 from openfactory.events import EventBus, EventRecorder
@@ -62,6 +63,7 @@ async def api_stack(tmp_path: Path) -> ApiStack:
     app.state.store = store
     app.state.recorder = EventRecorder(store, EventBus())
     app.state.worker = worker
+    app.state.accounts = Accounts(settings, store)
     return ApiStack(settings=settings, store=store, worker=worker, app=app)
 
 
@@ -71,3 +73,9 @@ async def api_client(api_stack: ApiStack) -> httpx.AsyncClient:
     transport = httpx.ASGITransport(app=api_stack.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
+
+
+@pytest.fixture(autouse=True)
+def _no_pacing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fake agents pause between log lines for a watching human only."""
+    monkeypatch.setattr("openfactory.testing.agents.PACE", 0)

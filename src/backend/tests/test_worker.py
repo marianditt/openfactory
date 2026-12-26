@@ -39,7 +39,7 @@ async def test_worker_records_stale_recovery_and_execution_exception(
         return await _status(store, failing_run.id) is RunStatus.FAILED
 
     settings = Settings(_env_file=None, db_path=tmp_path / "openfactory.db", testing=True)
-    readiness = RuntimeReadiness(settings, probe=always_ready(), settle_seconds=0)
+    readiness = RuntimeReadiness(settings, store, probe=always_ready(), settle_seconds=0)
     worker = Worker(store, EventRecorder(store, EventBus()), _FailingRunner(), readiness)
     await worker.start()
     try:
@@ -73,7 +73,7 @@ async def test_worker_holds_queued_runs_until_services_are_ready(tmp_path: Path)
         return Readiness(False, ("model gateway is unreachable (ConnectError)",))
 
     settings = Settings(_env_file=None, db_path=tmp_path / "openfactory.db", testing=True)
-    readiness = RuntimeReadiness(settings, probe=probe, settle_seconds=0, cache_seconds=0)
+    readiness = RuntimeReadiness(settings, store, probe=probe, settle_seconds=0, cache_seconds=0)
 
     class _RecordingRunner:
         def __init__(self) -> None:

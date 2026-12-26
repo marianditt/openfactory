@@ -26,11 +26,13 @@ from .models import (
     InterruptKind,
     InterruptStatus,
     IssueLink,
+    ModelChoice,
     Run,
     RunCreate,
     RunStatus,
     RunWorkflow,
     SystemEvent,
+    UsageWindow,
     utcnow,
 )
 
@@ -687,25 +689,70 @@ class Store:
     # database — not the manifest or env — is the source so a running factory
     # can change them without a restart; the next run picks them up.
 
-    async def get_agent_model(self, agent: str) -> str | None:
-        """The operator's model override for one agent, if any."""
-        row = await self._read_one(
-            "SELECT model FROM agent_settings WHERE agent = ?", (agent,)
+    async def get_agent_models(self, agent: str) -> list[ModelChoice]:
+        """The models one agent uses, in the order they are tried."""
+        rows = await self._read_all(
+            "SELECT account, model FROM agent_models WHERE agent = ? ORDER BY position", (agent,)
         )
-        if row is None or not row["model"]:
-            return None
-        return str(row["model"])
+        return [ModelChoice(account=row["account"], model=row["model"]) for row in rows]
 
-    async def set_agent_model(self, agent: str, model: str) -> None:
-        now = utcnow()
+    async def set_agent_models(self, models: dict[str, list[ModelChoice]]) -> None:
+        """Replace the model lists of the given agents, all or none."""
+        async with self._write_lock, connect(self.db_path) as conn:
+            for agent, choices in models.items():
+                await conn.execute("DELETE FROM agent_models WHERE agent = ?", (agent,))
+                await conn.executemany(
+                    "INSERT INTO agent_models VALUES (?, ?, ?, ?)",
+                    [(agent, i, choice.account, choice.model) for i, choice in enumerate(choices)],
+                )
+            await conn.commit()
+
+    # ── AI accounts ─────────────────────────────────────────────────────────
+
+    async def get_logins(self) -> dict[str, str]:
+        """The connected accounts: name to the id of the current sign-in."""
+        rows = await self._read_all("SELECT name, login FROM accounts")
+        return {row["name"]: row["login"] for row in rows}
+
+    async def set_login(self, name: str, login: str | None) -> None:
+        """Record a new sign-in, or that the account is signed out."""
+        async with self._write_lock, connect(self.db_path) as conn:
+            await conn.execute("DELETE FROM accounts WHERE name = ?", (name,))
+            await conn.execute("DELETE FROM model_limits WHERE account = ?", (name,))
+            if login:
+                await conn.execute("INSERT INTO accounts (name, login) VALUES (?, ?)", (name, login))
+            await conn.commit()
+
+    async def get_usage(self, name: str) -> list[UsageWindow]:
+        row = await self._read_one("SELECT usage FROM accounts WHERE name = ?", (name,))
+        return [UsageWindow.model_validate(item) for item in json.loads(row["usage"])] if row else []
+
+    async def set_usage(self, name: str, usage: list[UsageWindow]) -> None:
+        body = json.dumps([window.model_dump(mode="json") for window in usage])
+        async with self._write_lock, connect(self.db_path) as conn:
+            await conn.execute("UPDATE accounts SET usage = ? WHERE name = ?", (body, name))
+            await conn.commit()
+
+    async def set_limit(self, choice: ModelChoice, until: datetime) -> None:
+        """Skip one model until its allowance is back."""
         async with self._write_lock, connect(self.db_path) as conn:
             await conn.execute(
-                "INSERT INTO agent_settings (agent, model, updated_at) VALUES (?, ?, ?) "
-                "ON CONFLICT(agent) DO UPDATE SET "
-                "model = excluded.model, updated_at = excluded.updated_at",
-                (agent, model, _iso(now)),
+                "INSERT OR REPLACE INTO model_limits VALUES (?, ?, ?)",
+                (choice.account, choice.model, _iso(until)),
             )
             await conn.commit()
+
+    async def get_limits(self) -> dict[ModelChoice, datetime]:
+        """Every model still out of allowance, and until when."""
+        rows = await self._read_all("SELECT account, model, until FROM model_limits")
+        limits = {
+            ModelChoice(account=row["account"], model=row["model"]): datetime.fromisoformat(
+                row["until"]
+            )
+            for row in rows
+        }
+        now = utcnow()
+        return {choice: until for choice, until in limits.items() if until > now}
 
     # ── factory setup ───────────────────────────────────────────────────────
     #
@@ -738,63 +785,6 @@ class Store:
                 [(key, value, now) for key, value in values.items()],
             )
             await conn.commit()
-
-    # ── gateway tokens ─────────────────────────────────────────────────────
-    #
-    # The backend's forwarding proxy is the only reader: a sandbox presents a
-    # per-run bearer token, and only the SHA-256 hash is persisted. The proxy
-    # resolves the row, checks the expiry, and swaps in the real upstream
-    # credential, so the token itself is the only secret the sandbox ever sees.
-
-    async def add_gateway_token(
-        self,
-        token_hash: str,
-        *,
-        run_id: str,
-        phase: str,
-        models: list[str],
-        expires_at: datetime | None,
-    ) -> None:
-        now = _iso(utcnow())
-        async with self._write_lock, connect(self.db_path) as conn:
-            await conn.execute(
-                "INSERT OR REPLACE INTO gateway_tokens "
-                "(token_hash, run_id, phase, models, created_at, expires_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (token_hash, run_id, phase, json.dumps(models), now, _iso(expires_at)),
-            )
-            await conn.commit()
-
-    async def get_gateway_token(self, token_hash: str) -> dict[str, Any] | None:
-        row = await self._read_one(
-            "SELECT token_hash, run_id, phase, models, expires_at "
-            "FROM gateway_tokens WHERE token_hash = ?",
-            (token_hash,),
-        )
-        if row is None:
-            return None
-        return {
-            "run_id": row["run_id"],
-            "phase": row["phase"],
-            "models": json.loads(row["models"] or "[]"),
-            "expires_at": _dt(row["expires_at"]),
-        }
-
-    async def delete_gateway_token(self, token_hash: str) -> None:
-        async with self._write_lock, connect(self.db_path) as conn:
-            await conn.execute("DELETE FROM gateway_tokens WHERE token_hash = ?", (token_hash,))
-            await conn.commit()
-
-    async def prune_gateway_tokens(self) -> int:
-        """Drop expired token rows; return how many were removed."""
-        now = _iso(utcnow())
-        async with self._write_lock, connect(self.db_path) as conn:
-            cursor = await conn.execute(
-                "DELETE FROM gateway_tokens WHERE expires_at IS NOT NULL AND expires_at < ?",
-                (now,),
-            )
-            await conn.commit()
-            return cursor.rowcount or 0
 
     # ── repo static checks ───────────────────────────────────────────────
     # Static checks belong to a repository. Stored explicitly (manual or

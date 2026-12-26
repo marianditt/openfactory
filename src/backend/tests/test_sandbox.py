@@ -31,7 +31,7 @@ class ChunkedStream:
         return self._chunks.pop(0) if self._chunks else b""
 
 
-def test_the_agent_command_is_hardened_and_hides_the_llm_key(
+def test_the_agent_command_is_hardened_and_carries_no_secret(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     # given the hardened agent sandbox
@@ -39,13 +39,12 @@ def test_the_agent_command_is_hardened_and_hides_the_llm_key(
     monkeypatch.setattr(DockerSandbox, "_binary", lambda self: "/usr/bin/docker")  # noqa: ARG005
     sandbox = DockerSandbox(settings)
 
-    # when the agent's command is assembled with the real key in hand
+    # when the agent's command is assembled
     argv = sandbox.build_command(
-        tmp_path, ["opencode", "run"], name="job", llm_key="sk-super-secret"
+        tmp_path, ["opencode", "run"], name="job"
     )
 
-    # then the container is locked down and the key never appears on the CLI
-    assert "sk-super-secret" not in argv
+    # then the container is locked down
     assert "--read-only" in argv
     assert "--cap-drop" in argv and "ALL" in argv
     assert "no-new-privileges:true" in argv
@@ -53,7 +52,6 @@ def test_the_agent_command_is_hardened_and_hides_the_llm_key(
     assert "--ulimit" in argv
     assert argv.count("--volume") == 1
     assert f"{tmp_path}:/workspace" in argv
-    assert "OPENFACTORY_LLM_KEY" in argv
     assert "OPENFACTORY_GITHUB_TOKEN" not in argv
     assert "GITHUB_TOKEN" not in argv
     assert "1234:2345" in argv
@@ -212,7 +210,7 @@ async def test_a_pruned_image_is_rebuilt_and_the_run_retries(
         async def wait(self) -> int:
             return self.returncode or 0
 
-        async def communicate(self) -> tuple[bytes, bytes]:
+        async def communicate(self, _input: bytes | None = None) -> tuple[bytes, bytes]:
             return b"", self._stderr
 
     async def fake_exec(*argv: str, **_kwargs: object) -> _Process:

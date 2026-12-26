@@ -122,8 +122,7 @@ so restarts, interrupts, and idle waits are harmless.
 
 from __future__ import annotations
 
-import asyncio
-import hashlib
+import functools
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -134,16 +133,17 @@ from pydantic import ValidationError
 from ..agents.base import (
     AgentDone,
     AgentFailure,
-    AgentHandle,
     AgentQuestion,
     AgentResult,
     AgentResultDone,
     AgentRole,
     AgentRunner,
     AgentSend,
+    Blocked,
     ConflictReport,
     DelegateResult,
 )
+from ..agents.dossier import append_outbox_facts
 from ..checks import PRECOMMIT, PREPUSH, GateRunner, resolve_checks
 from ..config import Settings
 from ..connectors.github import issue_number
@@ -160,11 +160,10 @@ from ..models import (
     ProtocolBreach,
     ViewViolation,
 )
-from ..opencode.dossier import append_outbox_facts
 from ..store import Store
 from ..views import (
-    all_files,
-    is_factory_path,
+    inventory,
+    inventory_changes,
     repo_listing,
     role_view,
     tester_listing,
@@ -264,11 +263,22 @@ def _validated_decision(result: AgentDone) -> AgentResultDone:
     return done
 
 
-def _raise_failure(role: str, failure: AgentFailure) -> None:
-    """A failed or rate-limited round ends the run with its own message."""
-    if failure.status == "rate_limited":
-        raise RuntimeError(failure.error or f"the {role} stayed rate-limited; try again later")
-    raise RuntimeError(failure.error or f"the {role} failed")
+def failed_round(
+    failure: AgentFailure, baseline: dict[str, str] | None = None
+) -> RunState:
+    """End the run, or pause it when only the user can get it going again.
+
+    A pause keeps every input of the round in state, so continuing repeats the
+    round as it was. `baseline` is the workspace before the round began: the
+    changes a paused round already made still count as its own.
+    """
+    if failure.status == "error":
+        raise RuntimeError(failure.error)
+    return {
+        "question": failure.error,
+        "question_agent": str(failure.agent),
+        "blocked": Blocked(retry_at=failure.retry_at, baseline=baseline or {}),
+    }
 
 
 @dataclass
@@ -292,40 +302,31 @@ class GraphDeps:
     gate: GateRunner
 
 
-def _workspace_inventory(workspace: Path) -> dict[str, str]:
-    """The workspace's content fingerprint: repo-relative path → file hash.
-
-    This is the "before" and "after" of a delegate round's diff. Factory
-    furniture never counts: no delegate's change to it ever leaves the
-    delegate's view. Git metadata (the out-of-mount git dir, any stray
-    `.git`/`.git-home` inside the tree) is not content either. A symlink
-    fingerprints as its target's name and is never followed: the repository
-    may point it at anything. An unreadable file fingerprints as a sentinel
-    so a readable→unreadable transition still registers.
-    """
-    inventory: dict[str, str] = {}
-    for rel in all_files(workspace):
-        if is_factory_path(rel):
-            continue
-        entry = workspace / rel
-        try:
-            content = str(entry.readlink()).encode() if entry.is_symlink() else entry.read_bytes()
-            inventory[rel] = hashlib.sha256(content).hexdigest()
-        except OSError:
-            inventory[rel] = "(unreadable)"
-    return inventory
+def _round_start(state: RunState, workspace: Path) -> dict[str, str]:
+    """The workspace before this round, also when a pause interrupted it."""
+    blocked = state.get("blocked")
+    return (blocked.baseline if blocked else None) or inventory(workspace)
 
 
-def _inventory_changes(before: dict[str, str], after: dict[str, str]) -> list[str]:
-    """The files one round changed: created, updated, or deleted — sorted.
-
-    Compared as a snapshot pair, the diff attributes every change to
-    exactly the round that made it — a git-status diff cannot do that once
-    two delegates have uncommitted work interleaved.
-    """
-    changed = [path for path, digest in after.items() if before.get(path) != digest]
-    deleted = [path for path in before if path not in after]
-    return sorted(changed + deleted)
+async def wait_until_unblocked(
+    store: Store, run_id: str, agent: str, reason: str, blocked: Blocked
+) -> RunState:
+    """Park the run until the user continues it; the round then repeats."""
+    decision = interrupt(
+        {
+            "kind": "blocked",
+            "title": "Waiting for an AI account",
+            "question": reason,
+            "agent": agent,
+            "retry_at": blocked.retry_at.isoformat() if blocked.retry_at else None,
+            "choices": [GATE_CONTINUE, GATE_CANCEL],
+            "destructive": [GATE_CANCEL],
+        }
+    )
+    if decision == GATE_CANCEL:
+        await store.request_cancel(run_id)
+        raise RunCancelled("cancelled by user while waiting for an AI account")
+    return {"question": None}
 
 
 def _view_offenders(
@@ -417,18 +418,14 @@ def build_graph(deps: GraphDeps, checkpointer):
     def provider_for(state: RunState) -> RepoProvider:
         return get_repo_provider(settings, state.get("repo"))
 
-    def handle_of(state: RunState, role: AgentRole = AgentRole.IMPLEMENTER) -> AgentHandle:
-        """The role's checkpointed handle, or a fresh one for its instance."""
-        handle = (state.get("agent_handles") or {}).get(str(role))
-        return handle or AgentHandle(instance_id=state["run_id"], agent=role)
+    def agent_round(fn):
+        """A round that ends without pausing leaves no pause behind."""
 
-    def handles_of(state: RunState) -> list[AgentHandle]:
-        """Every agent handle the checkpoint carries, deduplicated by role."""
-        return list({str(role): handle for role, handle in (state.get("agent_handles") or {}).items()}.values())
+        @functools.wraps(fn)
+        async def node(state: RunState) -> RunState:
+            return {"blocked": None, **await fn(state)}
 
-    def with_handle(state: RunState, role: AgentRole, handle: AgentHandle) -> dict[str, AgentHandle]:
-        """The role-keyed handle map with one role's handle refreshed."""
-        return {**(state.get("agent_handles") or {}), str(role): handle}
+        return node
 
     def guarded(name: str, fn):
         """Check cancellation on entry to every node, without a guard phase."""
@@ -440,32 +437,8 @@ def build_graph(deps: GraphDeps, checkpointer):
         node.__name__ = name
         return node
 
-    async def _send_with_retries(
-        runner: AgentRunner,
-        handle: AgentHandle,
-        emit_fn,
-        *,
-        phase: str,
-        request: AgentSend,
-    ) -> AgentResult:
-        result = None
-        for attempt in range(settings.agent_rate_limit_retries + 1):
-            result = await runner.send(handle, request=request, emit=emit_fn)
-            if not isinstance(result, AgentFailure) or result.status != "rate_limited":
-                break
-            if attempt < settings.agent_rate_limit_retries:
-                wait = settings.agent_rate_limit_backoff * (attempt + 1)
-                await emit_fn(
-                    "log",
-                    f"Rate limited; retrying in {wait}s",
-                    {"stream": "system", "phase": phase, "retry": attempt + 1},
-                )
-                await asyncio.sleep(wait)
-        return result
-
     async def _send_validated_round(
         runner: AgentRunner,
-        handle: AgentHandle,
         emit_fn,
         *,
         phase: str,
@@ -480,9 +453,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         second round still fails the contract, the caller parks the run on
         the human instead of failing it.
         """
-        result = await _send_with_retries(
-            runner, handle, emit_fn, phase=phase, request=request
-        )
+        result = await runner.send(request=request, emit=emit_fn)
         if not isinstance(result, AgentDone):
             return result, None
         try:
@@ -506,12 +477,8 @@ def build_graph(deps: GraphDeps, checkpointer):
             # The correction rides the next inbox as its own section — never
             # in the human's voice — while a human note riding in the answer
             # (a surgical Continue) stays beside it, never replaced.
-            retried = await _send_with_retries(
-                runner,
-                handle,
-                emit_fn,
-                phase=phase,
-                request=request.model_copy(update={"correction": correction}),
+            retried = await runner.send(
+                request=request.model_copy(update={"correction": correction}), emit=emit_fn
             )
             if not isinstance(retried, AgentDone):
                 return retried, None
@@ -595,6 +562,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             "issue_text": issue_text,
         }
 
+    @agent_round
     async def orchestrator(state: RunState) -> RunState:
         """One orchestrator round: a question, or a validated routing decision.
 
@@ -620,7 +588,6 @@ def build_graph(deps: GraphDeps, checkpointer):
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
 
-        handle = await deps.orchestrator.open(run_id, emit=agent_emit)
         feedback = state.get("review_feedback")
         workspace = Path(state["workspace"])
         # The hub sees the code base as it stands: the full listing is
@@ -629,7 +596,6 @@ def build_graph(deps: GraphDeps, checkpointer):
         repo_context = repo_listing(workspace)
         result, breach = await _send_validated_round(
             deps.orchestrator,
-            handle,
             agent_emit,
             phase="orchestrator",
             request=AgentSend(
@@ -644,14 +610,12 @@ def build_graph(deps: GraphDeps, checkpointer):
                 run_id=run_id,
             ),
         )
-        handles = with_handle(state, AgentRole.ORCHESTRATOR, handle)
         if breach is not None:
             # Neither round produced a decision from the closed set. No
             # delegate is selected and no decision is guessed: the human
             # gets the contract violation and decides whether to continue
             # with the orchestrator or cancel. Nothing is counted.
             return {
-                "agent_handles": handles,
                 "repo_context": repo_context,
                 "answer": None,
                 "question": None,
@@ -661,7 +625,7 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "protocol_breach": ProtocolBreach(role="orchestrator", detail=breach),
             }
         if isinstance(result, AgentFailure):
-            _raise_failure("orchestrator", result)
+            return failed_round(result)
         if isinstance(result, AgentQuestion):
             await emit(
                 run_id,
@@ -670,7 +634,6 @@ def build_graph(deps: GraphDeps, checkpointer):
                 {"phase": "orchestrator", "status": "question"},
             )
             return {
-                "agent_handles": handles,
                 "repo_context": repo_context,
                 "answer": None,
                 "question": result.question,
@@ -683,7 +646,6 @@ def build_graph(deps: GraphDeps, checkpointer):
         decision = _validated_decision(result).delegate
         assert decision is not None
         updates: RunState = {
-            "agent_handles": handles,
             "repo_context": repo_context,
             "answer": None,
             "question": None,
@@ -752,6 +714,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         )
         return updates
 
+    @agent_round
     async def write_tests(state: RunState) -> RunState:
         """One testing round: a question, or the falsifying tests.
 
@@ -777,13 +740,8 @@ def build_graph(deps: GraphDeps, checkpointer):
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
 
-        before = _workspace_inventory(workspace)
-        handle = await deps.tester.open(run_id, emit=agent_emit)
-        result = await _send_with_retries(
-            deps.tester,
-            handle,
-            agent_emit,
-            phase="tester",
+        before = _round_start(state, workspace)
+        result = await deps.tester.send(
             request=AgentSend(
                 task=state.get("issue_text") or state["task"],
                 answer=state.get("answer"),
@@ -791,12 +749,13 @@ def build_graph(deps: GraphDeps, checkpointer):
                 workspace=workspace,
                 repo_context=state.get("repo_context_tests") or "",
                 run_id=run_id,
+                unfinished=inventory_changes(before, inventory(workspace)),
             ),
+            emit=agent_emit,
         )
         if isinstance(result, AgentFailure):
-            _raise_failure("tester", result)
-        handles = with_handle(state, AgentRole.TESTER, handle)
-        changed = _inventory_changes(before, _workspace_inventory(workspace))
+            return failed_round(result, before)
+        changed = inventory_changes(before, inventory(workspace))
         # The round's outbox archive gains the paths the factory derived —
         # the agent never reports changed files itself (ADR 0033).
         append_outbox_facts(
@@ -820,7 +779,6 @@ def build_graph(deps: GraphDeps, checkpointer):
                 {"phase": "tester", "status": "view_violation", "offenders": offenders},
             )
             return {
-                "agent_handles": handles,
                 "answer": None,
                 "question": None,
                 "question_agent": None,
@@ -840,7 +798,6 @@ def build_graph(deps: GraphDeps, checkpointer):
                 {"phase": "tester", "status": "question"},
             )
             return {
-                "agent_handles": handles,
                 "answer": None,
                 "question": result.question,
                 "question_agent": str(AgentRole.TESTER),
@@ -854,7 +811,6 @@ def build_graph(deps: GraphDeps, checkpointer):
             {"phase": "tester", "status": "done", "tests": changed},
         )
         return {
-            "agent_handles": handles,
             "answer": None,
             "question": None,
             "question_agent": None,
@@ -888,6 +844,8 @@ def build_graph(deps: GraphDeps, checkpointer):
             return {"answer": None}
         run_id = state["run_id"]
         asker = str(state.get("question_agent") or AgentRole.IMPLEMENTER)
+        if blocked := state.get("blocked"):
+            return await wait_until_unblocked(store, run_id, asker, question, blocked)
         await emit(run_id, "phase.started", "Clarification needed", {"phase": "clarify"})
         answer = interrupt(
             {
@@ -901,6 +859,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         await emit(run_id, "phase.finished", "Clarified", {"phase": "clarify"})
         return {"answer": str(answer)}
 
+    @agent_round
     async def implementer(state: RunState) -> RunState:
         """One implementing round: a question, or the code change.
 
@@ -924,13 +883,8 @@ def build_graph(deps: GraphDeps, checkpointer):
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
 
-        before = _workspace_inventory(workspace)
-        handle = await deps.agent.open(run_id, emit=agent_emit)
-        result = await _send_with_retries(
-            deps.agent,
-            handle,
-            agent_emit,
-            phase="implementer",
+        before = _round_start(state, workspace)
+        result = await deps.agent.send(
             request=AgentSend(
                 task=state.get("issue_text") or state["task"],
                 answer=state.get("answer"),
@@ -938,16 +892,18 @@ def build_graph(deps: GraphDeps, checkpointer):
                 workspace=workspace,
                 repo_context=state.get("repo_context_blind") or "",
                 run_id=run_id,
+                unfinished=inventory_changes(before, inventory(workspace)),
             ),
+            emit=agent_emit,
         )
         if isinstance(result, AgentFailure):
-            _raise_failure("implementer", result)
+            return failed_round(result, before)
         question = (
             result.question
             if isinstance(result, AgentQuestion)
             else None
         )
-        changed = _inventory_changes(before, _workspace_inventory(workspace))
+        changed = inventory_changes(before, inventory(workspace))
         # The round's outbox archive gains the paths the factory derived —
         # the agent never reports changed files itself (ADR 0033).
         append_outbox_facts(
@@ -972,7 +928,6 @@ def build_graph(deps: GraphDeps, checkpointer):
                 {"phase": "implementer", "status": "view_violation", "offenders": offenders},
             )
             return {
-                "agent_handles": with_handle(state, AgentRole.IMPLEMENTER, handle),
                 "answer": None,
                 "question": None,
                 "question_agent": None,
@@ -994,7 +949,6 @@ def build_graph(deps: GraphDeps, checkpointer):
             },
         )
         updates: RunState = {
-            "agent_handles": with_handle(state, AgentRole.IMPLEMENTER, handle),
             "question": question,
             "question_agent": str(AgentRole.IMPLEMENTER) if question else None,
             "brief": None,
@@ -1275,6 +1229,7 @@ def build_graph(deps: GraphDeps, checkpointer):
     async def tests(state: RunState) -> RunState:
         return await _gate(state, "tests", PREPUSH)
 
+    @agent_round
     async def reviewer(state: RunState) -> RunState:
         """One reviewer round: a question, or the binary verdict.
 
@@ -1297,7 +1252,6 @@ def build_graph(deps: GraphDeps, checkpointer):
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
 
-        handle = await deps.reviewer.open(run_id, emit=agent_emit)
         diff, _files = await provider_for(state).diff(
             Path(state["workspace"]), state.get("base_sha")
         )
@@ -1308,7 +1262,6 @@ def build_graph(deps: GraphDeps, checkpointer):
         repo_context = repo_listing(Path(state["workspace"]))
         result, breach = await _send_validated_round(
             deps.reviewer,
-            handle,
             agent_emit,
             phase="reviewer",
             request=AgentSend(
@@ -1321,11 +1274,9 @@ def build_graph(deps: GraphDeps, checkpointer):
             ),
         )
         if isinstance(result, AgentFailure):
-            _raise_failure("reviewer", result)
-        handles = with_handle(state, AgentRole.REVIEWER, handle)
+            return failed_round(result)
         if breach is not None:
             return {
-                "agent_handles": handles,
                 "answer": None,
                 "question": None,
                 "question_agent": None,
@@ -1339,7 +1290,6 @@ def build_graph(deps: GraphDeps, checkpointer):
                 {"phase": "reviewer", "status": "question"},
             )
             return {
-                "agent_handles": handles,
                 "answer": None,
                 "question": result.question,
                 "question_agent": str(AgentRole.REVIEWER),
@@ -1355,7 +1305,6 @@ def build_graph(deps: GraphDeps, checkpointer):
                 {"phase": "reviewer", "approved": True},
             )
             return {
-                "agent_handles": handles,
                 "answer": None,
                 "question": None,
                 "question_agent": None,
@@ -1378,7 +1327,6 @@ def build_graph(deps: GraphDeps, checkpointer):
             },
         )
         return {
-            "agent_handles": handles,
             "answer": None,
             "question": None,
             "question_agent": None,
@@ -1817,23 +1765,15 @@ def build_graph(deps: GraphDeps, checkpointer):
     async def done(state: RunState) -> RunState:
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Finishing", {"phase": "done"})
-        closers = {
-            AgentRole.IMPLEMENTER: deps.agent,
-            AgentRole.ORCHESTRATOR: deps.orchestrator,
-            AgentRole.TESTER: deps.tester,
-            AgentRole.REVIEWER: deps.reviewer,
-        }
-        for handle in handles_of(state):
-            try:
-                await closers.get(handle.agent, deps.agent).close(handle)
-            except Exception:  # noqa: BLE001 - never fail a finished run here
-                await emit(
-                    run_id,
-                    "log",
-                    f"Could not close the {handle.agent} agent session; the "
-                    "startup reconciler will clean it up.",
-                    {"stream": "system"},
-                )
+        try:
+            await deps.agent.close_run(run_id)
+        except Exception:  # noqa: BLE001 - never fail a finished run here
+            await emit(
+                run_id,
+                "log",
+                "Could not delete the run's conversations; the next start will.",
+                {"stream": "system"},
+            )
         await emit(run_id, "phase.finished", "Done", {"phase": "done"})
         return {}
 

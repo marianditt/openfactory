@@ -91,10 +91,30 @@ CREATE TABLE IF NOT EXISTS interrupts (
 CREATE INDEX IF NOT EXISTS idx_interrupts_run_status
     ON interrupts (run_id, status);
 
-CREATE TABLE IF NOT EXISTS agent_settings (
-    agent      TEXT PRIMARY KEY,
-    model      TEXT,
-    updated_at TEXT NOT NULL
+-- The AI accounts the user signed in to. `login` identifies one sign-in, so a
+-- conversation stored under an earlier one is never continued. The credential
+-- itself lives in the account's own storage, never here.
+CREATE TABLE IF NOT EXISTS accounts (
+    name       TEXT PRIMARY KEY,
+    login      TEXT NOT NULL,
+    usage      TEXT NOT NULL DEFAULT '[]'
+);
+
+-- Each agent's models, in the order they are tried.
+CREATE TABLE IF NOT EXISTS agent_models (
+    agent      TEXT NOT NULL,
+    position   INTEGER NOT NULL,
+    account    TEXT NOT NULL,
+    model      TEXT NOT NULL,
+    PRIMARY KEY (agent, position)
+);
+
+-- Models whose account refused more work, until when.
+CREATE TABLE IF NOT EXISTS model_limits (
+    account    TEXT NOT NULL,
+    model      TEXT NOT NULL,
+    until      TEXT NOT NULL,
+    PRIMARY KEY (account, model)
 );
 
 CREATE TABLE IF NOT EXISTS factory_settings (
@@ -112,23 +132,6 @@ CREATE TABLE IF NOT EXISTS repo_checks (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (repo, name)
 );
-
--- Per-run gateway tokens. The backend's forwarding proxy accepts a request
--- only when the SHA-256 of the presented bearer token has a live row here,
--- and swaps in the real upstream credential server-side, so a sandbox never
--- holds the provider key. `expires_at` NULL means "does not expire" (the
--- shared token used when per-run tokens are disabled).
-CREATE TABLE IF NOT EXISTS gateway_tokens (
-    token_hash TEXT PRIMARY KEY,
-    run_id     TEXT,
-    phase      TEXT,
-    models     TEXT NOT NULL DEFAULT '[]',
-    created_at TEXT NOT NULL,
-    expires_at TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_gateway_tokens_expires
-    ON gateway_tokens (expires_at);
 """
 
 
@@ -186,9 +189,45 @@ async def _migrate(conn: aiosqlite.Connection) -> None:
     if "prompt" not in interrupt_columns:
         await conn.execute("ALTER TABLE interrupts ADD COLUMN prompt TEXT")
 
-    # The single predefined agent was renamed from "builder" to "implementer".
-    # Prefer an existing implementer row if both are present.
+    await _migrate_models(conn)
+
+
+# What each role ran when the operator had not chosen a model, for the release
+# that asked for an API key instead of a sign-in.
+_OLD_DEFAULTS = {
+    "implementer": "claude-opus-5",
+    "planner": "claude-haiku-5-5",
+    "orchestrator": "claude-haiku-5-5",
+    "tester": "claude-opus-5",
+    "reviewer": "claude-opus-5",
+}
+_OLD_PROVIDERS = {"opencode-zen": "opencode", "opencode-go": "opencode-go"}
+
+
+async def _migrate_models(conn: aiosqlite.Connection) -> None:
+    """Carry the model choices of an API-key install over to accounts.
+
+    The user signs in once after the upgrade; which model each agent runs
+    stays as it was. A custom endpoint has no equivalent, so its choices end.
+    """
+    cursor = await conn.execute("SELECT name FROM sqlite_master WHERE name = 'agent_settings'")
+    if await cursor.fetchone() is None:
+        return
+    cursor = await conn.execute("SELECT key, value FROM factory_settings")
+    settings = {row["key"]: row["value"] for row in await cursor.fetchall()}
+    cursor = await conn.execute("SELECT agent, model FROM agent_settings")
+    chosen = {row["agent"]: row["model"] for row in await cursor.fetchall()}
+    provider = _OLD_PROVIDERS.get(settings.get("model_connector", ""))
+    if provider and settings.get("agent_runtime"):
+        for agent, default in _OLD_DEFAULTS.items():
+            model = chosen.get(agent) or settings.get(f"zen_{agent}_model") or default
+            await conn.execute(
+                "INSERT OR IGNORE INTO agent_models VALUES (?, 0, 'opencode', ?)",
+                (agent, f"{provider}/{model}"),
+            )
     await conn.execute(
-        "UPDATE OR IGNORE agent_settings SET agent = 'implementer' WHERE agent = 'builder'"
+        "DELETE FROM factory_settings WHERE key LIKE 'zen_%' OR key LIKE 'openai_%' "
+        "OR key IN ('model_connector', 'agent_runtime')"
     )
-    await conn.execute("DELETE FROM agent_settings WHERE agent = 'builder'")
+    await conn.execute("DROP TABLE agent_settings")
+    await conn.execute("DROP TABLE IF EXISTS gateway_tokens")

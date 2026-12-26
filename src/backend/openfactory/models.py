@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def utcnow() -> datetime:
@@ -55,6 +55,9 @@ class InterruptKind(StrEnum):
     # names which agent asked (`agent`) and where its answer returns
     # (`return_to`) — the asking role's own node.
     CLARIFY = "clarify"
+    # No connected AI account can run the next round: every model is out of
+    # allowance, or the sign-in ended. Continue repeats the round.
+    BLOCKED = "blocked"
     # The implement workflow's Continue-or-Cancel decision once the shared
     # attempt bound is reached; the payload carries the failing loop's
     # `origin`.
@@ -448,66 +451,72 @@ class RepoChecksConfig(RepoChecksUpdate):
     """The complete saved checks configuration for one repository."""
 
 
-class AgentModelInfo(BaseModel):
-    """The model one agent runs: the effective choice and its source."""
+class ModelChoice(BaseModel):
+    """One model an agent can run, on one connected AI account."""
 
-    current: str
-    default: str
-    available: list[str] = Field(default_factory=list)
+    model_config = ConfigDict(frozen=True)
+
+    account: str = Field(min_length=1, max_length=64)
+    model: str = Field(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9][\w./:@\[\]-]*$")
 
 
-class ModelPreflight(BaseModel):
-    """One tiny completion that proves a model can actually serve a run.
-
-    The cockpit preflights before saving a model switch so entitlement and
-    quota failures (for example a Go-excluded model or an exhausted free
-    allowance) surface as a clear message instead of a failed run.
-    """
-
-    model: str
-    ok: bool
-    reason: Literal[
-        "ok",
-        "not_included",
-        "rate_limited",
-        "unauthorized",
-        "not_found",
-        "unreachable",
-        "error",
-    ]
-    message: str
+# How much the agents may cost; None is the user's own choice of models.
+Quality = Literal["economical", "balanced", "best"]
 
 
 class AgentPublic(BaseModel):
-    """One agent the factory runs, with its skill and model choice."""
+    """One agent the factory runs: what it does, and the models it uses."""
 
     name: str
+    description: str
     skill: str
-    model: AgentModelInfo
+    # In the order they are tried.
+    models: list[ModelChoice]
 
 
-class AgentModelUpdate(BaseModel):
-    model: str = Field(min_length=1, max_length=200)
+class AgentModelsUpdate(BaseModel):
+    models: list[ModelChoice] = Field(min_length=1, max_length=10)
 
 
-class RuntimeOption(BaseModel):
-    """One agent runtime the cockpit can offer.
+class QualityUpdate(BaseModel):
+    quality: Quality
 
-    ``available`` is false for providers the factory models but cannot run
-    yet; ``connected`` reflects whether its credential is configured.
-    """
+
+class UsageWindow(BaseModel):
+    """How much of one allowance window an account has used, from 0 to 1."""
+
+    name: str
+    used: float
+    resets_at: datetime | None = None
+
+
+class LimitedModel(BaseModel):
+    model: str
+    until: datetime
+
+
+class AccountPublic(BaseModel):
+    """One AI account the user can connect."""
 
     name: str
     label: str
     description: str
-    available: bool = True
-    connected: bool = False
+    connected: bool
+    usage: list[UsageWindow] = Field(default_factory=list)
+    limited: list[LimitedModel] = Field(default_factory=list)
+
+
+class AccountModel(BaseModel):
+    """One model an account offers, with a warning the user should see."""
+
+    id: str
+    note: str = ""
 
 
 class FactoryReadiness(BaseModel):
     """Whether the factory can accept work.
 
-    A factory boots disconnected: it has no repository and no agent runtime,
+    A factory boots disconnected: it has no repository and no AI account,
     so every function that creates or advances work stays blocked until the
     cockpit connects both. The missing entries are stable ids the cockpit turns
     into guidance.
@@ -515,30 +524,8 @@ class FactoryReadiness(BaseModel):
 
     ready: bool
     missing: list[str] = Field(default_factory=list)
-    agent_runtime: str = "opencode"
-    runtime_connected: bool = False
+    account_connected: bool = False
     repo_connected: bool = False
-
-
-class SetupRuntimeUpdate(BaseModel):
-    provider: str = "opencode"
-    api_key: str = Field(min_length=1, max_length=4096)
-
-
-class ConnectorOption(BaseModel):
-    """One model connector preset the cockpit can switch to.
-
-    Selecting a connector applies its preset (endpoint and default
-    implementer model); the active one is named by
-    ``PublicConfig.model_connector``.
-    """
-
-    name: str
-    description: str
-
-
-class SetupConnectorUpdate(BaseModel):
-    connector: str = Field(min_length=1, max_length=64)
 
 
 class SetupRepositoryUpdate(BaseModel):
@@ -551,10 +538,6 @@ class SetupRepositoryUpdate(BaseModel):
 class HealthResponse(BaseModel):
     status: str = "ok"
     version: str
-    agent: str = "opencode"
-    agent_runtime: str = "opencode"
-    model: str
-    model_connector: str
 
 
 class SystemVersion(BaseModel):
@@ -582,27 +565,20 @@ class SystemUpgradeRequest(BaseModel):
 
 
 class PublicConfig(BaseModel):
-    agent: str = "opencode"
-    agent_runtime: str = "opencode"
     version: str = "0.0.0"
-    model: str
-    sandbox_enabled: bool
-    model_connector: str
-    model_requires_key: bool = True
     repo_connector: str = "github"
     repo_default: str | None = None
     github_configured: bool = False
     pr_review: bool = False
-    virtual_keys: bool = False
     # Bound on automatic failure/retry loops; a clarify never counts.
     attempts: int = 3
     ready: bool = False
     missing: list[str] = Field(default_factory=list)
-    runtime_connected: bool = False
+    account_connected: bool = False
     repo_connected: bool = False
     # Every agent the factory runs, keyed by name: the roster behind
     # `/api/agents`, so a cockpit can list and route to them without the
     # heavier skill/model payload.
     agents: list[str] = Field(default_factory=list)
-    runtimes: list[RuntimeOption] = Field(default_factory=list)
-    model_connectors: list[ConnectorOption] = Field(default_factory=list)
+    # The chosen quality level; None when the user chose the models.
+    quality: Quality | None = None

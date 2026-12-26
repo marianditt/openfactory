@@ -3,9 +3,7 @@
 The worker must not claim a queued run while the factory is not usable: an
 unactivated factory would burn the run on the first model call. This module
 is a cheap, cached gate in front of run claiming. A run stays queued until
-the factory is activated (credentials and repository connected); the
-model-gateway proxy is part of this process, so there is no separate service
-to wait for. The gate never changes a run's status on its own; it only
+an AI account and a repository are connected. The gate never changes a run's status on its own; it only
 decides when a queued run is safe to start.
 """
 
@@ -19,6 +17,7 @@ from typing import Protocol
 
 from .config import Settings
 from .setup import factory_readiness
+from .store import Store
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +50,7 @@ class RuntimeReadiness:
     def __init__(
         self,
         settings: Settings,
+        store: Store,
         *,
         probe: ReadinessProbe | None = None,
         settings_loader: Callable[[], Awaitable[Settings]] | None = None,
@@ -58,6 +58,7 @@ class RuntimeReadiness:
         cache_seconds: float = 2.0,
     ) -> None:
         self.settings = settings
+        self.store = store
         self.settings_loader = settings_loader
         self.probe: ReadinessProbe = probe or self._probe_services
         self.settle_seconds = settle_seconds
@@ -97,7 +98,7 @@ class RuntimeReadiness:
 
     async def _probe_services(self) -> Readiness:
         settings = await self.settings_loader() if self.settings_loader else self.settings
-        readiness = factory_readiness(settings)
+        readiness = await factory_readiness(settings, self.store)
         if readiness.ready:
             return Readiness(True)
         return Readiness(

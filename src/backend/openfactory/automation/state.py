@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import TypedDict
 
 from ..agents.base import (
-    AgentHandle,
+    Blocked,
     ConflictReport,
     DelegateResult,
 )
@@ -104,12 +104,9 @@ class RunState(TypedDict, total=False):
     merged_sha: str | None
     review_decision: str | None
     error: str | None
-    # Persistent agent sessions, one per (run, agent): the typed handle for
-    # each role the run opened, keyed by role name, so a clarification
-    # answer returns to the session that asked and no role ever continues
-    # another role's conversation. Never put secrets here — the
-    # checkpointer stores this state.
-    agent_handles: dict[str, AgentHandle]
+    # Why the current round is paused without the agent having asked anything:
+    # no account can run it. The round's inputs stay in state meanwhile.
+    blocked: Blocked | None
     # A failing gate report waiting for the orchestrator, and which stage
     # ("precommit" | "prepush") produced it. Only the orchestrator, the
     # human's escalation decision, and the event stream see this raw report.

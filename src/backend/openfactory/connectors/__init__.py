@@ -1,4 +1,4 @@
-"""Connector implementations: repository providers, model sources, and issue trackers."""
+"""Connector implementations: repository providers and issue trackers."""
 
 from .issues import (
     CreatedIssue,
@@ -8,16 +8,6 @@ from .issues import (
     available_issue_trackers,
     get_issue_tracker,
     register_issue_tracker,
-)
-from .models import (
-    ModelConnector,
-    OpenAICompatibleConnector,
-    OpenCodeGoConnector,
-    OpenCodeZenConnector,
-    available_model_connectors,
-    connector_requires_key,
-    get_model_connector,
-    upstream,
 )
 from .repos import (
     DirectoryRepoProvider,
@@ -34,18 +24,10 @@ __all__ = [
     "GitHubRepoProvider",
     "IssueTracker",
     "IssueTrackerError",
-    "ModelConnector",
-    "OpenAICompatibleConnector",
-    "OpenCodeGoConnector",
-    "OpenCodeZenConnector",
     "RebaseResult",
     "RepoProvider",
     "available_issue_trackers",
-    "available_model_connectors",
-    "connector_requires_key",
     "get_issue_tracker",
-    "get_model_connector",
     "get_repo_provider",
     "register_issue_tracker",
-    "upstream",
 ]

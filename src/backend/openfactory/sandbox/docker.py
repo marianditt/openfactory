@@ -134,31 +134,33 @@ class DockerSandbox:
         docker = shutil.which("docker")
         if docker is None:
             raise SandboxError(
-                "docker was not found. OpenFactory needs Docker to run the "
-                "sandboxed OpenCode agent. For local development without Docker, "
+                "docker was not found. OpenFactory needs Docker to run its "
+                "sandboxed agents. For local development without Docker, "
                 "enable the test factory with OPENFACTORY_TESTING=1."
             )
         return docker
 
     def build_command(
         self,
-        host_workspace: Path,
+        host_workspace: Path | None,
         command: list[str],
         *,
         name: str,
         role: str = "agent",
-        llm_key: str | None = None,
+        image: str | None = None,
         labels: dict[str, str] | None = None,
         volumes: list[tuple[str, str]] = (),
         extra_env: dict[str, str] | None = None,
+        interactive: bool = False,
     ) -> list[str]:
         """Assemble a hardened `docker run` invocation.
 
-        `volumes` are extra `(host_path, container_path)` bind mounts such as
-        the per-instance OpenCode session directory; `labels` mark the
+        `volumes` are extra `(source, container_path[:ro])` mounts such as
+        an account's storage; `labels` mark the
         container for the startup reconciler (`MANAGED_LABEL` is always set);
-        `extra_env` sets plain environment variables (the LLM key keeps its
-        valueless `--env` forwarding so it never appears in argv).
+        `extra_env` sets plain environment variables, never a secret. Without
+        a workspace the container gets an empty one. `interactive` attaches
+        the caller's terminal, for a login.
         """
         profile = self._profile(role)
         uid = self.settings.sandbox_uid
@@ -168,6 +170,7 @@ class DockerSandbox:
             "run",
             "--rm",
             "--init",
+            *(["--interactive", "--tty"] if interactive else []),
             "--name",
             name,
         ]
@@ -187,8 +190,11 @@ class DockerSandbox:
             "/run:rw,noexec,nosuid,size=64m,mode=755",
             "--tmpfs",
             profile["home"],
-            "--volume",
-            f"{host_workspace}:/workspace",
+            *(
+                ["--volume", f"{host_workspace}:/workspace"]
+                if host_workspace
+                else ["--tmpfs", "/workspace:rw,noexec,nosuid,size=16m,mode=1777"]
+            ),
         ]
         for host_path, target in volumes:
             argv.extend(["--volume", f"{host_path}:{target}"])
@@ -216,15 +222,13 @@ class DockerSandbox:
             "--env",
             "HOME=/home/agent",
         ]
-        if llm_key:
-            # `-e NAME` (without a value) forwards the docker CLI's environment,
-            # keeping the key out of the process argument list.
-            argv.extend(["--env", "OPENFACTORY_LLM_KEY"])
         for key, value in (extra_env or {}).items():
             argv.extend(["--env", f"{key}={value}"])
-        image = self.settings.checks_image if role == "checks" else self.settings.agent_image
-        argv.extend([image, *command])
+        argv.extend([image or self._default_image(role), *command])
         return argv
+
+    def _default_image(self, role: str) -> str:
+        return self.settings.checks_image if role == "checks" else self.settings.agent_image
 
     def _chown_tree(self, workspace: Path) -> None:
         """When the backend runs as root, hand the workspace to the sandbox user."""
@@ -274,7 +278,6 @@ class DockerSandbox:
     async def _execute(
         self,
         argv: list[str],
-        env: dict[str, str],
         name: str,
         on_line,
         timeout: int,
@@ -284,7 +287,6 @@ class DockerSandbox:
             *argv,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=env,
         )
 
         stdout_parts: list[str] = []
@@ -347,7 +349,7 @@ class DockerSandbox:
         backend at the same host path, which gives the Docker daemon a valid
         build context.
         """
-        image = self.settings.checks_image if role == "checks" else self.settings.agent_image
+        image = self._default_image(role)
         context = self._sandbox_context(role)
         if context is None:
             raise SandboxError(
@@ -356,17 +358,24 @@ class DockerSandbox:
                 "OpenFactory checkout to rebuild it."
             )
         logger.info("rebuilding sandbox image %s from %s", image, context)
+        await self.build_image(image, [str(context)])
+
+    async def build_image(
+        self, image: str, arguments: list[str], *, dockerfile: str | None = None
+    ) -> None:
+        """Run `docker build`, optionally with a Dockerfile given on stdin."""
         build = await asyncio.create_subprocess_exec(
             self._binary(),
             "build",
             "-t",
             image,
-            str(context),
+            *arguments,
+            stdin=asyncio.subprocess.PIPE if dockerfile else None,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            stdout, stderr = await build.communicate()
+            stdout, stderr = await build.communicate(dockerfile.encode() if dockerfile else None)
         except asyncio.CancelledError:
             if build.returncode is None:
                 build.kill()
@@ -374,25 +383,27 @@ class DockerSandbox:
             raise
         if build.returncode != 0:
             detail = (stderr or stdout).decode(errors="replace").strip()
-            raise SandboxError(f"could not rebuild sandbox image {image}: {detail[-2000:]}")
+            raise SandboxError(f"could not build the sandbox image {image}: {detail[-2000:]}")
 
     async def run(
         self,
-        workspace: Path,
+        workspace: Path | None,
         command: list[str],
         *,
         run_id: str,
         role: str = "agent",
+        image: str | None = None,
         on_line=None,
-        llm_key: str | None = None,
         labels: dict[str, str] | None = None,
         volumes: list[tuple[str, str]] = (),
         name: str | None = None,
         extra_env: dict[str, str] | None = None,
     ) -> SandboxResult:
-        if os.geteuid() == 0:
-            self._chown_tree(workspace)
-        host_workspace = self.settings.host_path_for(workspace)
+        host_workspace = None
+        if workspace is not None:
+            if os.geteuid() == 0:
+                self._chown_tree(workspace)
+            host_workspace = self.settings.host_path_for(workspace)
         # One run now performs several sends and gate rounds; a short unique
         # suffix keeps container names collision-free across them.
         name = name or _safe_name(f"openfactory-job-{run_id}-{uuid.uuid4().hex[:8]}")
@@ -404,22 +415,20 @@ class DockerSandbox:
             command,
             name=name,
             role=role,
-            llm_key=llm_key,
+            image=image,
             labels=labels,
             volumes=volumes,
             extra_env=extra_env,
         )
         timeout = self.settings.checks_timeout if role == "checks" else self.settings.agent_timeout
-        env = dict(os.environ)
-        if llm_key:
-            env["OPENFACTORY_LLM_KEY"] = llm_key
 
-        result = await self._execute(argv, env, name, on_line, timeout)
-        if result.returncode == 125 and _image_missing(result.stderr):
+        result = await self._execute(argv, name, on_line, timeout)
+        ours = image in (None, self._default_image(role))
+        if ours and result.returncode == 125 and _image_missing(result.stderr):
             # The image is local-only: Docker's pull error is a symptom, not a
             # real registry problem. Rebuild once from the checkout and retry.
             await self._rebuild_image(role)
-            result = await self._execute(argv, env, name, on_line, timeout)
+            result = await self._execute(argv, name, on_line, timeout)
         return result
 
 

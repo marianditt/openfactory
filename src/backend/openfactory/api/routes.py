@@ -7,29 +7,27 @@ import json
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, status
 from fastapi.responses import StreamingResponse
 
-from .. import __version__
+from .. import __version__, terminal
+from ..accounts import AccountError, Accounts
+from ..agents.base import AgentRole
+from ..agents.skills import AGENT_DESCRIPTIONS, AGENT_SKILLS
 from ..automation.graph import PR_REVIEW_CHOICES, PR_REVIEW_REJECT
 from ..automation.plan import PLAN_CHOICES
 from ..config import settings_for
 from ..connectors.github import issue_number
-from ..connectors.models import (
-    available_model_connectors,
-    connector_models,
-    connector_requires_key,
-    preflight_model,
-)
 from ..connectors.repos import GitError, get_repo_provider
 from ..diagnostics import record
+from ..harnesses import HARNESSES
 from ..models import (
     GATE_CHOICES,
     TERMINAL_STATUSES,
-    AgentModelInfo,
-    AgentModelUpdate,
+    AccountModel,
+    AccountPublic,
+    AgentModelsUpdate,
     AgentPublic,
-    ConnectorOption,
     DiffResponse,
     Event,
     FactoryReadiness,
@@ -39,33 +37,27 @@ from ..models import (
     InterruptResponse,
     InterruptStatus,
     IssuePublic,
+    LimitedModel,
     PublicConfig,
+    QualityUpdate,
     RepoCheck,
     RepoChecksConfig,
     RepoChecksUpdate,
     Run,
     RunCreate,
     RunStatus,
-    RuntimeOption,
     RunWorkflow,
-    SetupConnectorUpdate,
     SetupRepositoryUpdate,
-    SetupRuntimeUpdate,
     SystemEvent,
     SystemUpgrade,
     SystemUpgradeRequest,
     SystemVersion,
 )
-from ..opencode.bundle import FACTORY_AGENT_SKILLS, resolved_agent_skills
-from ..runtimes import runtime_connected, runtime_options
 from ..setup import (
     SetupError,
     connect_repository,
-    connect_runtime,
     disconnect_repository,
-    disconnect_runtime,
     factory_readiness,
-    switch_model_connector,
 )
 from ..system import UpgradeError, start_upgrade, version_status
 
@@ -77,22 +69,8 @@ def _state(request: Request):
 
 
 @router.get("/health", response_model=HealthResponse)
-async def health(request: Request) -> HealthResponse:
-    settings = await settings_for(request)
-    model = settings.implementer_model_id
-    store = getattr(_state(request), "store", None)
-    if store is not None:
-        # The implementer's effective model: the operator's database choice,
-        # if any, else the connector default.
-        model = await store.get_agent_model("implementer") or model
-    return HealthResponse(
-        status="ok",
-        version=__version__,
-        agent="test" if settings.testing else settings.agent_runtime,
-        agent_runtime=settings.agent_runtime,
-        model=model,
-        model_connector=settings.model_connector,
-    )
+async def health() -> HealthResponse:
+    return HealthResponse(status="ok", version=__version__)
 
 
 @router.get("/system/version", response_model=SystemVersion)
@@ -133,170 +111,131 @@ async def system_upgrade(payload: SystemUpgradeRequest, request: Request) -> Sys
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-async def _agent_public(
-    name: str, skill: str, settings, store, models: list[str]
-) -> AgentPublic:
-    # Each agent rides its own gateway alias and default model; the operator's
-    # database choice (if any) wins over the connector default.
-    default = settings.model_id_for(name)
-    chosen = await store.get_agent_model(name) if store is not None else None
-    current = chosen or default
+# ── AI accounts ─────────────────────────────────────────────────────────────
+
+
+def _accounts(request: Request) -> Accounts:
+    return _state(request).accounts
+
+
+def _harness_name(name: str) -> str:
+    if name not in HARNESSES:
+        raise HTTPException(status_code=404, detail=f"unknown AI account {name!r}")
+    return name
+
+
+@router.get("/accounts", response_model=list[AccountPublic])
+async def list_accounts(request: Request) -> list[AccountPublic]:
+    """Every AI account the user can connect, and how much of it is used."""
+    store = _state(request).store
+    logins = await store.get_logins()
+    limits = await store.get_limits()
+    return [
+        AccountPublic(
+            name=harness.name,
+            label=harness.label,
+            description=harness.description,
+            connected=harness.name in logins,
+            usage=await store.get_usage(harness.name),
+            limited=[
+                LimitedModel(model=choice.model, until=until)
+                for choice, until in limits.items()
+                if choice.account == harness.name
+            ],
+        )
+        for harness in HARNESSES.values()
+    ]
+
+
+@router.websocket("/accounts/{name}/login")
+async def login(name: str, websocket: WebSocket) -> None:
+    """The provider's own sign-in, in a terminal; see `terminal`."""
+    await terminal.login(websocket, websocket.app.state.accounts, name)
+
+
+@router.delete("/accounts/{name}", status_code=status.HTTP_204_NO_CONTENT)
+async def disconnect_account(name: str, request: Request) -> None:
+    """Sign out and delete everything the account stored."""
+    try:
+        await _accounts(request).disconnect(_harness_name(name))
+    except AccountError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/accounts/{name}/models", response_model=list[AccountModel])
+async def account_models(name: str, request: Request) -> list[AccountModel]:
+    try:
+        models = await _accounts(request).models(_harness_name(name))
+    except AccountError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return [AccountModel(id=model.id, note=model.note) for model in models]
+
+
+# ── agents ──────────────────────────────────────────────────────────────────
+
+
+async def _agent_public(role: AgentRole, request: Request) -> AgentPublic:
     return AgentPublic(
-        name=name,
-        skill=skill,
-        model=AgentModelInfo(
-            current=current,
-            default=default,
-            # Every id the picker can offer: the connector's catalog plus the
-            # bindings already in force, so the current choice stays
-            # selectable even when both catalog sources hide it. The
-            # preflight, not this list, decides what can be saved.
-            available=sorted({*models, current, default}),
-        ),
+        name=role,
+        description=AGENT_DESCRIPTIONS[role],
+        skill=AGENT_SKILLS[role],
+        models=await _state(request).store.get_agent_models(role),
     )
 
 
 @router.get("/agents", response_model=list[AgentPublic])
 async def list_agents(request: Request) -> list[AgentPublic]:
-    """Every agent the factory runs: its skill and its model choice.
-
-    `available` is every id the picker can offer: the connector's catalog —
-    its live `/models` listing merged best-effort with OpenCode's published
-    catalog — plus the bindings in force. `model.current` reflects the
-    database choice, which the next run uses; the per-model preflight
-    decides whether a switch can be saved, so a model the listing omits
-    still gets its chance.
-    """
-    state = _state(request)
-    settings = await settings_for(request)
-    store = getattr(state, "store", None)
-    # One catalog fetch serves every agent: the connector's offer is not
-    # per-agent, and the upstream listing is too slow to ask for twice.
-    models = await connector_models(settings)
-    return [
-        await _agent_public(name, skill, settings, store, models)
-        for name, skill in resolved_agent_skills().items()
-    ]
+    """Every agent the factory runs, and the models it uses in order."""
+    return [await _agent_public(role, request) for role in AGENT_SKILLS]
 
 
-@router.put("/agents/{name}/model", response_model=AgentPublic)
-async def set_agent_model(
-    name: str, payload: AgentModelUpdate, request: Request
+@router.put("/agents/{name}/models", response_model=AgentPublic)
+async def set_agent_models(
+    name: str, payload: AgentModelsUpdate, request: Request
 ) -> AgentPublic:
-    """Switch one agent's model after a one-token preflight.
-
-    Any id may be tried — including ones the catalog listings omit. The
-    preflight runs against the provider before the choice is persisted, so
-    an excluded model, an exhausted free allowance, or a rejected key is
-    reported here instead of failing the next run.
-    """
-    state = _state(request)
-    settings = await settings_for(request)
-    store = getattr(state, "store", None)
-    if store is None:
-        raise HTTPException(status_code=503, detail="the store is not available")
-    readiness = factory_readiness(settings)
-    if not settings.testing and not readiness.ready:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Activate the factory in setup before changing agent models.",
-        )
-    skills = resolved_agent_skills()
-    if name not in skills:
+    """Choose one agent's models; each new one has to answer first."""
+    if name not in AGENT_SKILLS:
         raise HTTPException(status_code=404, detail=f"unknown agent {name!r}")
-
-    model = payload.model.strip()
-    check = await preflight_model(settings, model)
-    if not check.ok:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=check.message)
-    await store.set_agent_model(name, model)
-    models = await connector_models(settings)
-    return await _agent_public(name, skills[name], settings, store, models)
-
-
-def _runtime_options(settings) -> list[RuntimeOption]:
-    return [
-        RuntimeOption(
-            name=runtime.name,
-            label=runtime.label,
-            description=runtime.description,
-            available=runtime.available,
-            connected=runtime.available and runtime_connected(settings, runtime.name),
-        )
-        for runtime in runtime_options()
-    ]
+    for choice in payload.models:
+        _harness_name(choice.account)
+    if len(set(payload.models)) != len(payload.models):
+        raise HTTPException(status_code=422, detail="Each model can be in the list only once.")
+    try:
+        await _accounts(request).set_models(AgentRole(name), payload.models)
+    except AccountError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return await _agent_public(AgentRole(name), request)
 
 
-def _connector_options() -> list[ConnectorOption]:
-    return [
-        ConnectorOption(name=connector.name, description=connector.description)
-        for connector in available_model_connectors().values()
-    ]
+@router.put("/quality", response_model=list[AgentPublic])
+async def set_quality(payload: QualityUpdate, request: Request) -> list[AgentPublic]:
+    """Choose every agent's models at once, by quality level."""
+    try:
+        await _accounts(request).set_quality(payload.quality)
+    except AccountError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return await list_agents(request)
 
 
 @router.get("/config", response_model=PublicConfig)
 async def config(request: Request) -> PublicConfig:
     settings = await settings_for(request)
-    readiness = factory_readiness(settings)
+    readiness = await factory_readiness(settings, _state(request).store)
     return PublicConfig(
-        agent="test" if settings.testing else settings.agent_runtime,
-        agent_runtime=settings.agent_runtime,
         version=__version__,
-        model=settings.implementer_model_id,
         sandbox_enabled=not settings.testing,
-        model_connector=settings.model_connector,
-        model_requires_key=connector_requires_key(settings.model_connector),
         repo_connector=settings.repo_connector,
         repo_default=settings.repo_default,
         github_configured=bool(settings.github_token),
         pr_review=settings.pr_review,
-        virtual_keys=settings.sandbox_virtual_keys,
         attempts=settings.attempts,
         ready=readiness.ready,
         missing=readiness.missing,
-        runtime_connected=readiness.runtime_connected,
+        account_connected=readiness.account_connected,
         repo_connected=readiness.repo_connected,
-        agents=list(FACTORY_AGENT_SKILLS),
-        runtimes=_runtime_options(settings),
-        model_connectors=_connector_options(),
+        agents=list(AGENT_SKILLS),
+        quality=await _accounts(request).quality(),
     )
-
-
-@router.put("/setup/runtime", response_model=FactoryReadiness)
-async def setup_runtime(payload: SetupRuntimeUpdate, request: Request) -> FactoryReadiness:
-    """Connect or replace the agent runtime (write-only credential)."""
-    state = _state(request)
-    store = getattr(state, "store", None)
-    if store is None:
-        raise HTTPException(status_code=503, detail="the store is not available")
-    try:
-        return await connect_runtime(await settings_for(request), store, payload)
-    except SetupError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-
-@router.delete("/setup/runtime", response_model=FactoryReadiness)
-async def remove_runtime(request: Request) -> FactoryReadiness:
-    state = _state(request)
-    store = getattr(state, "store", None)
-    if store is None:
-        raise HTTPException(status_code=503, detail="the store is not available")
-    return await disconnect_runtime(await settings_for(request), store)
-
-
-@router.put("/setup/connector", response_model=FactoryReadiness)
-async def setup_connector(
-    payload: SetupConnectorUpdate, request: Request
-) -> FactoryReadiness:
-    """Switch the model connector preset (applies immediately, no restart)."""
-    state = _state(request)
-    store = getattr(state, "store", None)
-    if store is None:
-        raise HTTPException(status_code=503, detail="the store is not available")
-    try:
-        return await switch_model_connector(await settings_for(request), store, payload)
-    except SetupError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
 @router.put("/setup/repository", response_model=FactoryReadiness)
@@ -323,15 +262,16 @@ async def remove_repository(request: Request) -> FactoryReadiness:
     return await disconnect_repository(await settings_for(request), store)
 
 
-def _require_activated(settings) -> None:
-    readiness = factory_readiness(settings)
+async def _require_activated(request: Request) -> None:
+    settings = await settings_for(request)
+    readiness = await factory_readiness(settings, _state(request).store)
     if not settings.testing and not readiness.ready:
         raise HTTPException(
             status_code=409,
             detail=(
                 "The factory is not activated yet. Connect "
                 + " and ".join(
-                    "an agent runtime" if item == "agent_runtime" else "a repository"
+                    "an AI account" if item == "ai_account" else "a repository"
                     for item in readiness.missing
                 )
                 + " in the cockpit setup."
@@ -350,7 +290,7 @@ async def list_issues(request: Request, repo: str | None = None) -> list[IssuePu
     surfaces as `502`, a provider without issues as `409`.
     """
     _state(request)
-    _require_activated(await settings_for(request))
+    await _require_activated(request)
     repo_ref = await _repo_ref(request, repo)
     provider = get_repo_provider(await settings_for(request), repo_ref)
     if not getattr(provider, "supports_issue_listing", False):
@@ -374,7 +314,7 @@ async def list_issues(request: Request, repo: str | None = None) -> list[IssuePu
 async def create_run(payload: RunCreate, request: Request) -> Run:
     state = _state(request)
     settings = await settings_for(request)
-    _require_activated(settings)
+    await _require_activated(request)
     if payload.issue is not None:
         # Selecting an issue is an implement-workflow entry point; the plan
         # workflow's input is the idea itself.
@@ -413,7 +353,7 @@ async def retry_run(run_id: str, request: Request) -> Run:
     side effects cannot be replayed safely. The source run is left untouched.
     """
     state = _state(request)
-    _require_activated(await settings_for(request))
+    await _require_activated(request)
     source = await state.store.get_run(run_id)
     if source is None:
         raise HTTPException(status_code=404, detail="run not found")
@@ -488,7 +428,7 @@ async def resume_verification(run_id: str, request: Request) -> Run:
     escalates again immediately; a passing one publishes as usual.
     """
     state = _state(request)
-    _require_activated(await settings_for(request))
+    await _require_activated(request)
     run = await state.store.get_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="run not found")
@@ -614,6 +554,7 @@ async def list_interrupts(
 _DECISION_KINDS = (
     InterruptKind.PR_REVIEW,
     InterruptKind.ESCALATION,
+    InterruptKind.BLOCKED,
     InterruptKind.PLAN_CONFIRM,
 )
 
@@ -626,7 +567,7 @@ def _allowed_choices(interrupt: Interrupt) -> list[str]:
     # Tampered rows: fall back to the choices the graphs define for the kind.
     if interrupt.kind is InterruptKind.PR_REVIEW:
         return PR_REVIEW_CHOICES
-    if interrupt.kind is InterruptKind.ESCALATION:
+    if interrupt.kind in (InterruptKind.ESCALATION, InterruptKind.BLOCKED):
         return GATE_CHOICES
     return PLAN_CHOICES
 

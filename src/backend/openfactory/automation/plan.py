@@ -24,7 +24,6 @@ register later without touching this file.
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,7 +33,6 @@ from langgraph.types import interrupt
 from ..agents.base import (
     AgentDone,
     AgentFailure,
-    AgentHandle,
     AgentQuestion,
     AgentRole,
     AgentRunner,
@@ -47,7 +45,7 @@ from ..events import EventRecorder
 from ..models import IssueLink, PlanItem, PlanProposal
 from ..store import Store
 from ..views import repo_listing
-from .graph import RunCancelled
+from .graph import RunCancelled, failed_round, wait_until_unblocked
 from .state import RunState
 
 # Choices offered by the `confirm` decision. The human answers with one of
@@ -138,17 +136,6 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
     async def emit(run_id: str, type: str, message: str | None = None, data: dict | None = None):
         return await recorder.emit(run_id, type, message=message, data=data or {})
 
-    def handle_of(state: RunState, role: AgentRole = AgentRole.PLANNER) -> AgentHandle:
-        """The role's checkpointed handle, or a fresh one for its instance."""
-        handle = (state.get("agent_handles") or {}).get(str(role))
-        return handle or AgentHandle(instance_id=state["run_id"], agent=role)
-
-    def handles_of(state: RunState) -> list[AgentHandle]:
-        """Every agent handle the checkpoint carries, deduplicated by role."""
-        return list(
-            {str(role): handle for role, handle in (state.get("agent_handles") or {}).items()}.values()
-        )
-
     def guarded(name: str, fn):
         """Check cancellation on entry to every node, without a guard phase."""
         async def node(state: RunState) -> RunState:
@@ -187,40 +174,18 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
 
-        # The session persists across rounds; the handle rides the state.
-        handle = await planner.open(run_id, emit=agent_emit)
-        result = None
-        for attempt in range(settings.agent_rate_limit_retries + 1):
-            result = await planner.send(
-                handle,
-                request=AgentSend(
-                    task=state["task"],
-                    answer=state.get("answer"),
-                    workspace=Path(state["workspace"]),
-                    repo_context=state.get("repo_context") or "",
-                    run_id=run_id,
-                ),
-                emit=agent_emit,
-            )
-            if not isinstance(result, AgentFailure) or result.status != "rate_limited":
-                break
-            if attempt < settings.agent_rate_limit_retries:
-                wait = settings.agent_rate_limit_backoff * (attempt + 1)
-                await emit(
-                    run_id,
-                    "log",
-                    f"Rate limited; retrying in {wait}s",
-                    {"stream": "system", "retry": attempt + 1},
-                )
-                await asyncio.sleep(wait)
-        assert result is not None
-        handles = {**(state.get("agent_handles") or {}), str(AgentRole.PLANNER): handle}
+        result = await planner.send(
+            request=AgentSend(
+                task=state["task"],
+                answer=state.get("answer"),
+                workspace=Path(state["workspace"]),
+                repo_context=state.get("repo_context") or "",
+                run_id=run_id,
+            ),
+            emit=agent_emit,
+        )
         if isinstance(result, AgentFailure):
-            if result.status == "rate_limited":
-                raise RuntimeError(
-                    result.error or "the planner stayed rate-limited; try again later"
-                )
-            raise RuntimeError(result.error or "the planner failed")
+            return failed_round(result)
         if isinstance(result, AgentQuestion):
             await emit(
                 run_id,
@@ -229,9 +194,6 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
                 {"phase": "interview", "status": "question"},
             )
             return {
-                # Role-keyed: the planner's session of this run, so the
-                # human's answer resumes this same session after the pause.
-                "agent_handles": handles,
                 # The answer was consumed by this round; the session keeps
                 # every earlier question and answer in context.
                 "answer": None,
@@ -240,6 +202,7 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
                 # asking role's session.
                 "question_agent": str(AgentRole.PLANNER),
                 "plan_proposal": None,
+                "blocked": None,
             }
 
         proposal = _proposal_of(result)
@@ -250,7 +213,7 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
             {"phase": "interview", "status": "done", "issues": len(proposal.items)},
         )
         return {
-            "agent_handles": handles,
+            "blocked": None,
             "answer": None,
             "question": None,
             "question_agent": None,
@@ -266,6 +229,10 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
             return {"answer": None}
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Interview question", {"phase": "clarify"})
+        if blocked := state.get("blocked"):
+            return await wait_until_unblocked(
+                store, run_id, str(AgentRole.PLANNER), question, blocked
+            )
         answer = interrupt(
             {
                 "kind": "agent_question",
@@ -404,21 +371,7 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
     async def done(state: RunState) -> RunState:
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Finishing", {"phase": "done"})
-        # Success path: the graph itself closes every persistent session it
-        # checkpointed — each agent's instance of the run — so the workflow
-        # owns the cleanup. Failure and cancellation paths close in the
-        # runner; anything still left over is reconciled at startup.
-        for handle in handles_of(state):
-            try:
-                await planner.close(handle)
-            except Exception:  # noqa: BLE001 - never fail a finished run here
-                await emit(
-                    run_id,
-                    "log",
-                    f"Could not close the {handle.agent} agent session; the "
-                    "startup reconciler will clean it up.",
-                    {"stream": "system"},
-                )
+        await planner.close_run(run_id)
         await emit(run_id, "phase.finished", "Done", {"phase": "done"})
         return {}
 

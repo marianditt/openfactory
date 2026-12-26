@@ -1,0 +1,130 @@
+"""The built-in skills: self-contained, neutral, and true to each role."""
+
+import re
+
+from openfactory.agents.base import AgentRole
+from openfactory.agents.skills import AGENT_DESCRIPTIONS, AGENT_SKILLS
+
+
+def test_default_implementer_skill_sets_the_factory_policy() -> None:
+    skill = " ".join(AGENT_SKILLS[AgentRole.IMPLEMENTER].split())
+    assert "OpenFactory" in AGENT_SKILLS[AgentRole.IMPLEMENTER]
+    assert "Write professionally and concisely" in AGENT_SKILLS[AgentRole.IMPLEMENTER]
+    assert "Do **not** run static checks" in AGENT_SKILLS[AgentRole.IMPLEMENTER]
+    assert "The tests are the tester's" in skill
+    assert "outside your view" in skill
+    assert "Naming a declared test path as a pointer is fine" in skill
+    assert "OPENFACTORY_RESULT:" in AGENT_SKILLS[AgentRole.IMPLEMENTER]
+
+
+def test_default_skill_is_self_contained() -> None:
+    """The skill carries everything the agent needs — including the exact
+    result-protocol shapes — and never defers to another document."""
+    for skill in (AGENT_SKILLS[AgentRole.IMPLEMENTER], AGENT_SKILLS[AgentRole.PLANNER]):
+        assert "OPENFACTORY_RESULT:" in skill
+        assert "see the" not in skill
+        assert "agent definition" not in skill
+    assert '"status":"done"' in AGENT_SKILLS[AgentRole.IMPLEMENTER]
+    # The delegates never report changed files: the factory derives them
+    # from the workspace, so the protocol carries the summary alone.
+    assert '"changed_files"' not in AGENT_SKILLS[AgentRole.IMPLEMENTER]
+    # The derivation fact lives once, in Report back.
+    assert "The factory derives your changed files" in " ".join(
+        AGENT_SKILLS[AgentRole.IMPLEMENTER].split()
+    )
+    assert '"status":"question"' in AGENT_SKILLS[AgentRole.IMPLEMENTER]
+
+
+def test_planner_skill_sets_the_planning_policy() -> None:
+    assert "planner" in AGENT_SKILLS[AgentRole.PLANNER].lower()
+    # The interview asks one focused question and stops when nothing
+    # material is missing.
+    assert "one focused question" in AGENT_SKILLS[AgentRole.PLANNER]
+    assert "never modify, commit, or push" in AGENT_SKILLS[AgentRole.PLANNER]
+    # The plan balances item count against item complexity: few simple items.
+    skill = " ".join(AGENT_SKILLS[AgentRole.PLANNER].split())
+    assert "few simple items" in skill
+    # The result protocol carries the structured plan.
+    assert '"goal_title"' in skill
+    assert '"plan"' in skill
+    assert '"items"' in skill
+    assert '"contribution"' in skill
+    # And it explains how the fields become the filed issues.
+    assert "tracker label" in skill
+    assert "in-scope section" in skill
+
+
+def test_every_factory_agent_has_a_self_contained_skill() -> None:
+    role_names = {
+        "implementer": "coding agent",
+        "orchestrator": "orchestrator",
+        "tester": "tester",
+        "reviewer": "reviewer",
+        "planner": "planner",
+    }
+    for name, skill in AGENT_SKILLS.items():
+        assert role_names[name] in skill.lower()
+        assert "OPENFACTORY_RESULT:" in skill
+        assert "see the" not in skill
+        assert "agent definition" not in skill
+        assert "no-op" not in skill.lower()
+        assert "noop" not in skill.lower()
+
+
+def test_the_relay_skills_set_their_role_contracts() -> None:
+    orchestrator = " ".join(AGENT_SKILLS[AgentRole.ORCHESTRATOR].split())
+    tester = " ".join(AGENT_SKILLS[AgentRole.TESTER].split())
+    reviewer = " ".join(AGENT_SKILLS[AgentRole.REVIEWER].split())
+
+    assert "route and relay only" in orchestrator.lower()
+    # The provenance rule: briefs pass along and sharpen what already
+    # exists — requirements, design, code, and tests are never the hub's
+    # to invent.
+    assert "it never adds requirements, design, code, or tests of your own" in orchestrator.lower()
+    assert "organize, extract, and sharpen" in orchestrator.lower()
+    assert "delegate" in orchestrator.lower()
+    assert "one question per round" in orchestrator
+    assert '"role"' in orchestrator
+    assert '"brief"' in orchestrator
+    assert "tester" in orchestrator and "implementer" in orchestrator
+    # The three-way routing: commit is the relay's completion signal, and
+    # it is unavailable while a rebase conflict is unresolved.
+    assert '"commit"' in orchestrator
+    assert '"mr_title"' in orchestrator
+    assert "not available while a conflict is unresolved" in orchestrator
+    # The decision is a closed option set: the line is the entire final
+    # message, an unusable line is corrected once in-session, and a
+    # persistent breach escalates instead of failing the run.
+    assert "exactly one of three routings" in orchestrator
+    assert "entire final message" in orchestrator
+    assert "one correction round" in orchestrator
+    assert "escalates to the human" in orchestrator
+    # The human's escalation note arrives like an answer.
+    assert "note for you" in orchestrator
+
+    assert "only at the run's declared test paths" in tester
+    assert "bulk_files" in tester
+    assert "would falsify" in tester
+    assert "one question per round" in tester
+    # The tester never reports changed files: the factory derives them.
+    assert '"changed_files"' not in tester
+    assert "you never report them" in tester
+
+    assert "authoritative" in reviewer
+    assert "one question per round" in reviewer
+    assert '"approved"' in reviewer
+    assert '"tester"' in reviewer
+    assert '"implementer"' in reviewer
+    assert "never reject without naming what must change" in reviewer
+    # The verdict is a closed option set with the same correction round
+    # and human escalation as the relay's decision.
+    assert "entire final message" in reviewer
+    assert "one correction round" in reviewer
+    assert "escalates to the human" in reviewer
+
+
+def test_no_skill_names_a_harness_provider_or_model() -> None:
+    """Every agent works by the same rules, whichever program and model runs it."""
+    names = r"opencode|claude|anthropic|openai|\bgo\b plan|big.pickle|opus|sonnet|haiku|gpt"
+    for role, skill in AGENT_SKILLS.items():
+        assert not re.search(names, skill + AGENT_DESCRIPTIONS[role], re.IGNORECASE)

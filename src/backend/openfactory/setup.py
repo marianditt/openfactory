@@ -1,6 +1,6 @@
 """Cockpit-driven factory setup.
 
-The factory boots *disconnected*: no repository and no agent runtime. Setup is
+The factory boots *disconnected*: no repository and no AI account. Setup is
 repeatable — the operator can connect, change, or disconnect either side at any
 time from the cockpit. Non-secret choices live in SQLite so a restart cannot
 silently revert them; secrets are written only to the generated
@@ -10,70 +10,32 @@ returned by the API.
 
 from __future__ import annotations
 
-import logging
+import re
 from pathlib import Path
 
 import httpx
 
 from .config import Settings
 from .connectors.github import GitHubError, parse_repo_ref
-from .connectors.models import get_model_connector, validate_model_key
-from .manifest import load_manifest, save_manifest
 from .models import (
     FactoryReadiness,
-    ModelPreflight,
-    SetupConnectorUpdate,
     SetupRepositoryUpdate,
-    SetupRuntimeUpdate,
-)
-from .paths import MANIFEST_NAME
-from .runtimes import (
-    get_runtime,
-    runtime_connected,
-    runtime_secret_name,
 )
 from .store import Store
 
-logger = logging.getLogger(__name__)
-
 # Stable database keys. The cockpit and the startup hydrator share them.
-KEY_AGENT_RUNTIME = "agent_runtime"
 KEY_REPO_CONNECTOR = "repo_connector"
 KEY_REPO_DEFAULT = "repo_default"
 KEY_REPO_BRANCH = "repo_default_branch"
 KEY_PR_REVIEW = "pr_review"
-KEY_MODEL_CONNECTOR = "model_connector"
-KEY_MODEL_BASE_URL = "zen_base_url"
-KEY_MODEL_IMPLEMENTER = "zen_implementer_model"
-KEY_MODEL_PLANNER = "zen_planner_model"
-KEY_MODEL_ORCHESTRATOR = "zen_orchestrator_model"
-KEY_MODEL_TESTER = "zen_tester_model"
-KEY_MODEL_REVIEWER = "zen_reviewer_model"
 
-# The generated `.env` variable names the cockpit writes for the model preset.
-ENV_MODEL_CONNECTOR = "OPENFACTORY_MODEL_CONNECTOR"
-ENV_ZEN_BASE_URL = "OPENFACTORY_ZEN_BASE_URL"
-ENV_ZEN_IMPLEMENTER_MODEL = "OPENFACTORY_ZEN_IMPLEMENTER_MODEL"
-ENV_ZEN_PLANNER_MODEL = "OPENFACTORY_ZEN_PLANNER_MODEL"
-ENV_ZEN_ORCHESTRATOR_MODEL = "OPENFACTORY_ZEN_ORCHESTRATOR_MODEL"
-ENV_ZEN_TESTER_MODEL = "OPENFACTORY_ZEN_TESTER_MODEL"
-ENV_ZEN_REVIEWER_MODEL = "OPENFACTORY_ZEN_REVIEWER_MODEL"
-
-# The judgment-class relay agents of the implement workflow: each rides its
-# own alias behind the preset's implementer default and stays separately
-# switchable. The mapping carries each agent's settings/database key and
-# `.env` name.
-JUDGMENT_CLASS_AGENTS = {
-    "tester": (KEY_MODEL_TESTER, ENV_ZEN_TESTER_MODEL),
-    "reviewer": (KEY_MODEL_REVIEWER, ENV_ZEN_REVIEWER_MODEL),
-}
-
-# The cheap-class agents (planning and routing/relaying): they follow the
-# preset's planner default and stay separately switchable.
-PLANNER_CLASS_AGENTS = {
-    "planner": (KEY_MODEL_PLANNER, ENV_ZEN_PLANNER_MODEL),
-    "orchestrator": (KEY_MODEL_ORCHESTRATOR, ENV_ZEN_ORCHESTRATOR_MODEL),
-}
+# Entries of the generated `.env` that no longer mean anything. They held or
+# described provider keys, so an upgrade deletes them instead of leaving
+# secrets behind that nothing uses.
+_OBSOLETE_ENV = re.compile(
+    r"^(OPENCODE_API_KEY|OPENFACTORY_(MODEL_CONNECTOR|AGENT_RUNTIME|(ZEN|OPENAI)_\w+"
+    r"|(IMPLEMENTER|PLANNER|ORCHESTRATOR|TESTER|REVIEWER)_MODEL|SANDBOX_VIRTUAL_KEYS))\s*="
+)
 
 
 class SetupError(ValueError):
@@ -96,19 +58,16 @@ def _repo_connected(settings: Settings) -> bool:
     return True
 
 
-def factory_readiness(settings: Settings) -> FactoryReadiness:
-    runtime_ok = runtime_connected(settings)
+async def factory_readiness(settings: Settings, store: Store) -> FactoryReadiness:
+    account_ok = bool(await store.get_logins())
     repo_ok = _repo_connected(settings)
-    missing: list[str] = []
-    if not runtime_ok:
-        missing.append("agent_runtime")
-    if not repo_ok:
-        missing.append("repository")
+    missing = [
+        name for name, ok in (("ai_account", account_ok), ("repository", repo_ok)) if not ok
+    ]
     return FactoryReadiness(
         ready=not missing,
         missing=missing,
-        agent_runtime=settings.agent_runtime,
-        runtime_connected=runtime_ok,
+        account_connected=account_ok,
         repo_connected=repo_ok,
     )
 
@@ -131,8 +90,6 @@ def _env_secrets(path: Path) -> dict[str, str | None]:
             pairs[key.strip()] = value.strip()
     updates: dict[str, str | None] = {}
     for field, env_name in (
-        ("opencode_api_key", "OPENCODE_API_KEY"),
-        ("openai_api_key", "OPENFACTORY_OPENAI_API_KEY"),
         ("github_token", "OPENFACTORY_GITHUB_TOKEN"),
     ):
         if env_name in pairs:
@@ -150,18 +107,10 @@ async def seed_factory_settings(settings: Settings, store: Store) -> None:
         return
     await store.set_factory_settings(
         {
-            KEY_AGENT_RUNTIME: settings.agent_runtime,
             KEY_REPO_CONNECTOR: settings.repo_connector,
             KEY_REPO_DEFAULT: settings.repo_default or "",
             KEY_REPO_BRANCH: settings.repo_default_branch or "",
             KEY_PR_REVIEW: "1" if settings.pr_review else "0",
-            KEY_MODEL_CONNECTOR: settings.model_connector,
-            KEY_MODEL_BASE_URL: settings.zen_base_url,
-            KEY_MODEL_IMPLEMENTER: settings.zen_implementer_model,
-            KEY_MODEL_PLANNER: settings.zen_planner_model,
-            KEY_MODEL_ORCHESTRATOR: settings.zen_orchestrator_model,
-            KEY_MODEL_TESTER: settings.zen_tester_model,
-            KEY_MODEL_REVIEWER: settings.zen_reviewer_model,
         }
     )
 
@@ -178,24 +127,12 @@ async def effective_settings(settings: Settings, store: Store) -> Settings:
     if stored:
         updates.update(
             {
-                "agent_runtime": stored.get(KEY_AGENT_RUNTIME, settings.agent_runtime),
                 "repo_connector": stored.get(KEY_REPO_CONNECTOR, settings.repo_connector),
                 "repo_default": stored.get(KEY_REPO_DEFAULT) or None,
                 "repo_default_branch": stored.get(KEY_REPO_BRANCH) or None,
                 "pr_review": stored.get(KEY_PR_REVIEW, "1" if settings.pr_review else "0") == "1",
-                # Databases created before cockpit-switchable presets carry no
-                # model rows; the manifest/env values stay in force for those.
-                "model_connector": stored.get(KEY_MODEL_CONNECTOR, settings.model_connector),
             }
         )
-        for key, field in (
-            (KEY_MODEL_BASE_URL, "zen_base_url"),
-            (KEY_MODEL_IMPLEMENTER, "zen_implementer_model"),
-            *((model_key, model_key) for _name, (model_key, _env) in PLANNER_CLASS_AGENTS.items()),
-            *((model_key, model_key) for _name, (model_key, _env) in JUDGMENT_CLASS_AGENTS.items()),
-        ):
-            if stored.get(key):
-                updates[field] = stored[key]
     return settings.model_copy(update=updates)
 
 
@@ -225,132 +162,14 @@ def _update_env(path: Path, values: dict[str, str]) -> None:
         pass
 
 
-async def _validate_runtime(settings: Settings, key: str) -> ModelPreflight:
-    """Prove the runtime credential is accepted by the connector's endpoint.
-
-    Listing models authenticates the key without spending balance or
-    subscription usage, so connecting never depends on the preset model being
-    billable — an OpenCode Go key connects fine even while the factory still
-    points at the balance-billed Console preset. Whether a concrete model can
-    serve a run is the model picker's per-model preflight, which reports the
-    provider's own billing message.
-    """
-    secret = runtime_secret_name(settings)
-    field = "openai_api_key" if secret == "OPENFACTORY_OPENAI_API_KEY" else "opencode_api_key"
-    probe = settings.model_copy(update={field: key})
-    return await validate_model_key(probe)
-
-
-async def connect_runtime(
-    settings: Settings, store: Store, payload: SetupRuntimeUpdate
-) -> FactoryReadiness:
-    try:
-        provider = get_runtime(payload.provider)
-    except ValueError as exc:
-        raise SetupError(str(exc)) from exc
-    if not provider.available:
-        raise SetupError(f"{provider.label} is not available yet.")
-
-    key = payload.api_key.strip()
-    if not key:
-        raise SetupError("An API key is required to connect the agent runtime.")
-
-    check = await _validate_runtime(settings, key)
-    if not check.ok:
-        raise SetupError(check.message)
-
-    secret = runtime_secret_name(settings)
-    _update_env(settings.env_file_path, {secret: key})
-    await store.set_factory_settings({KEY_AGENT_RUNTIME: provider.name})
-    return factory_readiness(await effective_settings(settings, store))
-
-
-async def disconnect_runtime(settings: Settings, store: Store) -> FactoryReadiness:
-    secret = runtime_secret_name(settings)
-    _update_env(settings.env_file_path, {secret: ""})
-    await store.set_factory_settings({KEY_AGENT_RUNTIME: settings.agent_runtime})
-    return factory_readiness(await effective_settings(settings, store))
-
-
-def _update_manifest(settings: Settings) -> None:
-    """Keep the manifest in sync so ``openfactory up`` re-renders the same preset.
-
-    ``up`` renders the runtime environment from the manifest, so a cockpit
-    switch that only touched the database and ``.env`` would be reverted by
-    the next ``up``. A missing or unparsable manifest is skipped with a
-    warning: the database and ``.env`` still authoritatively configure the
-    running stack.
-    """
-    path = settings.state_dir / MANIFEST_NAME
+def remove_obsolete_env(path: Path) -> None:
+    """Delete the entries earlier versions used, provider keys above all."""
     if not path.is_file():
-        logger.warning("model preset switch: %s not found; up re-renders the old preset", path)
         return
-    try:
-        manifest = load_manifest(path)
-    except ValueError as exc:
-        logger.warning("model preset switch: could not update %s: %s", path, exc)
-        return
-    manifest.models.connector = settings.model_connector
-    manifest.models.zen_base_url = settings.zen_base_url
-    manifest.models.zen_implementer_model = settings.zen_implementer_model
-    manifest.models.zen_planner_model = settings.zen_planner_model
-    manifest.models.zen_orchestrator_model = settings.zen_orchestrator_model
-    manifest.models.zen_tester_model = settings.zen_tester_model
-    manifest.models.zen_reviewer_model = settings.zen_reviewer_model
-    save_manifest(manifest, path)
-
-
-async def switch_model_connector(
-    settings: Settings, store: Store, payload: SetupConnectorUpdate
-) -> FactoryReadiness:
-    """Switch the model connector preset the backend's proxy forwards to.
-
-    The preset is how, for example, an OpenCode Go subscriber points the
-    factory away from the balance-billed Console default: selecting
-    ``opencode-go`` applies the Go endpoint and the Go default implementer
-    model.
-    The choice is persisted in the database, the generated ``.env``, and the
-    manifest, and takes effect immediately — the gateway proxy resolves the
-    upstream from the live settings, so no service restart is needed.
-    Custom endpoints (``openai-compatible``) keep the base URL and model the
-    operator set.
-    """
-    try:
-        connector = get_model_connector(payload.connector)
-    except ValueError as exc:
-        raise SetupError(str(exc)) from exc
-
-    env_values = {ENV_MODEL_CONNECTOR: connector.name}
-    db_values = {KEY_MODEL_CONNECTOR: connector.name}
-    if connector.default_base_url:
-        env_values[ENV_ZEN_BASE_URL] = connector.default_base_url
-        db_values[KEY_MODEL_BASE_URL] = connector.default_base_url
-    if connector.default_implementer_model:
-        env_values[ENV_ZEN_IMPLEMENTER_MODEL] = connector.default_implementer_model
-        db_values[KEY_MODEL_IMPLEMENTER] = connector.default_implementer_model
-        # The implementer follows the new preset's default model. The model
-        # picker can change it (and preflights the choice live).
-        await store.set_agent_model("implementer", connector.default_implementer_model)
-        # The relay agents are judgment-class work: they follow the preset's
-        # implementer default so their aliases resolve on the new upstream,
-        # and stay separately switchable per agent afterwards.
-        for name, (model_key, env_name) in JUDGMENT_CLASS_AGENTS.items():
-            env_values[env_name] = connector.default_implementer_model
-            db_values[model_key] = connector.default_implementer_model
-            await store.set_agent_model(name, connector.default_implementer_model)
-    if connector.default_planner_model:
-        for name, (model_key, env_name) in PLANNER_CLASS_AGENTS.items():
-            env_values[env_name] = connector.default_planner_model
-            db_values[model_key] = connector.default_planner_model
-            # Both cheap-class agents follow the preset: their aliases must
-            # resolve on the new upstream, or their runs would fail on the
-            # first send.
-            await store.set_agent_model(name, connector.default_planner_model)
-    await store.set_factory_settings(db_values)
-    _update_env(settings.env_file_path, env_values)
-    updated = await effective_settings(settings, store)
-    _update_manifest(updated)
-    return factory_readiness(updated)
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    kept = [line for line in lines if not _OBSOLETE_ENV.match(line.strip())]
+    if kept != lines:
+        path.write_text("".join(kept), encoding="utf-8")
 
 
 async def _validate_github(repo: str, token: str, api_url: str) -> tuple[str, str]:
@@ -432,7 +251,7 @@ async def connect_repository(
         env_values["OPENFACTORY_GITHUB_TOKEN"] = token
     _update_env(settings.env_file_path, env_values)
     _ = message  # validation detail is intentionally not persisted
-    return factory_readiness(await effective_settings(settings, store))
+    return await factory_readiness(await effective_settings(settings, store), store)
 
 
 async def disconnect_repository(settings: Settings, store: Store) -> FactoryReadiness:
@@ -452,4 +271,4 @@ async def disconnect_repository(settings: Settings, store: Store) -> FactoryRead
             "OPENFACTORY_GITHUB_TOKEN": "",
         },
     )
-    return factory_readiness(await effective_settings(settings, store))
+    return await factory_readiness(await effective_settings(settings, store), store)

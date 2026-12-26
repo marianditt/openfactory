@@ -1,9 +1,8 @@
 """Deterministic in-process agents for the test factory.
 
 They need no model, no network, and no Docker, but exercise the same graph,
-interrupt, commit, diff, and rebase-conflict paths as the real OpenCode agents
-— including the persistent-session protocol (``open`` / ``send`` /
-``close`` / ``close_run``). Production code never imports them; constructing
+interrupt, commit, diff, and rebase-conflict paths as the real agents,
+including their protocol (``send`` / ``close_run``). Production code never imports them; constructing
 them requires ``Settings.testing``.
 """
 
@@ -15,7 +14,6 @@ from pathlib import Path
 
 from ..agents.base import (
     AgentDone,
-    AgentHandle,
     AgentQuestion,
     AgentResult,
     AgentResultDone,
@@ -33,6 +31,9 @@ from ..models import (
     PlanProposal,
     ReviewFeedback,
 )
+
+# Seconds between two log lines, so a demo run can be watched.
+PACE = 0.12
 
 
 def _resolve_conflict_markers(text: str) -> str:
@@ -138,8 +139,7 @@ class FakeAgent:
         self.rogue_files = list(rogue_files or [])
         self.agent = agent
         # Observability for tests: what the graph actually sent.
-        self.opened: list[str] = []
-        self.closed: list[str] = []
+        self.sent_runs: list[str] = []
         self.closed_runs: list[str] = []
         self.sent_reports: list[str | None] = []
         self.sent_answers: list[str | None] = []
@@ -152,29 +152,15 @@ class FakeAgent:
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
         await emit("log", message, {"stream": "agent", **data})
-        await asyncio.sleep(0.12)
+        await asyncio.sleep(PACE)
 
-    async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
-        self.opened.append(run_id)
-        handle = AgentHandle(
-            instance_id=run_id, session_id=f"ses_fake_{run_id}", agent=self.agent
-        )
-        await self._log(emit, f"Fake session opened: {handle.session_id}")
-        return handle
-
-    async def close(self, handle: AgentHandle, *, emit: EmitFn | None = None) -> None:
-        self.closed.append(handle.instance_id)
-        if emit is not None:
-            await self._log(emit, f"Fake session closed: {handle.session_id}")
-
-    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:  # noqa: ARG002 - interface signature
+    async def close_run(self, run_id: str) -> None:
         """Close every agent session of the run; the fake records the sweep."""
         self.closed_runs.append(run_id)
 
-    async def send(
-        self, handle: AgentHandle, *, request: AgentSend, emit: EmitFn  # noqa: ARG002 - interface signature
-    ) -> AgentResult:
+    async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
         inp = request.for_role(self.agent)
+        self.sent_runs.append(inp.run_id)
         self.sent_reports.append(inp.check_report)
         self.sent_answers.append(inp.answer)
         self.sent_corrections.append(inp.correction)
@@ -279,37 +265,22 @@ class FakePlannerAgent:
         self.settings = settings
         self.ask = ask
         self.agent = agent
-        self.opened: list[str] = []
-        self.closed: list[str] = []
+        self.sent_runs: list[str] = []
         self.closed_runs: list[str] = []
         self.sent_answers: list[str | None] = []
         self.sent_corrections: list[str | None] = []
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
         await emit("log", message, {"stream": "agent", **data})
-        await asyncio.sleep(0.12)
+        await asyncio.sleep(PACE)
 
-    async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
-        self.opened.append(run_id)
-        handle = AgentHandle(
-            instance_id=run_id, session_id=f"ses_fakeplanner_{run_id}", agent=self.agent
-        )
-        await self._log(emit, f"Fake planner session opened: {handle.session_id}")
-        return handle
-
-    async def close(self, handle: AgentHandle, *, emit: EmitFn | None = None) -> None:
-        self.closed.append(handle.instance_id)
-        if emit is not None:
-            await self._log(emit, f"Fake planner session closed: {handle.session_id}")
-
-    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:  # noqa: ARG002 - interface signature
+    async def close_run(self, run_id: str) -> None:
         """Close every agent session of the run; the fake records the sweep."""
         self.closed_runs.append(run_id)
 
-    async def send(
-        self, handle: AgentHandle, *, request: AgentSend, emit: EmitFn  # noqa: ARG002 - interface signature
-    ) -> AgentResult:
+    async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
         inp = request.for_role(self.agent)
+        self.sent_runs.append(inp.run_id)
         self.sent_answers.append(inp.answer)
         self.sent_corrections.append(inp.correction)
         await self._log(emit, "Reading the repository and the idea…")
@@ -431,8 +402,7 @@ class FakeOrchestratorAgent:
         self.role = role
         self.conflict_roles = list(conflict_roles or [])
         self.agent = agent
-        self.opened: list[str] = []
-        self.closed: list[str] = []
+        self.sent_runs: list[str] = []
         self.closed_runs: list[str] = []
         self.sent_tasks: list[str] = []
         self.sent_answers: list[str | None] = []
@@ -448,31 +418,15 @@ class FakeOrchestratorAgent:
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
         await emit("log", message, {"stream": "agent", **data})
-        await asyncio.sleep(0.12)
+        await asyncio.sleep(PACE)
 
-    async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
-        self.opened.append(run_id)
-        handle = AgentHandle(
-            instance_id=run_id,
-            session_id=f"ses_fakeorchestrator_{run_id}",
-            agent=self.agent,
-        )
-        await self._log(emit, f"Fake orchestrator session opened: {handle.session_id}")
-        return handle
-
-    async def close(self, handle: AgentHandle, *, emit: EmitFn | None = None) -> None:
-        self.closed.append(handle.instance_id)
-        if emit is not None:
-            await self._log(emit, f"Fake orchestrator session closed: {handle.session_id}")
-
-    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:  # noqa: ARG002 - interface signature
+    async def close_run(self, run_id: str) -> None:
         """Close every agent session of the run; the fake records the sweep."""
         self.closed_runs.append(run_id)
 
-    async def send(
-        self, handle: AgentHandle, *, request: AgentSend, emit: EmitFn  # noqa: ARG002 - interface signature
-    ) -> AgentResult:
+    async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
         inp = request.for_role(self.agent)
+        self.sent_runs.append(inp.run_id)
         self.sent_tasks.append(inp.task)
         self.sent_answers.append(inp.answer)
         self.sent_corrections.append(inp.correction)
@@ -645,8 +599,7 @@ class FakeTesterAgent:
         self.ask = ask
         self.rogue_files = list(rogue_files or [])
         self.agent = agent
-        self.opened: list[str] = []
-        self.closed: list[str] = []
+        self.sent_runs: list[str] = []
         self.closed_runs: list[str] = []
         self.sent_tasks: list[str] = []
         self.sent_answers: list[str | None] = []
@@ -659,29 +612,15 @@ class FakeTesterAgent:
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
         await emit("log", message, {"stream": "agent", **data})
-        await asyncio.sleep(0.12)
+        await asyncio.sleep(PACE)
 
-    async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
-        self.opened.append(run_id)
-        handle = AgentHandle(
-            instance_id=run_id, session_id=f"ses_faketester_{run_id}", agent=self.agent
-        )
-        await self._log(emit, f"Fake tester session opened: {handle.session_id}")
-        return handle
-
-    async def close(self, handle: AgentHandle, *, emit: EmitFn | None = None) -> None:
-        self.closed.append(handle.instance_id)
-        if emit is not None:
-            await self._log(emit, f"Fake tester session closed: {handle.session_id}")
-
-    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:  # noqa: ARG002 - interface signature
+    async def close_run(self, run_id: str) -> None:
         """Close every agent session of the run; the fake records the sweep."""
         self.closed_runs.append(run_id)
 
-    async def send(
-        self, handle: AgentHandle, *, request: AgentSend, emit: EmitFn  # noqa: ARG002 - interface signature
-    ) -> AgentResult:
+    async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
         inp = request.for_role(self.agent)
+        self.sent_runs.append(inp.run_id)
         self.sent_tasks.append(inp.task)
         self.sent_answers.append(inp.answer)
         self.sent_corrections.append(inp.correction)
@@ -800,8 +739,7 @@ class FakeReviewerAgent:
         self.script = list(script or [])
         self.feedback = feedback
         self.agent = agent
-        self.opened: list[str] = []
-        self.closed: list[str] = []
+        self.sent_runs: list[str] = []
         self.closed_runs: list[str] = []
         self.sent_tasks: list[str] = []
         self.sent_answers: list[str | None] = []
@@ -812,29 +750,15 @@ class FakeReviewerAgent:
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
         await emit("log", message, {"stream": "agent", **data})
-        await asyncio.sleep(0.12)
+        await asyncio.sleep(PACE)
 
-    async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
-        self.opened.append(run_id)
-        handle = AgentHandle(
-            instance_id=run_id, session_id=f"ses_fakereviewer_{run_id}", agent=self.agent
-        )
-        await self._log(emit, f"Fake reviewer session opened: {handle.session_id}")
-        return handle
-
-    async def close(self, handle: AgentHandle, *, emit: EmitFn | None = None) -> None:
-        self.closed.append(handle.instance_id)
-        if emit is not None:
-            await self._log(emit, f"Fake reviewer session closed: {handle.session_id}")
-
-    async def close_run(self, run_id: str, *, emit: EmitFn | None = None) -> None:  # noqa: ARG002 - interface signature
+    async def close_run(self, run_id: str) -> None:
         """Close every agent session of the run; the fake records the sweep."""
         self.closed_runs.append(run_id)
 
-    async def send(
-        self, handle: AgentHandle, *, request: AgentSend, emit: EmitFn  # noqa: ARG002 - interface signature
-    ) -> AgentResult:
+    async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
         inp = request.for_role(self.agent)
+        self.sent_runs.append(inp.run_id)
         self.sent_tasks.append(inp.task)
         self.sent_answers.append(inp.answer)
         self.sent_corrections.append(inp.correction)

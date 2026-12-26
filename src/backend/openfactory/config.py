@@ -54,11 +54,6 @@ class Settings(BaseSettings):
 
     env: str = "dev"
 
-    # Agent runtime provider: the coding-agent platform the factory drives.
-    # OpenCode is the only available runtime today; the field exists so setup
-    # can model (and later switch to) another provider without a schema change.
-    agent_runtime: str = "opencode"
-
     # Generated state root. Compose mounts `.openfactory/` at /state so the
     # backend can persist cockpit-entered secrets into the canonical .env.
     state_dir: Path = Field(
@@ -109,10 +104,7 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("OPENFACTORY_GIT_DIRS_DIR", "git_dirs_dir"),
     )
-    # Persistent OpenCode sessions, one directory per (run, agent). Only the
-    # `session` subdirectory is ever mounted into a sandbox container;
-    # `meta.json` beside it (with the per-instance gateway key) stays
-    # backend-private.
+    # The agents' conversations and working copies, one directory per run.
     agents_dir: Path | None = Field(
         default=None,
         validation_alias=AliasChoices(
@@ -224,58 +216,10 @@ class Settings(BaseSettings):
         # set". Production now always requires a real provider.
         return "github" if value == "auto" else value
 
-    @field_validator("model_connector")
-    @classmethod
-    def _normalize_model_connector(cls, value: str) -> str:
-        # OpenCode serves its free-tier models only to its own app, so the
-        # ``opencode-free`` connector never worked through the gateway and was
-        # removed. Legacy manifests are upgraded to the Console connector,
-        # which requires an API key.
-        return "opencode-zen" if value == "opencode-free" else value
-
-    # Agent and model aliases. Every agent rides `factory/<its own name>`,
-    # so the roster, the gateway aliases, and the graph's agent nodes are one
-    # vocabulary. The planner — the interview-and-file-issues agent of the
-    # plan workflow — and the orchestrator — the implement workflow's
-    # routing-and-relaying entry point — default to cheap-but-effective
-    # haiku/mini-class models; the tester and the reviewer do judgment work
-    # and default to the implementer's model. Each is switchable per agent
-    # at runtime.
-    implementer_model: str = "factory/implementer"
-    planner_model: str = "factory/planner"
-    orchestrator_model: str = "factory/orchestrator"
-    tester_model: str = "factory/tester"
-    reviewer_model: str = "factory/reviewer"
-
-    # Models / connectors
-    model_connector: str = "opencode-zen"
-    # Console pay-as-you-go serves OpenAI chat completions under /openai/v1;
-    # the backend's proxy appends /chat/completions to this base.
-    zen_base_url: str = "https://opencode.ai/inference/openai/v1"
-    zen_implementer_model: str = "claude-opus-5"
-    # The planner interviews and drafts issues, and the orchestrator routes
-    # and relays: haiku/mini-class models are effective there and keep both
-    # workflows cheap. The operator can switch them per agent (see
-    # `store.set_agent_model`) like the implementer's.
-    zen_planner_model: str = "claude-haiku-5-5"
-    zen_orchestrator_model: str = "claude-haiku-5-5"
-    # The tester and the reviewer write adversarial tests and review changes
-    # — judgment work, so they default to the implementer's model and stay
-    # separately switchable per agent.
-    zen_tester_model: str = "claude-opus-5"
-    zen_reviewer_model: str = "claude-opus-5"
-    openai_base_url: str = "https://api.openai.com/v1"
-    openai_implementer_model: str = "gpt-4.1"
-    openai_planner_model: str = "gpt-4.1-mini"
-    openai_orchestrator_model: str = "gpt-4.1-mini"
-    openai_tester_model: str = "gpt-4.1"
-    openai_reviewer_model: str = "gpt-4.1"
-
     # Sandboxes — one profile per role.
     #
-    # The agent sandbox runs headless OpenCode and nothing else: a minimal
-    # image (opencode + ripgrep) on an internal network whose only other
-    # member is the backend's gateway proxy. The checks (gate) sandbox runs
+    # The agent sandbox runs one coding-agent harness and nothing else, on an
+    # internal network whose only way out is the backend's egress proxy. The checks (gate) sandbox runs
     # repo toolchains and e2e suites: a full toolchain image on an
     # egress-enabled network (dependency installs, Docker-in-docker pulls).
     # Legacy OPENFACTORY_SANDBOX_* keys map onto the agent profile.
@@ -345,44 +289,19 @@ class Settings(BaseSettings):
             "OPENFACTORY_CHECKS_BUILD_CONTEXT", "checks_build_context"
         ),
     )
-    # Where the agent sandbox reaches the backend's model-gateway proxy. Compose
-    # overrides this with the container-network URL; the default serves a
-    # backend running on the host (the sandbox's docker run adds the
-    # host-gateway entry).
-    agent_gateway_base_url: str = Field(
-        default="http://host.docker.internal:8000/gateway/v1",
-        validation_alias=AliasChoices(
-            "OPENFACTORY_AGENT_GATEWAY_BASE_URL",
-            # Older installs pinned these names; the LiteLLM one predates the
-            # in-process gateway proxy.
-            "OPENFACTORY_SANDBOX_GATEWAY_BASE_URL",
-            "OPENFACTORY_SANDBOX_LITELLM_BASE_URL",
-            "agent_gateway_base_url",
-        ),
-    )
+    # Where the agent sandbox reaches the backend's egress proxy. Compose sets
+    # the container-network URL; the default serves a backend on the host.
+    agent_proxy_url: str = "http://host.docker.internal:3128"
+    # The storage volumes of the AI accounts are named after this.
+    account_volume: str = "openfactory-account"
     sandbox_uid: int = 1000
     sandbox_gid: int = 1000
 
-    # Model credentials. `OPENCODE_API_KEY` keeps its conventional name (no
-    # prefix) so the CLI can share it with the rest of the stack. The backend's
-    # gateway proxy holds these server-side; sandboxes only ever hold a
-    # per-run token.
-    opencode_api_key: str | None = Field(default=None, validation_alias="OPENCODE_API_KEY")
-    openai_api_key: str | None = None
-    # How long the proxy waits on the upstream model provider per request.
-    gateway_timeout: int = 600
-    # Issue short-lived per-run gateway tokens instead of one shared token.
-    sandbox_virtual_keys: bool = True
-    sandbox_virtual_key_ttl: str = "2h"
-
-    # Persistent agent sessions. One OpenCode session per (run, agent): each
-    # send starts a fresh sandbox container that mounts that agent's session
-    # directory and continues the same conversation, so restarts, interrupts,
-    # and idle waits are harmless. The per-instance token is revoked when the
-    # agent's instance closes.
-    agent_key_ttl: str = "24h"
     agent_rate_limit_retries: int = 2
     agent_rate_limit_backoff: int = 60
+    # How long a model is skipped when its provider does not say when it is
+    # available again.
+    agent_limit_cooldown: int = 1800
     # How often a run being executed checks for a cancellation request while it
     # is inside a node. Nodes check on entry, not mid-execution; without this
     # poll a run stuck in one long node (an agent in an endless loop, a hung
@@ -409,87 +328,6 @@ class Settings(BaseSettings):
             self.checkpoints_db.parent,
         ):
             path.mkdir(parents=True, exist_ok=True)
-
-    @property
-    def uses_opencode_connector(self) -> bool:
-        return self.model_connector in {"opencode-zen", "opencode-go"}
-
-    @property
-    def implementer_model_id(self) -> str:
-        """The concrete model id the agent will run, not the gateway alias."""
-        if self.uses_opencode_connector:
-            return self.zen_implementer_model
-        return self.openai_implementer_model
-
-    @property
-    def planner_model_id(self) -> str:
-        """The concrete model id behind the planner's `factory/planner` alias."""
-        if self.uses_opencode_connector:
-            return self.zen_planner_model
-        return self.openai_planner_model
-
-    @property
-    def orchestrator_model_id(self) -> str:
-        """The concrete model id behind the orchestrator's `factory/orchestrator` alias."""
-        if self.uses_opencode_connector:
-            return self.zen_orchestrator_model
-        return self.openai_orchestrator_model
-
-    @property
-    def tester_model_id(self) -> str:
-        """The concrete model id behind the tester's `factory/tester` alias."""
-        if self.uses_opencode_connector:
-            return self.zen_tester_model
-        return self.openai_tester_model
-
-    @property
-    def reviewer_model_id(self) -> str:
-        """The concrete model id behind the reviewer's `factory/reviewer` alias."""
-        if self.uses_opencode_connector:
-            return self.zen_reviewer_model
-        return self.openai_reviewer_model
-
-    def model_alias_for(self, agent: str) -> str:
-        """The OpenCode model alias one factory agent's definition rides.
-
-        ``factory/<alias>`` names the gateway provider's per-agent entry, so
-        a definition never hardcodes a concrete upstream model: switching an
-        agent's model rewrites the binding, not the agent files.
-        """
-        aliases = {
-            "implementer": self.implementer_model,
-            "planner": self.planner_model,
-            "orchestrator": self.orchestrator_model,
-            "tester": self.tester_model,
-            "reviewer": self.reviewer_model,
-        }
-        try:
-            return aliases[agent]
-        except KeyError:
-            raise ValueError(
-                f"unknown factory agent {agent!r} (choose from {sorted(aliases)})"
-            ) from None
-
-    def model_id_for(self, agent: str) -> str:
-        """The connector-default concrete model behind one agent's alias.
-
-        The operator's per-agent database choice (`store.set_agent_model`)
-        wins over this at run time; this is the preset the cockpit falls
-        back to and displays as each agent's default.
-        """
-        ids = {
-            "implementer": self.implementer_model_id,
-            "planner": self.planner_model_id,
-            "orchestrator": self.orchestrator_model_id,
-            "tester": self.tester_model_id,
-            "reviewer": self.reviewer_model_id,
-        }
-        try:
-            return ids[agent]
-        except KeyError:
-            raise ValueError(
-                f"unknown factory agent {agent!r} (choose from {sorted(ids)})"
-            ) from None
 
     def host_path_for(self, local: Path) -> Path:
         """Map a path the backend sees to the host path Docker must mount."""

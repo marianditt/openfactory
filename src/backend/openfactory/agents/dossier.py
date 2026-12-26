@@ -47,7 +47,9 @@ import json
 import shutil
 from pathlib import Path
 
-from ..agents.base import (
+from ..layout import parse_layout
+from ..views import repo_listing, role_view, tester_listing
+from .base import (
     AgentDone,
     AgentFailure,
     AgentQuestion,
@@ -55,11 +57,10 @@ from ..agents.base import (
     AgentRole,
     AgentSend,
 )
-from ..layout import parse_layout
-from ..views import repo_listing, role_view, tester_listing
-from .bundle import FACTORY_AGENT_SKILLS
+from .skills import AGENT_SKILLS
 
 DOSSIER_DIR = ".openfactory/run"
+SKILL_FILE = ".openfactory/skill.md"
 
 # The delegates whose contracts the orchestrator relays to. The reviewer
 # is deliberately not among them: its judgment is a black box on purpose,
@@ -127,6 +128,11 @@ def _outbox_path(workspace: Path, role: str, round_no: int) -> Path:
     return frames_dir(workspace, role) / f"{round_no:04d}-outbox.md"
 
 
+def memory_relpath(role: str) -> str:
+    """The one dossier file the role writes, relative to the workspace."""
+    return f"{DOSSIER_DIR}/{role}/memory.md"
+
+
 def next_round(workspace: Path, role: str) -> int:
     """The role's next round number: one past its highest inbox file.
 
@@ -149,14 +155,17 @@ def next_round(workspace: Path, role: str) -> int:
 # ── per-send dossier writing ───────────────────────────────────────────────
 
 
-def prepare_round(workspace: Path, agent: str, request: AgentSend) -> int:
+def prepare_round(
+    workspace: Path, agent: str, request: AgentSend, *, newcomer: bool = False
+) -> int:
     """Write this round's dossier files; return the round number used.
 
     Called by the runner before every send, with the role-scoped input
     (`AgentSend.for_role` already applied): the prompt, the recomputed
     view, the seeded memory, the orchestrator's peer contracts, and the
-    round's inbox. Only the acting role's directory is written — other
-    roles' dossiers are left untouched and stay read-denied.
+    round's inbox. Only the acting role's directory is written. A `newcomer`
+    starts a conversation: after another model took over, the inbox tells it
+    where the role's earlier work is recorded.
     """
     round_no = next_round(workspace, agent)
     write_prompt_md(workspace, request.task)
@@ -164,14 +173,15 @@ def prepare_round(workspace: Path, agent: str, request: AgentSend) -> int:
     seed_memory(workspace, agent)
     if agent == AgentRole.ORCHESTRATOR:
         write_peers(workspace)
-    write_inbox(workspace, agent, round_no, request)
+    write_inbox(workspace, agent, round_no, request, newcomer=newcomer and round_no > 1)
     return round_no
 
 
 def publish_round(workspace: Path, role: str, view: Path) -> None:
-    """Copy the shared prompt and the role's own dossier into its view."""
+    """Copy the skill, the shared prompt, and the role's dossier into its view."""
     source, target = workspace / DOSSIER_DIR, view / DOSSIER_DIR
     target.mkdir(parents=True)
+    (view / SKILL_FILE).write_text(AGENT_SKILLS[AgentRole(role)], encoding="utf-8")
     shutil.copy2(source / "prompt.md", target / "prompt.md")
     shutil.copytree(source / str(role), target / str(role))
 
@@ -226,7 +236,7 @@ def write_peers(workspace: Path) -> None:
     peers.mkdir(parents=True, exist_ok=True)
     (peers / "README.md").write_text(PEERS_README, encoding="utf-8")
     for role in PEER_SKILLS:
-        (peers / f"{role}.md").write_text(FACTORY_AGENT_SKILLS[role], encoding="utf-8")
+        (peers / f"{role}.md").write_text(AGENT_SKILLS[AgentRole(role)], encoding="utf-8")
 
 
 # ── inbox rendering ────────────────────────────────────────────────────────
@@ -344,7 +354,9 @@ def _planner_frame(request: AgentSend) -> tuple[str, list[str]]:
     return framing, sections
 
 
-def write_inbox(workspace: Path, role: str, round_no: int, request: AgentSend) -> Path:
+def write_inbox(
+    workspace: Path, role: str, round_no: int, request: AgentSend, *, newcomer: bool = False
+) -> Path:
     """Render this round's inbox: the whole input, as one markdown file."""
     if role == AgentRole.ORCHESTRATOR:
         framing, sections = _orchestrator_frame(request)
@@ -356,6 +368,24 @@ def write_inbox(workspace: Path, role: str, round_no: int, request: AgentSend) -
         framing, sections = _delegate_frame(request)
 
     parts: list[str] = []
+    if newcomer:
+        parts.append(
+            _section(
+                "You are taking over",
+                "Another agent held your role in this run until now, and you do not have its "
+                f"conversation. Read `{memory_relpath(role)}` and the earlier frames in "
+                f"`{DOSSIER_DIR}/{role}/frames/` first; they are your history.",
+            )
+        )
+    if request.unfinished:
+        parts.append(
+            _section(
+                "Unfinished work",
+                "An earlier attempt at this round was interrupted after it changed these files. "
+                "Review them, keep what is right, and finish the round:\n\n"
+                + "\n".join(f"- `{path}`" for path in request.unfinished),
+            )
+        )
     if request.correction:
         # A factory correction, never the human's voice (ADR 0032): the
         # original round's input follows so the role can answer again in
@@ -379,9 +409,11 @@ def write_inbox(workspace: Path, role: str, round_no: int, request: AgentSend) -
 
 
 def frame_prompt(role: str, round_no: int) -> str:
-    """The constant argv prompt: round number, inbox path, protocol reminder."""
+    """The constant argv prompt: who acts, on which files, and how it ends."""
     return (
-        f"Round {round_no}. Read {inbox_relpath(role, round_no)} and act on it. "
+        f"You are the OpenFactory {role}. `{SKILL_FILE}` is your contract for every round: "
+        "read it before your first action, and again whenever you no longer have it in full. "
+        f"Round {round_no}: read {inbox_relpath(role, round_no)} and act on it. "
         "Make the OPENFACTORY_RESULT line your entire final message."
     )
 

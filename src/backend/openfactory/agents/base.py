@@ -1,17 +1,12 @@
 """Agent runner interface, session handles, and result protocol.
 
-An agent runner owns one persistent OpenCode session per (run, agent) —
-the runner is role-specific, and a run keeps one session per role, so no
-agent ever continues another agent's conversation:
+An agent runner is role-specific. It keeps one conversation per (run, agent),
+so no agent ever continues another's:
 
-- ``open`` creates (or reattaches to) the on-disk session and returns a small
-  handle that is safe to keep in LangGraph state.
-- ``send`` continues that session with one typed `AgentSend` — the initial
-  task, a clarification answer, a failing check report, or a rebase-conflict
-  report — each time in a fresh sandbox container that mounts the same
-  session directory.
-- ``close`` revokes the session's gateway key and deletes the session state;
-  ``close_run`` does the same for every agent session the run opened.
+- ``send`` continues that conversation with one typed `AgentSend` — the
+  initial task, a clarification answer, a failing check report, or a
+  rebase-conflict report — each time in a fresh sandbox container.
+- ``close_run`` deletes every conversation of a run.
 
 An agent's result is one discriminated union: `AgentQuestion`, `AgentDone`,
 or `AgentFailure`. The discriminator is the closed `status` set, so a result
@@ -26,6 +21,7 @@ the same protocol without Docker.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Literal, Protocol
@@ -41,8 +37,8 @@ EmitFn = Callable[..., Awaitable[None]]
 class AgentRole(StrEnum):
     """The agents the factory runs, one per workflow role.
 
-    The name is the key for the per-agent model override (`agent_settings` in
-    the database), for the built-in skill the bundle injects and the cockpit
+    The name is the key for the agent's model list (`agent_models` in the
+    database), for the built-in skill its view carries and the cockpit
     displays read-only, for the run's per-(run, agent) session, and — since
     every agent node in the graph is named for the role that runs it — for
     the phase the run's event stream carries.
@@ -55,20 +51,13 @@ class AgentRole(StrEnum):
     REVIEWER = "reviewer"
 
 
-class AgentHandle(BaseModel):
-    """A small, checkpointable reference to a persistent agent session.
+class Blocked(BaseModel):
+    """A paused round: no connected account can run it at the moment."""
 
-    Only identifiers live here — never secrets — so LangGraph can checkpoint
-    the handle and a restarted backend can reattach through the instance
-    directory on disk. ``instance_id`` is the run id: the session itself is
-    per-(run, agent), and ``agent`` selects which of the run's instances the
-    handle names — one session per role, so no agent ever continues another
-    agent's conversation.
-    """
-
-    instance_id: str
-    session_id: str = ""
-    agent: AgentRole = AgentRole.IMPLEMENTER
+    # When the first model is available again, if only an allowance is missing.
+    retry_at: datetime | None = None
+    # The workspace before the round, as path to content hash.
+    baseline: dict[str, str] = Field(default_factory=dict)
 
 
 class ConflictReport(BaseModel):
@@ -135,6 +124,8 @@ class AgentSend(BaseModel):
     # sets it immediately before the target role's own correction send,
     # so no other role's runner ever receives it.
     correction: str | None = None
+    # What an earlier, interrupted attempt at this same round already changed.
+    unfinished: list[str] = Field(default_factory=list)
     workspace: Path
     repo_context: str
     run_id: str = ""
@@ -223,11 +214,13 @@ class AgentDone(BaseModel):
 
 
 class AgentFailure(BaseModel):
-    """One agent round that failed, or stayed rate-limited past its retries."""
+    """One round without an answer: it failed, or no account can run it now."""
 
-    status: Literal["error", "rate_limited"]
+    status: Literal["error", "blocked"] = "error"
     agent: AgentRole
     error: str = Field(min_length=1, max_length=20_000)
+    # When a blocked round can go on, if that only takes time.
+    retry_at: datetime | None = None
     text: str = ""
 
 
@@ -240,21 +233,9 @@ AgentResult = Annotated[
 
 
 class AgentRunner(Protocol):
-    async def open(self, run_id: str, *, emit: EmitFn) -> AgentHandle:
-        """Create or reattach the run's persistent session; return its handle.
+    async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult: ...
 
-        The runner is role-specific, so the session it opens is the run's
-        instance for *its* agent — a run keeps one session per agent, and
-        no role ever reattaches another role's session.
-        """
-
-    async def send(
-        self,
-        handle: AgentHandle,
-        *,
-        request: AgentSend,
-        emit: EmitFn,
-    ) -> AgentResult: ...
+    async def close_run(self, run_id: str) -> None: ...
 
 
 def get_agent_runner(
@@ -262,11 +243,9 @@ def get_agent_runner(
 ) -> AgentRunner:
     """The runner for one factory agent role.
 
-    Production always returns the sandboxed OpenCode runner; the
-    deterministic test agents live in ``openfactory.testing`` and are only
-    reachable when a test explicitly enables the test factory. The store
-    (optional) carries runtime-editable per-agent settings such as the
-    model override.
+    Production always returns the sandboxed runner; the deterministic test
+    agents live in ``openfactory.testing`` and are only reachable when a test
+    explicitly enables the test factory.
     """
     if settings.testing:
         from ..testing import (
@@ -287,6 +266,6 @@ def get_agent_runner(
             return FakeReviewerAgent(settings)
         return FakeAgent(settings, agent=agent)
 
-    from .opencode import OpenCodeAgent
+    from .runner import SandboxedAgent
 
-    return OpenCodeAgent(settings, store=store, agent=agent)
+    return SandboxedAgent(settings, store=store, agent=agent)

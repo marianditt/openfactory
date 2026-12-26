@@ -1,13 +1,17 @@
 """The production/test boundary: the test factory refuses to construct in a
-production configuration, and production selects the real OpenCode agent.
+production configuration, and production selects the real agent.
 """
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
-from openfactory.agents import OpenCodeAgent, get_agent_runner
+from openfactory.agents import get_agent_runner
+from openfactory.agents.runner import SandboxedAgent
 from openfactory.config import Settings
+from openfactory.store import Store
 from openfactory.testing import FakeAgent, FakeGate, FixtureRepoProvider
 
 
@@ -24,12 +28,12 @@ def test_test_factory_requires_explicit_testing() -> None:
         FixtureRepoProvider(production)
 
 
-def test_production_agent_is_opencode() -> None:
+def test_production_agent_is_sandboxed(tmp_path: Path) -> None:
     # given a production configuration
     settings = Settings(_env_file=None)
 
     # when the agent runner is selected
-    runner = get_agent_runner(settings)
+    runner = get_agent_runner(settings, store=Store(tmp_path / "db"), agent="tester")
 
-    # then it is the sandboxed OpenCode agent
-    assert isinstance(runner, OpenCodeAgent)
+    # then it is the sandboxed agent
+    assert isinstance(runner, SandboxedAgent)

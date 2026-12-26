@@ -8,13 +8,14 @@ import os
 import uuid
 from contextlib import asynccontextmanager
 
-import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-from .. import __version__
+from .. import __version__, egress
+from ..accounts import Accounts
 from ..agents import get_agent_runner
+from ..agents.sessions import reconcile
 from ..automation.runner import GraphRunner
 from ..config import Settings
 from ..connectors.plugins import load_plugins
@@ -27,9 +28,8 @@ from ..diagnostics import (
 )
 from ..events import EventBus, EventRecorder
 from ..models import HealthResponse
-from ..proxy import router as gateway_proxy_router
 from ..readiness import RuntimeReadiness
-from ..setup import effective_settings, seed_factory_settings
+from ..setup import effective_settings, remove_obsolete_env, seed_factory_settings
 from ..store import Store
 from ..worker import Worker
 from .routes import health as api_health
@@ -68,8 +68,6 @@ async def lifespan(app: FastAPI):
             "boot_id": boot_id,
             "version": __version__,
             "pid": os.getpid(),
-            "agent_runtime": settings.agent_runtime,
-            "model_connector": settings.model_connector,
             "testing": settings.testing,
             "rss_kb": rss_kb(),
             "memavailable_kb": memavailable_kb(),
@@ -97,6 +95,7 @@ async def lifespan(app: FastAPI):
     # Cockpit setup choices are authoritative for non-secret configuration;
     # seed the database from the env/manifest on first boot of an existing
     # install, then build a fresh snapshot for the running process.
+    remove_obsolete_env(settings.env_file_path)
     await seed_factory_settings(settings, store)
     settings = await effective_settings(settings, store)
     async def settings_loader() -> Settings:
@@ -104,9 +103,8 @@ async def lifespan(app: FastAPI):
     # Close orphaned agent sessions (crashed runs) and remove stray sandbox
     # containers before the worker claims anything; sessions of runs that can
     # still resume are kept on disk.
-    from ..agents.runtime import reconcile_instances_detailed
-
-    reconciliation = await reconcile_instances_detailed(settings, store)
+    accounts = Accounts(settings, store)
+    reconciliation = await reconcile(accounts)
     await record(
         store,
         "backend.reconcile",
@@ -114,10 +112,7 @@ async def lifespan(app: FastAPI):
         message="startup reconciliation complete",
         data={
             "boot_id": boot_id,
-            "closed_instances": reconciliation["closed"],
-            "closed_instance_count": len(reconciliation["closed"]),
-            "stray_containers_removed": reconciliation["stray_containers_removed"],
-            "gate_copies_removed": reconciliation.get("gate_copies_removed", 0),
+            **reconciliation,
         },
     )
     bus = EventBus()
@@ -130,20 +125,8 @@ async def lifespan(app: FastAPI):
     tester = get_agent_runner(settings, store=store, agent="tester")
     reviewer = get_agent_runner(settings, store=store, agent="reviewer")
 
-    # Drop gateway tokens whose runs are long gone, then hand every live
-    # component the same async client.
-    pruned = await store.prune_gateway_tokens()
-    if pruned:
-        await record(
-            store,
-            "gateway.tokens_pruned",
-            source="lifespan",
-            message=f"pruned {pruned} expired gateway token(s)",
-            data={"boot_id": boot_id, "count": pruned},
-        )
-    http_client = httpx.AsyncClient(timeout=None)
-    app.state.http = http_client
-
+    # The agents' only way out; the test factory's agents need none.
+    proxy = None if settings.testing else await egress.serve()
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
         runner = GraphRunner(
             settings,
@@ -161,12 +144,13 @@ async def lifespan(app: FastAPI):
             store,
             recorder,
             runner,
-            RuntimeReadiness(settings, settings_loader=settings_loader),
+            RuntimeReadiness(settings, store, settings_loader=settings_loader),
         )
 
         app.state.settings = settings
         app.state.settings_loader = settings_loader
         app.state.store = store
+        app.state.accounts = accounts
         app.state.bus = bus
         app.state.recorder = recorder
         app.state.worker = worker
@@ -197,7 +181,8 @@ async def lifespan(app: FastAPI):
             )
             sampler.cancel()
             await worker.stop()
-            await http_client.aclose()
+            if proxy is not None:
+                proxy.close()
             await record(
                 store,
                 "backend.stopped",
@@ -222,15 +207,13 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     app.include_router(router)
-    # The sandbox-facing model gateway: per-run tokens in, provider keys out.
-    app.include_router(gateway_proxy_router)
 
     @app.get("/")
     async def root() -> dict[str, str]:
         return {"name": "openfactory", "docs": "/docs", "api": "/api"}
 
     @app.get("/health", response_model=HealthResponse, include_in_schema=False)
-    async def health_alias(request: Request) -> HealthResponse:
+    async def health_alias() -> HealthResponse:
         """The conventional health path, answering what `/api/health` answers.
 
         Generic pollers (container orchestrators, uptime monitors, anything an
@@ -238,7 +221,7 @@ def create_app() -> FastAPI:
         API-prefixed route is the documented one, this alias keeps the
         convention working instead of 404ing.
         """
-        return await api_health(request)
+        return await api_health()
 
     return app
 

@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable
 
 from langgraph.types import Command
 
-from ..agents.base import AgentHandle, AgentRole, AgentRunner, get_agent_runner
+from ..agents.base import AgentRole, AgentRunner, get_agent_runner
 from ..checks import GateRunner, get_gate_runner
 from ..config import Settings
 from ..events import EventRecorder
@@ -319,66 +319,14 @@ class GraphRunner:
     async def _close_session(self, run: Run) -> None:
         """Best-effort close of every persistent agent session the run opened.
 
-        Success closes the sessions in the graph's final node; failure,
-        cancellation, and crashes land here so no key or session directory
-        outlives the run. Every agent instance of the run is closed: each
-        role's handle the checkpoint carries, then — through the workflow
-        owner's ``close_run`` — the whole run directory, which also catches
-        a session the graph opened but never checkpointed. Anything still
-        left over is reconciled at startup.
+        Success closes them in the graph's final node; failure, cancellation,
+        and crashes land here. Anything still left over is removed at startup.
         """
-        # The session owner follows the workflow: the planner's sessions for
-        # plan runs, the implementer's otherwise.
-        owner = self.planner if run.workflow == RunWorkflow.PLAN else self.agent
-        owner_role = AgentRole.PLANNER if run.workflow == RunWorkflow.PLAN else AgentRole.IMPLEMENTER
-        values: dict = {}
         try:
-            snapshot = await self._graph_for(run).aget_state(
-                {"configurable": {"thread_id": run.id}}
-            )
-            if snapshot:
-                values = snapshot.values or {}
-        except Exception:  # noqa: BLE001 - the handles are a nicety, not a need
-            values = {}
-        handles: dict[str, AgentHandle] = {}
-        for role, handle in (values.get("agent_handles") or {}).items():
-            if isinstance(handle, AgentHandle) and handle.instance_id == run.id:
-                handles[str(role)] = handle
-        if str(owner_role) not in handles:
-            # The graph never checkpointed a handle (an early crash, a
-            # cancel at node entry). The owner's instance is the documented
-            # invariant — its instance id IS the run id — so close it anyway,
-            # through a handle that names the owner's role.
-            handles[str(owner_role)] = AgentHandle(
-                instance_id=run.id, session_id="", agent=owner_role
-            )
-        for role, handle in handles.items():
-            try:
-                # Each role's session closes through its own runner — the
-                # handle names its (run, agent) instance, so any runner
-                # could do it, but keeping the close with the role keeps
-                # per-role bookkeeping honest. Close is idempotent; unknown
-                # roles (tampered state) fall back to the owner.
-                closer = {
-                    AgentRole.IMPLEMENTER: self.agent,
-                    AgentRole.PLANNER: self.planner,
-                    AgentRole.ORCHESTRATOR: self.orchestrator,
-                    AgentRole.TESTER: self.tester,
-                    AgentRole.REVIEWER: self.reviewer,
-                }.get(role, owner)
-                await closer.close(handle)
-            except Exception:
-                logger.warning(
-                    "could not close the %s session for run %s",
-                    role,
-                    run.id,
-                    exc_info=True,
-                )
-        try:
-            await owner.close_run(run.id)
+            await self.agent.close_run(run.id)
         except Exception:
             logger.warning(
-                "could not sweep the agent sessions for run %s", run.id, exc_info=True
+                "could not delete the conversations of run %s", run.id, exc_info=True
             )
 
     async def _pause(self, run: Run, result: dict, pending) -> None:

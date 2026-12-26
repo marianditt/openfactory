@@ -310,8 +310,8 @@ async def start_upgrade(settings: Settings, *, force: bool = False) -> SystemUpg
         [*compose, "-f", compose_file, "--project-directory", state, "--env-file", env_file]
     )
     # Without --wait the helper exits as soon as Compose starts the containers,
-    # so the new backend can be serving runs while the gateway is still warming
-    # up. Compose v2 can wait for health; v1 falls back to the old behaviour.
+    # so the upgrade would count as done while the services are still starting.
+    # Compose v2 can wait for health; v1 falls back to the old behaviour.
     wait = " --wait" if await _compose_supports_wait(compose) else ""
     helper = f"{base} pull && {base} up -d --remove-orphans{wait}"
     # The helper recreates the stack from inside a container: pass the same

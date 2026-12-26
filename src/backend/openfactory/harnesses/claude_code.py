@@ -1,0 +1,173 @@
+"""The Claude Code adapter.
+
+Claude Code runs unmodified and signs in through its own login, so the account
+talks to Anthropic directly and OpenFactory never sees the credential.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, ClassVar
+
+from .base import (
+    ACCOUNT,
+    BULK_COMMAND,
+    BULK_TOOL,
+    FACTORY,
+    WORKSPACE,
+    Access,
+    Event,
+    Limit,
+    Model,
+    Usage,
+    expand_braces,
+)
+
+if TYPE_CHECKING:
+    from ..config import Settings
+
+VERSION = "2.1.358"
+SETTINGS = "settings.json"
+TOOLS = "mcp.json"
+_LIMIT_STATUSES = (429, 529)
+
+# Anthropic's terms do not let others redistribute Claude Code, so OpenFactory
+# ships this recipe instead of an image: the user's own machine downloads the
+# pinned release from Anthropic's npm package.
+DOCKERFILE = f"""\
+ARG BASE
+FROM node:22-bookworm-slim AS fetch
+RUN npm install -g --omit=dev @anthropic-ai/claude-code@{VERSION} \\
+ && cp "$(readlink -f "$(command -v claude)")" /claude && chmod 755 /claude
+FROM ${{BASE}} AS base
+FROM gcr.io/distroless/base-debian12
+LABEL openfactory.managed=true
+COPY --from=base /etc/passwd /etc/group /etc/
+COPY --from=base --chown=1000:1000 /account /account
+COPY --from=base /usr/local/bin/bulkfiles /usr/local/bin/bulkfiles
+COPY --from=fetch /claude /usr/local/bin/claude
+WORKDIR /workspace
+"""
+
+
+def _time(value: object) -> datetime | None:
+    return datetime.fromtimestamp(value, UTC) if isinstance(value, int | float) else None
+
+
+class ClaudeCode:
+    name: ClassVar[str] = "claude-code"
+    label: ClassVar[str] = "Claude"
+    description: ClassVar[str] = "A Claude subscription or an Anthropic Console account."
+    hosts: ClassVar[frozenset[str]] = frozenset({"api.anthropic.com", "platform.claude.com"})
+    repo_files: ClassVar[frozenset[str]] = frozenset(
+        {".claude", "CLAUDE.md", "CLAUDE.local.md", ".mcp.json"}
+    )
+    environment: ClassVar[dict[str, str]] = {
+        "CLAUDE_CONFIG_DIR": ACCOUNT,
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "DISABLE_AUTOUPDATER": "1",
+    }
+    session_dir: ClassVar[str | None] = "projects"
+    dockerfile: ClassVar[str | None] = DOCKERFILE
+    login_command: ClassVar[list[str]] = ["claude", "auth", "login"]
+    logout_command: ClassVar[list[str]] = ["claude", "auth", "logout"]
+    status_command: ClassVar[list[str]] = ["claude", "auth", "status"]
+
+    def image(self, settings: Settings) -> str:
+        # The recipe copies from the agent image, so a new one needs a rebuild.
+        digest = hashlib.sha256(f"{DOCKERFILE}{settings.agent_image}".encode()).hexdigest()
+        return f"openfactory-claude-code:{VERSION}-{digest[:12]}"
+
+    def files(self, access: Access) -> dict[str, str]:
+        allow = [f"Read(/{WORKSPACE}/**)", f"Edit(/{WORKSPACE}/{access.memory})"]
+        if access.writes:
+            allow += [f"Edit(/{WORKSPACE}/**)", f"mcp__factory__{BULK_TOOL}"]
+        deny = [
+            f"{tool}(/{place}/**)" for place in (ACCOUNT, "/proc") for tool in ("Read", "Edit")
+        ]
+        deny += [
+            f"Edit(/{WORKSPACE}/{glob})"
+            for pattern in access.hidden
+            for glob in expand_braces(pattern)
+        ]
+        servers = {}
+        if access.writes:
+            servers["factory"] = {"command": BULK_COMMAND[0], "args": list(BULK_COMMAND[1:])}
+        return {
+            # `dontAsk` refuses whatever is not allowed here.
+            SETTINGS: json.dumps(
+                {"permissions": {"defaultMode": "dontAsk", "allow": allow, "deny": deny}},
+                indent=2,
+            ),
+            TOOLS: json.dumps({"mcpServers": servers}),
+        }
+
+    def command(self, *, model: str, session: str, resume: bool, prompt: str) -> list[str]:
+        return [
+            "claude", "-p", prompt,
+            "--resume" if resume else "--session-id", session,
+            "--model", model,
+            "--output-format", "stream-json", "--verbose",
+            # Only the factory's settings and tools count, never a repository's.
+            "--setting-sources", "",
+            "--settings", f"{FACTORY}/{SETTINGS}",
+            "--strict-mcp-config", "--mcp-config", f"{FACTORY}/{TOOLS}",
+            "--disable-slash-commands",
+            "--tools", "Read,Edit,Write,Glob,Grep",
+            "--permission-prompts", "none",
+        ]  # fmt: skip
+
+    def forget_command(self, session: str) -> list[str] | None:  # noqa: ARG002
+        return None  # conversations live with their run, see `session_dir`
+
+    def read(self, line: str) -> Event:
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            return Event()
+        if not isinstance(payload, dict):
+            return Event()
+        kind = payload.get("type")
+        if kind == "rate_limit_event":
+            return self._allowance(payload.get("rate_limit_info") or {})
+        if kind != "assistant":
+            return Event()
+        content = (payload.get("message") or {}).get("content") or []
+        text = "\n".join(
+            block["text"]
+            for block in content
+            if isinstance(block, dict) and isinstance(block.get("text"), str)
+        )
+        if not payload.get("error"):
+            return Event(text=text)
+        return Event(
+            error=text or str(payload["error"]),
+            limit=Limit() if payload.get("api_error_status") in _LIMIT_STATUSES else None,
+            signed_out=payload["error"] == "authentication_failed",
+        )
+
+    def _allowance(self, info: dict) -> Event:
+        windows = info.get("unifiedWindows") or {}
+        return Event(
+            limit=Limit(_time(info.get("resetsAt"))) if info.get("status") == "rejected" else None,
+            usage=tuple(
+                Usage(name, float(window["utilization"]), _time(window.get("resetsAt")))
+                for name, window in windows.items()
+                if isinstance(window, dict) and isinstance(window.get("utilization"), int | float)
+            ),
+        )
+
+    def signed_in(self, returncode: int, output: str) -> bool:  # noqa: ARG002
+        try:
+            return bool(json.loads(output).get("loggedIn"))
+        except (ValueError, AttributeError):
+            return False
+
+    def models_command(self) -> list[str] | None:
+        return None
+
+    def models(self, output: str) -> list[Model]:  # noqa: ARG002
+        # The program resolves these names to the newest model of each family.
+        return [Model("opus"), Model("sonnet"), Model("haiku")]

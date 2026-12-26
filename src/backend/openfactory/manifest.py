@@ -11,7 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from .models import CheckSpec
 from .paths import (  # noqa: F401 - re-exported for callers of this module
@@ -38,43 +38,6 @@ class RuntimeConfig(BaseModel):
     env: str = "dev"
     api_port: int = 8000
     cockpit_port: int = 5173
-    # The coding-agent runtime provider. OpenCode is the only one that runs
-    # today; the field lets the cockpit switch providers later.
-    agent_runtime: str = "opencode"
-
-
-class ModelsConfig(BaseModel):
-    connector: str = "opencode-zen"
-    implementer_alias: str = "factory/implementer"
-    planner_alias: str = "factory/planner"
-    orchestrator_alias: str = "factory/orchestrator"
-    tester_alias: str = "factory/tester"
-    reviewer_alias: str = "factory/reviewer"
-    zen_base_url: str = "https://opencode.ai/inference/openai/v1"
-    zen_implementer_model: str = "claude-opus-5"
-    # The planner interviews and drafts issues, and the orchestrator routes
-    # and relays: haiku/mini-class defaults are effective there and keep
-    # those workflows cheap.
-    zen_planner_model: str = "claude-haiku-5-5"
-    zen_orchestrator_model: str = "claude-haiku-5-5"
-    # The tester and the reviewer write adversarial tests and judge changes —
-    # judgment work, so they default to the implementer's model and stay
-    # separately switchable per agent.
-    zen_tester_model: str = "claude-opus-5"
-    zen_reviewer_model: str = "claude-opus-5"
-    openai_base_url: str = "https://api.openai.com/v1"
-    openai_implementer_model: str = "gpt-4.1"
-    openai_planner_model: str = "gpt-4.1-mini"
-    openai_orchestrator_model: str = "gpt-4.1-mini"
-    openai_tester_model: str = "gpt-4.1"
-    openai_reviewer_model: str = "gpt-4.1"
-
-    @field_validator("connector")
-    @classmethod
-    def _normalize_connector(cls, value: str) -> str:
-        # The free-tier connector was removed: OpenCode serves free models only
-        # to its own app. Legacy manifests are upgraded to the Console connector.
-        return "opencode-zen" if value == "opencode-free" else value
 
 
 class RepositoryConfig(BaseModel):
@@ -85,7 +48,7 @@ class RepositoryConfig(BaseModel):
 
 
 class AgentSandboxConfig(BaseModel):
-    """The agent sandbox: minimal image, internal network, gateway-only reach."""
+    """The agent sandbox: minimal image, internal network, provider hosts only."""
 
     image: str = "openfactory-agent:dev"
     network: str = "openfactory-agent"
@@ -105,7 +68,6 @@ class SandboxConfig(BaseModel):
     checks: ChecksSandboxConfig = Field(default_factory=ChecksSandboxConfig)
     uid: int = 1000
     gid: int = 1000
-    virtual_keys: bool = True
 
     @model_validator(mode="before")
     @classmethod
@@ -149,7 +111,7 @@ class ChecksConfig(BaseModel):
 class AgentConfig(BaseModel):
     """Subsettings for one agent the factory runs.
 
-    Skills are factory-owned built-ins: the bundle injects the agent's
+    Skills are factory-owned built-ins: an agent's view carries its
     complete skill and the cockpit displays it read-only, with no
     operator-writable artifact anywhere. More per-agent knobs will grow here
     as agents are added.
@@ -164,7 +126,6 @@ class Manifest(BaseModel):
     apiVersion: str = MANIFEST_VERSION
     project: ProjectConfig = Field(default_factory=ProjectConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
-    models: ModelsConfig = Field(default_factory=ModelsConfig)
     repository: RepositoryConfig = Field(default_factory=RepositoryConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     checks: ChecksConfig = Field(default_factory=ChecksConfig)

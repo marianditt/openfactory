@@ -129,48 +129,6 @@ def test_the_state_dir_env_moves_every_generated_path(
     assert paths.DATA_PATH not in settings.agents_dir.parents
 
 
-def test_every_agent_rides_its_own_model_alias() -> None:
-    settings = Settings(_env_file=None)
-    # Every agent rides its own-name alias; nothing keeps a historical
-    # rides its own name.
-    assert settings.model_alias_for("implementer") == "factory/implementer"
-    assert settings.model_alias_for("planner") == "factory/planner"
-    assert settings.model_alias_for("orchestrator") == "factory/orchestrator"
-    assert settings.model_alias_for("tester") == "factory/tester"
-    assert settings.model_alias_for("reviewer") == "factory/reviewer"
-    # The tester and the reviewer default to the judgment-class preset; the
-    # planner and the orchestrator keep their cheap defaults.
-    assert settings.tester_model_id == settings.implementer_model_id
-    assert settings.reviewer_model_id == settings.implementer_model_id
-    assert settings.planner_model_id == "claude-haiku-5-5"
-    assert settings.orchestrator_model_id == "claude-haiku-5-5"
-    # Unknown agents are rejected loudly, never silently defaulted.
-    with pytest.raises(ValueError, match="unknown factory agent"):
-        settings.model_alias_for("builder")
-    with pytest.raises(ValueError, match="unknown factory agent"):
-        settings.model_id_for("builder")
-
-
-def test_relay_models_follow_the_connector_and_their_envs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # given per-agent env overrides
-    monkeypatch.setenv("OPENFACTORY_ZEN_ORCHESTRATOR_MODEL", "kimi-k3")
-    monkeypatch.setenv("OPENFACTORY_OPENAI_TESTER_MODEL", "gpt-4o")
-
-    # when the settings load on each connector
-    zen = Settings(_env_file=None)
-    assert zen.orchestrator_model_id == "kimi-k3"
-    assert zen.tester_model_id == "claude-opus-5"
-    compat = Settings(
-        _env_file=None, model_connector="openai-compatible"
-    )
-    assert compat.orchestrator_model_id == "gpt-4.1-mini"
-    assert compat.tester_model_id == "gpt-4o"
-    assert compat.reviewer_model_id == "gpt-4.1"
-    assert compat.planner_model_id == "gpt-4.1-mini"
-
-
 def test_every_mounted_directory_maps_to_its_host_path(tmp_path: Path) -> None:
     """A containerized backend mounts views and sessions from the agents dir."""
     settings = Settings(

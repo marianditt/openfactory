@@ -295,3 +295,53 @@ async def test_repo_checks_setup_command_round_trip(store: Store) -> None:
 
     await store.set_repo_checks_setup("owner/repo", "make install")
     assert await store.get_repo_checks_setup("owner/repo") == "make install"
+
+
+async def _old_install(path: Path, settings: dict[str, str], chosen: dict[str, str]) -> None:
+    """A database as the releases with an API key left it."""
+    await init_db(path)
+    async with connect(path) as conn:
+        await conn.execute("CREATE TABLE agent_settings (agent TEXT PRIMARY KEY, model TEXT)")
+        await conn.execute("CREATE TABLE gateway_tokens (token_hash TEXT PRIMARY KEY)")
+        await conn.executemany("INSERT INTO agent_settings VALUES (?, ?)", chosen.items())
+        await conn.executemany(
+            "INSERT INTO factory_settings (key, value, updated_at) VALUES (?, ?, '')",
+            settings.items(),
+        )
+        await conn.commit()
+
+
+async def test_an_upgrade_keeps_every_agents_model(tmp_path: Path) -> None:
+    path = tmp_path / "openfactory.db"
+    await _old_install(
+        path,
+        {
+            "agent_runtime": "opencode",
+            "model_connector": "opencode-go",
+            "zen_tester_model": "glm-5.3",
+            "repo_default": "acme/widgets",
+        },
+        {"implementer": "kimi-k3"},
+    )
+    store = Store(path)
+    for _boot in range(2):
+        await store.init()
+        models = {
+            agent: [choice.model for choice in await store.get_agent_models(agent)]
+            for agent in ("implementer", "tester")
+        }
+        assert models == {
+            "implementer": ["opencode-go/kimi-k3"],
+            "tester": ["opencode-go/glm-5.3"],
+        }
+        assert await store.get_factory_settings() == {"repo_default": "acme/widgets"}
+        assert await store.get_logins() == {}
+
+
+async def test_an_upgrade_drops_the_models_of_a_custom_endpoint(tmp_path: Path) -> None:
+    path = tmp_path / "openfactory.db"
+    settings = {"agent_runtime": "opencode", "model_connector": "openai-compatible"}
+    await _old_install(path, settings, {"implementer": "local-model"})
+    store = Store(path)
+    await store.init()
+    assert await store.get_agent_models("implementer") == []
