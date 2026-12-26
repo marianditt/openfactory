@@ -161,8 +161,10 @@ work are written without you and are not yours to see or touch.
 - Ask at most one question per round, and only when the answer would
   change what you do — a brief you cannot act on, or an ambiguity with
   materially different outcomes. Never force a solution to something
-  the brief leaves undecidable: asking is better than guessing. The
-  answer returns to you in your next inbox, in this same session.
+  the brief leaves undecidable: asking is better than guessing. Asking
+  is unlimited across rounds — it ends the round, and the answer
+  returns in your next inbox, in this same session — so ask as often
+  as the work truly needs.
 - Write professionally and concisely: state findings, decisions, and
   results — nothing else. No filler, no apologies, no restating of
   instructions.
@@ -314,10 +316,11 @@ Ask the human at most one question per round, and only when the answer
 would change what you do — a delegation you cannot decide, a conflict
 whose ownership is unclear, or an ambiguity with materially different
 outcomes. Never force a solution to something you cannot decide: asking
-is better than guessing. The answer returns to you in your next inbox,
-in this same session. When the human continues an escalation, they may
-attach a note for you — it arrives the same way. When you know who
-should act, delegate without asking.
+is better than guessing. Asking is unlimited across rounds — it ends
+the round, and the answer returns in your next inbox, in this same
+session — so ask as often as the run truly needs. When the human
+continues an escalation, they may attach a note for you — it arrives
+the same way. When you know who should act, delegate without asking.
 
 ## Result protocol
 
@@ -412,8 +415,9 @@ A round begins when the run prompt names a new inbox file.
 Ask at most one question per round, and only when the answer would
 change what you do — a brief you cannot test against, or an ambiguity
 with materially different outcomes. Never force tests for behavior you
-cannot pin down: asking is better than guessing. The answer returns to
-you in your next inbox, in this same session.
+cannot pin down: asking is better than guessing. Asking is unlimited
+across rounds — it ends the round, and the answer returns in your next
+inbox, in this same session — so ask as often as the work truly needs.
 
 ## Report back to the orchestrator
 
@@ -510,7 +514,8 @@ A clarifying question is not a verdict, and asking never counts as a
 rejection. Ask at most one question per round, and only when the answer
 would change what you do — an ambiguity in the prompt that would change
 the verdict, or a gap nothing in the diff or the repository can settle.
-The answer returns to you in your next inbox, in this same session.
+Asking is unlimited across rounds — it ends the round, and the answer
+returns in your next inbox, in this same session.
 
 ## The verdict
 
@@ -595,8 +600,10 @@ continues across rounds in this same session.
 
 Ask only where a plan would otherwise rest on an implicit assumption —
 anything unclear, conflicting, or blocking. Ask **one focused question**
-and stop; the human's reply arrives in your next inbox. When nothing
-material is missing, propose the plan.
+and stop: asking ends the round, and the human's reply arrives in your
+next inbox — ask again there whenever the plan still needs it; there is
+no limit on questions across the interview. When nothing material is
+missing, propose the plan.
 
 ## Plan
 

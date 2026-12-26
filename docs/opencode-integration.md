@@ -142,7 +142,9 @@ the exact `OPENFACTORY_RESULT:` shapes last. Concretely:
   message, the version impact, and the merge request's title and description. Both
   delegates work only from that brief (never raw reports, never another delegate's
   result), always report back to the hub, and ask at most one
-  question per round — only when the answer would change what they do; no
+  question per round — only when the answer would change what they do.
+  Questions are unlimited across rounds — asking ends the round and the
+  answer begins the next — so no agent rations its questions, and no
   agent ever forces a solution to something it cannot solve. A rebase-conflict
   round is delegated by the orchestrator; the human is asked only when the delegation
   is unclear, and committing is not an option while the conflict is unresolved — a
