@@ -50,6 +50,7 @@ async def api_stack(tmp_path: Path) -> ApiStack:
         _env_file=None,
         db_path=tmp_path / "openfactory.db",
         workspaces_dir=tmp_path / "workspaces",
+        agent_proxy_url="http://backend:3128",
         testing=True,
     )
     settings.ensure_dirs()

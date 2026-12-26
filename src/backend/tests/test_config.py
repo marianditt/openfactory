@@ -143,3 +143,22 @@ def test_every_mounted_directory_maps_to_its_host_path(tmp_path: Path) -> None:
         "/host/agents/run/tester/view"
     )
     assert settings.host_path_for(tmp_path / "other") == tmp_path / "other"
+
+
+@pytest.mark.parametrize(
+    ("pinned", "self_image", "expected"),
+    [
+        (None, None, "openfactory-agent:dev"),
+        (None, "ghcr.io/marianditt/openfactory-backend:v4.0.0", "v4.0.0"),
+        # What the first install wrote must not hold back later releases.
+        ("ghcr.io/marianditt/openfactory-agent:v1.2.15", "x/openfactory-backend:v4.0.0", "v4.0.0"),
+        ("openfactory-sandbox:dev", "x/openfactory-backend:v4.0.0", "v4.0.0"),
+        ("registry.example/my-agent:7", "x/openfactory-backend:v4.0.0", "registry.example/my-agent:7"),
+    ],
+)
+def test_the_sandbox_images_follow_the_release(
+    pinned: str | None, self_image: str | None, expected: str
+) -> None:
+    settings = Settings(_env_file=None, agent_image=pinned, self_image=self_image)
+    assert settings.agent_image.endswith(expected)
+    assert settings.checks_image.endswith("dev" if self_image is None else "gate:v4.0.0")

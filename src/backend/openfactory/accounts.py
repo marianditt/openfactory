@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 from .agents.base import AgentRole
 from .config import Settings
+from .egress import PORT
 from .harnesses import HARNESSES
 from .harnesses.base import ACCOUNT, FACTORY, Access, Harness, Limit, Model
 from .models import ModelChoice, Quality
@@ -43,15 +44,6 @@ class Reading:
     signed_out: bool = False
 
 
-def environment(settings: Settings, harness: Harness) -> dict[str, str]:
-    """A harness container's environment: its own, plus the only way out."""
-    return {
-        **harness.environment,
-        "HTTPS_PROXY": settings.agent_proxy_url,
-        "HTTP_PROXY": settings.agent_proxy_url,
-    }
-
-
 def storage(settings: Settings, harness: Harness) -> str:
     return f"{settings.account_volume}-{harness.name}"
 
@@ -71,8 +63,29 @@ class Accounts:
         self.store = store
         self.sandbox = sandbox or DockerSandbox(settings)
         self._building = asyncio.Lock()
+        self._proxy: str | None = None
 
     # ── containers ──────────────────────────────────────────────────────────
+
+    async def environment(self, harness: Harness) -> dict[str, str]:
+        """A harness container's environment: its own, plus the only way out."""
+        if self._proxy is None:
+            self._proxy = self.settings.agent_proxy_url or await self._host_proxy()
+        return {**harness.environment, "HTTPS_PROXY": self._proxy, "HTTP_PROXY": self._proxy}
+
+    async def _host_proxy(self) -> str:
+        """The proxy of a backend outside Docker, as the agent network sees it."""
+        network = self.settings.agent_network
+        process = await asyncio.create_subprocess_exec(
+            shutil.which("docker") or "docker",
+            "network", "inspect", network, "--format", "{{(index .IPAM.Config 0).Gateway}}",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )  # fmt: skip
+        address = (await process.communicate())[0].decode().strip()
+        if not address:
+            raise SandboxError(f"The Docker network {network} is missing. Run `openfactory up`.")
+        return f"http://{address}:{PORT}"
 
     async def ensure_image(self, harness: Harness) -> str:
         """Build the harness's image if this machine has to build its own."""
@@ -105,7 +118,7 @@ class Accounts:
             image=await self.ensure_image(harness),
             on_line=on_line,
             volumes=[(storage(self.settings, harness), ACCOUNT), *volumes],
-            extra_env=environment(self.settings, harness),
+            extra_env=await self.environment(harness),
         )
 
     # ── signing in and out ──────────────────────────────────────────────────
@@ -127,15 +140,18 @@ class Accounts:
             image=image,
             labels={"openfactory.run": "account"},
             volumes=[(storage(self.settings, harness), ACCOUNT)],
-            extra_env=environment(self.settings, harness),
+            extra_env=await self.environment(harness),
             interactive=True,
         )
 
+    async def signed_in(self, harness: Harness) -> bool:
+        """Ask the program itself whether it holds a login."""
+        result = await self.run(harness, harness.status_command)
+        return harness.signed_in(result.returncode, result.stdout)
+
     async def finish_login(self, name: str) -> bool:
         """Record the outcome of a sign-in, and give agents models to use."""
-        harness = get_harness(name)
-        result = await self.run(harness, harness.status_command)
-        if not harness.signed_in(result.returncode, result.stdout):
+        if not await self.signed_in(get_harness(name)):
             return False
         await self.store.set_login(name, uuid.uuid4().hex)
         await self._reapply_quality()

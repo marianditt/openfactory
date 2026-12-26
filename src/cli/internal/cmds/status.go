@@ -16,12 +16,8 @@ import (
 
 // health is the backend's /api/health payload.
 type health struct {
-	Status         string `json:"status"`
-	Version        string `json:"version"`
-	Agent          string `json:"agent"`
-	AgentRuntime   string `json:"agent_runtime"`
-	Model          string `json:"model"`
-	ModelConnector string `json:"model_connector"`
+	Status  string `json:"status"`
+	Version string `json:"version"`
 }
 
 // Status shows the Compose services, backend health, and pending decisions.
@@ -66,11 +62,7 @@ func Status(flags Flags) error {
 
 	base := fmt.Sprintf("http://127.0.0.1:%d", APIPort(resolved.EnvFile()))
 	if current := getHealth(base); current != nil {
-		ui.OK(
-			"backend %s (v%s, runtime %s)",
-			current.Status, version.StripV(current.Version), current.AgentRuntime,
-		)
-		ui.Plain("  model %s via %s", current.Model, current.ModelConnector)
+		ui.OK("backend %s (v%s)", current.Status, version.StripV(current.Version))
 	} else {
 		ui.Warn("backend not reachable at %s (is the factory up? run openfactory up)", base)
 		return nil

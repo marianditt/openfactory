@@ -119,12 +119,12 @@ func ImageRefsFromCompose(path string) []string {
 }
 
 // The egress stances a sandbox network must have. The agent network is
-// internal — no route to the internet, the backend's gateway proxy is the
-// only reachable member. The checks network has egress — dependency pulls
+// internal — no route to the internet, the backend's host filter is
+// the only way out. The checks network has egress — dependency pulls
 // and docker-in-docker image fetches need it.
 const (
 	WantInternal = true
-	WantEgress    = false
+	WantEgress   = false
 )
 
 // NetworkNeedsRecreate reports whether the named network exists with the
@@ -149,15 +149,15 @@ func NetworkExists(name string) bool {
 // EnsureManagedNetwork creates the network when missing, labeled so reset's
 // sweeps remove it with the rest of the factory's Docker artifacts.
 //
-// The gate network has no Compose service member — the gate never gets a
-// model token, so nothing of OpenFactory joins it — and Compose only
+// The gate network has no Compose service member — nothing of
+// OpenFactory joins it — and Compose only
 // materializes networks that services reference. `up` therefore creates it
 // here; sandbox containers attach by name. Returns whether it created.
 func EnsureManagedNetwork(name string) (bool, error) {
 	if NetworkExists(name) {
 		return false, nil
 	}
-	_, err := run("network", "create", "--label", ManagedLabel+"=true", name)
+	_, err := run("network", "create", "--label", ManagedLabel, name)
 	return err == nil, err
 }
 
@@ -233,7 +233,7 @@ func Cleanup(stateDir, projectDir, composeFile string, networks []string, keepDa
 		// installs (the pre-split image and the anticipated names early
 		// cleanups listed).
 		"openfactory-sandbox:dev": true,
-		"openfactory-egress:dev": true,
+		"openfactory-egress:dev":  true,
 	}
 	for _, id := range lines(mustRun("images", "-q", "--filter", "label="+ManagedLabel)) {
 		images[id] = true

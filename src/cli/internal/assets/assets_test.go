@@ -55,13 +55,13 @@ func TestDevComposeBuildsFromTheCheckout(t *testing.T) {
 	}
 }
 
-func TestBothStacksKeepTheGatewayAndNetworkContract(t *testing.T) {
+func TestBothStacksKeepTheNetworkContract(t *testing.T) {
 	for name, out := range map[string]string{
 		"release": ReleaseCompose("v9.9.9"),
 		"dev":     DevCompose("v9.9.9"),
 	} {
-		if !strings.Contains(out, "OPENFACTORY_AGENT_GATEWAY_BASE_URL: http://backend:8000/gateway/v1") {
-			t.Errorf("%s compose lost the in-process gateway route", name)
+		if !strings.Contains(out, "OPENFACTORY_AGENT_PROXY_URL: http://backend:3128") {
+			t.Errorf("%s compose lost the agents' only way out", name)
 		}
 		if !strings.Contains(out, "internal: true") {
 			t.Errorf("%s compose lost the internal agent network", name)
@@ -75,10 +75,8 @@ func TestBothStacksKeepTheGatewayAndNetworkContract(t *testing.T) {
 		if !strings.Contains(out, "${OPENFACTORY_STATE_DIR}/.env") {
 			t.Errorf("%s compose lost the generated env_file", name)
 		}
-		for _, secret := range []string{"OPENCODE_API_KEY:", "OPENFACTORY_OPENAI_API_KEY:"} {
-			if strings.Contains(out, secret) {
-				t.Errorf("%s compose re-declares the secret %s in its environment block", name, secret)
-			}
+		if strings.Contains(out, "OPENFACTORY_GITHUB_TOKEN:") {
+			t.Errorf("%s compose re-declares the GitHub token in its environment block", name)
 		}
 	}
 }

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from ..accounts import Accounts, Reading, environment, gather, storage, write_config
+from ..accounts import Accounts, Reading, gather, storage, write_config
 from ..config import Settings
 from ..harnesses import HARNESSES
 from ..harnesses.base import ACCOUNT, FACTORY, SCOPE_FILE, Access, Limit
@@ -263,7 +263,7 @@ class SandboxedAgent:
                 on_line=on_line,
                 labels={"openfactory.role": "agent", "openfactory.agent": role},
                 volumes=volumes,
-                extra_env=environment(self.settings, harness),
+                extra_env=await self.accounts.environment(harness),
             )
         except SandboxError as exc:
             result: AgentResult = self._failure(str(exc))
@@ -286,13 +286,19 @@ class SandboxedAgent:
         self, choice: ModelChoice, returncode: int, stderr: str, reading: Reading
     ) -> AgentResult:
         text = "\n".join(reading.texts)
-        if reading.signed_out:
+        failed = returncode != 0 or (reading.errors and not text)
+        # Not every program names a missing login as the reason of a failure.
+        if reading.signed_out or (
+            failed
+            and reading.limit is None
+            and not await self.accounts.signed_in(HARNESSES[choice.account])
+        ):
             await self.store.set_login(choice.account, None)
             label = HARNESSES[choice.account].label
             return self._blocked(
                 f"{label} asks you to sign in again. Reconnect it under AI accounts, then continue."
             )
-        if returncode != 0 or (reading.errors and not text):
+        if failed:
             detail = reading.errors[-1] if reading.errors else stderr.strip()[-4000:]
             return self._failure(detail or "the agent stopped without an answer", text)
         return parse_result(text, agent=self.agent)

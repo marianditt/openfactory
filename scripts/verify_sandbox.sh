@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Verify the split sandbox boundaries:
 #
-#   agent network  — internal: no internet egress, the backend's gateway is
-#                    reachable. Hard failures: egress open, gateway missing.
+#   agent network  — internal: no internet egress; the backend's host filter
+#                    lets agents reach their AI provider only.
 #   checks network — egress-enabled: dependency installs and the
 #                    docker-in-docker sidecar's image pulls need it.
 #
@@ -13,7 +13,7 @@ set -euo pipefail
 AGENT_NETWORK="${OPENFACTORY_AGENT_NETWORK:-openfactory-agent}"
 CHECKS_NETWORK="${OPENFACTORY_CHECKS_NETWORK:-openfactory-gate}"
 PROBE_IMAGE="${OPENFACTORY_CHECKS_IMAGE:-openfactory-gate:dev}"
-GATEWAY="${OPENFACTORY_AGENT_GATEWAY_BASE_URL:-http://backend:8000/gateway/v1}"
+PROXY="${OPENFACTORY_AGENT_PROXY_URL:-http://backend:3128}"
 
 fail=0
 
@@ -43,14 +43,22 @@ else
   fail=1
 fi
 
-# Any HTTP answer proves reachability; the gateway may well 404 a bare path.
-status="$(docker run --rm --network "$AGENT_NETWORK" "$PROBE_IMAGE" \
-  curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$GATEWAY" 2>/dev/null || echo 000)"
-if [[ "$status" != "000" ]]; then
-  say "gateway reachable from the agent network ($status)" "ok"
+# The host filter answers every other host with 403 and tunnels to the ones the
+# AI providers need. The last pair of checks is the boundary itself.
+if docker run --rm --network "$AGENT_NETWORK" "$PROBE_IMAGE" \
+  curl -s -o /dev/null --max-time 10 --proxy "$PROXY" https://api.anthropic.com; then
+  say "AI provider through the host filter" "ok"
 else
-  say "gateway reachable from the agent network" "FAIL"
+  say "AI provider through the host filter" "FAIL"
   fail=1
+fi
+
+if docker run --rm --network "$AGENT_NETWORK" "$PROBE_IMAGE" \
+  curl -s -o /dev/null --max-time 5 --proxy "$PROXY" https://example.com; then
+  say "other hosts through the host filter" "FAIL (reachable)"
+  fail=1
+else
+  say "other hosts through the host filter" "blocked"
 fi
 
 if probe "$AGENT_NETWORK" https://example.com; then

@@ -4,7 +4,7 @@ STATE_DIR ?= .openfactory
 COMPOSE ?= env OPENFACTORY_STATE_DIR=$(abspath $(STATE_DIR)) PWD=$(CURDIR) docker compose -f $(if $(wildcard $(STATE_DIR)/compose.yaml),$(STATE_DIR)/compose.yaml,compose.yaml) --project-directory .
 CLI ?= ./bin/openfactory
 
-.PHONY: help install cli dev-backend dev-cockpit agent-image gate-image sandbox-images up down logs test test-cli test-cockpit lint demo smoke sandbox-check reset status doctor
+.PHONY: help install cli dev-backend dev-cockpit agent-image gate-image sandbox-images up down logs test test-cli test-tool test-cockpit lint demo smoke sandbox-check reset status doctor
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -22,7 +22,7 @@ dev-backend: ## Run the backend on :8000 (the test factory is opt-in: OPENFACTOR
 dev-cockpit: ## Run the cockpit dev server on :5173
 	cd src/frontend && pnpm dev
 
-agent-image: ## Build the minimal OpenCode agent sandbox image
+agent-image: ## Build the agents' minimal sandbox image
 	docker build -t $${OPENFACTORY_AGENT_IMAGE:-openfactory-agent:dev} docker/agent
 
 gate-image: ## Build the checks (gate) toolchain sandbox image
@@ -39,20 +39,25 @@ down: ## Stop the stack
 logs: ## Tail stack logs
 	$(COMPOSE) logs -f
 
-test: ## Run every suite: backend pytest, cockpit UI tests, and the Go CLI
+test: ## Run every suite: backend pytest, cockpit UI tests, the Go CLI, and the agents' file tool
 	$(UV) run pytest src/backend/tests
 	$(MAKE) test-cockpit
 	$(MAKE) test-cli
+	$(MAKE) test-tool
 
 test-cli: ## Run the Go CLI tests
 	cd src/cli && go test ./...
 
+test-tool: ## Run the tests of the agents' bulk file tool
+	cd docker/agent/bulkfiles && go test ./...
+
 test-cockpit: ## Run the cockpit UI tests (vitest + jsdom)
 	cd src/frontend && pnpm test
 
-lint: ## Strict lint for backend, CLI (vet + staticcheck), and cockpit (eslint + tsc)
+lint: ## Strict lint for backend, Go (vet + staticcheck), and cockpit (eslint + tsc)
 	$(UV) run ruff check src/backend
 	cd src/cli && go vet ./... && go run honnef.co/go/tools/cmd/staticcheck@v0.6.1 -checks=all ./...
+	cd docker/agent/bulkfiles && go vet ./... && go run honnef.co/go/tools/cmd/staticcheck@v0.6.1 -checks=all ./...
 	cd src/frontend && pnpm exec eslint . && pnpm typecheck
 
 demo: ## Fire a demo run at a locally running backend

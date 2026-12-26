@@ -62,12 +62,14 @@ class ScriptedSandbox:
 
     def __init__(self, *script) -> None:
         self.script = list(script)
+        self.signed_in = True
         self.calls: list[dict] = []
 
     async def run(self, workspace: Path | None, command: list[str], *, on_line=None, **options):
         if workspace is None:  # housekeeping, such as deleting a conversation
             self.calls.append({"command": command, "workspace": None, **options})
-            return SandboxResult(0, "", "", [])
+            status = '{"loggedIn": true}' if command[0] == "claude" else '[{"id": "opencode"}]'
+            return SandboxResult(0, status if self.signed_in else "[]", "", [])
         seen = {
             str(path.relative_to(workspace)): path.read_text(encoding="utf-8")
             for path in workspace.rglob("*")
@@ -92,7 +94,11 @@ class Fixture:
 
     def __init__(self, tmp_path: Path) -> None:
         self.settings = Settings(
-            _env_file=None, state_dir=tmp_path / "state", agent_rate_limit_backoff=0, testing=True
+            _env_file=None,
+            state_dir=tmp_path / "state",
+            agent_proxy_url="http://backend:3128",
+            agent_rate_limit_backoff=0,
+            testing=True,
         )
         self.settings.ensure_dirs()
         self.store = Store(self.settings.db_path)
@@ -346,6 +352,16 @@ async def test_an_ended_sign_in_blocks_and_disconnects_the_account(factory: Fixt
     assert result.status == "blocked"
     assert "sign in again" in result.error
     assert set(await factory.store.get_logins()) == {"claude-code"}
+
+
+async def test_a_failure_without_a_login_asks_for_the_sign_in(factory: Fixture) -> None:
+    """One program calls this "Model unavailable", which nobody would understand."""
+    error = {"type": "provider.no-route", "message": "Model unavailable: opencode/x"}
+    await factory.start(GO, script=[(1, [json.dumps({"type": "error", "error": error})])])
+    factory.sandbox.signed_in = False
+    result = await factory.send()
+    assert result.status == "blocked"
+    assert "sign in again" in result.error
 
 
 async def test_without_an_account_the_round_is_blocked(factory: Fixture) -> None:

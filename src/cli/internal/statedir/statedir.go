@@ -143,7 +143,7 @@ func Resolve(explicitDir string, forceDev bool) (Resolved, error) {
 	return Resolved{Dir: prodDir()}, nil
 }
 
-// ComposeFileName, EnvFileName, GatewayConfigPath mirror the backend's
+// ComposeFileName and EnvFileName mirror the backend's
 // canonical layout inside the state directory.
 const (
 	ComposeFileName = "compose.yaml"

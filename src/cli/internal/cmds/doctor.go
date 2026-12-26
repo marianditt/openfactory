@@ -66,16 +66,17 @@ func Doctor(flags Flags) error {
 
 	base := fmt.Sprintf("http://127.0.0.1:%d", APIPort(resolved.EnvFile()))
 	if current := getHealth(base); current != nil {
-		add("ok", "backend", fmt.Sprintf(
-			"%s — v%s, runtime %s", base, version.StripV(current.Version), current.AgentRuntime,
-		))
+		add("ok", "backend", fmt.Sprintf("%s — v%s", base, version.StripV(current.Version)))
 	} else {
 		add("warn", "backend", base+" is not reachable (is the factory up?)")
 	}
-	if pending := getJSON(base + "/api/interrupts?status=pending"); pending > 0 {
-		add("warn", "inbox", fmt.Sprintf("%d pending decision(s)", pending))
-	} else {
+	switch pending := getJSON(base + "/api/interrupts?status=pending"); pending {
+	case -1:
+		add("warn", "inbox", "unknown (the backend is not reachable)")
+	case 0:
 		add("ok", "inbox", "no pending decisions")
+	default:
+		add("warn", "inbox", fmt.Sprintf("%d pending decision(s)", pending))
 	}
 
 	writer := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)

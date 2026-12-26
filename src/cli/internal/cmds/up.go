@@ -7,7 +7,6 @@ import (
 	"github.com/marianditt/openfactory/cli/internal/bootstrap"
 	"github.com/marianditt/openfactory/cli/internal/dockerx"
 	"github.com/marianditt/openfactory/cli/internal/envfile"
-	"github.com/marianditt/openfactory/cli/internal/product"
 	"github.com/marianditt/openfactory/cli/internal/statedir"
 	"github.com/marianditt/openfactory/cli/internal/ui"
 	"github.com/marianditt/openfactory/cli/internal/version"
@@ -36,8 +35,9 @@ func Up(flags Flags, foreground bool) error {
 
 	stack := runStack(resolved)
 	envValues := envfile.Read(resolved.EnvFile())
-	agentImage := envfile.Get(envValues, "OPENFACTORY_AGENT_IMAGE", product.DevAgentImage)
-	gateImage := envfile.Get(envValues, "OPENFACTORY_CHECKS_IMAGE", product.DevGateImage)
+	agentImage, gateImage := bootstrap.SandboxImages(resolved.Dev, version.Version)
+	agentImage = envfile.Get(envValues, "OPENFACTORY_AGENT_IMAGE", agentImage)
+	gateImage = envfile.Get(envValues, "OPENFACTORY_CHECKS_IMAGE", gateImage)
 	agentNetwork := envfile.Get(envValues, "OPENFACTORY_AGENT_NETWORK", "openfactory-agent")
 	checksNetwork := envfile.Get(envValues, "OPENFACTORY_CHECKS_NETWORK", "openfactory-gate")
 
@@ -53,16 +53,15 @@ func Up(flags Flags, foreground bool) error {
 			if !dockerx.ImageExists(image) {
 				ui.Step("pulling sandbox image %s", image)
 				if _, err := dockerx.Run("pull", image); err != nil {
-					// Not fatal: the stack still comes up and a legacy state may pin a
-					// local sandbox tag. Runs surface the failure if it persists.
+					// Not fatal: the stack still comes up, and a run pulls it again.
 					ui.Warn("could not pull %s: %v", image, err)
 				}
 			}
 		}
 	}
 
-	// Networks: the agent network must be internal (no egress — the gateway
-	// proxy is its only reachable member), the checks network must have
+	// Networks: the agent network must be internal (no egress — the
+	// backend's host filter is its only way out), the checks network must have
 	// egress (dependency installs, docker-in-docker pulls). Compose cannot
 	// flip the flag in place, so a wrong-stance network is removed and the
 	// stack recreates it with the declared stance.
@@ -86,8 +85,8 @@ func Up(flags Flags, foreground bool) error {
 			ui.Step("removed the retired sandbox network %s", legacy)
 		}
 	}
-	// The gate network has no Compose service member (the gate never gets a
-	// model token, so nothing of OpenFactory joins it), and Compose only
+	// The gate network has no Compose service member (nothing of
+	// OpenFactory joins it), and Compose only
 	// materializes networks that services reference — so up owns its
 	// lifecycle and creates it here.
 	if checksNetwork != "" {
@@ -139,13 +138,13 @@ func Up(flags Flags, foreground bool) error {
 // not claim the factory was reset when the existing setup was preserved.
 func activationHint(firstBoot bool) string {
 	if firstBoot {
-		return "The factory boots disconnected: connect a repository and an agent runtime to activate it."
+		return "The factory boots disconnected: open the cockpit and connect an AI account and a repository."
 	}
 	return "Existing factory setup and run state were preserved."
 }
 
 // ensureDevSandboxImage builds one role's sandbox image from the checkout so
-// dev runs the current toolchain: docker/agent (the minimal OpenCode image)
+// dev runs the current toolchain: docker/agent (the agents' minimal image)
 // or docker/checks (the gate's repo toolchain).
 func ensureDevSandboxImage(resolved statedir.Resolved, role, image string) error {
 	context := filepath.Join(resolved.Checkout, "docker", role)

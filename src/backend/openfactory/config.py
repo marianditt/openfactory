@@ -6,6 +6,7 @@ local development defaults to `.openfactory/` so generated state stays together.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .models import CheckSpec
 from .paths import ENV_NAME, ENV_PATH, STATE_DIR
+
+_OUR_SANDBOX_IMAGE = re.compile(
+    r"^(ghcr\.io/marianditt/)?openfactory-(agent|gate|sandbox):(dev$|v\d)"
+)
 
 
 def _shipped_fixture_repo() -> Path:
@@ -209,6 +214,21 @@ class Settings(BaseSettings):
             self.plugin_path = self.state_dir / "openfactory_plugins"
         return self
 
+    @model_validator(mode="after")
+    def _follow_the_release(self) -> Settings:
+        """Run the sandbox images of this very release.
+
+        Earlier versions wrote their own image names into `.env`, where they
+        outlived every upgrade: a new backend kept using the sandbox of the
+        first install. Such an entry is not a choice, so it does not count.
+        """
+        for role, field in (("agent", "agent_image"), ("gate", "checks_image")):
+            chosen = getattr(self, field)
+            if chosen is None or _OUR_SANDBOX_IMAGE.match(chosen):
+                release = (self.self_image or "").replace("-backend:", f"-{role}:")
+                setattr(self, field, release or f"openfactory-{role}:dev")
+        return self
+
     @field_validator("repo_connector")
     @classmethod
     def _normalize_repo_connector(cls, value: str) -> str:
@@ -222,13 +242,8 @@ class Settings(BaseSettings):
     # internal network whose only way out is the backend's egress proxy. The checks (gate) sandbox runs
     # repo toolchains and e2e suites: a full toolchain image on an
     # egress-enabled network (dependency installs, Docker-in-docker pulls).
-    # Legacy OPENFACTORY_SANDBOX_* keys map onto the agent profile.
-    agent_image: str = Field(
-        default="openfactory-agent:dev",
-        validation_alias=AliasChoices(
-            "OPENFACTORY_AGENT_IMAGE", "OPENFACTORY_SANDBOX_IMAGE", "agent_image"
-        ),
-    )
+    # The images follow the backend's own release; set one only to replace it.
+    agent_image: str | None = None
     agent_network: str = Field(
         default="openfactory-agent",
         validation_alias=AliasChoices(
@@ -241,10 +256,9 @@ class Settings(BaseSettings):
             "OPENFACTORY_AGENT_TIMEOUT", "OPENFACTORY_SANDBOX_TIMEOUT", "agent_timeout"
         ),
     )
-    checks_image: str = Field(
-        default="openfactory-gate:dev",
-        validation_alias=AliasChoices("OPENFACTORY_CHECKS_IMAGE", "checks_image"),
-    )
+    checks_image: str | None = None
+    # The image this backend runs from, set by the release's Compose file.
+    self_image: str | None = None
     checks_network: str = Field(
         default="openfactory-gate",
         validation_alias=AliasChoices("OPENFACTORY_CHECKS_NETWORK", "checks_network"),
@@ -290,8 +304,9 @@ class Settings(BaseSettings):
         ),
     )
     # Where the agent sandbox reaches the backend's egress proxy. Compose sets
-    # the container-network URL; the default serves a backend on the host.
-    agent_proxy_url: str = "http://host.docker.internal:3128"
+    # it; unset, the backend runs on the host and the network's own gateway
+    # address leads there.
+    agent_proxy_url: str | None = None
     # The storage volumes of the AI accounts are named after this.
     account_volume: str = "openfactory-account"
     sandbox_uid: int = 1000

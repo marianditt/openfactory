@@ -179,10 +179,6 @@ class DockerSandbox:
         argv += [
             "--network",
             self.settings.checks_network if role == "checks" else self.settings.agent_network,
-            # Lets the sandbox reach a backend running on the host through
-            # host.docker.internal; Compose deployments use container DNS.
-            "--add-host",
-            "host.docker.internal:host-gateway",
             "--read-only",
             "--tmpfs",
             profile["tmp"],

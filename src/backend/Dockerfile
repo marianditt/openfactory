@@ -8,7 +8,7 @@ ENV PYTHONUNBUFFERED=1 \
     OPENFACTORY_VERSION=${OPENFACTORY_VERSION}
 
 # Docker CLI (to launch job sandboxes and drive Compose from the backend),
-# the Compose plugin/binary (stack upgrades and gateway re-creations), git (to
+# the Compose plugin/binary (stack upgrades), git (to
 # fetch job commits), curl (health). Debian splits the client out of
 # docker.io, so install docker-cli explicitly; the daemon is the host's,
 # reached through the mounted socket.
