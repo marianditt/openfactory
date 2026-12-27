@@ -1,9 +1,48 @@
-import { Bot, Gauge, SlidersHorizontal } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Bot, Check, Copy, Gauge, SlidersHorizontal } from "lucide-react";
 import { ModelList } from "../components/ModelList";
 import { QualityPicker } from "../components/setup/QualityPicker";
+import { Button } from "../components/ui/button";
 import { ErrorText, PageHeader, Section } from "../components/ui/section";
 import { useAgents } from "../hooks/useRuns";
 import type { AgentInfo } from "../lib/types";
+
+function CopySkillButton({ skill }: { skill: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const resetTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      clearTimeout(resetTimer.current);
+    };
+  }, []);
+
+  async function copy() {
+    let succeeded = true;
+    try {
+      await navigator.clipboard.writeText(skill);
+    } catch {
+      succeeded = false;
+    }
+    // The write can settle after unmount: no state update or new timer then.
+    if (!mounted.current) return;
+    clearTimeout(resetTimer.current);
+    setCopied(succeeded);
+    if (succeeded) resetTimer.current = setTimeout(() => setCopied(false), 1200);
+  }
+
+  const Icon = copied ? Check : Copy;
+  return (
+    <Button type="button" variant="outline" size="sm" className="mt-2" aria-label={copied ? "Copied" : "Copy skill"} onClick={() => void copy()}>
+      <Icon className="h-3.5 w-3.5" />
+      {copied ? "Copied" : "Copy"}
+    </Button>
+  );
+}
 
 function AgentCard({ agent }: { agent: AgentInfo }) {
   return (
@@ -20,6 +59,7 @@ function AgentCard({ agent }: { agent: AgentInfo }) {
         <pre className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap rounded-lg border border-midnight-700/40 p-3 font-mono text-xs leading-relaxed text-ink-muted">
           {agent.skill}
         </pre>
+        <CopySkillButton skill={agent.skill} />
       </details>
     </div>
   );
