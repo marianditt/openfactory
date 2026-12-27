@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -37,7 +38,7 @@ from ..views import (
 )
 from . import dossier
 from .base import AgentFailure, AgentResult, AgentRole, AgentSend, EmitFn
-from .protocol import parse_result
+from .protocol import _FENCED_JSON, SENTINEL, _decode_object, parse_result
 from .sessions import Session, Sessions, close_run
 
 logger = logging.getLogger(__name__)
@@ -91,7 +92,7 @@ class SandboxedAgent:
                 retries += 1
                 await emit(
                     "log",
-                    f"{_label(choice)} is busy; trying again in {wait:.0f}s",
+                    f"{_label(choice)} busy; retrying in {wait:.0f}s",
                     {"stream": "system", "phase": str(self.agent), "retry": retries},
                 )
                 await asyncio.sleep(wait)
@@ -103,7 +104,7 @@ class SandboxedAgent:
                 await self.store.set_limit(choice, until)
                 await emit(
                     "log",
-                    f"{_label(choice)} has reached its usage limit until {_clock(until)}",
+                    f"{_label(choice)} usage limit reached until {_clock(until)}",
                     {
                         "stream": "system",
                         "phase": str(self.agent),
@@ -243,8 +244,18 @@ class SandboxedAgent:
                         for w in event.usage
                     ],
                 )
-            if event.text.strip():
-                await emit("log", event.text.strip(), {"stream": "agent"})
+            if event.thinking.strip():
+                await emit("log", event.thinking.strip(), {"stream": "agent", "kind": "thinking"})
+            text = _without_result_line(event.text)
+            if text:
+                await emit("log", text, {"stream": "agent"})
+            for tool in event.tools:
+                arguments = _clipped(tool.input)
+                await emit(
+                    "log",
+                    _tool_message(tool.name, arguments),
+                    {"stream": "agent", "kind": "tool", "tool": tool.name, "input": arguments},
+                )
             if event.error:
                 await emit("error", event.error, {"stream": "agent"})
 
@@ -270,7 +281,9 @@ class SandboxedAgent:
             result: AgentResult = self._failure(str(exc))
         else:
             if outcome.stderr.strip():
-                await emit("log", outcome.stderr.strip()[-4000:], {"stream": "stderr"})
+                await emit(
+                    "log", outcome.stderr.strip()[-4000:], {"stream": "stderr", "kind": "output"}
+                )
             result = await self._result(choice, outcome.returncode, outcome.stderr, reading)
         # Whatever the round wrote returns even when it failed: the next
         # attempt builds its view from the workspace and must find the work.
@@ -309,6 +322,106 @@ class SandboxedAgent:
 
     def _blocked(self, error: str, retry_at: datetime | None = None) -> AgentFailure:
         return AgentFailure(status="blocked", agent=self.agent, error=error, retry_at=retry_at)
+
+
+def _without_result_line(text: str) -> str:
+    """The agent's prose without its result payload, wherever that sits.
+
+    The factory reports the payload's content through its own events, so
+    keeping it in the log would say the same thing twice.
+    """
+    spans = sorted(_result_spans(text))
+    if not spans:
+        return text.strip()
+    pieces, done = [], 0
+    for start, end in [*spans, (len(text), len(text))]:
+        piece = re.sub(r"\A(?:[ \t]*\n)+|\s+\Z", "", text[done:start])
+        if piece:
+            pieces.append(piece)
+        done = max(done, end)
+    return "\n".join(pieces).strip()
+
+
+def _result_spans(text: str) -> list[tuple[int, int]]:
+    """Where the payloads are, in the forms `protocol._extract_json` accepts."""
+    spans = [
+        found.span()
+        for found in _FENCED_JSON.finditer(text)
+        if _has_status(found.group(1), repair=False)
+    ]
+    last = text.rfind(SENTINEL)
+    done = 0
+    for found in re.finditer(re.escape(SENTINEL), text):
+        index, after = found.span()
+        start = text.find("{", after)
+        if index < done or start == -1 or -1 < text.find(SENTINEL, after) < start:
+            continue
+        # Only the last prefix may introduce a truncated object, as in the parser.
+        length = _payload_length(text[start:].rstrip(), repair=index == last)
+        # A later prefix inside the object is the one the parser would read.
+        if length is None or index < last < start + length:
+            continue
+        done = start + length
+        spans += _payload_spans(text, index, start, done)
+    return spans
+
+
+def _has_status(body: str, *, repair: bool) -> bool:
+    value = _decode_object(body, repair=repair)
+    return value is not None and "status" in value
+
+
+def _payload_length(body: str, *, repair: bool) -> int | None:
+    """How much of `body`, which starts at a `{`, the payload takes."""
+    if _has_status(body, repair=False):
+        return json.JSONDecoder().raw_decode(body)[1]
+    if not repair:
+        return None
+    ends = [position + 1 for position, char in enumerate(body) if char == "}"][-4:]
+    for end in reversed(ends):
+        if _has_status(body[:end], repair=True):
+            return end
+    return len(body) if _has_status(body, repair=True) else None
+
+
+def _payload_spans(text: str, index: int, start: int, end: int) -> list[tuple[int, int]]:
+    """The prefix at `index` and its object, with the code marks around them."""
+    before, after = text[:index], text[end:]
+    gap = text[index + len(SENTINEL) : start]
+    if not re.fullmatch(r"[\s`]*(?:```json\s*)?", gap):
+        # Words between the prefix and the object are prose and stay.
+        return [(index, index + len(SENTINEL)), (start, end)]
+    opening = re.search(r"```(?:json)?[ \t]*\n\s*\Z", before)
+    closing = re.match(r"\s*```", after)
+    if closing and opening and before.count("```") % 2:
+        return [(opening.start(), end + closing.end())]
+    if closing and "```" in gap:
+        return [(index, end + closing.end())]
+    tick = re.search(r"`+[ \t]*\Z", before)
+    closing = re.match(r"[ \t]*`+", after)
+    if closing and (tick or "`" in gap):
+        return [(tick.start() if tick else index, end + closing.end())]
+    return [(index, end)]
+
+
+def _clipped(arguments: object) -> dict:
+    """A tool call's arguments, short enough to store with an event."""
+    if not isinstance(arguments, dict):
+        return {}
+    clipped = {}
+    for key, value in arguments.items():
+        text = value if isinstance(value, str) else json.dumps(value, default=str)
+        clipped[str(key)] = text[:2000] + "…" if len(text) > 2000 else value
+    return clipped
+
+
+def _tool_message(name: str, arguments: dict) -> str:
+    """One line naming the tool and what it works on."""
+    for key in ("file_path", "filePath", "path", "pattern", "command"):
+        target = arguments.get(key)
+        if isinstance(target, str) and target:
+            return f"{name}: {target.removeprefix('/workspace/')}"[:200]
+    return name
 
 
 def _label(choice: ModelChoice) -> str:

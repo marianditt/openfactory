@@ -164,6 +164,8 @@ Rules:
   label chip in the header, and an
   external link per issue. Plan runs only.
 - `LogStream` — SSE-backed, filterable, auto-scrolls only when pinned to the bottom.
+  Shows one entry per phase, check, stretch of agent activity, or message, with technical
+  details collapsed, and jumps between phases, decisions, errors, and the latest entry.
 - `InterruptPanel` — typed interrupt cards: choice buttons for decisions (styled from the
   payload's `destructive` list), a free-text answer for the question kinds — a
   role-tagged `clarify` names its asker ("Answer the tester…"), and a plan interview's

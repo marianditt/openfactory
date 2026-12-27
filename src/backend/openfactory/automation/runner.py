@@ -138,7 +138,7 @@ class GraphRunner:
                 await self.recorder.emit(
                     run_id,
                     "log",
-                    message="Cancellation requested; stopping the run.",
+                    message="Cancellation requested; stopping run",
                     data={"stream": "system"},
                 )
             except Exception:  # noqa: BLE001 - the log is a nicety, not a need
@@ -221,7 +221,7 @@ class GraphRunner:
             await self.recorder.emit(
                 run.id,
                 "run.resumed_verification",
-                message="Resuming cancelled escalation: rebasing and re-running checks/tests",
+                message="Resuming verification: rebasing and rerunning checks",
                 data={"mode": "verification"},
             )
             graph_input = None

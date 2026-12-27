@@ -15,6 +15,7 @@ from .base import (
     Event,
     Limit,
     Model,
+    ToolUse,
     expand_braces,
 )
 
@@ -124,6 +125,13 @@ class OpenCode:
         part = payload.get("part")
         if payload.get("type") == "text" and isinstance(part, dict):
             return Event(text=str(part.get("text") or ""))
+        if payload.get("type") == "reasoning" and isinstance(part, dict):
+            return Event(thinking=str(part.get("text") or ""))
+        if payload.get("type") == "tool_use" and isinstance(part, dict):
+            state = part.get("state")
+            arguments = state.get("input") if isinstance(state, dict) else None
+            tool = ToolUse(str(part.get("tool") or "tool"), arguments or {})
+            return Event(tools=(tool,))
         error = payload.get("error")
         if payload.get("type") != "error" or not isinstance(error, dict):
             return Event()

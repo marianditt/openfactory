@@ -21,6 +21,7 @@ from .base import (
     Event,
     Limit,
     Model,
+    ToolUse,
     Usage,
     expand_braces,
 )
@@ -151,7 +152,18 @@ class ClaudeCode:
             if isinstance(block, dict) and isinstance(block.get("text"), str)
         )
         if not payload.get("error"):
-            return Event(text=text)
+            blocks = [block for block in content if isinstance(block, dict)]
+            thinking = "\n".join(
+                block["thinking"]
+                for block in blocks
+                if block.get("type") == "thinking" and isinstance(block.get("thinking"), str)
+            )
+            tools = tuple(
+                ToolUse(str(block.get("name") or "tool"), block.get("input") or {})
+                for block in blocks
+                if block.get("type") == "tool_use"
+            )
+            return Event(text=text, thinking=thinking, tools=tools)
         return Event(
             error=text or str(payload["error"]),
             limit=Limit() if payload.get("api_error_status") in _LIMIT_STATUSES else None,

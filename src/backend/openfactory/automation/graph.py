@@ -472,8 +472,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             detail = str(exc)
             await emit_fn(
                 "log",
-                f"The {phase}'s decision did not satisfy the result protocol; "
-                "requesting one correction round.",
+                f"Invalid {phase} decision; requesting correction round",
                 {"stream": "system", "phase": phase},
             )
             correction = (
@@ -515,7 +514,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             await emit(
                 run_id,
                 "log",
-                "Resolved the workspace layout: "
+                "Resolved workspace layout: "
                 + ", ".join(f"{app.name} at {app.path}" for app in layout.apps),
                 {
                     "stream": "system",
@@ -541,7 +540,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             await emit(
                 run_id,
                 "log",
-                "Loaded the selected issue; its content is the prompt.",
+                "Loaded selected issue as prompt",
                 {"stream": "system", "phase": "prepare", "issue": state.get("issue")},
             )
         await store.update_run(run_id, base_sha=base_sha)
@@ -578,7 +577,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         to the human at once.
         """
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Routing the round", {"phase": "orchestrator"})
+        await emit(run_id, "phase.started", "Routing round", {"phase": "orchestrator"})
 
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
@@ -670,7 +669,7 @@ def build_graph(deps: GraphDeps, checkpointer):
                 await emit(
                     run_id,
                     "phase.finished",
-                    "Commit refused — a rebase conflict is unresolved",
+                    "Commit refused: unresolved rebase conflict",
                     {
                         "phase": "orchestrator",
                         "status": "conflict_ignored",
@@ -722,7 +721,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         follow-up round need — beside the derived changed paths.
         """
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Writing the tests", {"phase": "tester"})
+        await emit(run_id, "phase.started", "Writing tests", {"phase": "tester"})
         workspace = Path(state["workspace"])
 
         async def agent_emit(*args, **kwargs):
@@ -763,7 +762,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             await emit(
                 run_id,
                 "phase.finished",
-                "Changes refused — outside the tester's view",
+                "Changes refused: outside tester view",
                 {"phase": "tester", "status": "view_violation", "offenders": offenders},
             )
             return {
@@ -796,7 +795,12 @@ def build_graph(deps: GraphDeps, checkpointer):
             run_id,
             "phase.finished",
             "Tests ready",
-            {"phase": "tester", "status": "done", "tests": changed},
+            {
+                "phase": "tester",
+                "status": "done",
+                "tests": changed,
+                **({"summary": done.summary} if done.summary else {}),
+            },
         )
         return {
             "answer": None,
@@ -911,7 +915,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             await emit(
                 run_id,
                 "phase.finished",
-                "Changes refused — outside the implementer's view",
+                "Changes refused: outside implementer view",
                 {"phase": "implementer", "status": "view_violation", "offenders": offenders},
             )
             return {
@@ -933,6 +937,11 @@ def build_graph(deps: GraphDeps, checkpointer):
             {
                 "phase": "implementer",
                 "status": "question" if question else "done",
+                **(
+                    {"summary": result.payload.summary}
+                    if isinstance(result, AgentDone) and result.payload.summary
+                    else {}
+                ),
             },
         )
         updates: RunState = {
@@ -1007,10 +1016,9 @@ def build_graph(deps: GraphDeps, checkpointer):
             await emit(
                 run_id,
                 "log",
-                f"The rebase onto {report.base_branch or 'the latest base'} "
-                f"stopped with {len(report.conflicts)} conflict(s); the "
-                f"orchestrator delegates the resolution (attempt {attempts} of "
-                f"{settings.attempts}).",
+                f"Rebase onto {report.base_branch or 'latest base'} stopped with "
+                f"{len(report.conflicts)} conflict(s); delegating resolution "
+                f"(attempt {attempts} of {settings.attempts})",
                 {
                     "stream": "system",
                     "phase": phase,
@@ -1023,24 +1031,18 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "attempts": attempts,
             }
 
-        updates = await _persist_move(state, provider, report, phase)
+        updates = await _persist_move(state, provider, report)
         updates["conflict_report"] = None
-        if pending:
-            await emit(
-                run_id,
-                "log",
-                "The rebase conflicts were resolved; the run branch now "
-                "sits on the latest base.",
-                {"stream": "system", "phase": phase},
-            )
-        else:
+        if not pending:
             await emit(
                 run_id, "phase.started", "Rebasing onto latest base", {"phase": phase}
             )
         if report.status == "noop":
-            message = "Already on the latest base"
+            message = "Already on latest base"
+        elif pending:
+            message = "Resolved rebase conflicts"
         elif report.status == "complete":
-            message = "Rebased onto the latest base"
+            message = "Rebased onto latest base"
         else:
             message = f"Rebase finished ({report.status})"
         await emit(
@@ -1057,7 +1059,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         return updates
 
     async def _persist_move(
-        state: RunState, provider: RepoProvider, result: RebaseResult, phase: str
+        state: RunState, provider: RepoProvider, result: RebaseResult
     ) -> RunState:
         """Record a landed move: refreshed base, rewritten commit, diff metadata.
 
@@ -1091,22 +1093,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             _, files = await provider.diff(workspace, base or old_base)
             updates["changed_files"] = files
         await store.update_run(run_id, **store_fields)
-        if base_moved:
-            await emit(
-                run_id,
-                "log",
-                f"The base moved to {base[:10]}; the run branch was rebased "
-                "onto it.",
-                {"stream": "system", "phase": phase, "base_sha": base, "head_sha": head},
-            )
-        if rewritten:
-            await emit(
-                run_id,
-                "log",
-                f"The rebase rewrote the run commit {old_commit[:10]} → "
-                f"{head[:10]}.",
-                {"stream": "system", "phase": phase, "commit_sha": head, "base_sha": base},
-            )
+        # No log line here: the phase's finish reports the move with its SHAs.
         return updates
 
     async def _gate(state: RunState, phase: str, stage: str) -> RunState:
@@ -1154,7 +1141,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             await emit(
                 run_id,
                 "phase.finished",
-                "No repo changes; checks skipped",
+                "Checks skipped: no repository changes",
                 {"phase": phase, "skipped": True, "reason": "repo_not_touched"},
             )
             return {"check_report": None, "check_stage": None, "checks_unavailable": False}
@@ -1163,7 +1150,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         await emit(
             run_id,
             "phase.started",
-            f"Running {label} checks ({len(specs)})",
+            f"Running {label} ({len(specs)})",
             {"phase": phase, "checks": [spec.name for spec in specs], "stage": stage},
         )
 
@@ -1302,7 +1289,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         await emit(
             run_id,
             "phase.finished",
-            "Rejected — the orchestrator decides the relay",
+            "Rejected",
             {
                 "phase": "reviewer",
                 "approved": False,
@@ -1778,7 +1765,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             await emit(
                 run_id,
                 "log",
-                "Could not delete the run's conversations; the next start will.",
+                "Could not delete run conversations; next start retries",
                 {"stream": "system"},
             )
         await emit(run_id, "phase.finished", "Done", {"phase": "done"})
