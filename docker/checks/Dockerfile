@@ -1,76 +1,61 @@
-# The checks (gate) sandbox: the repo toolchain the gate runs against.
+# The checks (gate) sandbox: what every project needs, and nothing a project
+# chooses for itself.
 #
-# Design contract: setup and every check run in separate containers that
-# share the staged workspace copy and a home directory for one round, and the
-# container is non-root with a read-only rootfs. The image is therefore the
-# package managers, build tools, and default language runtimes; the per-repo
-# setup command pulls dependencies, and its package managers may download
-# other runtime versions into the home.
+# Design contract: the image knows no language. A project declares its tools
+# and system packages in `mise.toml` (and those only its tests need in
+# `mise.test.toml`). `install-tools` installs them once, as root, into an
+# image derived from this one; every container that runs project commands is
+# non-root with a read-only root filesystem.
+#
 # Docker ships here for e2e suites: the backend pairs every gate round with
 # a throwaway privileged docker:dind sidecar and points DOCKER_HOST at it,
 # so checks can build and run containers without ever reaching the host
 # daemon.
-FROM node:22-bookworm-slim
+FROM ubuntu:24.04
 
 # Lets `openfactory reset` remove this local-only image even when the generated
 # Compose stack (and therefore its image list) is already gone.
 LABEL openfactory.managed=true
 
-ENV DEBIAN_FRONTEND=noninteractive
-
-# Go toolchain: copied from the official image so the version is pinned and
-# the architecture follows the build platform. Debian bookworm's apt Go is
-# far too old for current repos.
-COPY --from=golang:1.25-bookworm /usr/local/go /usr/local/go
+ARG MISE_VERSION=v2026.12.19
 
 RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl; \
-    # Docker CLI + compose plugin from Docker's own apt repo: Debian
-    # bookworm ships no docker-cli package and its docker-compose is the
-    # deprecated v1 (Python) implementation.
-    install -m 0755 -d /etc/apt/keyrings; \
-    curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc; \
-    chmod a+r /etc/apt/keyrings/docker.asc; \
-    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $(. /etc/os-release && echo $VERSION_CODENAME) stable" > /etc/apt/sources.list.d/docker.list; \
+    export DEBIAN_FRONTEND=noninteractive; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-        docker-ce-cli \
-        docker-compose-plugin \
-        git \
-        make \
-        python3 \
-        python3-pip \
-        python3-venv \
-        ripgrep \
-        unzip; \
-    # pytest and ruff back the static-checks gate (`checks`/`test` phases);
-    # uv and pnpm let repos run their own Makefile targets. Tools ship with
-    # the image because its rootfs is read-only and the gate is not root.
-    pip3 install --break-system-packages pytest ruff uv; \
-    npm install -g pnpm; \
-    # The gate invokes every check via `bash -lc`, and a login shell sources
-    # /etc/profile — which resets PATH. Every tool must be reachable on the
-    # login-shell PATH, not merely the Docker ENV one.
-    printf 'export PATH="/usr/local/go/bin:$PATH"\n' > /etc/profile.d/go.sh; \
-    apt-get clean; \
-    rm -rf /var/lib/apt/lists/*
-
-# Build-time contract: everything the gate promises must be findable by a
-# login shell. A failure here means the image regressed — fail the build,
-# not a factory run.
-RUN bash -lc 'command -v go uv pnpm docker python3 ruff pytest rg make git curl' \
-    && bash -lc 'go version && docker compose version'
-
-# node:22-bookworm-slim already ships a `node` user at UID/GID 1000. Replace it
-# so the sandbox user matches the backend's default sandbox_uid/sandbox_gid.
-RUN userdel --remove node 2>/dev/null || true; \
-    if getent group node >/dev/null; then groupdel node; fi; \
+        build-essential ca-certificates curl git gnupg make pkg-config unzip xz-utils zip; \
+    # Docker CLI + compose plugin from Docker's own apt repo.
+    install -m 0755 -d /etc/apt/keyrings; \
+    curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc; \
+    chmod a+r /etc/apt/keyrings/docker.asc; \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" > /etc/apt/sources.list.d/docker.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends docker-ce-cli docker-compose-plugin; \
+    rm -rf /var/lib/apt/lists/*; \
+    curl -fsSL https://mise.run | MISE_VERSION="$MISE_VERSION" MISE_INSTALL_PATH=/usr/local/bin/mise sh; \
+    # The sandbox user matches the backend's default sandbox_uid/sandbox_gid.
+    userdel --remove ubuntu; \
     useradd --create-home --uid 1000 --shell /bin/bash agent
 
+COPY install-tools /usr/local/bin/install-tools
+
+# Installed tools are part of the image. What a project's own commands
+# download goes to the home that one round's containers share.
+ENV HOME=/home/agent \
+    PATH=/home/agent/.local/bin:/opt/tools/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    MISE_DATA_DIR=/opt/tools \
+    MISE_RUSTUP_HOME=/opt/tools/rustup \
+    MISE_CARGO_HOME=/home/agent/.cargo \
+    NPM_CONFIG_PREFIX=/home/agent/.local \
+    MISE_ENV=test \
+    MISE_TRUSTED_CONFIG_PATHS=/workspace \
+    MISE_YES=1 \
+    MISE_AUTO_INSTALL=0 \
+    MISE_EXEC_AUTO_INSTALL=0 \
+    MISE_NOT_FOUND_AUTO_INSTALL=0
+
 USER agent
-ENV HOME=/home/agent
 WORKDIR /workspace
 
-# The backend passes the full `bash -lc <check command>` invocation.
+# The backend passes the full command line.
 ENTRYPOINT []

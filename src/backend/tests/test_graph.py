@@ -513,20 +513,20 @@ async def test_the_implementer_never_sees_a_test_path(settings: Settings) -> Non
         # every round: its first listing names the fixture's test file, and
         # its third, recomputed after both delegates ran, still names the
         # fixture's test and now also the files the relay itself wrote.
-        assert len(orchestrator.sent_contexts) == 3
-        assert "tests/test_greeting.py" in orchestrator.sent_contexts[0]
-        assert "tests/test_greeting.py" in orchestrator.sent_contexts[1]
-        assert "tests/test_greeting.py" in orchestrator.sent_contexts[2]
-        assert "tests/test_factory_report.py" in orchestrator.sent_contexts[2]
-        assert "src/demo/factory_report.py" in orchestrator.sent_contexts[2]
+        assert len(orchestrator.sent_views) == 3
+        assert "tests/test_greeting.py" in orchestrator.sent_views[0]
+        assert "tests/test_greeting.py" in orchestrator.sent_views[1]
+        assert "tests/test_greeting.py" in orchestrator.sent_views[2]
+        assert "tests/test_factory_report.py" in orchestrator.sent_views[2]
+        assert "src/demo/factory_report.py" in orchestrator.sent_views[2]
 
         # No round of the implementer's ever names a test path — not the
         # fixture's, not the run's own tester's, nor the relayed brief.
         # (The README is an ordinary file in its view and may mention the
         # tests directory in prose — the barrier hides test paths, not
         # the repo's own documentation.)
-        assert agent.sent_contexts
-        for context in agent.sent_contexts:
+        assert agent.sent_views
+        for context in agent.sent_views:
             assert "tests/test_greeting.py" not in context
             assert "test_greeting" not in context
             assert "test_factory_report" not in context
@@ -536,8 +536,8 @@ async def test_the_implementer_never_sees_a_test_path(settings: Settings) -> Non
             assert "test_greeting" not in brief
             assert "test_factory_report" not in brief
         # The source it works on is all there.
-        assert "src/demo/greeting.py" in agent.sent_contexts[0]
-        assert "README.md" in agent.sent_contexts[0]
+        assert "src/demo/greeting.py" in agent.sent_views[0]
+        assert "README.md" in agent.sent_views[0]
 
         # The gates ran and passed, with both authors' tests intact: the
         # fixture's file untouched, the run's tester's file beside it.
@@ -628,7 +628,7 @@ async def test_the_tester_writes_tests_before_any_implementation(
 async def test_the_tester_never_sees_a_source_path(settings: Settings) -> None:
     """The tester's side of the information barrier, end to end.
 
-    Its frozen context is the manifest's declared test paths alone: the
+    Its listing is the manifest's declared test paths alone: the
     fixture's test file is named in it, the scaffolded directory where
     new tests may be created rides alongside, and no source path, no
     README, and not the manifest that names the bounds ever crosses
@@ -654,8 +654,8 @@ async def test_the_tester_never_sees_a_source_path(settings: Settings) -> None:
         assert finished is not None
         assert finished.status is RunStatus.SUCCEEDED
 
-        assert len(tester.sent_contexts) == 1
-        context = tester.sent_contexts[0]
+        assert len(tester.sent_views) == 1
+        context = tester.sent_views[0]
         # The declared test paths, and the scaffold to create new ones in.
         assert "tests/test_greeting.py" in context
         assert "- tests" in context
@@ -3148,23 +3148,15 @@ async def test_repo_checks_setup_command_reaches_the_gate(settings: Settings) ->
     assert gate.last_setup_command == "echo install"
 
 
-class _SetupGate:
-    """A gate whose setup fails by a rule about the tree it is given."""
+class _DockerDownGate:
+    """A gate that Docker cannot run until someone repairs it."""
 
-    def __init__(self, broken) -> None:
-        self.broken = broken
-        self.trees: list[set[str]] = []
+    repaired = False
 
     async def run(self, workspace, checks, *, run_id, emit, setup_command="") -> GateOutcome:  # noqa: ARG002
-        files = {
-            str(path.relative_to(workspace))
-            for path in workspace.rglob("*")
-            if path.is_file() and ".git" not in path.relative_to(workspace).parts
-        }
-        self.trees.append(files)
-        if self.broken(files):
-            failure = CheckResult("setup", setup_command, passed=False, output="no python")
-            return GateOutcome([failure], prepared=False)
+        if not self.repaired:
+            failure = CheckResult("docker", "docker", passed=False, output="no daemon")
+            return GateOutcome([failure], unavailable=True)
         return GateOutcome([CheckResult(c.name, c.command, passed=True, output="") for c in checks])
 
 
@@ -3200,64 +3192,24 @@ async def _answer(store: Store, runner: GraphRunner, run_id: str, choice: str) -
     return run.status
 
 
-async def test_checks_that_never_could_start_ask_the_user_not_the_agents(
-    settings: Settings,
-) -> None:
-    """The project's own setup is broken: no agent sees it, nothing counts."""
-    repaired = False
-    gate = _SetupGate(lambda files: not repaired)  # noqa: ARG005
+async def test_checks_docker_cannot_run_ask_the_user_not_the_agents(settings: Settings) -> None:
+    gate = _DockerDownGate()
     orchestrator = FakeOrchestratorAgent(settings)
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
         store, runner, run_id = await _until_paused(settings, gate, orchestrator, checkpointer)
 
         (pending,) = await store.list_interrupts(run_id, InterruptStatus.PENDING)
         assert pending.kind.value == "escalation"
-        assert pending.payload["origin"] == "setup"
-        assert pending.payload["choices"] == ["Try again", "Let the agents fix it", "Cancel"]
-        assert "no python" in (pending.body or "")
-        assert not any(orchestrator.sent_reports)
-        # The second try got the project as it was before the run.
-        changed, untouched = gate.trees
-        assert "src/demo/factory_report.py" in changed
-        assert untouched
-        assert untouched < changed
-        assert not list((settings.workspaces_dir / ".gate").iterdir())
+        assert pending.payload["origin"] == "unavailable"
+        assert pending.payload["choices"] == ["Try again", "Cancel"]
+        assert "no daemon" in (pending.body or "")
         state = await runner.graph.aget_state({"configurable": {"thread_id": run_id}})
         assert not state.values.get("attempts")
 
-        # Still broken: the user is asked again. Repaired: the run goes on.
         assert await _answer(store, runner, run_id, "Try again") is RunStatus.NEEDS_INPUT
-        repaired = True
+        gate.repaired = True
         assert await _answer(store, runner, run_id, "Try again") is RunStatus.SUCCEEDED
         assert not any(orchestrator.sent_reports)
-
-
-async def test_a_setup_the_change_broke_goes_back_to_the_agents(settings: Settings) -> None:
-    settings.attempts = 1
-    gate = _SetupGate(lambda files: "src/demo/factory_report.py" in files)
-    orchestrator = FakeOrchestratorAgent(settings)
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        store, _, run_id = await _until_paused(settings, gate, orchestrator, checkpointer)
-
-        # A counted failure of the gate, which here is also the last attempt.
-        (pending,) = await store.list_interrupts(run_id, InterruptStatus.PENDING)
-        assert pending.payload["origin"] == "checks"
-
-
-async def test_the_user_can_hand_a_broken_setup_to_the_agents(settings: Settings) -> None:
-    settings.attempts = 2
-    gate = _SetupGate(lambda files: True)  # noqa: ARG005
-    orchestrator = FakeOrchestratorAgent(settings)
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        store, runner, run_id = await _until_paused(settings, gate, orchestrator, checkpointer)
-
-        status = await _answer(store, runner, run_id, "Let the agents fix it")
-
-        # The agents got the report, and from now on failures count as theirs.
-        assert status is RunStatus.NEEDS_INPUT
-        assert [r for r in orchestrator.sent_reports if r and "no python" in r]
-        (pending,) = await store.list_interrupts(run_id, InterruptStatus.PENDING)
-        assert pending.payload["origin"] == "checks"
 
 
 # ── the reviewer's verdict between the gates and publication ────────────────
@@ -3318,7 +3270,7 @@ async def test_reviewer_approval_gates_publication(settings: Settings) -> None:
         assert reviewer.sent_tasks == ["Add a health check endpoint"]
         assert reviewer.sent_briefs == [None]
         assert "factory_report.py" in (reviewer.sent_diffs[0] or "")
-        assert "tests/test_greeting.py" in reviewer.sent_contexts[0]
+        assert "tests/test_greeting.py" in reviewer.sent_views[0]
         # The graph owns the reviewer's session cleanup on success, like
         # every role's.
         assert agent.closed_runs == [run.id]

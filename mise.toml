@@ -1,0 +1,8 @@
+# The tools this repository is built with. OpenFactory installs them where it
+# runs the checks; `mise install` does the same on your machine.
+[tools]
+go = "1.25"
+node = "22"
+pnpm = "12.8.2"
+python = "3.13"
+uv = "0.14"

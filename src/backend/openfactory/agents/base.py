@@ -29,7 +29,7 @@ from typing import Annotated, Literal, Protocol
 from pydantic import BaseModel, Field
 
 from ..config import Settings
-from ..models import DelegateDecision, PlanProposal, ReviewFeedback
+from ..models import CheckSpec, DelegateDecision, PlanProposal, ReviewFeedback
 
 EmitFn = Callable[..., Awaitable[None]]
 
@@ -118,6 +118,9 @@ class AgentSend(BaseModel):
     # round the orchestrator receives, and one no other role may see.
     delegate_result: DelegateResult | None = None
     diff: str | None = None
+    # The commands that judge the change. The implementer never learns them:
+    # it works to the brief, not to its measurement.
+    checks: list[CheckSpec] = Field(default_factory=list)
     # A factory-generated protocol correction for the role whose previous
     # result line failed its contract (ADR 0032). It rides the inbox like
     # the human's answer does, but it is never from the human: the graph
@@ -127,7 +130,6 @@ class AgentSend(BaseModel):
     # What an earlier, interrupted attempt at this same round already changed.
     unfinished: list[str] = Field(default_factory=list)
     workspace: Path
-    repo_context: str
     run_id: str = ""
 
     def for_role(self, role: AgentRole) -> AgentSend:
@@ -146,9 +148,11 @@ class AgentSend(BaseModel):
             )
         # Delegates (tester, implementer) and the planner receive only the
         # relayed brief and their clarification answer — never raw reports
-        # and never another delegate's result.
+        # and never another delegate's result. The tester also learns how its
+        # tests are run.
         return self.model_copy(
             update={
+                "checks": self.checks if role == AgentRole.TESTER else [],
                 "check_report": None,
                 "conflict_report": None,
                 "review_feedback": None,

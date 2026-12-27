@@ -8,12 +8,13 @@ policy the injected bulk filesystem tool enforces, all generated from the
 same declared globs so no role can bypass its view through bulk selectors:
 
 - the **implementer** sees the whole workspace *minus* every declared
-  ``tests`` path — the information barrier: the tests are the tester's,
-  so no declared test path is ever in the implementer's view, read or
-  write;
-- the **tester** sees only the declared test paths, read-write inside
-  them, with the directories its globs are anchored under scaffolded so
-  it can create new tests there, and blind to everything else;
+  ``tests`` path and the tests' tool file — the information barrier: the
+  tests are the tester's, so nothing of them is ever in the implementer's
+  view, read or write;
+- the **tester** sees only the declared test paths and the tests' tool
+  file, read-write, with the directories its globs are anchored under
+  scaffolded so it can create new tests there, and blind to everything
+  else;
 - the **orchestrator**, the **reviewer**, and the **planner** read the full
   repository and never write.
 A view is more than a listing. ``project`` materializes it as the
@@ -36,7 +37,8 @@ from pathlib import Path, PurePosixPath
 from .agents.base import AgentRole
 from .harnesses import REPO_FILES
 from .layout import Layout, glob_matches
-from .paths import MANIFEST_NAME
+from .paths import MANIFEST_NAME, TEST_TOOLS
+from .toolchain import declared_tools
 
 # The roles that read the whole repository and never write to it.
 READ_ONLY_ROLES = frozenset({AgentRole.PLANNER, AgentRole.ORCHESTRATOR, AgentRole.REVIEWER})
@@ -126,10 +128,9 @@ def role_view(role: str, layout: Layout) -> RoleView:
     """The role's view generated from a validated ``apps:`` registry.
 
     The declared test globs — the union of every app's, in declaration
-    order — decide both narrow views, from the same one contract. The
-    tester's bounds *are* those globs: a workspace that declares no
-    tests grants the tester nothing, which is exactly as narrow as it
-    sounds. The implementer's view is the whole workspace *minus* them:
+    order — and the tests' tool file decide both narrow views, from the
+    same one contract. The tester's bounds *are* those paths. The
+    implementer's view is the whole workspace *minus* them:
     the tests are the tester's, so no declared test path is ever in the
     implementer's view — not to read, not to write, not even to name.
     The read-only roles read all.
@@ -139,6 +140,7 @@ def role_view(role: str, layout: Layout) -> RoleView:
         for glob in app.tests:
             if glob not in tests:
                 tests.append(glob)
+    tests.append(TEST_TOOLS)
     if role == AgentRole.TESTER:
         scaffold: list[str] = []
         for glob in tests:
@@ -167,9 +169,7 @@ def workspace_scope(role: str, layout: Layout) -> dict:
     """The bulk filesystem tool's policy for one role.
 
     The same allow/deny paths the projection carries, so the tool cannot
-    bypass the view it came from, plus the paths no agent may create. An empty ``allow`` is meaningful — a
-    repo that declares no tests hands the tester nothing to touch — so
-    it must survive as an empty list, never widen into a default.
+    bypass the view it came from, plus the paths no agent may create.
     """
     view = role_view(role, layout)
     protected = [f"{name}/**" for name in _FACTORY_TOP] + [MANIFEST_NAME]
@@ -308,7 +308,9 @@ def tester_listing(workspace: Path, layout: Layout) -> str:
     and nothing else crosses — no source, no README, not even the
     manifest that names the bounds. The scaffold directories its globs
     are anchored under are named alongside, so the tester can create
-    new tests where they are declared even where none exist yet.
+    new tests where they are declared even where none exist yet. So are
+    the tools the project already has: by name and version only, which is
+    what a test needs to know of the implementer's file.
     """
     view = role_view(AgentRole.TESTER, layout)
     files = projected_paths(workspace, layout, AgentRole.TESTER)
@@ -318,6 +320,12 @@ def tester_listing(workspace: Path, layout: Layout) -> str:
         parts.append(
             "Scaffolded test directories (create new tests there):\n"
             + "\n".join(f"- {rel}" for rel in view.scaffold)
+        )
+    tools = declared_tools(workspace)
+    if tools:
+        parts.append(
+            "Tools the project already has:\n"
+            + "\n".join(f"- {name} {version}".rstrip() for name, version in tools.items())
         )
     return "\n\n".join(parts)
 

@@ -5,6 +5,7 @@ from .docker import (
     DockerSandbox,
     SandboxError,
     SandboxResult,
+    SandboxTimeout,
     remove_run_containers,
 )
 
@@ -13,5 +14,6 @@ __all__ = [
     "DockerSandbox",
     "SandboxError",
     "SandboxResult",
+    "SandboxTimeout",
     "remove_run_containers",
 ]

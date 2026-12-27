@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-27
 - Amends: ADR 0023 (toolchain vs dependencies)
+- Amended by: ADR 0038, which replaces "Compare before blaming"
 
 ## Context
 

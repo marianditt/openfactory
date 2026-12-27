@@ -32,6 +32,12 @@ def project_root() -> Path:
 
 STATE_DIR = project_root() / STATE_DIR_NAME
 MANIFEST_NAME = "openfactory.yaml"
+# Where a repository declares the tools and system packages it needs. The
+# first file is the implementer's; the second, for what only the tests need,
+# is the tester's.
+SOURCE_TOOLS = "mise.toml"
+TEST_TOOLS = "mise.test.toml"
+TOOL_FILES = (SOURCE_TOOLS, TEST_TOOLS)
 MANIFEST_PATH = STATE_DIR / MANIFEST_NAME
 ENV_NAME = ".env"
 ENV_PATH = STATE_DIR / ENV_NAME

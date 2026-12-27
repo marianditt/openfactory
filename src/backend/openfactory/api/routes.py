@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, status
@@ -17,6 +16,7 @@ from ..agents.base import AgentRole
 from ..agents.skills import AGENT_DESCRIPTIONS, AGENT_SKILLS
 from ..automation.graph import PR_REVIEW_CHOICES, PR_REVIEW_REJECT
 from ..automation.plan import PLAN_CHOICES
+from ..checks import COMMAND_FILES, discover_checks
 from ..config import settings_for
 from ..connectors.github import issue_number
 from ..connectors.repos import GitError, get_repo_provider
@@ -821,51 +821,25 @@ async def update_repo_checks(
 
 @router.post("/repo-checks/discover", response_model=RepoChecksConfig)
 async def discover_repo_checks(request: Request, repo: str | None = None) -> RepoChecksConfig:
-    """Discover common static checks for a repo and persist them.
+    """Propose the lint, typecheck, and test commands the repository names itself.
 
-    Strategies look for common project markers (ruff/pyproject, Makefile
-    targets, npm scripts, pytest). Manual checks are preserved.
+    They come from its base branch and are saved. Manual checks are preserved.
     """
-    from ..checks import discover_checks
-
     state = _state(request)
     repo_ref = await _repo_ref(request, repo)
     existing = await state.store.list_repo_checks(repo_ref)
     manual = [RepoCheck(**row) for row in existing if row.get("source") == "manual"]
     manual_names = {c.name for c in manual}
 
-    workspace = None
-    workspaces_dir = (await settings_for(request)).workspaces_dir
-    if workspaces_dir.exists():
-        candidates = sorted(
-            workspaces_dir.glob("run_*"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        for c in candidates:
-            if (
-                (c / ".git").exists()
-                or (c / "pyproject.toml").exists()
-                or (c / "package.json").exists()
-                or (c / "Makefile").exists()
-            ):
-                workspace = c
-                break
-    if workspace is None:
-        workspace = Path.cwd()
-
-    discovered: list[RepoCheck] = []
-    for spec in discover_checks(workspace):
-        if spec.name in manual_names:
-            continue
-        discovered.append(
-            RepoCheck(
-                name=spec.name,
-                command=spec.command,
-                stage=spec.stage,
-                source="discovered",
-            )
-        )
+    provider = get_repo_provider(await settings_for(request), repo_ref)
+    try:
+        files = await provider.root_files(repo_ref, COMMAND_FILES)
+    except GitError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    discovered = [
+        RepoCheck(name=spec.name, command=spec.command, stage=spec.stage, source="discovered")
+        for spec in discover_checks(files)
+    ]
 
     merged = manual + [c for c in discovered if c.name not in manual_names]
     saved = await state.store.replace_repo_checks(

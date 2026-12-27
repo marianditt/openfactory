@@ -1,7 +1,11 @@
+import subprocess
 from pathlib import Path
 from typing import ClassVar
 
+import pytest
+
 from openfactory.checks import (
+    _RUN_CHECK,
     PRECOMMIT,
     PREPUSH,
     DockerGate,
@@ -10,7 +14,7 @@ from openfactory.checks import (
 )
 from openfactory.config import Settings
 from openfactory.models import CheckSpec
-from openfactory.sandbox import SandboxError
+from openfactory.sandbox import SandboxError, SandboxTimeout
 from openfactory.sandbox.docker import SandboxResult
 
 
@@ -27,47 +31,33 @@ def _settings(tmp_path: Path, **overrides) -> Settings:
     return Settings(**values)
 
 
-def test_discovers_ruff_make_npm_and_pytest(tmp_path: Path) -> None:
-    (tmp_path / "pyproject.toml").write_text(
-        "[tool.ruff]\nline-length = 100\n", encoding="utf-8"
+def test_discovery_proposes_the_commands_a_project_names_itself() -> None:
+    specs = discover_checks(
+        {
+            "Makefile": "lint:\n\ttrue\n\ntest: lint\n\ttrue\n\ndeploy:\n\ttrue\n",
+            "package.json": '{"scripts": {"lint": "x", "typecheck": "y", "start": "z"}}',
+            "mise.toml": '[tasks.test]\nrun = "x"\n',
+        }
     )
-    (tmp_path / "Makefile").write_text(
-        "lint:\n\truff check .\n\ntest:\n\tuv run pytest\n", encoding="utf-8"
-    )
-    (tmp_path / "package.json").write_text(
-        '{"scripts": {"lint": "eslint .", "typecheck": "tsc --noEmit"}}',
-        encoding="utf-8",
-    )
-    (tmp_path / "tests").mkdir()
 
-    specs = discover_checks(tmp_path)
-
-    by_name = {spec.name: spec for spec in specs}
-    assert by_name["ruff-lint"].command == "ruff check ."
-    assert by_name["ruff-lint"].stage == PRECOMMIT
-    assert by_name["ruff-format"].command == "ruff format --check ."
-    assert by_name["make-lint"].stage == PRECOMMIT
-    assert by_name["make-test"].stage == PREPUSH
-    assert by_name["npm-lint"].command == "npm run lint"
-    assert by_name["npm-typecheck"].command == "npm run typecheck"
-    assert by_name["pytest"].stage == PREPUSH
+    assert [(spec.command, spec.stage) for spec in specs] == [
+        ("make lint", PRECOMMIT),
+        ("make test", PREPUSH),
+        ("npm run lint", PRECOMMIT),
+        ("npm run typecheck", PRECOMMIT),
+        ("mise run test", PREPUSH),
+    ]
 
 
-def test_discovery_stays_quiet_without_markers(tmp_path: Path) -> None:
-    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
-
-    assert discover_checks(tmp_path) == []
-
-    # A ruff.toml is enough on its own.
-    (tmp_path / "ruff.toml").write_text("line-length = 100\n", encoding="utf-8")
-    specs = discover_checks(tmp_path)
-    assert {spec.name for spec in specs} == {"ruff-lint", "ruff-format"}
+def test_discovery_guesses_no_tool_and_survives_broken_files() -> None:
+    assert discover_checks({}) == []
+    assert discover_checks({"package.json": "[1]", "mise.toml": "x = [", "Makefile": ""}) == []
 
 
 def test_no_checks_configured_means_no_gate(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
-    assert resolve_checks(settings, tmp_path, PRECOMMIT) == []
-    assert resolve_checks(settings, tmp_path, PREPUSH) == []
+    assert resolve_checks(settings, PRECOMMIT) == []
+    assert resolve_checks(settings, PREPUSH) == []
 
 
 def test_saved_repo_checks_are_the_whole_gate(tmp_path: Path) -> None:
@@ -77,10 +67,10 @@ def test_saved_repo_checks_are_the_whole_gate(tmp_path: Path) -> None:
         checks=[CheckSpec(name="lint", command="ruff check .")],
     )
     repo_checks = [CheckSpec(name="saved", command="make lint")]
-    specs = resolve_checks(settings, tmp_path, PRECOMMIT, repo_checks=repo_checks)
+    specs = resolve_checks(settings, PRECOMMIT, repo_checks=repo_checks)
     assert [spec.name for spec in specs] == ["saved"]
     # An explicitly empty saved list is an explicit choice: nothing runs.
-    assert resolve_checks(settings, tmp_path, PRECOMMIT, repo_checks=[]) == []
+    assert resolve_checks(settings, PRECOMMIT, repo_checks=[]) == []
 
 
 def test_manifest_checks_run_without_saved_repo_checks(tmp_path: Path) -> None:
@@ -92,36 +82,12 @@ def test_manifest_checks_run_without_saved_repo_checks(tmp_path: Path) -> None:
             CheckSpec(name="tests", command="pytest -q", stage=PREPUSH),
         ],
     )
-    assert [spec.name for spec in resolve_checks(settings, tmp_path, PRECOMMIT)] == [
+    assert [spec.name for spec in resolve_checks(settings, PRECOMMIT)] == [
         "lint"
     ]
-    assert [spec.name for spec in resolve_checks(settings, tmp_path, PREPUSH)] == [
+    assert [spec.name for spec in resolve_checks(settings, PREPUSH)] == [
         "tests"
     ]
-
-
-def test_discovered_repo_checks_merge_behind_saved_ones_by_name(
-    tmp_path: Path,
-) -> None:
-    """Per-repo discovery is what the cockpit saves; the merge is by name."""
-    (tmp_path / "ruff.toml").write_text("line-length = 100\n", encoding="utf-8")
-    discovered = [
-        spec for spec in discover_checks(tmp_path) if spec.stage == PRECOMMIT
-    ]
-    saved = [CheckSpec(name="ruff-lint", command="./run-lint.sh")]
-
-    merged = saved + [spec for spec in discovered if spec.name != "ruff-lint"]
-    settings = _settings(tmp_path)
-
-    by_name = {spec.name: spec for spec in merged}
-    # The human's correction wins over the discovered command…
-    assert by_name["ruff-lint"].command == "./run-lint.sh"
-    # …while the rest of the discovery is kept.
-    assert by_name["ruff-format"].command == "ruff format --check ."
-    # And the merged list is exactly what the gate would run once saved.
-    assert [
-        spec.name for spec in resolve_checks(settings, tmp_path, PRECOMMIT, repo_checks=merged)
-    ] == ["ruff-lint", "ruff-format"]
 
 
 def test_stage_split_keeps_heavy_checks_off_every_round(tmp_path: Path) -> None:
@@ -132,8 +98,8 @@ def test_stage_split_keeps_heavy_checks_off_every_round(tmp_path: Path) -> None:
             CheckSpec(name="tests", command="python3 -m pytest -q", stage=PREPUSH),
         ],
     )
-    precommit = resolve_checks(settings, tmp_path, PRECOMMIT)
-    prepush = resolve_checks(settings, tmp_path, PREPUSH)
+    precommit = resolve_checks(settings, PRECOMMIT)
+    prepush = resolve_checks(settings, PREPUSH)
     assert [spec.name for spec in precommit] == ["lint"]
     assert [spec.name for spec in prepush] == ["tests"]
 
@@ -145,6 +111,25 @@ class _RecordingSandbox:
         self.settings = settings
         self.results = list(results)
         self.calls: list[dict] = []
+        self.images = {settings.checks_image: "sha256:base"}
+        self.installs: list[tuple[str, list[str]]] = []
+        self.install_result = SandboxResult(0, "", "", [])
+
+    async def checks_image_id(self) -> str:
+        return self.images[self.settings.checks_image]
+
+    async def image_id(self, image: str) -> str | None:
+        return self.images.get(image)
+
+    async def derive_image(self, image, command, files, *, run_id) -> SandboxResult:  # noqa: ARG002
+        assert command == ["install-tools"]
+        self.installs.append((image, sorted(path.name for path in files.iterdir())))
+        if self.install_result.returncode == 0:
+            self.images[image] = "sha256:derived"
+        return self.install_result
+
+    async def keep_newest_images(self, repository: str, count: int) -> None:
+        pass
 
     async def run(
         self,
@@ -153,6 +138,7 @@ class _RecordingSandbox:
         *,
         run_id,  # noqa: ARG002
         role="agent",  # noqa: ARG002
+        image=None,
         on_line=None,  # noqa: ARG002
         labels=None,
         volumes=(),
@@ -162,6 +148,7 @@ class _RecordingSandbox:
         self.calls.append(
             {
                 "command": command,
+                "image": image,
                 "labels": labels,
                 "volumes": volumes,
                 "name": name,
@@ -192,6 +179,7 @@ class _PollutingSandbox:
         *,
         run_id,  # noqa: ARG002
         role="agent",  # noqa: ARG002
+        image=None,  # noqa: ARG002
         on_line=None,  # noqa: ARG002
         labels=None,  # noqa: ARG002
         volumes=(),  # noqa: ARG002
@@ -215,13 +203,14 @@ class _PollutingSandbox:
 class _RaisingSandbox:
     """Stands in for DockerSandbox; records the mount, then fails hard."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, error: SandboxError) -> None:
         self.settings = settings
+        self.error = error
         self.mounts: list[Path] = []
 
     async def run(self, workspace, *args, **kwargs):  # noqa: ARG002
         self.mounts.append(Path(workspace))
-        raise SandboxError("docker was not found")
+        raise self.error
 
 
 async def _noop_emit(*args, **kwargs) -> None:  # noqa: ARG001
@@ -237,8 +226,8 @@ async def test_docker_gate_runs_all_checks_and_builds_a_report(tmp_path: Path) -
         [
             # `format` passes; `lint` fails with oversized output. Both run:
             # the gate never stops at the first failure.
-            SandboxResult(0, "all good\n", "", ["bash", "-lc", "ruff format --check ."]),
-            SandboxResult(1, "", "E501 line too long\n" + "x" * 3000, ["bash", "-lc", "ruff check ."]),
+            SandboxResult(0, "all good\n", "", []),
+            SandboxResult(1, "", "E501 line too long\n" + "x" * 3000, []),
         ],
     )
     gate = DockerGate(settings, sandbox=sandbox)
@@ -267,33 +256,96 @@ async def test_docker_gate_runs_all_checks_and_builds_a_report(tmp_path: Path) -
     assert any("E501 line too long" in str(item) for item in emitted)
 
     call = sandbox.calls[0]
-    assert call["command"][:3] == ["bash", "-lc", "ruff format --check ."]
+    assert call["command"] == ["bash", "-c", _RUN_CHECK, "check", "ruff format --check ."]
     # The gate gets no model key; it is not an agent container.
     assert call["labels"] == {"openfactory.role": "gate"}
     assert call["name"].startswith("openfactory-gate-run_x-format-")
 
 
-async def test_docker_gate_reports_a_sandbox_error_as_a_failure(tmp_path: Path) -> None:
-    from openfactory.sandbox import SandboxError
-
+async def test_a_docker_failure_is_never_the_projects(tmp_path: Path) -> None:
+    """Docker missing, or refusing to start the container: no check failed."""
     settings = _settings(tmp_path)
-
-    class _BrokenSandbox(_RecordingSandbox):
-        async def run(self, *args, **kwargs):  # noqa: ARG002
-            raise SandboxError("docker was not found")
-
-    gate = DockerGate(settings, sandbox=_BrokenSandbox(settings, []))
     workspace = tmp_path / "ws"
     workspace.mkdir()
+    refused = SandboxResult(125, "", "docker: network openfactory-gate not found.\n", [])
 
-    async def emit(*args, **kwargs):  # noqa: ARG001
-        return None
+    for sandbox, reason in (
+        (_RaisingSandbox(settings, SandboxError("docker was not found")), "was not found"),
+        (_RecordingSandbox(settings, [refused]), "network openfactory-gate"),
+    ):
+        outcome = await DockerGate(settings, sandbox=sandbox).run(
+            workspace, [CheckSpec(name="lint", command="x")], run_id="run_x", emit=_noop_emit
+        )
+        assert outcome.unavailable is True
+        assert outcome.passed is False
+        assert reason in outcome.report
 
-    outcome = await gate.run(
-        workspace, [CheckSpec(name="lint", command="ruff check .")], run_id="run_x", emit=emit
+
+async def test_a_check_that_runs_too_long_is_a_failed_check(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    sandbox = _RaisingSandbox(settings, SandboxTimeout("job exceeded the 5s sandbox timeout"))
+
+    outcome = await DockerGate(settings, sandbox=sandbox).run(
+        workspace, [CheckSpec(name="lint", command="x")], run_id="run_x", emit=_noop_emit
     )
-    assert outcome.passed is False
-    assert "docker was not found" in outcome.report
+
+    assert outcome.unavailable is False
+    assert [result.name for result in outcome.failures] == ["lint"]
+
+
+async def test_checks_run_in_the_image_with_the_projects_tools(tmp_path: Path) -> None:
+    """Installed once per list; a changed list never touches another's image."""
+    settings = _settings(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    ok = SandboxResult(0, "", "", [])
+    sandbox = _RecordingSandbox(settings, [ok] * 5)
+    gate = DockerGate(settings, sandbox=sandbox)
+
+    async def image_of_a_round() -> str:
+        outcome = await gate.run(
+            workspace, [CheckSpec(name="lint", command="x")], run_id="run_x", emit=_noop_emit
+        )
+        assert outcome.passed is True
+        return sandbox.calls[-1]["image"]
+
+    assert await image_of_a_round() == settings.checks_image
+    (workspace / "mise.toml").write_text('[tools]\nnode = "24"\n', encoding="utf-8")
+    (workspace / "secret.txt").write_text("not for the installer", encoding="utf-8")
+    source_only = await image_of_a_round()
+    assert await image_of_a_round() == source_only
+    (workspace / "mise.test.toml").write_text('[tools]\nninja = "1"\n', encoding="utf-8")
+    with_tests = await image_of_a_round()
+    assert with_tests != source_only
+    # The base image counts too: a new release starts from its own.
+    sandbox.images[settings.checks_image] = "sha256:other"
+    assert await image_of_a_round() != with_tests
+
+    assert [files for _, files in sandbox.installs] == [
+        ["mise.toml"],
+        ["mise.test.toml", "mise.toml"],
+        ["mise.test.toml", "mise.toml"],
+    ]
+
+
+async def test_tools_that_cannot_be_installed_are_a_failed_check(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "mise.toml").write_text("[tools]\nnope = '1'\n", encoding="utf-8")
+    sandbox = _RecordingSandbox(settings, [])
+    sandbox.install_result = SandboxResult(1, "", "nope not found in registry\n", [])
+
+    outcome = await DockerGate(settings, sandbox=sandbox).run(
+        workspace, [CheckSpec(name="lint", command="x")], run_id="run_x", emit=_noop_emit
+    )
+
+    assert outcome.unavailable is False
+    assert [result.name for result in outcome.results] == ["tools"]
+    assert "nope not found" in outcome.report
+    assert sandbox.calls == []
 
 
 async def test_docker_gate_runs_setup_once_before_checks(tmp_path: Path) -> None:
@@ -302,9 +354,9 @@ async def test_docker_gate_runs_setup_once_before_checks(tmp_path: Path) -> None
     sandbox = _RecordingSandbox(
         settings,
         [
-            SandboxResult(0, "+ dep==1.0\n", "", ["bash", "-lc", "make install"]),
-            SandboxResult(0, "ok\n", "", ["bash", "-lc", "ruff check ."]),
-            SandboxResult(0, "ok\n", "", ["bash", "-lc", "pytest"]),
+            SandboxResult(0, "+ dep==1.0\n", "", []),
+            SandboxResult(0, "ok\n", "", []),
+            SandboxResult(0, "ok\n", "", []),
         ],
     )
     gate = DockerGate(settings, sandbox=sandbox)
@@ -329,9 +381,9 @@ async def test_docker_gate_runs_setup_once_before_checks(tmp_path: Path) -> None
     # checks: installed files are visible to this round's checks (and are
     # thrown away with the copy afterwards).
     assert [call["command"] for call in sandbox.calls] == [
-        ["bash", "-lc", "make install"],
-        ["bash", "-lc", "ruff check ."],
-        ["bash", "-lc", "pytest"],
+        ["bash", "-c", _RUN_CHECK, "check", "make install"],
+        ["bash", "-c", _RUN_CHECK, "check", "ruff check ."],
+        ["bash", "-c", _RUN_CHECK, "check", "pytest"],
     ]
     # They also share one home, where package managers put the runtimes they
     # download, and it is gone after the round.
@@ -347,7 +399,7 @@ async def test_docker_gate_setup_failure_skips_checks(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     sandbox = _RecordingSandbox(
         settings,
-        [SandboxResult(1, "", "uv: not found\n", ["bash", "-lc", "make install"])],
+        [SandboxResult(1, "", "uv: not found\n", [])],
     )
     gate = DockerGate(settings, sandbox=sandbox)
     workspace = tmp_path / "ws"
@@ -365,12 +417,12 @@ async def test_docker_gate_setup_failure_skips_checks(tmp_path: Path) -> None:
     )
 
     assert outcome.passed is False
-    assert outcome.prepared is False
+    assert outcome.unavailable is False
     assert [result.name for result in outcome.results] == ["setup"]
     assert "uv: not found" in outcome.report
     # The check never ran.
     assert [call["command"] for call in sandbox.calls] == [
-        ["bash", "-lc", "make install"],
+        ["bash", "-c", _RUN_CHECK, "check", "make install"],
     ]
 
 
@@ -389,7 +441,7 @@ async def test_gate_pollution_dies_with_the_copy(tmp_path: Path) -> None:
 
     sandbox = _PollutingSandbox(
         settings,
-        [SandboxResult(0, "ok\n", "", ["bash", "-lc", "make lint"])],
+        [SandboxResult(0, "ok\n", "", [])],
     )
     gate = DockerGate(settings, sandbox=sandbox)
 
@@ -419,7 +471,7 @@ async def test_gate_removes_the_copy_when_the_sandbox_fails(tmp_path: Path) -> N
     workspace.mkdir()
     (workspace / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
 
-    sandbox = _RaisingSandbox(settings)
+    sandbox = _RaisingSandbox(settings, SandboxError("docker was not found"))
     gate = DockerGate(settings, sandbox=sandbox)
 
     outcome = await gate.run(
@@ -449,8 +501,8 @@ async def test_gate_fix_round_runs_on_a_fresh_copy(tmp_path: Path) -> None:
     sandbox = _PollutingSandbox(
         settings,
         [
-            SandboxResult(1, "", "E501 line too long\n", ["bash", "-lc", "make lint"]),
-            SandboxResult(0, "ok\n", "", ["bash", "-lc", "make lint"]),
+            SandboxResult(1, "", "E501 line too long\n", []),
+            SandboxResult(0, "ok\n", "", []),
         ],
     )
     gate = DockerGate(settings, sandbox=sandbox)
@@ -532,8 +584,8 @@ async def test_gate_runs_checks_against_the_dind_sidecar(tmp_path: Path) -> None
     sandbox = _RecordingSandbox(
         settings,
         [
-            SandboxResult(0, "+ dep\n", "", ["bash", "-lc", "make install"]),
-            SandboxResult(0, "ok\n", "", ["bash", "-lc", "docker version"]),
+            SandboxResult(0, "+ dep\n", "", []),
+            SandboxResult(0, "ok\n", "", []),
         ],
     )
     gate = DockerGate(settings, sandbox=sandbox, dind_factory=_FakeDind)
@@ -575,9 +627,25 @@ async def test_gate_reports_a_dind_startup_failure(tmp_path: Path) -> None:
     )
 
     assert outcome.passed is False
-    assert outcome.prepared is False
+    assert outcome.unavailable is True
     assert outcome.results[0].name == "docker"
     assert "sidecar" in outcome.results[0].output
     assert sandbox.calls == [], "no check container may run without the daemon"
     dind = _BrokenDind.instances[-1]
     assert dind.stopped
+
+
+@pytest.mark.parametrize(("code", "seen"), [(0, 0), (3, 3), (125, 1)])
+def test_a_check_never_ends_with_dockers_own_exit_code(
+    tmp_path: Path, code: int, seen: int
+) -> None:
+    """A check that uses Docker can fail with 125; that is still its failure."""
+    mise = tmp_path / "mise"
+    mise.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+    mise.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", _RUN_CHECK, "check", f"exit {code}"],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        check=False,
+    )
+    assert result.returncode == seen

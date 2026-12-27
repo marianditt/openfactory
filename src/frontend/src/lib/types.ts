@@ -35,13 +35,13 @@ export type AgentQuestionPayload = Record<string, never>;
 
 /** The payload of the implement workflow's escalation decision. */
 export interface EscalationPayload {
-  /** Which failure loop reached the bound, checks that cannot start, the orchestrator's ignored
+  /** Which failure loop reached the bound, checks that Docker cannot run, the orchestrator's ignored
    * conflict, a delegate's role-view violation, or a role's unusable
    * decision. */
   origin:
     | "checks"
     | "tests"
-    | "setup"
+    | "unavailable"
     | "reviewer"
     | "conflicts"
     | "delegates"

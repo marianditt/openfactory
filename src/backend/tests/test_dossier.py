@@ -26,7 +26,7 @@ from openfactory.agents.base import (
 )
 from openfactory.agents.skills import AGENT_SKILLS
 from openfactory.layout import LayoutError
-from openfactory.models import DelegateDecision
+from openfactory.models import CheckSpec, DelegateDecision
 from openfactory.views import is_factory_path, repo_listing
 
 
@@ -34,7 +34,6 @@ def _request(tmp_path: Path, **kwargs) -> AgentSend:
     fields: dict = {
         "task": "A reporting feature",
         "workspace": tmp_path,
-        "repo_context": "Files:\n- a.py",
         "run_id": "run_1",
     }
     fields.update(kwargs)
@@ -258,7 +257,7 @@ def test_view_md_projects_each_roles_view(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    dossier.write_view_md(workspace, "orchestrator")
+    dossier.write_view_md(workspace, "orchestrator", [])
     full = (workspace / dossier.DOSSIER_DIR / "orchestrator" / "view.md").read_text(
         encoding="utf-8"
     )
@@ -266,14 +265,14 @@ def test_view_md_projects_each_roles_view(tmp_path: Path) -> None:
     assert "tests/test_app.py" in full
     assert "openfactory.yaml" in full
 
-    dossier.write_view_md(workspace, "implementer")
+    dossier.write_view_md(workspace, "implementer", [])
     blind = (workspace / dossier.DOSSIER_DIR / "implementer" / "view.md").read_text(
         encoding="utf-8"
     )
     assert "src/demo/app.py" in blind
     assert "test_app.py" not in blind
 
-    dossier.write_view_md(workspace, "tester")
+    dossier.write_view_md(workspace, "tester", [])
     tests = (workspace / dossier.DOSSIER_DIR / "tester" / "view.md").read_text(
         encoding="utf-8"
     )
@@ -284,10 +283,38 @@ def test_view_md_projects_each_roles_view(tmp_path: Path) -> None:
     # A manifest broken mid-run names no barrier: the delegates' listing
     # fails instead of showing what it can no longer tell apart.
     (workspace / "openfactory.yaml").write_text("apps: [\n", encoding="utf-8")
-    dossier.write_view_md(workspace, "orchestrator")
+    dossier.write_view_md(workspace, "orchestrator", [])
     for role in ("implementer", "tester"):
         with pytest.raises(LayoutError):
-            dossier.write_view_md(workspace, role)
+            dossier.write_view_md(workspace, role, [])
+
+
+def test_who_learns_about_tools_and_checks(tmp_path: Path) -> None:
+    """The tester learns how its tests run; the implementer, nothing of it."""
+    (tmp_path / "mise.toml").write_text(
+        '[tools]\nnode = "24"\nrust = { version = "1.90", profile = "minimal" }\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "mise.test.toml").write_text('[tools]\nninja = "1"\n', encoding="utf-8")
+    request = AgentSend(
+        task="x",
+        brief="y",
+        workspace=tmp_path,
+        checks=[CheckSpec(name="unit", command="make test")],
+    )
+    views = {}
+    for role in (AgentRole.ORCHESTRATOR, AgentRole.TESTER, AgentRole.IMPLEMENTER):
+        dossier.prepare_round(tmp_path, role, request.for_role(role))
+        views[role] = (tmp_path / dossier.DOSSIER_DIR / role / "view.md").read_text(
+            encoding="utf-8"
+        )
+
+    assert "`make test`" in views[AgentRole.ORCHESTRATOR]
+    assert "`make test`" in views[AgentRole.TESTER]
+    assert "- node 24\n- rust 1.90" in views[AgentRole.TESTER]
+    assert "make test" not in views[AgentRole.IMPLEMENTER]
+    assert "mise.test.toml" not in views[AgentRole.IMPLEMENTER]
+    assert "mise.toml" in views[AgentRole.IMPLEMENTER]
 
 
 def test_repo_listing_skips_factory_artifacts_but_keeps_the_manifest(
@@ -471,7 +498,7 @@ def test_orchestrator_inboxes_carry_the_routing_contract(tmp_path: Path) -> None
     assert "## Check report" in body
     assert "E501" in body
     assert "static checks failed" in body.lower()
-    assert "declared paths may be named as pointers" in " ".join(body.split()).lower()
+    assert "only as behavior" in " ".join(body.split())
 
     rejection = dossier.write_inbox(
         tmp_path,

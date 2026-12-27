@@ -195,15 +195,6 @@ async def test_a_selected_issue_is_the_prompt_and_closes_on_merge(
         assert "Issue #3: Add a report" in report
         assert "Add pagination" not in report
 
-        # …while the issue never rode along as repository context.
-        context_logs = [
-            event.message
-            for event in await store.list_events(review.run_id)
-            if event.type == "log" and (event.message or "").startswith("Repository context:")
-        ]
-        assert context_logs
-        assert all("Issue #3" not in message for message in context_logs)
-
         # the PR body the workflow wrote statically closes the issue: no
         # agent choice can drop the link, and the merge lands it.
         assert "Closes #3" in FakePRProvider.last_pr_body

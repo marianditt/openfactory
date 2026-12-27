@@ -44,7 +44,6 @@ from ..connectors.repos import get_repo_provider
 from ..events import EventRecorder
 from ..models import IssueLink, PlanItem, PlanProposal
 from ..store import Store
-from ..views import repo_listing
 from .graph import RunCancelled, failed_round, wait_until_unblocked
 from .state import RunState
 
@@ -152,7 +151,6 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
         workspace = (settings.workspaces_dir / run_id).resolve()
         provider = get_repo_provider(settings, state.get("repo"))
         base_sha = await provider.prepare(workspace, state.get("repo"))
-        context = repo_listing(workspace)
         await store.update_run(run_id, base_sha=base_sha)
         await emit(
             run_id,
@@ -163,7 +161,6 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
         return {
             "workspace": str(workspace),
             "base_sha": base_sha,
-            "repo_context": context,
         }
 
     async def interview(state: RunState) -> RunState:
@@ -179,7 +176,6 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
                 task=state["task"],
                 answer=state.get("answer"),
                 workspace=Path(state["workspace"]),
-                repo_context=state.get("repo_context") or "",
                 run_id=run_id,
             ),
             emit=agent_emit,

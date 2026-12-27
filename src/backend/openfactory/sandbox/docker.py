@@ -22,6 +22,10 @@ class SandboxError(RuntimeError):
     pass
 
 
+class SandboxTimeout(SandboxError):
+    """The command ran longer than its container may live."""
+
+
 @dataclass
 class SandboxResult:
     returncode: int
@@ -93,6 +97,11 @@ def _image_missing(stderr: str) -> bool:
         or "pull access denied" in lowered
         or "repository does not exist" in lowered
     )
+
+
+def docker_failed(result: SandboxResult) -> bool:
+    """Whether Docker could not start the container, so the command never ran."""
+    return result.returncode == 125
 
 
 class DockerSandbox:
@@ -300,7 +309,7 @@ class DockerSandbox:
             process.kill()
             await process.wait()
             await self._force_remove(name)
-            raise SandboxError(f"job exceeded the {timeout}s sandbox timeout") from None
+            raise SandboxTimeout(f"job exceeded the {timeout}s sandbox timeout") from None
         except asyncio.CancelledError:
             # The caller stopped waiting — a user cancellation or a backend
             # shutdown. No sandbox may outlive the run it belongs to, so stop
@@ -379,6 +388,96 @@ class DockerSandbox:
         if build.returncode != 0:
             detail = (stderr or stdout).decode(errors="replace").strip()
             raise SandboxError(f"could not build the sandbox image {image}: {detail[-2000:]}")
+
+    async def _docker(self, *arguments: str) -> tuple[int, str]:
+        """One short docker command: its exit code and combined output."""
+        process = await asyncio.create_subprocess_exec(
+            self._binary(),
+            *arguments,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        output, _ = await process.communicate()
+        return process.returncode or 0, output.decode(errors="replace").strip()
+
+    async def image_id(self, image: str) -> str | None:
+        """The identity of a local image, or None when it is not there."""
+        code, output = await self._docker("image", "inspect", "--format", "{{.Id}}", image)
+        return output if code == 0 else None
+
+    async def checks_image_id(self) -> str:
+        """The identity of the checks image, which is restored when it is gone."""
+        image = self.settings.checks_image
+        found = await self.image_id(image)
+        if found is None:
+            pulled, _ = await self._docker("pull", image)
+            if pulled != 0:
+                await self._rebuild_image("checks")
+            found = await self.image_id(image)
+        if found is None:
+            raise SandboxError(f"the checks image {image} is missing")
+        return found
+
+    async def derive_image(
+        self, image: str, command: list[str], files: Path, *, run_id: str
+    ) -> SandboxResult:
+        """Run ``command`` as root in the checks image; save the result as ``image``.
+
+        The container has the checks' network and limits, and of the host only
+        ``files``, read-only. Nothing is saved when the command fails.
+        """
+        profile = self._profile("checks")
+        name = _safe_name(f"openfactory-tools-{run_id}-{uuid.uuid4().hex[:8]}")
+        argv = [
+            self._binary(),
+            "run",
+            "--init",
+            "--name",
+            name,
+            "--label",
+            f"{MANAGED_LABEL}=true",
+            "--label",
+            f"{RUN_LABEL}={run_id}",
+            "--network",
+            self.settings.checks_network,
+            "--volume",
+            f"{self.settings.host_path_for(files)}:/workspace:ro",
+            "--user",
+            "0:0",
+            "--security-opt",
+            "no-new-privileges:true",
+            "--pids-limit",
+            profile["pids_limit"],
+            "--memory",
+            profile["memory"],
+            "--memory-swap",
+            profile["memory"],
+            "--cpus",
+            profile["cpus"],
+            self.settings.checks_image,
+            *command,
+        ]
+        try:
+            result = await self._execute(argv, name, None, self.settings.checks_timeout)
+            if docker_failed(result):
+                raise SandboxError(result.stderr.strip())
+            if result.returncode == 0:
+                code, output = await self._docker(
+                    "commit", "--change", f"LABEL {RUN_LABEL}=", name, image
+                )
+                if code != 0:
+                    raise SandboxError(f"could not save the image {image}: {output}")
+            return result
+        finally:
+            await asyncio.shield(self._force_remove(name))
+
+    async def keep_newest_images(self, repository: str, count: int) -> None:
+        """Remove a repository's older images; one that is in use stays."""
+        _, output = await self._docker(
+            "image", "ls", repository, "--format", "{{.Repository}}:{{.Tag}}"
+        )
+        for image in output.splitlines()[count:]:
+            await self._docker("image", "rm", image)
 
     async def run(
         self,

@@ -291,7 +291,7 @@ names who asked and `return_to` where the answer goes) and `agent_question` (pla
 interviews) — take any free-text answer; it is consumed by the asking agent.
 Decision interrupts (`pr_review`, `escalation`, `plan_confirm`, `blocked`) take **only one of their listed
 `choices`** (exactly, e.g. `"Reject and close"`, the escalation's `"Continue"` /
-`"Cancel"` (`"Try again"` / `"Let the agents fix it"` / `"Cancel"` when its `origin` is `setup`), or the plan confirm's `"File the issues"` /
+`"Cancel"` (`"Try again"` / `"Cancel"` when its `origin` is `unavailable`), or the plan confirm's `"File the issues"` /
 `"Keep refining"`); anything else is refused with `409` and the interrupt stays pending.
 Free text is never parsed into a merge, close, fail, or file action. The one
 optional companion is `prompt` — the note an `escalation` may carry beside its
@@ -311,14 +311,14 @@ commit.
 
 Static checks are defined per repository. The gate runs a repo's configured checks after rebase and only when the repo is touched (static diff against the recorded base / uncommitted changes is non-empty).
 
-All three endpoints read/write `{ "checks": [...], "setup_command": "..." }` (defaults to the configured default repo when `repo` is omitted). `setup_command` is an optional shell command that runs once per round, in its own container, before the checks (a `cd` in it does not move their working directory) — use it to install dependencies (e.g. `uv sync --all-extras && cd src/frontend && pnpm install --frozen-lockfile`). It works on the round's throwaway copy, so nothing it installs reaches the commit.
+All three endpoints read/write `{ "checks": [...], "setup_command": "..." }` (defaults to the configured default repo when `repo` is omitted). `setup_command` is an optional shell command that runs once per round, in its own container, before the checks (a `cd` in it does not move their working directory) — use it to install dependencies (e.g. `make install`); the project declares its tools itself ([agents.md](agents.md#the-projects-tools)). It works on the round's throwaway copy, so nothing it installs reaches the commit.
 
 ### `GET /api/repo-checks?repo=owner/name`
 Returns the saved configuration for the repository.
 ```json
 {
   "checks": [
-    { "name": "npm-test", "command": "npm run test", "stage": "precommit", "source": "discovered" }
+    { "name": "make-test", "command": "make test", "stage": "prepush", "source": "discovered" }
   ],
   "setup_command": ""
 }
@@ -328,13 +328,13 @@ Returns the saved configuration for the repository.
 Replaces the saved checks and setup command for the repository.
 ```json
 {
-  "checks": [ { "name": "pytest", "command": "python3 -m pytest -q", "stage": "prepush", "source": "manual" } ],
-  "setup_command": "uv sync --all-extras"
+  "checks": [ { "name": "tests", "command": "make test", "stage": "prepush", "source": "manual" } ],
+  "setup_command": "make install"
 }
 ```
 
 ### `POST /api/repo-checks/discover?repo=owner/name`
-Discovers common static check commands from project markers (npm scripts, pytest, ruff/pyproject, Makefile targets), merges them with existing manual checks, persists, and returns the result. The saved `setup_command` is preserved.
+Finds the `lint`, `typecheck`, and `test` commands that the repository's base branch defines itself (Makefile targets, npm scripts, mise tasks), merges them with existing manual checks, persists, and returns the result. The saved `setup_command` is preserved. `409` if the repository cannot be read.
 
 ### `POST /api/runs/{run_id}/pull-request/sync`
 Refresh `pr_state`/`merged_sha` from the repository provider (GitHub). Response: `200` + `Run`.

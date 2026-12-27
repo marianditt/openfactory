@@ -67,8 +67,8 @@ Cockpit ──REST + SSE──▶ Backend ──SQLite──▶ runs / events / 
                           │
                           ├─ SandboxDriver ──docker run──▶ agent sandbox (minimal image, internal network,
                           │                                one conversation per (run, agent))
-                          │                          └──▶ gate sandbox (toolchain image, egress network,
-                          │                                bash -lc checks; dind sidecar for e2e)
+                          │                          └──▶ gate sandbox (project's tools image, egress network,
+                          │                                dind sidecar for e2e)
                           │
                           └─ Host filter (in-process) ◀── agent sandbox ──TLS──▶ AI providers
 ```
@@ -93,14 +93,13 @@ time, this is simple and adequate.
 - `terminal` — the sign-in window's connection to the program.
 - `egress` — the agents' host filter.
 - `layout` — the workspace layout contract: the root `apps:` registry, its validation at
-  `prepare`, and the source/test classification every view and report filter is derived from.
+  `prepare`, and the source/test classification every view is derived from.
 - `views` — role-specific workspace projections built from the manifest: the paths each role
   sees, the paths its written changes may touch, and the allow/deny policy the injected bulk
   filesystem tool enforces.
-- `reports` — gate reports reduced to the implementer's view: a failing check's name and the
-  non-test source paths it flags, fail closed; raw output never reaches the implementer.
 - `checks` — the static-checks gate: spec resolution, per-repo discovery, and
   the containerized gate runner. Plan runs skip it entirely.
+- `toolchain` — the project's own tools, installed once per list into an image for the checks.
 - `testing` — test-only FakeAgent, FakePlannerAgent, FakeOrchestratorAgent, FakeTesterAgent,
   FakeReviewerAgent, FakeGate, fixture repo
   provider, fake issue tracker, and the explicit test-mode installer.
@@ -191,8 +190,9 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    reach only the orchestrator, the human's decision, and the event stream.
 6. `tester` — the **tester** writes, from the orchestrator's brief alone and before any
    implementation exists, the tests that would falsify a buggy implementation of it: it
-   creates, updates, and deletes test files at the paths the manifest declares as tests. Its
-   repository listing carries only those paths, so no source crosses into its session.
+   creates, updates, and deletes test files at the paths the manifest declares as tests, and
+   the tests' tool file `mise.test.toml`. Its listing carries only those paths, the names of the
+   project's tools, and the check commands, so no source crosses into its session.
    Its changed files are never its to report: the node diffs the workspace before and
    after the round (factory-managed furniture excluded) and validates the derived set
    against the declared test globs — a path outside them is never accepted and
@@ -205,8 +205,9 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    return: it ends by continuing the stopped rebase directly (the automation stages
    the resolutions), so no commit can bypass an unresolved conflict.
 7. `implementer` — the **implementer** codes from its own relayed brief, behind the information
-   barrier: every declared test path is outside its view — excluded from its listing, absent
-   from its container, and named by a gate report only as a path pointer, never as file content (see the security model). Its prompt carries
+   barrier: every declared test path and `mise.test.toml` are outside its view — excluded from its
+   listing and absent from its container (see the security model) — and it never learns the check
+   commands. It owns the project's tool file, `mise.toml`. Its prompt carries
    only the brief; the orchestrator's and tester's conversations never cross roles with it.
    Its changed files are derived from the same before/after diff — never reported — and a
    derived change at a declared test path (outside its view) escalates to the human at
@@ -244,15 +245,13 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
 12. `checks` (precommit) and `tests` (prepush) are static-check gates over the rebased commit.
     - **Repo-touched (static, no agent).** The gate checks for committed diff against `base_sha`
       (and uncommitted workspace changes). If no files are touched, checks are skipped.
-    - **Run configured checks.** Static checks are defined per repository (manual or discovered by
-      static strategies such as `npm run test/lint/typecheck`, `pytest`, `ruff`, `make lint/test`).
+    - **Run configured checks.** Static checks are defined per repository (manual or discovered
+      from the `lint`, `typecheck`, and `test` commands the project defines itself).
       The repo's saved checks for the stage run in the gate container. Failures increment the
       shared `attempts` counter (since the run began or the human last chose Continue). A failing
       report loops back to `orchestrator` alone, which reads it and delegates the next round
-      with a fresh brief. Raw output, test paths, and test names never reach a delegate; the
-      sanitized report (the failing checks and at most the non-test source paths and lines they
-      flag, failing closed) is what the human's decision sees, and the unsanitized report stays
-      with the human and the event stream.
+      with a fresh brief. Raw output never reaches a delegate; it stays with the orchestrator,
+      the human's decision, and the event stream.
     - When the shared `attempts` counter reaches `OPENFACTORY_ATTEMPTS` (default 5), an
       `escalation` node — a real phase with its own events — raises an interrupt carrying the loop's `origin` —
       `checks`, `tests`, `reviewer`, `conflicts`, `delegates`, `conflict_ignored`,
@@ -272,7 +271,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       counted. A structured role whose decision still fails its closed contract after one
       in-session correction escalates at once with origin `protocol_breach`, also uncounted.
       Continue behaves as if the human were not in the loop: every counter resets and the run
-      re-enters `orchestrator` with the already-sanitized report or the reviewer's own sections,
+      re-enters `orchestrator` with the same report or the reviewer's own sections,
       then the amended commit moves through rebase → checks → tests → reviewer again. The
       surgical exception is a violation Continue (`conflict_ignored`, `view_violation`, or
       `protocol_breach`) — only the violation flag clears, the counters keep their counts, and
@@ -426,7 +425,7 @@ All human input is an interrupt with a `kind`:
 | --- | --- | --- | --- |
 | `clarify` | any relay agent — orchestrator, tester, implementer, or reviewer — via the `clarify` node | question, `agent` (who asked), `return_to` (the asking role's node) | free-text answer, returned to the asking agent's own session |
 | `agent_question` | the planner (plan workflow's interview) | question text | free-text answer (consumed by the agent) |
-| `escalation` | the implement workflow's `escalation` node | the failing loop's `origin` (`checks`, `tests`, `setup`, `reviewer`, `conflicts`, `delegates`, `conflict_ignored`, `view_violation`, or `protocol_breach`) with its failure feedback, and the optional-note flag | choice buttons + optional note; for `setup`, a link to the preparation command |
+| `escalation` | the implement workflow's `escalation` node | the failing loop's `origin` (`checks`, `tests`, `unavailable`, `reviewer`, `conflicts`, `delegates`, `conflict_ignored`, `view_violation`, or `protocol_breach`) with its failure feedback, and the optional-note flag | choice buttons + optional note (none for `unavailable`) |
 | `plan_confirm` | the plan workflow's `confirm` node | the proposed plan, rendered as the question | choice buttons only |
 | `blocked` | any agent whose models are all at their limit, or whose account needs a sign-in | `agent`, `retry_at` (the earliest reset, or null) | continue / cancel buttons, the reset time, a link to AI accounts |
 | `pr_review` | the `pr_review` node | PR link/number, summary, branch + choices | approve+merge / reject+close / leave open buttons |
@@ -447,9 +446,8 @@ or **Cancel** (Cancel is the destructive choice), optionally beside the human's 
 the note is recorded on the interrupt and delivered to the next round when the choice is
 Continue — the human's guidance for how the role should proceed, never a substitute for the
 choice itself. A clarify never counts.
-Checks that cannot start even without the run's changes raise the same decision with the origin
-`setup`, at once and uncounted, with the choices **Try again**, **Let the agents fix it**, and
-**Cancel** (see [agents.md](agents.md)).
+Checks that Docker cannot run raise the same decision with the origin `unavailable`, at once and
+uncounted, with the choices **Try again** and **Cancel** (see [agents.md](agents.md#the-checks-gate)).
 The relay carries its own bound on the same threshold: each delegate role counts
 its completed rounds since the last commit decision, and more calls to either than the bound
 escalate with origin `delegates` — an orchestrator that never commits cannot loop the relay
@@ -529,10 +527,9 @@ The agents are untrusted. Layered controls:
     furniture and git metadata excluded), and the derived set is
     validated against the acting role's view — every path the tester changed must match a
     declared test glob, and no path the implementer changed may — on done rounds and
-    question rounds alike, failing the run loudly by name. Gate reports cross the barrier
-    only through the sanitizer (`reports`): a failing
-    check reaches the implementer as the check's name and the non-test source paths and lines
-    it flags, and the filter fails closed. Nothing one agent says is visible to another —
+    question rounds alike, failing the run loudly by name. Gate reports
+    never cross the barrier: only the orchestrator reads them, and its contract has it describe
+    a failed test to the implementer as behavior. Nothing one agent says is visible to another —
     sessions are per (run, agent), a delegate's report-back reaches only the orchestrator, and
     reviewer feedback reaches the relay as one actionable section per role.
 7. **Tool rules** — an allow-list: everything is denied, then reading, listing, and searching

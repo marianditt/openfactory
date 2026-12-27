@@ -23,6 +23,7 @@ from ..agents.base import (
     DelegateResult,
     EmitFn,
 )
+from ..agents.dossier import view_listing
 from ..config import Settings
 from ..models import (
     CommitDecision,
@@ -146,7 +147,7 @@ class FakeAgent:
         self.sent_corrections: list[str | None] = []
         self.sent_briefs: list[str | None] = []
         self.sent_tasks: list[str] = []
-        self.sent_contexts: list[str] = []
+        self.sent_views: list[str] = []
         self.sent_conflicts: list[ConflictReport | None] = []
         self.sent_feedback: list[str | None] = []
 
@@ -166,11 +167,10 @@ class FakeAgent:
         self.sent_corrections.append(inp.correction)
         self.sent_briefs.append(inp.brief)
         self.sent_tasks.append(inp.task)
-        self.sent_contexts.append(inp.repo_context)
+        self.sent_views.append(view_listing(inp.workspace, self.agent, inp.checks))
         self.sent_conflicts.append(inp.conflict_report)
         self.sent_feedback.append(inp.review_feedback)
         await self._log(emit, "Reading the repository and the brief…")
-        await self._log(emit, f"Repository context: {inp.repo_context or 'empty'}")
 
         # Raw gate reports, conflict reports, and reviewer sections never
         # reach this session. A conflict round arrives as a brief asking to
@@ -284,7 +284,6 @@ class FakePlannerAgent:
         self.sent_answers.append(inp.answer)
         self.sent_corrections.append(inp.correction)
         await self._log(emit, "Reading the repository and the idea…")
-        await self._log(emit, f"Repository context: {inp.repo_context or 'empty'}")
 
         if self.ask and not inp.answer:
             await self._log(emit, "One thing is unclear before I can plan this.")
@@ -407,7 +406,7 @@ class FakeOrchestratorAgent:
         self.sent_tasks: list[str] = []
         self.sent_answers: list[str | None] = []
         self.sent_corrections: list[str | None] = []
-        self.sent_contexts: list[str] = []
+        self.sent_views: list[str] = []
         self.sent_reports: list[str | None] = []
         self.sent_conflicts: list[ConflictReport | None] = []
         self.sent_feedback: list[str | None] = []
@@ -430,13 +429,12 @@ class FakeOrchestratorAgent:
         self.sent_tasks.append(inp.task)
         self.sent_answers.append(inp.answer)
         self.sent_corrections.append(inp.correction)
-        self.sent_contexts.append(inp.repo_context)
+        self.sent_views.append(view_listing(inp.workspace, self.agent, inp.checks))
         self.sent_reports.append(inp.check_report)
         self.sent_conflicts.append(inp.conflict_report)
         self.sent_feedback.append(inp.review_feedback)
         self.sent_delegate_results.append(inp.delegate_result)
         await self._log(emit, "Reading the repository and the round's input…")
-        await self._log(emit, f"Repository context: {inp.repo_context or 'empty'}")
 
         if self.ask and not self.asked and not inp.answer:
             self.asked = True
@@ -605,7 +603,7 @@ class FakeTesterAgent:
         self.sent_answers: list[str | None] = []
         self.sent_corrections: list[str | None] = []
         self.sent_briefs: list[str | None] = []
-        self.sent_contexts: list[str] = []
+        self.sent_views: list[str] = []
         self.sent_conflicts: list[ConflictReport | None] = []
         self.sent_feedback: list[str | None] = []
         self.saw_source: list[bool] = []
@@ -625,11 +623,10 @@ class FakeTesterAgent:
         self.sent_answers.append(inp.answer)
         self.sent_corrections.append(inp.correction)
         self.sent_briefs.append(inp.brief)
-        self.sent_contexts.append(inp.repo_context)
+        self.sent_views.append(view_listing(inp.workspace, self.agent, inp.checks))
         self.sent_conflicts.append(inp.conflict_report)
         self.sent_feedback.append(inp.review_feedback)
         await self._log(emit, "Reading the declared test paths and the brief…")
-        await self._log(emit, f"Repository context: {inp.repo_context or 'empty'}")
 
         assert inp.check_report is None
         assert inp.conflict_report is None
@@ -746,7 +743,7 @@ class FakeReviewerAgent:
         self.sent_corrections: list[str | None] = []
         self.sent_briefs: list[str | None] = []
         self.sent_diffs: list[str | None] = []
-        self.sent_contexts: list[str] = []
+        self.sent_views: list[str] = []
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
         await emit("log", message, {"stream": "agent", **data})
@@ -764,9 +761,8 @@ class FakeReviewerAgent:
         self.sent_corrections.append(inp.correction)
         self.sent_briefs.append(inp.brief)
         self.sent_diffs.append(inp.diff)
-        self.sent_contexts.append(inp.repo_context)
+        self.sent_views.append(view_listing(inp.workspace, self.agent, inp.checks))
         await self._log(emit, "Reading the change against the authoritative prompt…")
-        await self._log(emit, f"Repository context: {inp.repo_context or 'empty'}")
 
         assert inp.check_report is None
         assert inp.conflict_report is None

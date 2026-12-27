@@ -26,13 +26,14 @@ Checks come from two places:
    a stage, for multi-language repos. With no saved repository config,
    these are the whole gate.
 
-An optional per-repository setup command can install dependencies before
-checks. Setup and each check run in separate containers, but one round's
-containers share the staged copy and a home directory. Dependencies, and the
-tools and runtimes that package managers download into the home (uv's Python
-versions, Go toolchains), are therefore visible to the round's checks, and
-only to them. The image ships the package managers and build tools: its root
-filesystem is read-only. With Docker-in-docker enabled, every gate round
+The project's tools come first: what `mise.toml` and `mise.test.toml` declare
+is installed once into an image (see `openfactory.toolchain`), and everything
+else runs in it. An optional per-repository setup command can then install
+dependencies. Setup and each check run in separate containers, but one round's
+containers share the staged copy and a home directory, so whatever setup
+downloads is visible to the round's checks, and only to them. Tools that
+cannot be installed and a setup that fails are failed checks: the agents own
+the files behind both. With Docker-in-docker enabled, every gate round
 also gets a throwaway privileged `docker:dind` sidecar, so e2e suites can
 run containers without the gate ever reaching the host daemon.
 """
@@ -44,6 +45,7 @@ import json
 import logging
 import re
 import shutil
+import tomllib
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,7 +53,10 @@ from typing import Protocol
 
 from .config import Settings
 from .models import CheckSpec
-from .sandbox import DindSidecar, DockerSandbox, SandboxError
+from .paths import SOURCE_TOOLS
+from .sandbox import DindSidecar, DockerSandbox, SandboxError, SandboxTimeout
+from .sandbox.docker import docker_failed
+from .toolchain import ToolsError, tools_image
 
 logger = logging.getLogger(__name__)
 
@@ -80,9 +85,9 @@ class CheckResult:
 @dataclass
 class GateOutcome:
     results: list[CheckResult]
-    # False when no check could start: the setup command or the round's
-    # Docker daemon failed, and `results` holds that one failure.
-    prepared: bool = True
+    # Docker could not run the checks, so the results say nothing about the
+    # project; the last one holds the reason.
+    unavailable: bool = False
 
     @property
     def passed(self) -> bool:
@@ -121,90 +126,58 @@ class GateRunner(Protocol):
     ) -> GateOutcome:
         """Run every check; collect per-check results without early exit.
 
-        `setup_command` (when set) runs once, before the checks. When it
-        fails, no check runs and the outcome is not `prepared`.
+        The project's tools are installed first, then `setup_command` (when
+        set) runs once. When either fails, no check runs.
         """
 
 
 # ── discovery ────────────────────────────────────────────────────────────────
 
-
-def _has_ruff_config(workspace: Path) -> bool:
-    if any((workspace / name).is_file() for name in ("ruff.toml", ".ruff.toml")):
-        return True
-    pyproject = workspace / "pyproject.toml"
-    if not pyproject.is_file():
-        return False
-    try:
-        text = pyproject.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-    return re.search(r"^\[tool\.ruff", text, re.MULTILINE) is not None
+# Where a project names its own commands, whatever its language.
+COMMAND_FILES = ("Makefile", "package.json", SOURCE_TOOLS)
+# The names every ecosystem uses for them, and when the gate runs each.
+_CONVENTIONS = {"lint": PRECOMMIT, "typecheck": PRECOMMIT, "test": PREPUSH}
 
 
-def _makefile_targets(workspace: Path) -> set[str]:
-    makefile = workspace / "Makefile"
-    if not makefile.is_file():
-        return set()
-    try:
-        text = makefile.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return set()
+def _make_targets(text: str) -> set[str]:
     return set(re.findall(r"^([a-zA-Z0-9_.-]+):", text, re.MULTILINE))
 
 
-def _npm_scripts(workspace: Path) -> dict[str, str]:
-    package_json = workspace / "package.json"
-    if not package_json.is_file():
-        return {}
-    try:
-        payload = json.loads(package_json.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    scripts = payload.get("scripts")
-    return scripts if isinstance(scripts, dict) else {}
+def _npm_scripts(text: str) -> set[str]:
+    return set(json.loads(text).get("scripts") or {})
 
 
-def discover_checks(workspace: Path) -> list[CheckSpec]:
-    """Best-effort checks derived from the repository itself.
+def _mise_tasks(text: str) -> set[str]:
+    return set(tomllib.loads(text).get("tasks") or {})
 
-    Only conventions whose tooling ships in the sandbox image are proposed.
-    Explicitly configured checks override any of these by name.
+
+def discover_checks(files: dict[str, str]) -> list[CheckSpec]:
+    """The checks a project already names itself, from its `COMMAND_FILES`.
+
+    Only commands the project defines are proposed, never a tool it might
+    use: OpenFactory does not know what a project is built with.
     """
     specs: list[CheckSpec] = []
-
-    if _has_ruff_config(workspace):
-        specs.append(CheckSpec(name="ruff-lint", command="ruff check ."))
-        specs.append(
-            CheckSpec(name="ruff-format", command="ruff format --check .")
-        )
-
-    targets = _makefile_targets(workspace)
-    if "lint" in targets:
-        specs.append(CheckSpec(name="make-lint", command="make lint"))
-    if "test" in targets:
-        specs.append(CheckSpec(name="make-test", command="make test", stage=PREPUSH))
-
-    scripts = _npm_scripts(workspace)
-    if "lint" in scripts:
-        specs.append(CheckSpec(name="npm-lint", command="npm run lint"))
-    if "typecheck" in scripts:
-        specs.append(CheckSpec(name="npm-typecheck", command="npm run typecheck"))
-
-    has_tests = (workspace / "tests").is_dir() or bool(
-        list(workspace.glob("test_*.py"))
-    )
-    if has_tests:
-        specs.append(
-            CheckSpec(name="pytest", command="python3 -m pytest -q", stage=PREPUSH)
-        )
-
+    for file, runner, commands in (
+        ("Makefile", "make", _make_targets),
+        ("package.json", "npm run", _npm_scripts),
+        (SOURCE_TOOLS, "mise run", _mise_tasks),
+    ):
+        try:
+            defined = commands(files.get(file, ""))
+        except (AttributeError, TypeError, ValueError):
+            # Absent, or not the file its name promises.
+            continue
+        specs += [
+            CheckSpec(name=f"{runner.split()[0]}-{name}", command=f"{runner} {name}", stage=stage)
+            for name, stage in _CONVENTIONS.items()
+            if name in defined
+        ]
     return specs
 
 
 def resolve_checks(
     settings: Settings,
-    workspace: Path,  # noqa: ARG001 - interface signature
     stage: str,
     repo_checks: list[CheckSpec] | None = None,
 ) -> list[CheckSpec]:
@@ -220,6 +193,12 @@ def resolve_checks(
 
 
 # ── gate runners ─────────────────────────────────────────────────────────────
+
+
+# `mise exec` puts the declared tools and their environment in reach. Exit code
+# 125 is how Docker says that it could not start a container. A check can end
+# with it too, when it uses Docker itself, and must not be mistaken for that.
+_RUN_CHECK = 'mise exec -- bash -c "$1"; code=$?; exit $((code == 125 ? 1 : code))'
 
 
 class DockerGate:
@@ -310,51 +289,30 @@ class DockerGate:
         dind = None
         docker_env: dict[str, str] = {}
         try:
+            image = await self._install_tools(round_dir, run_id, emit)
             if self.settings.checks_dind:
                 # One nested daemon per round: e2e suites get a real Docker
                 # without the gate ever touching the host daemon.
                 dind = self._dind_factory(self.settings, run_id, data_dir=round_dir / "docker")
-                try:
-                    docker_env["DOCKER_HOST"] = await dind.start()
-                except SandboxError as exc:
-                    await emit("log", str(exc), {"stream": "checks", "check": "docker"})
-                    return GateOutcome(
-                        results=[
-                            CheckResult(
-                                "docker", "docker-in-docker sidecar", passed=False, output=str(exc)
-                            )
-                        ],
-                        prepared=False,
-                    )
+                docker_env["DOCKER_HOST"] = await dind.start()
             if setup_command:
+                # Once per round, apart from the checks, so that setup noise
+                # never mixes into their output.
                 await emit(
                     "log",
                     "Running checks setup",
                     {"stream": "checks", "command": setup_command},
                 )
-                # Once per round, apart from the checks, so that setup noise
-                # never mixes into their output.
-                setup_result = await self._run_one(
-                    round_dir,
-                    CheckSpec(name="setup", command=setup_command),
-                    run_id,
-                    extra_env=docker_env,
-                )
-                if setup_result.output:
-                    for line in setup_result.output.splitlines()[-20:]:
-                        await emit("log", line, {"stream": "checks", "check": "setup"})
-                if not setup_result.passed:
-                    await emit(
-                        "log",
-                        "Setup failed; checks were not run.",
-                        {"stream": "checks", "check": "setup"},
-                    )
-                    return GateOutcome(results=[setup_result], prepared=False)
+                setup = CheckSpec(name="setup", command=setup_command)
+                result = await self._run_one(round_dir, setup, run_id, image, docker_env)
+                await self._emit_output(emit, result, 20)
                 await emit(
                     "log",
-                    "Setup finished.",
+                    "Setup finished." if result.passed else "Setup failed; checks were not run.",
                     {"stream": "checks", "check": "setup"},
                 )
+                if not result.passed:
+                    return GateOutcome(results=[result])
 
             for check in checks:
                 await emit(
@@ -362,14 +320,18 @@ class DockerGate:
                     f"Running check: {check.name}",
                     {"stream": "checks", "check": check.name, "command": check.command},
                 )
-                result = await self._run_one(round_dir, check, run_id, extra_env=docker_env)
-                if result.output:
-                    for line in result.output.splitlines()[-40:]:
-                        await emit(
-                            "log", line, {"stream": "checks", "check": check.name}
-                        )
+                result = await self._run_one(round_dir, check, run_id, image, docker_env)
+                await self._emit_output(emit, result, 40)
                 results.append(result)
             return GateOutcome(results=results)
+        except ToolsError as exc:
+            failure = CheckResult("tools", "install-tools", passed=False, output=str(exc))
+            await self._emit_output(emit, failure, 40)
+            return GateOutcome(results=[failure])
+        except SandboxError as exc:
+            failure = CheckResult("docker", "docker", passed=False, output=str(exc))
+            await self._emit_output(emit, failure, 40)
+            return GateOutcome(results=[*results, failure], unavailable=True)
         finally:
             # Every path — passed, failed, sandbox error, container timeout —
             # ends here; a crashed backend is covered by the boot sweep.
@@ -377,16 +339,30 @@ class DockerGate:
                 await dind.stop()
             await self._remove_round(round_dir)
 
+    async def _install_tools(self, round_dir: Path, run_id: str, emit) -> str:
+        """The image this round runs in, with the project's tools."""
+        await emit("log", "Preparing the project's tools; a new list takes a few minutes", {"stream": "checks", "check": "tools"})
+        try:
+            return await tools_image(
+                self.sandbox, round_dir / "workspace", round_dir / "tools", run_id
+            )
+        except SandboxTimeout as exc:
+            raise ToolsError(str(exc)) from exc
+
+    @staticmethod
+    async def _emit_output(emit, result: CheckResult, lines: int) -> None:
+        for line in result.output.splitlines()[-lines:]:
+            await emit("log", line, {"stream": "checks", "check": result.name})
+
     async def _run_one(
         self,
         round_dir: Path,
         check: CheckSpec,
         run_id: str,
-        *,
-        extra_env: dict[str, str] | None = None,
+        image: str,
+        extra_env: dict[str, str],
     ) -> CheckResult:
-        # `bash -lc` gives repo commands a normal PATH; the image ships bash.
-        command = ["bash", "-lc", check.command]
+        command = ["bash", "-c", _RUN_CHECK, "check", check.command]
         name = re.sub(r"[^a-zA-Z0-9_.-]", "-", f"openfactory-gate-{run_id}-{check.name}")
         name = f"{name[:52]}-{uuid.uuid4().hex[:8]}"
         try:
@@ -395,13 +371,16 @@ class DockerGate:
                 command,
                 run_id=run_id,
                 role="checks",
+                image=image,
                 labels={"openfactory.role": "gate"},
                 name=name,
                 volumes=[(str(self.settings.host_path_for(round_dir / "home")), "/home/agent")],
                 extra_env=extra_env,
             )
-        except SandboxError as exc:
+        except SandboxTimeout as exc:
             return CheckResult(check.name, check.command, passed=False, output=str(exc))
+        if docker_failed(outcome):
+            raise SandboxError(outcome.stderr.strip())
         output = (outcome.stdout + outcome.stderr).strip()
         return CheckResult(
             check.name, check.command, passed=outcome.returncode == 0, output=output

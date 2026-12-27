@@ -23,6 +23,8 @@ OpenFactory, start with the [README](README.md).
 | git | Of course |
 
 The cockpit image pins `pnpm@12.8.2`; for local work use a recent pnpm (`npm install -g pnpm`).
+The root `mise.toml` declares these tools for the checks; with [mise](https://mise.jdx.dev),
+`mise install` sets them up on your machine too.
 The **test factory** (deterministic agent + fixture repository) needs no AI account and no Docker
 sandbox, so you can do most backend work with only Python and `uv`. It is opt-in and never part of
 a production configuration.
@@ -42,8 +44,8 @@ src/backend/       Python control plane
     egress.py       the agents' host filter
     views.py        role-specific workspace projections built from the manifest
     layout.py       the apps: layout contract — parsing, validation, classification
-    reports.py      gate reports reduced to the implementer's view (fail closed)
     checks.py       the static-checks gate: specs, discovery, containerized runner
+    toolchain.py    the project's declared tools, installed once per list into an image
     testing/        test-only fake relay + planner agents, fixture provider, installer
     connectors/     repo providers, issue trackers, plugin loader
     sandbox/        hardened Docker invocation
@@ -65,7 +67,7 @@ src/frontend/      React + TypeScript cockpit (pnpm project)
     hooks/          TanStack Query + SSE
     lib/            API client, types, pipeline specs, formatting
 docker/agent/         the minimal agent sandbox image and its bulk file tool
-docker/checks/        the checks (gate) toolchain sandbox image
+docker/checks/        the checks (gate) sandbox image, without any language
 fixtures/           Fixture repo used only by the test factory
 docs/               Architecture, API, agents, AI accounts, cockpit, ADRs
 scripts/            Installer, demo, smoke test, sandbox verification

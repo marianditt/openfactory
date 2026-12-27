@@ -68,7 +68,6 @@ async def _git(
     token: str | None = None,
     git_dir: Path | None = None,
     work_tree: Path | None = None,
-    index: Path | None = None,
 ) -> str:
     home = home or (cwd / ".git-home")
     home.mkdir(parents=True, exist_ok=True)
@@ -98,7 +97,6 @@ async def _git(
             "PATH": "/usr/local/bin:/usr/bin:/bin",
             "HOME": str(home),
             "GIT_TERMINAL_PROMPT": "0",
-            **({"GIT_INDEX_FILE": str(index)} if index else {}),
         },
     )
     stdout, stderr = await process.communicate()
@@ -305,8 +303,8 @@ class RepoProvider(Protocol):
     async def diff(self, workspace: Path, base_sha: str | None = None) -> tuple[str, list[str]]:
         """Return `(unified diff, changed file paths)` for the whole run."""
 
-    async def export_tree(self, workspace: Path, commit: str, target: Path) -> None:
-        """Write a commit's files to `target`, leaving the workspace alone."""
+    async def root_files(self, repo_ref: str | None, names: tuple[str, ...]) -> dict[str, str]:
+        """Those of the named files that the base branch has at its root."""
 
     async def has_uncommitted_changes(self, workspace: Path) -> bool:
         """Whether the workspace has uncommitted/staged/untracked changes."""
@@ -477,14 +475,12 @@ class DirectoryRepoProvider:
         files = [line for line in names.splitlines() if line.strip()]
         return diff, files
 
-    async def export_tree(self, workspace: Path, commit: str, target: Path) -> None:
-        home = self.settings.workspaces_dir / ".git-home"
-        # An index of its own, beside the target: the run's must not change.
-        index = target.with_name(f"{target.name}.index")
-        await _git(workspace, "read-tree", commit, home=home, index=index)
-        await _git(
-            workspace, "checkout-index", "--all", f"--prefix={target}/", home=home, index=index
-        )
+    async def root_files(self, repo_ref: str | None, names: tuple[str, ...]) -> dict[str, str]:  # noqa: ARG002 - interface signature
+        return {
+            name: (self.source / name).read_text(encoding="utf-8", errors="replace")
+            for name in names
+            if (self.source / name).is_file()
+        }
 
     async def has_uncommitted_changes(self, workspace: Path) -> bool:
         home = self.settings.workspaces_dir / ".git-home"
@@ -595,9 +591,7 @@ class GitHubRepoProvider:
         """Git metadata for a run lives outside the sandbox-mounted workspace."""
         return self.settings.git_dirs_dir / f"{workspace.name}.git"
 
-    async def _wgit(
-        self, workspace: Path, *args: str, token: str | None = None, index: Path | None = None
-    ) -> str:
+    async def _wgit(self, workspace: Path, *args: str, token: str | None = None) -> str:
         """Backend git against a workspace, addressing the git dir explicitly."""
         return await _git(
             workspace,
@@ -606,7 +600,6 @@ class GitHubRepoProvider:
             token=token,
             git_dir=self._git_dir(workspace),
             work_tree=workspace,
-            index=index,
         )
 
     async def _branch(self, workspace: Path) -> str:
@@ -1112,13 +1105,16 @@ class GitHubRepoProvider:
         names = await self._wgit(workspace, "diff", "--name-only", base, "HEAD")
         return diff, [line for line in names.splitlines() if line.strip()]
 
-    async def export_tree(self, workspace: Path, commit: str, target: Path) -> None:
-        # An index of its own, beside the target: the run's must not change.
-        index = target.with_name(f"{target.name}.index")
-        await self._wgit(workspace, "read-tree", commit, index=index)
-        await self._wgit(
-            workspace, "checkout-index", "--all", f"--prefix={target}/", index=index
+    async def root_files(self, repo_ref: str | None, names: tuple[str, ...]) -> dict[str, str]:
+        mirror = await self._ensure_mirror(self._ref(repo_ref))
+        branch = self.settings.repo_default_branch or await self._default_branch(mirror)
+        listed = await _git(
+            mirror, "ls-tree", "--name-only", branch, *names, home=self._mirror_home
         )
+        return {
+            name: await _git(mirror, "show", f"{branch}:{name}", home=self._mirror_home)
+            for name in listed.splitlines()
+        }
 
     async def has_uncommitted_changes(self, workspace: Path) -> bool:
         status = await self._wgit(workspace, "status", "--porcelain")

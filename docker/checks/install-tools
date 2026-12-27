@@ -1,0 +1,13 @@
+#!/bin/bash
+# Install what /workspace/mise.toml and /workspace/mise.test.toml declare.
+# Runs as root in a container of its own, which then becomes the image that
+# the project's checks run in.
+set -euo pipefail
+
+export HOME=/root MISE_CARGO_HOME=/opt/tools/cargo
+unset NPM_CONFIG_PREFIX
+
+mise bootstrap --only packages
+mise install
+
+rm -rf /root/.cache /var/lib/apt/lists/*

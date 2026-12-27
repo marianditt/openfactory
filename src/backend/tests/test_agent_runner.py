@@ -128,7 +128,7 @@ class Fixture:
 
     async def send(self, **fields):
         request = AgentSend(
-            task="Raise x", brief="Raise x.", workspace=self.workspace, repo_context="",
+            task="Raise x", brief="Raise x.", workspace=self.workspace,
             run_id="run_1", **fields
         )
         return await self.agent.send(request=request, emit=self.emit)

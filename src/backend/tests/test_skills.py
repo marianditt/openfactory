@@ -13,7 +13,6 @@ def test_default_implementer_skill_sets_the_factory_policy() -> None:
     assert "Do **not** run static checks" in AGENT_SKILLS[AgentRole.IMPLEMENTER]
     assert "The tests are the tester's" in skill
     assert "outside your view" in skill
-    assert "Naming a declared test path as a pointer is fine" in skill
     assert "OPENFACTORY_RESULT:" in AGENT_SKILLS[AgentRole.IMPLEMENTER]
 
 
@@ -128,3 +127,16 @@ def test_no_skill_names_a_harness_provider_or_model() -> None:
     names = r"opencode|claude|anthropic|openai|\bgo\b plan|big.pickle|opus|sonnet|haiku|gpt"
     for role, skill in AGENT_SKILLS.items():
         assert not re.search(names, skill + AGENT_DESCRIPTIONS[role], re.IGNORECASE)
+
+
+def test_each_delegate_manages_its_own_tools_and_accepts_no_license() -> None:
+    skills = {role: " ".join(AGENT_SKILLS[role].split()) for role in AGENT_SKILLS}
+    implementer, tester = skills[AgentRole.IMPLEMENTER], skills[AgentRole.TESTER]
+
+    assert "`mise.toml` at the repository root" in implementer
+    assert "`mise.test.toml` at the repository root" in tester
+    for skill in (implementer, tester):
+        assert "Never accept a license for the human" in skill
+    # The implementer is never told that the tests have a tool file.
+    assert "mise.test.toml" not in implementer
+    assert "Never name the test" in skills[AgentRole.ORCHESTRATOR]

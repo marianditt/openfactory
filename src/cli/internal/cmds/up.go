@@ -145,7 +145,7 @@ func activationHint(firstBoot bool) string {
 
 // ensureDevSandboxImage builds one role's sandbox image from the checkout so
 // dev runs the current toolchain: docker/agent (the agents' minimal image)
-// or docker/checks (the gate's repo toolchain).
+// or docker/checks (the checks' language-neutral image).
 func ensureDevSandboxImage(resolved statedir.Resolved, role, image string) error {
 	context := filepath.Join(resolved.Checkout, "docker", role)
 	if _, err := os.Stat(filepath.Join(context, "Dockerfile")); err != nil {

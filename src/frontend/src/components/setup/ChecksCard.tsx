@@ -65,11 +65,11 @@ export function ChecksCard({ repo }: { repo: string | null }) {
             id="checks-setup"
             value={setupCommand}
             onChange={(e) => { setSetupCommand(e.target.value); setDirty(true); }}
-            placeholder="uv sync --all-extras && cd src/frontend && pnpm install --frozen-lockfile"
+            placeholder="make install"
             rows={3}
             className="w-full rounded-lg border border-midnight-600/70 bg-midnight-900/80 p-2 font-mono text-xs text-ink placeholder:text-ink-faint"
           />
-          <p className="text-xs text-ink-faint">Runs before every check, for example to install dependencies. Files it creates must be ignored by Git.</p>
+          <p className="text-xs text-ink-faint">Runs once before the checks, for example to install dependencies. Languages and tools need no command: the agents list them in your project, and OpenFactory installs them.</p>
         </div>
 
         {checksQuery.isLoading && <p className="text-xs text-ink-faint">Loading checks…</p>}
@@ -86,7 +86,7 @@ export function ChecksCard({ repo }: { repo: string | null }) {
             rows.map((row, index) => (
               <div key={row.rowId} className="grid gap-2 rounded-lg border border-midnight-700/50 bg-midnight-950/40 p-2.5 sm:grid-cols-[160px_1fr_150px_40px] sm:items-center">
                 <Input value={row.name} onChange={(e) => update(index, { name: e.target.value })} placeholder="name" className="font-mono text-xs" />
-                <Input value={row.command} onChange={(e) => update(index, { command: e.target.value })} placeholder="command (e.g. npm run test)" className="font-mono text-xs" />
+                <Input value={row.command} onChange={(e) => update(index, { command: e.target.value })} placeholder="command (e.g. make test)" className="font-mono text-xs" />
                 <select aria-label="When it runs" value={row.stage} onChange={(e) => update(index, { stage: e.target.value as RepoCheck["stage"] })} className="h-9 rounded-lg border border-midnight-600/70 bg-midnight-900/80 px-2 text-xs text-ink">
                   <option value="precommit">First</option>
                   <option value="prepush">After the others</option>

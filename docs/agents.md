@@ -94,9 +94,8 @@ the exact `OPENFACTORY_RESULT:` shapes last. Concretely:
   implementer's own contracts, verbatim — and reads one before relaying to that role;
   the reviewer is a black box in both directions and its contract never crosses out.
 - **Role views** — the implementer learns the tests are the tester's: every declared
-  test path is outside its view, never to be read or written (naming one as a
-  pointer is fine). The tester
-  learns the reverse: it writes only at the declared test paths, and the source is
+  test path and `mise.test.toml` are outside its view, never to be read or written. The tester
+  learns the reverse: it writes only there, and the source is
   deliberately absent from its view. The orchestrator, reviewer, and planner read the
   full repository — every role's listing is recomputed from
   the live workspace on every round, so they see every change — and the read-only
@@ -226,42 +225,41 @@ crash left behind and keeps the conversations of runs that can still continue.
 ## The checks gate
 
 After the run's single commit is rebased onto the latest base, the graph runs the configured
-**static checks** in a gate container — the toolchain image (`openfactory-gate`) with the workspace
-mounted, but no login and no conversation. Commands run with `bash -lc`; the image must contain
-the toolchain (it ships `ruff`-ready Python, `pytest`, `uv`, `git`, `ripgrep`, Node/`pnpm`, Go, and
-the Docker CLI with the compose plugin). Every gate round also gets a throwaway privileged
-`docker:dind` sidecar, so e2e suites can build images and run containers via
-`DOCKER_HOST` without the gate ever touching the host daemon.
+**static checks** in containers of their own: with a copy of the workspace, but no login and no
+conversation. Every gate round also gets a throwaway privileged `docker:dind` sidecar, so e2e
+suites can build images and run containers via `DOCKER_HOST` without the gate ever touching the
+host daemon.
 
 - **precommit** (`checks` phase) runs on the rebased commit — lint, format, typecheck.
 - **prepush** (`tests` phase) runs after `checks` on the same commit — heavyweight suites.
 
-Setup and each check run in separate containers. The containers of one round share the staged
-workspace copy and a home directory; both start fresh and are discarded with the round. An
-optional per-repo `setup_command` runs once before the checks, and what it installs in either
-place is visible to them: dependencies, but also runtimes that a package manager downloads,
-such as the Python version `uv` picks for the project. System packages must ship in the image,
-whose root filesystem is read-only.
+A round has three steps:
 
-When setup fails, no check runs, and the gate tries it once more on the project without the
-run's changes. If it works there, the change broke it, and it is a failed gate like any other.
-If it fails there too, the agents are not at fault: the run asks the user at once (`origin`
-`setup`), and no attempt is counted. **Try again** goes back through the rebase, so a repair on
-the main branch is picked up; **Let the agents fix it** makes it their failed gate for the rest
-of the run.
+1. **Tools.** What the project declares is installed, once per list ([below](#the-projects-tools)).
+2. **Setup.** An optional per-repo `setup_command` runs once, usually to install dependencies.
+3. **Checks.** Each check runs in a container of its own.
+
+The containers of one round share the staged workspace copy and a home directory; both start
+fresh and are discarded with the round. What setup installs in either place is visible to the
+checks. The root filesystem is read-only.
+
+Tools that cannot be installed and a setup that fails are failed gates like any other: the agents
+own the files behind both. Only when Docker itself cannot run the checks are they not at fault.
+The run then asks the user at once (`origin` `unavailable`), and no attempt is counted. **Try
+again** goes back through the rebase.
 
 A failed gate loops back to `orchestrator`: the raw report reaches only the orchestrator,
 the human's decision, and the event stream. The orchestrator relays a fresh brief to the
 delegate that should fix it, and the rounds amend the single run commit, re-rebase and
 re-run both gates. Every check runs (no early exit); failures are aggregated into a short
 report for the human's escalation decision. Raw output and file content never
-reach a delegate — only the orchestrator's brief does, and it may name paths as
-pointers.
+reach a delegate — only the orchestrator's brief does. It describes a failed test to the
+implementer as behavior, expected and actual, and never names the test.
 
 Failed gates, reviewer rejections, and stopped rebases all spend one attempt on the shared
 `OPENFACTORY_ATTEMPTS` counter (default 5); a clarifying question never does. When the bound
 is reached, the `escalation` node pauses on an `escalation` interrupt whose payload names
-the failing loop's `origin` — `checks`, `tests`, `setup`, `reviewer`, `conflicts`, `delegates`,
+the failing loop's `origin` — `checks`, `tests`, `unavailable`, `reviewer`, `conflicts`, `delegates`,
 `conflict_ignored`, `view_violation`, or `protocol_breach` — and offers
 **Continue** (resetting every counter and re-entering `orchestrator` with the same failure
 context) or **Cancel** (which ends the run as `cancelled`), optionally beside the human's
@@ -278,14 +276,61 @@ that still cannot produce a valid decision after its in-session correction escal
 origin `protocol_breach`, also uncounted; its Continue clears only the breach flag and
 returns to that role (`orchestrator` or `reviewer`) with the human's note.
 
-Where the checks come from (the repository's saved config first, by name):
+### The project's tools
+
+OpenFactory knows no language. The image of the checks (`docker/checks`) has only what every
+project needs: Ubuntu 24.04 with Git, make, a C and C++ compiler, curl, the Docker client, and
+[mise](https://mise.jdx.dev), which installs the rest. A project declares its tools and system
+packages in two files at its root:
+
+| File | Declares | Owner |
+| --- | --- | --- |
+| `mise.toml` | what the project is built and run with | implementer |
+| `mise.test.toml` | what only its tests need | tester |
+
+```toml
+[tools]
+node = "24"
+"npm:typescript" = "5"
+
+[bootstrap.packages]
+"apt:libusb-1.0-0-dev" = "latest"
+```
+
+Users do not have to write them: when a project has none, the orchestrator has the implementer
+create it. The files are part of the change, so they are reviewed and merged like code.
+
+- **Installed once.** The first round with a new list runs `install-tools` as root in a container
+  that sees only the two files, and saves the result as the image `openfactory-tools:<hash>`.
+  The hash covers both files and the base image. The newest five images are kept.
+- **Isolated.** Another list is another image. A run that changes the tools affects no other run
+  until its change is merged.
+- **Nothing on the side.** Checks run with `mise exec` and never install a missing tool. A tool
+  that nobody declared is "command not found".
+- **Versions.** A list is installed again only when it changes, so `latest` means the latest at
+  that time.
+- **Licenses.** Agents never accept a license for the user. They ask first.
+
+Each role knows what it needs, and no more:
+
+| Role | `mise.toml` | `mise.test.toml` | Check commands |
+| --- | --- | --- | --- |
+| Orchestrator, reviewer | reads | reads | sees |
+| Implementer | changes | hidden | hidden |
+| Tester | names and versions only | changes | sees |
+
+The check commands and the setup command are the user's. No agent can change them.
+
+### Where the checks come from
+
+The repository's saved config comes first:
 
 1. The repository's saved checks (edited or discovered in the cockpit).
 2. `checks:` in `openfactory.yaml` (or `OPENFACTORY_CHECKS`) — named entries with a stage, for
    multi-language repos; with no saved repository config these are the whole gate.
-3. Per-repo discovery through the same cockpit: ruff config → `ruff check .` and
-   `ruff format --check .`; `Makefile` `lint:`/`test:` targets; `package.json` `lint`/`typecheck`
-   scripts; a `tests/` directory → `python3 -m pytest -q` (prepush).
+3. **Find checks** in the cockpit proposes the `lint`, `typecheck`, and `test` commands that the
+   repository's base branch defines itself: `Makefile` targets, `package.json` scripts, and
+   `mise.toml` tasks. `test` runs at prepush.
 
 Nothing configured — the default — means no checks are executed.
 
@@ -311,9 +356,9 @@ The image is minimal: no shell, no Node, no Python. `HTTPS_PROXY` leads to the b
 filter (`egress.py`). It tunnels TLS to the hosts the adapters list and refuses everything else.
 It cannot read the traffic.
 
-Gate containers use the same shape with `openfactory.role=gate`, the toolchain image, the
+Gate containers use the same shape with `openfactory.role=gate`, the project's tools image, the
 `openfactory-gate` network with internet access, roomier limits, an executable `/tmp`, and
-`bash -lc <check>`. They hold no login. Each gate round has its own `docker:dind` container.
+the check wrapped in `mise exec`. They hold no login. Each gate round has its own `docker:dind` container.
 
 Bind sources must be **host** paths. When the backend runs in a container,
 `OPENFACTORY_HOST_WORKSPACES_DIR` and `OPENFACTORY_HOST_AGENTS_DIR` translate them.

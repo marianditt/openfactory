@@ -33,20 +33,6 @@ class RunState(TypedDict, total=False):
     repo: str | None
     issue: str | None
     workspace: str
-    repo_context: str | None
-    # The same listing with every declared test path removed — the
-    # implementer's view. The code and conflict rounds carry this one;
-    # the full `repo_context` stays with the read-only roles that keep
-    # the full view, and no declared test path ever reaches the
-    # implementer's session through either.
-    repo_context_blind: str | None
-    # The tester's listing: the declared test paths alone, plus the
-    # scaffold directories its globs are anchored under — no source, no
-    # README, nothing else. The tester node carries this one; the
-    # orchestrator's brief, never an implementation, is what its tests
-    # are written against, so nothing outside the declared test paths
-    # ever reaches the tester's session through it.
-    repo_context_tests: str | None
     # The selected issue's full text, pulled by `prepare` with the
     # backend-owned token. When set, it — not the short task label — is the
     # agent prompt: selecting an issue is a dispatch entry point, and the
@@ -112,12 +98,9 @@ class RunState(TypedDict, total=False):
     # human's escalation decision, and the event stream see this raw report.
     check_report: str | None
     check_stage: str | None
-    # The checks could not start, even without the run's changes: the report
-    # goes to the human instead of the orchestrator.
-    setup_broken: bool
-    # The human handed that problem to the agents; from then on it is a
-    # failed gate like any other.
-    setup_delegated: bool
+    # Docker could not run the checks: the report goes to the human instead
+    # of the orchestrator.
+    checks_unavailable: bool
     # A stopped rebase's conflict report, waiting for the orchestrator to
     # decide which delegate resolves it.
     conflict_report: ConflictReport | None

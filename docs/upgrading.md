@@ -1,5 +1,27 @@
 # Upgrading
 
+## To the release with project tools
+
+The image of the checks no longer contains Python, Node, or Go. Each project declares its tools in
+its own `mise.toml`, and OpenFactory installs them. See
+[the project's tools](agents.md#the-projects-tools).
+
+**What you do**
+
+- Nothing, usually. When a repository has no `mise.toml`, the next run's agents write it as part
+  of their change. To keep it out of an unrelated change, start a run for it first: "Declare this
+  project's tools in `mise.toml`."
+- If you use your own image in `OPENFACTORY_CHECKS_IMAGE`, base it on the new
+  `ghcr.io/marianditt/openfactory-gate`, or remove the setting and declare the tools instead.
+
+**What changes**
+
+- The first checks after a change to the tools take a few minutes longer. Later ones reuse them.
+- Failed preparation commands go to the agents. A run asks you only when Docker cannot run the
+  checks.
+- **Find checks** proposes only commands the repository defines itself, also before the first run.
+- A repository provider plugin must implement `root_files` and no longer needs `export_tree`.
+
 ## To the release with AI accounts
 
 This release changes how agents reach their models. Upgrade as usual, then sign in once.

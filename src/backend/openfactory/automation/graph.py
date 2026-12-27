@@ -123,7 +123,6 @@ so restarts, interrupts, and idle waits are harmless.
 from __future__ import annotations
 
 import functools
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -145,7 +144,7 @@ from ..agents.base import (
     DelegateResult,
 )
 from ..agents.dossier import append_outbox_facts
-from ..checks import GATE_STAGE_DIR, PRECOMMIT, PREPUSH, GateRunner, resolve_checks
+from ..checks import PRECOMMIT, PREPUSH, GateRunner, resolve_checks
 from ..config import Settings
 from ..connectors.github import issue_number
 from ..connectors.repos import RebaseResult, RepoProvider, get_repo_provider
@@ -156,8 +155,7 @@ from ..models import (
     GATE_CHOICES,
     GATE_CONTINUE,
     GATE_DESTRUCTIVE,
-    SETUP_DELEGATE,
-    SETUP_RETRY,
+    GATE_RETRY,
     CheckSpec,
     EscalationOrigin,
     ProtocolBreach,
@@ -167,9 +165,7 @@ from ..store import Store
 from ..views import (
     inventory,
     inventory_changes,
-    repo_listing,
     role_view,
-    tester_listing,
 )
 from .state import RunState
 
@@ -421,6 +417,16 @@ def build_graph(deps: GraphDeps, checkpointer):
     def provider_for(state: RunState) -> RepoProvider:
         return get_repo_provider(settings, state.get("repo"))
 
+    async def every_check(state: RunState) -> list[CheckSpec]:
+        """The commands of both gate stages, setup first, in running order."""
+        repo_checks, setup_command = await _load_repo_checks(store, state.get("repo"))
+        setup = [CheckSpec(name="setup", command=setup_command)] if setup_command else []
+        return setup + [
+            spec
+            for stage in (PRECOMMIT, PREPUSH)
+            for spec in resolve_checks(settings, stage, repo_checks)
+        ]
+
     def agent_round(fn):
         """A round that ends without pausing leaves no pause behind."""
 
@@ -524,17 +530,6 @@ def build_graph(deps: GraphDeps, checkpointer):
                     ],
                 },
             )
-        context = repo_listing(workspace)
-        # The implementer never sees the tests: the same declared globs
-        # that bound the tester's view hide every test path from the
-        # implementer's listing, so its rounds carry the blind context.
-        # The tester never sees the source: its listing is the declared
-        # test paths alone. The full listing stays with the read-only
-        # roles that keep the full view, and all three are frozen here —
-        # one pass, one contract.
-        hidden = role_view(AgentRole.IMPLEMENTER, layout).deny
-        blind_context = repo_listing(workspace, hidden) if hidden else context
-        tester_context = tester_listing(workspace, layout)
         # The issue entry point: the workflow — never the agent — pulls the
         # selected issue with the backend-owned token, and the content becomes
         # the agent prompt. Only text crosses toward the session, and a
@@ -559,9 +554,6 @@ def build_graph(deps: GraphDeps, checkpointer):
         return {
             "workspace": str(workspace),
             "base_sha": base_sha,
-            "repo_context": context,
-            "repo_context_blind": blind_context,
-            "repo_context_tests": tester_context,
             "issue_text": issue_text,
         }
 
@@ -593,10 +585,6 @@ def build_graph(deps: GraphDeps, checkpointer):
 
         feedback = state.get("review_feedback")
         workspace = Path(state["workspace"])
-        # The hub sees the code base as it stands: the full listing is
-        # recomputed every round, so the tester's and the implementer's
-        # changes — files created, moved, deleted — are all in view.
-        repo_context = repo_listing(workspace)
         result, breach = await _send_validated_round(
             deps.orchestrator,
             agent_emit,
@@ -609,8 +597,8 @@ def build_graph(deps: GraphDeps, checkpointer):
                 delegate_result=state.get("delegate_result"),
                 review_feedback=feedback.render() if feedback else None,
                 workspace=workspace,
-                repo_context=repo_context,
                 run_id=run_id,
+                checks=await every_check(state),
             ),
         )
         if breach is not None:
@@ -619,7 +607,6 @@ def build_graph(deps: GraphDeps, checkpointer):
             # gets the contract violation and decides whether to continue
             # with the orchestrator or cancel. Nothing is counted.
             return {
-                "repo_context": repo_context,
                 "answer": None,
                 "question": None,
                 "question_agent": None,
@@ -637,7 +624,6 @@ def build_graph(deps: GraphDeps, checkpointer):
                 {"phase": "orchestrator", "status": "question"},
             )
             return {
-                "repo_context": repo_context,
                 "answer": None,
                 "question": result.question,
                 "question_agent": str(AgentRole.ORCHESTRATOR),
@@ -649,7 +635,6 @@ def build_graph(deps: GraphDeps, checkpointer):
         decision = _validated_decision(result).delegate
         assert decision is not None
         updates: RunState = {
-            "repo_context": repo_context,
             "answer": None,
             "question": None,
             "question_agent": None,
@@ -750,8 +735,8 @@ def build_graph(deps: GraphDeps, checkpointer):
                 answer=state.get("answer"),
                 brief=state.get("brief"),
                 workspace=workspace,
-                repo_context=state.get("repo_context_tests") or "",
                 run_id=run_id,
+                checks=await every_check(state),
                 unfinished=inventory_changes(before, inventory(workspace)),
             ),
             emit=agent_emit,
@@ -893,7 +878,6 @@ def build_graph(deps: GraphDeps, checkpointer):
                 answer=state.get("answer"),
                 brief=state.get("brief"),
                 workspace=workspace,
-                repo_context=state.get("repo_context_blind") or "",
                 run_id=run_id,
                 unfinished=inventory_changes(before, inventory(workspace)),
             ),
@@ -997,8 +981,8 @@ def build_graph(deps: GraphDeps, checkpointer):
         workspace = Path(state["workspace"])
         phase = "rebase"
         repo_checks, _ = await _load_repo_checks(store, state.get("repo"))
-        precommit_specs = resolve_checks(settings, workspace, PRECOMMIT, repo_checks=repo_checks)
-        prepush_specs = resolve_checks(settings, workspace, PREPUSH, repo_checks=repo_checks)
+        precommit_specs = resolve_checks(settings, PRECOMMIT, repo_checks)
+        prepush_specs = resolve_checks(settings, PREPUSH, repo_checks)
         if not precommit_specs and not prepush_specs:
             await emit(
                 run_id, "phase.started", "Rebase skipped", {"phase": phase, "skipped": True}
@@ -1125,44 +1109,19 @@ def build_graph(deps: GraphDeps, checkpointer):
             )
         return updates
 
-    async def _setup_fails_without_the_run(state: RunState, setup_command: str, emit_log) -> bool:
-        """Whether the checks cannot start on the untouched project either."""
-        await emit_log(
-            "log",
-            "Preparing the checks failed. Trying the project without this run's changes.",
-            {"stream": "checks", "check": "setup"},
-        )
-        stage_root = settings.workspaces_dir / GATE_STAGE_DIR
-        stage_root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=stage_root) as directory:
-            untouched = Path(directory) / "base"
-            untouched.mkdir()
-            await provider_for(state).export_tree(
-                Path(state["workspace"]), str(state["base_sha"]), untouched
-            )
-            outcome = await deps.gate.run(
-                untouched,
-                [],
-                run_id=state["run_id"],
-                emit=emit_log,
-                setup_command=setup_command,
-            )
-        return not outcome.prepared
-
     async def _gate(state: RunState, phase: str, stage: str) -> RunState:
         """Run one QA gate; on failure count it and loop back to orchestrator.
 
         Both gates run after the single post-commit rebase, so the work has
         already moved onto the latest base before any check executes. Stages
         with no checks stay skipped. A failed round increments the count; only
-        the human's Continue resets it. Checks that cannot start, with or
-        without the run's changes, are not the agents' failure: they go to
-        the human, uncounted.
+        the human's Continue resets it. Checks that Docker cannot run are not
+        the agents' failure: they go to the human, uncounted.
         """
         run_id = state["run_id"]
         workspace = Path(state["workspace"])
         repo_checks, setup_command = await _load_repo_checks(store, state.get("repo"))
-        specs = resolve_checks(settings, workspace, stage, repo_checks=repo_checks)
+        specs = resolve_checks(settings, stage, repo_checks)
         if not specs:
             await emit(
                 run_id, "phase.started", "Checks skipped", {"phase": phase, "skipped": True}
@@ -1173,7 +1132,7 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "No checks configured",
                 {"phase": phase, "skipped": True},
             )
-            return {"check_report": None, "check_stage": None, "setup_broken": False}
+            return {"check_report": None, "check_stage": None, "checks_unavailable": False}
 
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
@@ -1198,7 +1157,7 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "No repo changes; checks skipped",
                 {"phase": phase, "skipped": True, "reason": "repo_not_touched"},
             )
-            return {"check_report": None, "check_stage": None, "setup_broken": False}
+            return {"check_report": None, "check_stage": None, "checks_unavailable": False}
 
         label = "checks" if stage == PRECOMMIT else "tests"
         await emit(
@@ -1222,22 +1181,17 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "Checks passed",
                 {"phase": phase, "passed": True, "failed": []},
             )
-            return {"check_report": None, "check_stage": None, "setup_broken": False}
+            return {"check_report": None, "check_stage": None, "checks_unavailable": False}
 
         report = outcome.report
         failed = [result.name for result in outcome.failures]
         attempts = state.get("attempts") or 0
-        setup_broken = (
-            not outcome.prepared
-            and not state.get("setup_delegated")
-            and await _setup_fails_without_the_run(state, setup_command, agent_emit)
-        )
-        if not setup_broken:
+        if not outcome.unavailable:
             attempts += 1
         await emit(
             run_id,
             "phase.finished",
-            "Checks could not start" if setup_broken else "Checks failed",
+            "Checks could not start" if outcome.unavailable else "Checks failed",
             {
                 "phase": phase,
                 "passed": False,
@@ -1254,7 +1208,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             # The stage, not the phase name: escalation uses it to name the
             # failing gate in its origin.
             "check_stage": stage,
-            "setup_broken": setup_broken,
+            "checks_unavailable": outcome.unavailable,
             "attempts": attempts,
         }
 
@@ -1290,11 +1244,6 @@ def build_graph(deps: GraphDeps, checkpointer):
         diff, _files = await provider_for(state).diff(
             Path(state["workspace"]), state.get("base_sha")
         )
-        # The reviewer sees the whole workspace with all changes: the diff
-        # of everything the run changed, plus the full listing recomputed
-        # here — after the delegates and the rebase — so nothing the relay
-        # did is outside its view.
-        repo_context = repo_listing(Path(state["workspace"]))
         result, breach = await _send_validated_round(
             deps.reviewer,
             agent_emit,
@@ -1304,8 +1253,8 @@ def build_graph(deps: GraphDeps, checkpointer):
                 answer=state.get("answer"),
                 diff=diff,
                 workspace=Path(state["workspace"]),
-                repo_context=repo_context,
                 run_id=run_id,
+                checks=await every_check(state),
             ),
         )
         if isinstance(result, AgentFailure):
@@ -1400,9 +1349,8 @@ def build_graph(deps: GraphDeps, checkpointer):
         (`conflict_ignored`, `view_violation`, or `protocol_breach`): the
         decision was about the violation, not about buying another batch
         of attempts, so only the violation flag clears and the counters
-        keep their counts. Checks that cannot start (`setup`) offer their
-        own two ways on instead: try again, back through the rebase, or let
-        the agents fix it, which makes it a failed gate like any other.
+        keep their counts. Checks that Docker cannot run (`unavailable`)
+        are simply tried again, back through the rebase.
         Cancel ends the run as cancelled
         at escalation, which keeps it eligible to resume later for
         verification only.
@@ -1522,19 +1470,16 @@ def build_graph(deps: GraphDeps, checkpointer):
                 f"round(s) and {implementer_rounds} implementer round(s) "
                 "without committing"
             )
-        elif state.get("setup_broken"):
-            origin = EscalationOrigin.SETUP
+        elif state.get("checks_unavailable"):
+            origin = EscalationOrigin.UNAVAILABLE
             payload["title"] = "The checks can't start"
             payload["question"] = (
-                "Preparing the checks fails, even on your project without this "
-                "run's changes. The changes are safe, and no attempt was "
-                "counted.\n\n"
-                "Correct the preparation command or the project, then try "
-                "again. If the project itself needs a change, the agents can "
-                "make it as part of this run.\n\n"
+                "Docker could not run the checks. The change is safe, and no "
+                "attempt was counted. Solve the problem below on the machine "
+                "that runs OpenFactory, then try again.\n\n"
                 f"{report.strip()[:_REPORT_IN_EVENT]}"
             )
-            payload["choices"] = [SETUP_RETRY, SETUP_DELEGATE, GATE_CANCEL]
+            payload["choices"] = [GATE_RETRY, GATE_CANCEL]
             # Only agents could read a note, and trying again asks none.
             payload["prompt"] = False
             cancel_detail = (
@@ -1623,18 +1568,11 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "escalation_return": None,
                 "answer": human_prompt,
             }
-        if origin is EscalationOrigin.SETUP:
-            if choice == SETUP_DELEGATE:
-                return {
-                    "setup_broken": False,
-                    "setup_delegated": True,
-                    "escalation_return": None,
-                }
-            # Through the rebase, which picks up a repair made on the base.
+        if origin is EscalationOrigin.UNAVAILABLE:
             return {
                 "check_report": None,
                 "check_stage": None,
-                "setup_broken": False,
+                "checks_unavailable": False,
                 "escalation_return": "rebase",
             }
         # The orchestrator re-delegates from its own session's context; the
@@ -1910,7 +1848,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         return str(state.get("question_agent") or AgentRole.IMPLEMENTER)
 
     def after_gate(state: RunState, next_ok: str) -> str:
-        if state.get("setup_broken"):
+        if state.get("checks_unavailable"):
             return "escalation"
         if state.get("check_report"):
             if (state.get("attempts") or 0) >= settings.attempts:

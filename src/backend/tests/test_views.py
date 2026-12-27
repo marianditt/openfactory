@@ -16,7 +16,7 @@ import pytest
 
 from openfactory.agents.base import AgentRole
 from openfactory.layout import Layout, LayoutError, load_layout, parse_layout
-from openfactory.paths import MANIFEST_NAME
+from openfactory.paths import MANIFEST_NAME, SOURCE_TOOLS, TEST_TOOLS
 from openfactory.views import (
     ViewError,
     copy_back,
@@ -64,7 +64,7 @@ def test_every_role_gets_the_view_the_manifest_grants(tmp_path: Path) -> None:
 
     tester = role_view(AgentRole.TESTER, layout)
     assert tester.read_only is False
-    assert tester.include == ("tests/**", "src/demo/**/*_test.go")
+    assert tester.include == ("tests/**", "src/demo/**/*_test.go", TEST_TOOLS)
     assert tester.deny == ()
     assert tester.scaffold == ("tests", "src/demo")
 
@@ -73,7 +73,7 @@ def test_every_role_gets_the_view_the_manifest_grants(tmp_path: Path) -> None:
     implementer = role_view(AgentRole.IMPLEMENTER, layout)
     assert implementer.read_only is False
     assert implementer.include == ("**",)
-    assert implementer.deny == ("tests/**", "src/demo/**/*_test.go")
+    assert implementer.deny == ("tests/**", "src/demo/**/*_test.go", TEST_TOOLS)
     assert implementer.owns("tests/test_app.py") is None
     assert implementer.owns("src/demo/new_test.go") is None
     assert implementer.owns("src/demo/app.py") == "**"
@@ -343,37 +343,49 @@ def test_workspace_scope_is_the_view_in_tool_form(tmp_path: Path) -> None:
     )
     # The tool's bounds are the same declared globs the projection carries.
     assert workspace_scope(AgentRole.TESTER, layout) == {
-        "allow": ["tests/**", "src/demo/**/*_test.go"],
+        "allow": ["tests/**", "src/demo/**/*_test.go", TEST_TOOLS],
         "deny": protected,
     }
     # The implementer's bulk selectors meet the same barrier: the full
     # allow, minus every declared test path.
     assert workspace_scope(AgentRole.IMPLEMENTER, layout) == {
         "allow": ["**"],
-        "deny": ["tests/**", "src/demo/**/*_test.go", *protected],
+        "deny": ["tests/**", "src/demo/**/*_test.go", TEST_TOOLS, *protected],
     }
 
 
-def test_a_view_that_grants_nothing_grants_the_tool_nothing(tmp_path: Path) -> None:
-    """An empty allow list is meaningful and must survive as empty.
-
-    A repo that declares no tests hands the tester nothing to touch; a
-    repo without the manifest at all declares nothing for anyone. Either
-    way the tool's policy stays the narrowest one, never a default wide
-    open — only a *missing* policy means "no policy given".
-    """
+def test_without_declared_tests_the_tester_has_only_its_tool_file(tmp_path: Path) -> None:
+    """A repo that declares no tests, or has no manifest, never opens wider."""
     root, _layout = _workspace(tmp_path)
     (root / MANIFEST_NAME).write_text(
         "apiVersion: openfactory/v1\napps:\n  demo:\n    path: src/demo\n    tests: []\n",
         encoding="utf-8",
     )
-    no_tests = load_layout(root)
-    assert workspace_scope(AgentRole.TESTER, no_tests)["allow"] == []
-
     bare = tmp_path / "bare"
     bare.mkdir()
-    assert parse_layout(bare) == Layout(apps=())
-    assert workspace_scope(AgentRole.TESTER, Layout(apps=()))["allow"] == []
+    for layout in (load_layout(root), parse_layout(bare)):
+        assert workspace_scope(AgentRole.TESTER, layout)["allow"] == [TEST_TOOLS]
+
+
+def test_each_delegate_changes_its_own_tool_file_and_never_sees_the_others(
+    tmp_path: Path,
+) -> None:
+    root, layout = _workspace(tmp_path)
+    for name in (SOURCE_TOOLS, TEST_TOOLS):
+        (root / name).write_text("[tools]\n", encoding="utf-8")
+
+    for role, own, other in (
+        (AgentRole.IMPLEMENTER, SOURCE_TOOLS, TEST_TOOLS),
+        (AgentRole.TESTER, TEST_TOOLS, SOURCE_TOOLS),
+    ):
+        projection = project(root, layout, role, tmp_path / f"view-{role}")
+        assert (projection.view / own).is_file()
+        assert not (projection.view / other).exists()
+        (projection.view / own).write_text(f"# {role}\n", encoding="utf-8")
+        copy_back(projection)
+        assert (root / own).read_text(encoding="utf-8") == f"# {role}\n"
+        assert role_view(role, layout).owns(own)
+        assert role_view(role, layout).owns(other) is None
 
 
 def test_project_refuses_to_nest_inside_the_workspace(tmp_path: Path) -> None:

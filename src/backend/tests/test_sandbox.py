@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from openfactory.config import Settings
-from openfactory.sandbox.docker import DockerSandbox, _pump_stream
+from openfactory.sandbox.docker import DockerSandbox, SandboxError, _pump_stream
 
 
 def sandbox_settings(tmp_path: Path, **overrides: object) -> Settings:
@@ -243,3 +243,72 @@ async def test_a_pruned_image_is_rebuilt_and_the_run_retries(
     assert "-t" in builds[0] and "openfactory-agent:dev" in builds[0]
     assert builds[0][-1] == str(checkout)
     assert sum(call[1] == "run" for call in calls) == 2
+
+
+def fake_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> Path:
+    """A docker on the PATH that logs its arguments, then runs `script`."""
+    log = tmp_path / "docker.log"
+    binary = tmp_path / "docker"
+    binary.write_text(f'#!/bin/sh\necho "$*" >> {log}\n{script}\n', encoding="utf-8")
+    binary.chmod(0o755)
+    monkeypatch.setattr(DockerSandbox, "_binary", lambda self: str(binary))  # noqa: ARG005
+    return log
+
+
+async def test_an_installation_sees_only_its_files_and_is_saved_when_it_works(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    log = fake_docker(tmp_path, monkeypatch, "")
+    sandbox = DockerSandbox(sandbox_settings(tmp_path))
+
+    result = await sandbox.derive_image("tools:1", ["install-tools"], tmp_path / "f", run_id="r")
+
+    assert result.returncode == 0
+    start, commit, remove = log.read_text(encoding="utf-8").splitlines()
+    assert start.count("--volume") == 1
+    assert "/f:/workspace:ro" in start
+    assert "no-new-privileges:true" in start
+    assert "docker.sock" not in start
+    assert commit.startswith("commit") and commit.endswith("tools:1")
+    assert remove.startswith("rm -f openfactory-tools-r-")
+
+
+@pytest.mark.parametrize("code", [1, 125])
+async def test_a_failed_installation_is_not_saved_and_leaves_no_container(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, code: int
+) -> None:
+    log = fake_docker(tmp_path, monkeypatch, f'[ "$1" = run ] && echo no >&2 && exit {code}; :')
+    sandbox = DockerSandbox(sandbox_settings(tmp_path))
+
+    installation = sandbox.derive_image("tools:1", ["install-tools"], tmp_path / "f", run_id="r")
+    if code == 125:  # Docker's own failure, never the project's.
+        with pytest.raises(SandboxError, match="no"):
+            await installation
+    else:
+        assert (await installation).returncode == code
+
+    commands = [line.split()[0] for line in log.read_text(encoding="utf-8").splitlines()]
+    assert commands == ["run", "rm"]
+
+
+async def test_a_missing_checks_image_is_pulled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    there = tmp_path / "there"
+    fake_docker(
+        tmp_path,
+        monkeypatch,
+        f'[ "$1" = pull ] && touch {there}; [ -e {there} ] && echo sha256:1',
+    )
+
+    assert await DockerSandbox(sandbox_settings(tmp_path)).checks_image_id() == "sha256:1"
+
+
+async def test_only_the_newest_tool_images_are_kept(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    log = fake_docker(tmp_path, monkeypatch, '[ "$2" = ls ] && printf "t:3\\nt:2\\nt:1\\n"; :')
+
+    await DockerSandbox(sandbox_settings(tmp_path)).keep_newest_images("t", 2)
+
+    assert log.read_text(encoding="utf-8").splitlines()[1:] == ["image rm t:1"]

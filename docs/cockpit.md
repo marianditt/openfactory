@@ -41,8 +41,10 @@ banner lead to **Setup**, which opens one step after the other:
 The same parts make up the settings pages, so every step can be repeated at any time. While setup
 is incomplete, `POST /api/runs` returns guidance instead of creating a run.
 
-**Checks** belong to the repository. *Find checks* looks for the usual commands; they can be edited,
-and an optional preparation command installs dependencies before them.
+**Checks** belong to the repository. *Find checks* proposes the commands the repository defines
+itself; they can be edited, and an optional preparation command installs dependencies before them.
+The agents list the languages and tools a project needs in the project, so there is nothing to
+set up for them.
 
 Disconnecting, starting a run from an issue, and replacing your own model choices ask first.
 
@@ -167,7 +169,6 @@ Rules:
   role-tagged `clarify` names its asker ("Answer the tester…"), and a plan interview's
   `agent_question` keeps the generic form — and a PR link for
   review. A `blocked` card says when a used-up account works again and links to AI accounts;
-  an `escalation` about checks that cannot start links to the preparation command;
   inbox cards link back to their run. The plan workflow's confirm decision rides
   the same choice-buttons card (`File the issues` / `Keep refining`), and the
   escalation decision's `Continue` / `Cancel` names the failing loop's `origin`, offers

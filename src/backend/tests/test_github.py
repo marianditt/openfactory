@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
-import shutil
 import subprocess
 from pathlib import Path
 from urllib.parse import unquote
@@ -21,7 +19,7 @@ from openfactory.connectors.github import (
     grouping_label,
     parse_repo_ref,
 )
-from openfactory.connectors.repos import DirectoryRepoProvider, GitError, GitHubRepoProvider
+from openfactory.connectors.repos import GitError, GitHubRepoProvider
 from openfactory.connectors.repos import _git as provider_git
 from openfactory.testing import FixtureRepoProvider
 
@@ -1169,44 +1167,16 @@ async def test_fixture_provider_rebase_is_an_explicit_noop(tmp_path: Path) -> No
     assert await provider.diff(workspace, base_sha) == ("", [])
 
 
-async def test_providers_export_a_commit_beside_the_running_work(tmp_path: Path) -> None:
-    """The exported tree is the commit's; the run's files and index stay."""
-    settings = Settings(
-        _env_file=None,
-        workspaces_dir=tmp_path / "workspaces",
-        git_dirs_dir=tmp_path / "git-dirs",
-    )
-    source = tmp_path / "source"
-    (source / "bin").mkdir(parents=True)
-    (source / "app.py").write_text("OLD\n", encoding="utf-8")
-    (source / "bin" / "tool").write_text("#!/bin/sh\n", encoding="utf-8")
-    (source / "bin" / "tool").chmod(0o755)
-    provider = DirectoryRepoProvider(settings, source)
-    plain = settings.workspaces_dir / "plain"
-    base = await provider.prepare(plain, None)
-    # The GitHub provider keeps the git data outside the workspace.
-    github = GitHubRepoProvider(settings)
-    separate = settings.workspaces_dir / "separate"
-    shutil.copytree(plain, separate)
-    settings.git_dirs_dir.mkdir()
-    (separate / ".git").rename(settings.git_dirs_dir / "separate.git")
+@pytest.mark.usefixtures("upstream")
+async def test_providers_read_root_files_of_the_base_branch(tmp_path: Path) -> None:
+    """Without a run: a check can be proposed before any work exists."""
+    settings = _run_settings(tmp_path, testing=True)
+    settings.ensure_dirs()
 
-    for index, (repo, workspace) in enumerate(((provider, plain), (github, separate))):
-        (workspace / "app.py").write_text("NEW\n", encoding="utf-8")
-        (workspace / "added.py").write_text("NEW\n", encoding="utf-8")
-        await repo.commit(workspace, "change")
-        target = tmp_path / f"export-{index}"
-        target.mkdir()
-
-        await repo.export_tree(workspace, base, target)
-
-        files = {str(p.relative_to(target)) for p in target.rglob("*") if p.is_file()}
-        assert {"app.py", "bin/tool"} <= files
-        assert "added.py" not in files
-        assert (target / "app.py").read_text(encoding="utf-8") == "OLD\n"
-        assert os.access(target / "bin" / "tool", os.X_OK)
-        assert (workspace / "app.py").read_text(encoding="utf-8") == "NEW\n"
-        assert not await repo.has_uncommitted_changes(workspace)
+    for provider in (FixtureRepoProvider(settings), GitHubRepoProvider(settings)):
+        found = await provider.root_files("owner/name", ("README.md", "absent"))
+        assert set(found) == {"README.md"}
+        assert found["README.md"].startswith("# ")
 
 
 @pytest.mark.usefixtures("upstream")

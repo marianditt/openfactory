@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-16
+- Amended by: ADR 0038 (projects declare their own toolchain)
 
 ## Context
 

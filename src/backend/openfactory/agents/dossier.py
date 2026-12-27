@@ -48,6 +48,7 @@ import shutil
 from pathlib import Path
 
 from ..layout import parse_layout
+from ..models import CheckSpec
 from ..views import repo_listing, role_view, tester_listing
 from .base import (
     AgentDone,
@@ -75,9 +76,8 @@ They are written in each agent's own voice — read them as references:
 what that agent can and cannot do, and what a brief it can act on
 contains. Before you relay to a role, read its contract and write a
 brief that respects it. Your delegates cannot run commands, linters,
-type checkers, or test suites: when a fix comes from a failing check,
-quote the relevant excerpt of the report in the brief instead of asking
-a delegate to run anything.
+type checkers, or test suites, and never see a report: tell them what
+they need to know from it.
 """
 
 MEMORY_SEED = """\
@@ -169,7 +169,7 @@ def prepare_round(
     """
     round_no = next_round(workspace, agent)
     write_prompt_md(workspace, request.task)
-    write_view_md(workspace, agent)
+    write_view_md(workspace, agent, request.checks)
     seed_memory(workspace, agent)
     if agent == AgentRole.ORCHESTRATOR:
         write_peers(workspace)
@@ -200,14 +200,15 @@ def write_prompt_md(workspace: Path, task: str) -> None:
     target.write_text(f"# The prompt for this run\n\n{task.strip()}\n", encoding="utf-8")
 
 
-def write_view_md(workspace: Path, role: str) -> None:
+def view_listing(workspace: Path, role: str, checks: list[CheckSpec]) -> str:
     """The role's repository listing, recomputed from the live workspace.
 
     The projection matches the role's view exactly: full for the
     read-only roles, blind to every declared test path for the
     implementer, the declared test paths alone for the tester. The
     layout re-read is parse-only: ``prepare`` validated the tree, and this
-    happens mid-run while the run changes it.
+    happens mid-run while the run changes it. The commands that judge the
+    change follow, for the roles that may know them.
     """
     if role == AgentRole.TESTER:
         body = tester_listing(workspace, parse_layout(workspace))
@@ -216,6 +217,16 @@ def write_view_md(workspace: Path, role: str) -> None:
         body = repo_listing(workspace, hidden)
     else:
         body = repo_listing(workspace)
+    if checks:
+        body += "\n\nChecks the change has to pass:\n" + "\n".join(
+            f"- {check.name}: `{check.command}`" for check in checks
+        )
+    return body
+
+
+def write_view_md(workspace: Path, role: str, checks: list[CheckSpec]) -> None:
+    """Write the role's listing into its dossier directory."""
+    body = view_listing(workspace, role, checks)
     target = agent_dir(workspace, role) / "view.md"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(f"# Your view — {role}\n\n{body}\n", encoding="utf-8")
@@ -286,9 +297,9 @@ def _orchestrator_frame(request: AgentSend) -> tuple[str, list[str]]:
         framing = (
             "From: the checks gate. The static checks failed on the rebased "
             "commit. Decide which delegate should fix the failure and write "
-            "its brief. Relay only what the chosen delegate needs: declared "
-            "paths may be named as pointers, but never paste source content "
-            "into a tester brief or test content into an implementer brief."
+            "its brief. Relay only what the chosen delegate needs. Never paste "
+            "source content into a tester brief, and describe a failing test "
+            "to the implementer only as behavior: expected and actual."
         )
         sections = [_section("Check report", request.check_report)]
     elif request.review_feedback:
@@ -297,8 +308,7 @@ def _orchestrator_frame(request: AgentSend) -> tuple[str, list[str]]:
             "Decide which delegate — the tester, the implementer, or both in "
             "sequence — should address it, and write the brief for the "
             "delegate you choose now. Relay only what the chosen delegate "
-            "needs; declared paths may be named as pointers, but never paste "
-            "test content into an implementer brief."
+            "needs, and tell the implementer nothing about the tests."
         )
         sections = [_section("Review feedback", request.review_feedback)]
     else:
