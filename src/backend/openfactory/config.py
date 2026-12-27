@@ -279,9 +279,9 @@ class Settings(BaseSettings):
         default="docker:dind",
         validation_alias=AliasChoices("OPENFACTORY_CHECKS_DIND_IMAGE", "checks_dind_image"),
     )
-    # Host path of the OpenFactory checkout, mounted read-only into the backend
-    # container by Compose. Used to rebuild local sandbox images when they were
-    # pruned (e.g. by `openfactory reset`) while the stack stayed up.
+    # The OpenFactory checkout, for a backend that runs from one. Used to
+    # rebuild local sandbox images when they were pruned (e.g. by
+    # `openfactory reset`) while the backend stayed up.
     project_dir: Path = Field(
         default_factory=Path.cwd,
         validation_alias=AliasChoices("OPENFACTORY_PROJECT_DIR", "project_dir"),

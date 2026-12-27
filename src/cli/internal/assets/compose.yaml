@@ -3,8 +3,8 @@
 # `openfactory up` renders this template into the state directory: dev selects
 # local build contexts, release pins the published images and version. CI
 # attaches a rendered release copy as the GitHub Release `compose.yaml` asset.
-# All host paths derive from OPENFACTORY_STATE_DIR and PWD (both supplied by
-# the CLI's Compose invocation), so the same file serves any state directory.
+# All host paths derive from OPENFACTORY_STATE_DIR alone, so the same file
+# serves any state directory, whoever applies it: the CLI or a cockpit upgrade.
 name: ${OPENFACTORY_PROJECT_NAME:-openfactory}
 
 services:
@@ -34,17 +34,14 @@ services:
       # The generated state dir, mounted read-write so cockpit setup can
       # persist secrets back to the canonical .env file.
       OPENFACTORY_STATE_DIR: /state
-      # Stack upgrades drive Compose from inside the backend; the host project
-      # is mounted at its own path below so Compose can see the stack.
-      OPENFACTORY_PROJECT_DIR: ${PWD}
+      # Stack upgrades drive Compose from a helper container, which addresses
+      # this file by its host path.
       OPENFACTORY_COMPOSE_FILE: ${OPENFACTORY_STATE_DIR}/compose.yaml
-      OPENFACTORY_ENV_FILE: ${OPENFACTORY_STATE_DIR}/.env
       # __SELF_IMAGE__
       OPENFACTORY_SELF_IMAGE: ghcr.io/marianditt/openfactory-backend:__VERSION__
     volumes:
       - ${OPENFACTORY_STATE_DIR}/data:/data
       - ${OPENFACTORY_STATE_DIR}:/state
-      - ${OPENFACTORY_STATE_DIR}:${OPENFACTORY_STATE_DIR}:ro
       - ${OPENFACTORY_STATE_DIR}/openfactory_plugins:/plugins:ro
       - /var/run/docker.sock:/var/run/docker.sock
     ports:

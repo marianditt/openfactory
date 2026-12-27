@@ -72,6 +72,9 @@ func TestBothStacksKeepTheNetworkContract(t *testing.T) {
 		if !strings.Contains(out, "${OPENFACTORY_STATE_DIR}:/state") {
 			t.Errorf("%s compose lost the read-write state mount the cockpit writes secrets through", name)
 		}
+		if strings.Contains(out, "${PWD}") {
+			t.Errorf("%s compose depends on where it is applied from; a shell resets PWD", name)
+		}
 		if !strings.Contains(out, "${OPENFACTORY_STATE_DIR}/.env") {
 			t.Errorf("%s compose lost the generated env_file", name)
 		}

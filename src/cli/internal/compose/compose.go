@@ -48,13 +48,9 @@ func (s Stack) base() []string {
 }
 
 // Env is the environment Compose interpolates from: the caller's plus the
-// host state path. The dev stack file also interpolates ${PWD}; the release
-// one interpolates ${OPENFACTORY_STATE_DIR} — both are pinned to the paths
-// the daemon must see.
+// host state path, which every path in the stack file derives from.
 func (s Stack) Env() []string {
-	env := os.Environ()
-	env = append(env, "OPENFACTORY_STATE_DIR="+s.StateDir, "PWD="+s.ProjectDir)
-	return env
+	return append(os.Environ(), "OPENFACTORY_STATE_DIR="+s.StateDir)
 }
 
 // Run executes a compose command, streaming output to the terminal.

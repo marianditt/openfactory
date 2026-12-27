@@ -63,4 +63,6 @@ and never a failed run.
 - Repeated cockpit-driven upgrades stay anchored to the host state directory:
   the detached Compose helper now passes `PWD` as the host state path so
   `${PWD}` interpolation in a recreated stack does not point the next
-  upgrade at the helper's `/app` working directory.
+  upgrade at the helper's `/app` working directory. (This did not work: the
+  helper's shell resets `PWD`. The stack file no longer uses it; every path
+  derives from `OPENFACTORY_STATE_DIR`.)

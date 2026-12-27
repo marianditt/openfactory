@@ -1,7 +1,7 @@
 SHELL := /bin/bash
 UV ?= uv
 STATE_DIR ?= .openfactory
-COMPOSE ?= env OPENFACTORY_STATE_DIR=$(abspath $(STATE_DIR)) PWD=$(CURDIR) docker compose -f $(if $(wildcard $(STATE_DIR)/compose.yaml),$(STATE_DIR)/compose.yaml,compose.yaml) --project-directory .
+COMPOSE ?= env OPENFACTORY_STATE_DIR=$(abspath $(STATE_DIR)) docker compose -f $(if $(wildcard $(STATE_DIR)/compose.yaml),$(STATE_DIR)/compose.yaml,compose.yaml) --project-directory .
 CLI ?= ./bin/openfactory
 
 .PHONY: help install cli dev-backend dev-cockpit agent-image gate-image sandbox-images up down logs test test-cli test-tool test-cockpit lint demo smoke sandbox-check reset status doctor

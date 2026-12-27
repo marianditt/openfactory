@@ -137,51 +137,23 @@ async def version_status(settings: Settings) -> SystemVersion:  # noqa: ARG001 -
     )
 
 
-def _compose_paths(settings: Settings) -> tuple[str, str, str]:
-    """(host state dir, host compose file, host env file) for this install."""
-    state = os.environ.get("OPENFACTORY_PROJECT_DIR") or str(settings.state_dir)
-    compose = os.environ.get("OPENFACTORY_COMPOSE_FILE") or str(Path(state) / COMPOSE_NAME)
-    env_file = os.environ.get("OPENFACTORY_ENV_FILE") or str(Path(state) / ENV_NAME)
-    return state, compose, env_file
-
-
-def _writable_compose_path(compose_file: str, state: str, settings: Settings) -> Path:
-    """The path this process can write the stack definition through.
-
-    Compose mounts the state directory twice in the backend container:
-    read-only at its host path — the layout the upgrade helper and the
-    Docker daemon address — and read-write at ``OPENFACTORY_STATE_DIR``
-    (``settings.state_dir``). The host-path view rejects writes, so the
-    downloaded release Compose file is staged through the read-write
-    mount, which is the same directory and lands at the host path the
-    helper reads. A file outside the state directory is written directly:
-    a backend running on the host sees a single path, and a custom
-    location is this process's own to manage.
-    """
-    try:
-        relative = Path(compose_file).relative_to(state)
-    except ValueError:
-        return Path(compose_file)
-    return settings.state_dir / relative
-
-
 def _stage_compose(path: Path, content: str) -> None:
     """Put a downloaded stack definition in place, backing up the old one.
 
     Writing through a temp file keeps a failed download from leaving a
-    truncated Compose file behind.
+    truncated Compose file behind. The files belong to the state directory's
+    owner, not to this container's root: the CLI manages them too.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
+    owner = path.parent.stat()
+    temp = path.with_suffix(".yaml.new")
+    temp.write_text(content, encoding="utf-8")
+    os.chown(temp, owner.st_uid, owner.st_gid)
     if path.is_file():
         # A failed upgrade should be reversible from the state directory alone.
         backup = path.with_name(path.name + ".bak")
-        try:
-            backup.write_bytes(path.read_bytes())
-        except OSError:
-            logger.warning("could not back up the previous Compose file", exc_info=True)
-    temp = path.with_suffix(".yaml.new")
-    temp.write_text(content, encoding="utf-8")
-    os.replace(temp, path)
+        shutil.copyfile(path, backup)
+        os.chown(backup, owner.st_uid, owner.st_gid)
+    temp.replace(path)
 
 
 async def _download_compose(url: str) -> str:
@@ -223,43 +195,30 @@ async def _compose_supports_wait(compose: list[str]) -> bool:
     return bool(match and int(match.group(1)) >= 2)
 
 
-def _upgrade_helper_command(
-    docker: str,
-    image: str,
-    state: str,
-    compose_file: str,
-    env_file: str,
-    helper: str,
-) -> list[str]:
-    """Build the detached Compose helper invocation with host path variables."""
-    command = [docker, "run", "-d", "--rm", "--label", "openfactory.managed=true"]
-    for name, value in (
-        ("OPENFACTORY_STATE_DIR", state),
-        ("OPENFACTORY_PROJECT_DIR", os.environ.get("OPENFACTORY_PROJECT_DIR") or state),
-        ("OPENFACTORY_COMPOSE_FILE", compose_file),
-        ("OPENFACTORY_ENV_FILE", env_file),
-        # The release Compose file interpolates `${PWD}` for the backend's
-        # host project directory. Inside the helper container PWD defaults to
-        # its working directory (/app), so a second cockpit-driven upgrade
-        # would recreate the stack with OPENFACTORY_PROJECT_DIR=/app and lose
-        # the host state path the helper needs to mount next time. Pass the
-        # host state dir as PWD so repeated upgrades stay anchored.
-        ("PWD", state),
-    ):
-        command.extend(["-e", f"{name}={value}"])
-    command.extend(
-        [
-            "-v",
-            "/var/run/docker.sock:/var/run/docker.sock",
-            "-v",
-            f"{state}:{state}",
-            image,
-            "sh",
-            "-c",
-            helper,
-        ]
-    )
-    return command
+def _upgrade_helper_command(docker: str, image: str, state: str, helper: str) -> list[str]:
+    """Build the detached Compose helper invocation.
+
+    The release Compose file needs one value, the host path of the state
+    directory; every other path in it is derived from that.
+    """
+    return [
+        docker,
+        "run",
+        "-d",
+        "--rm",
+        "--label",
+        "openfactory.managed=true",
+        "-e",
+        f"OPENFACTORY_STATE_DIR={state}",
+        "-v",
+        "/var/run/docker.sock:/var/run/docker.sock",
+        "-v",
+        f"{state}:{state}",
+        image,
+        "sh",
+        "-c",
+        helper,
+    ]
 
 
 async def start_upgrade(settings: Settings, *, force: bool = False) -> SystemUpgrade:
@@ -271,8 +230,10 @@ async def start_upgrade(settings: Settings, *, force: bool = False) -> SystemUpg
     container being replaced underneath it.
     """
     image = os.environ.get("OPENFACTORY_SELF_IMAGE")
-    state, compose_file, env_file = _compose_paths(settings)
-    if not image:
+    # The Compose file's place on the host, set by that file itself. The state
+    # directory is where it lies: nothing else is trusted to know it.
+    compose_file = os.environ.get("OPENFACTORY_COMPOSE_FILE")
+    if not image or not compose_file:
         raise UpgradeError(
             "stack upgrades need an installed OpenFactory release. In a source "
             "checkout, rebuild with `openfactory up` (or make up) instead."
@@ -295,17 +256,17 @@ async def start_upgrade(settings: Settings, *, force: bool = False) -> SystemUpg
         raise UpgradeError(f"release {target} has no {ASSET_COMPOSE} asset.")
 
     # The new stack definition goes in place first; the helper pulls and
-    # recreates against it. The write must go through the read-write view
-    # of the state directory: the backend container mounts it read-only at
-    # the host path the helper uses, and a write there dies with EROFS.
+    # recreates against it. It is written through this container's own mount
+    # of the state directory; at the host path the directory is read-only.
     content = await _download_compose(asset)
-    compose_path = _writable_compose_path(compose_file, state, settings)
     try:
-        _stage_compose(compose_path, content)
+        _stage_compose(settings.state_dir / COMPOSE_NAME, content)
     except OSError as exc:
         raise UpgradeError(f"could not write the release Compose file: {exc}") from exc
 
     compose = compose_command() or ["docker", "compose"]
+    state = str(Path(compose_file).parent)
+    env_file = str(Path(state) / ENV_NAME)
     base = shlex.join(
         [*compose, "-f", compose_file, "--project-directory", state, "--env-file", env_file]
     )
@@ -314,10 +275,7 @@ async def start_upgrade(settings: Settings, *, force: bool = False) -> SystemUpg
     # Compose v2 can wait for health; v1 falls back to the old behaviour.
     wait = " --wait" if await _compose_supports_wait(compose) else ""
     helper = f"{base} pull && {base} up -d --remove-orphans{wait}"
-    # The helper recreates the stack from inside a container: pass the same
-    # path variables the host invocation used so Compose interpolation and the
-    # mounted state directory do not silently drift to a different factory.
-    command = _upgrade_helper_command(docker, image, state, compose_file, env_file, helper)
+    command = _upgrade_helper_command(docker, image, state, helper)
     process = await asyncio.create_subprocess_exec(
         *command,
         stdout=asyncio.subprocess.PIPE,

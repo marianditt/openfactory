@@ -16,8 +16,6 @@ from openfactory.system import (
     UpgradeError,
     _download_compose,
     _parse_version,
-    _upgrade_helper_command,
-    _writable_compose_path,
     is_newer,
     start_upgrade,
     version_status,
@@ -71,9 +69,7 @@ async def test_start_upgrade_requires_a_release_install(monkeypatch, tmp_path: P
 @pytest.mark.skipif(shutil.which("docker") is None, reason="the upgrade path requires the docker CLI")
 async def test_start_upgrade_rejects_when_not_newer(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("OPENFACTORY_SELF_IMAGE", "ghcr.io/marianditt/openfactory-backend:v9.9.9")
-    monkeypatch.setenv("OPENFACTORY_PROJECT_DIR", str(tmp_path))
     monkeypatch.setenv("OPENFACTORY_COMPOSE_FILE", str(tmp_path / "compose.yaml"))
-    monkeypatch.setenv("OPENFACTORY_ENV_FILE", str(tmp_path / ".env"))
 
     async def same_release(*args, **kwargs):  # noqa: ARG001
         return {"tag_name": __version__, "html_url": "https://example.com", "assets": []}
@@ -125,47 +121,12 @@ async def test_download_accepts_a_proxy_only_compose_file(monkeypatch) -> None:
     assert "openfactory-backend:" in content
 
 
-def test_upgrade_helper_carries_the_host_paths(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("OPENFACTORY_PROJECT_DIR", str(tmp_path))
-    command = _upgrade_helper_command(
-        "docker",
-        "image:test",
-        str(tmp_path),
-        str(tmp_path / "compose.yaml"),
-        str(tmp_path / ".env"),
-        "compose up -d --wait",
-    )
-    flags = dict(
-        command[i + 1].split("=", 1) for i in range(len(command) - 1) if command[i] == "-e"
-    )
-    assert flags["OPENFACTORY_STATE_DIR"] == str(tmp_path)
-    assert flags["OPENFACTORY_PROJECT_DIR"] == str(tmp_path)
-    assert flags["OPENFACTORY_COMPOSE_FILE"] == str(tmp_path / "compose.yaml")
-    assert flags["OPENFACTORY_ENV_FILE"] == str(tmp_path / ".env")
-    assert command[-1] == "compose up -d --wait"
-    assert f"{tmp_path}:{tmp_path}" in command  # the state directory bind mount
-
-
-def test_writable_compose_path_maps_the_host_view(tmp_path: Path) -> None:
-    """The backend container sees the state directory twice: read-only at
-    its host path (what the helper and the daemon address) and read-write
-    at OPENFACTORY_STATE_DIR. A stack file inside it maps between the
-    views; one outside is written where it stands."""
-    host = tmp_path / "host-state"
-    container = tmp_path / "state"
-    settings = Settings(state_dir=container)
-    mapped = _writable_compose_path(str(host / "compose.yaml"), str(host), settings)
-    assert mapped == container / "compose.yaml"
-    elsewhere = tmp_path / "elsewhere" / "compose.yaml"
-    assert _writable_compose_path(str(elsewhere), str(host), settings) == elsewhere
-
-
 def _release_env(monkeypatch: pytest.MonkeyPatch, host: Path) -> None:
     """The release stack's view of the backend container's environment."""
     monkeypatch.setenv("OPENFACTORY_SELF_IMAGE", "ghcr.io/marianditt/openfactory-backend:v9.9.9")
-    monkeypatch.setenv("OPENFACTORY_PROJECT_DIR", str(host))
     monkeypatch.setenv("OPENFACTORY_COMPOSE_FILE", str(host / "compose.yaml"))
-    monkeypatch.setenv("OPENFACTORY_ENV_FILE", str(host / ".env"))
+    # What earlier releases set after an upgrade from the cockpit.
+    monkeypatch.setenv("OPENFACTORY_PROJECT_DIR", "/app")
 
 
 def _fake_release(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -246,11 +207,9 @@ async def test_start_upgrade_stages_the_stack_through_the_writable_mount(
     # The helper is still launched against the host paths.
     helper = launched[0]
     assert helper[0] == "/usr/bin/docker"
-    assert f"OPENFACTORY_COMPOSE_FILE={host / 'compose.yaml'}" in helper
-    assert f"OPENFACTORY_PROJECT_DIR={host}" in helper
-    # `${PWD}` in the release Compose file must resolve to the host state
-    # dir so the recreated stack can drive another cockpit upgrade.
-    assert f"PWD={host}" in helper
+    assert f"OPENFACTORY_STATE_DIR={host}" in helper
+    assert f"-f {host / 'compose.yaml'} --project-directory {host}" in helper[-1]
+    assert f"--env-file {host / '.env'}" in helper[-1]
     assert f"{host}:{host}" in helper  # the state directory bind mount
 
 

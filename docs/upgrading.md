@@ -1,5 +1,16 @@
 # Upgrading
 
+## When the cockpit cannot upgrade ("Read-only file system")
+
+Up to version 5.0.0, an upgrade from the cockpit made the next one fail. Upgrade once in a
+terminal, outside of a checkout of OpenFactory's own source:
+
+```bash
+cd ~ && openfactory upgrade
+```
+
+Upgrades from the cockpit work from then on. Settings, accounts, and runs are kept.
+
 ## To the release with project tools
 
 The image of the checks no longer contains Python, Node, or Go. Each project declares its tools in

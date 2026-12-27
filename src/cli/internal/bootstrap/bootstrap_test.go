@@ -148,3 +148,28 @@ func TestEnsureStateRetiresOurImagesButKeepsTheOperators(t *testing.T) {
 		t.Fatalf("got:\n%s\nwant:\n%s", raw, want)
 	}
 }
+
+// An upgrade from the cockpit used to leave a stack file that belongs to
+// root. Read-only files stand in for it: neither can be written into.
+func TestEnsureStateReplacesAStackFileItCannotWriteTo(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "openfactory")
+	if err := EnsureTree(state); err != nil {
+		t.Fatal(err)
+	}
+	resolved := statedir.Resolved{Dir: state}
+	for _, path := range []string{resolved.ComposeFile(), resolved.ComposeFile() + ".new"} {
+		if err := os.WriteFile(path, []byte("old"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := EnsureState(resolved, "v9.9.9"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(resolved.ComposeFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "openfactory-backend:v9.9.9") {
+		t.Fatalf("the stack file was not replaced:\n%s", raw)
+	}
+}

@@ -325,10 +325,9 @@ class DockerSandbox:
         )
 
     def _sandbox_context(self, role: str) -> Path | None:
-        """Locate the role's Dockerfile in the checkout mounted into the backend.
+        """Locate the role's Dockerfile in the checkout the backend runs from.
 
-        Compose mounts the factory directory (not necessarily the checkout) at
-        `OPENFACTORY_PROJECT_DIR`, so look both at its root and one level down
+        Looks at the project directory, its parents, and one level below each
         for the usual `openfactory/docker/<role>` layout.
         """
         subdir = "checks" if role == "checks" else "agent"
@@ -345,13 +344,11 @@ class DockerSandbox:
         return None
 
     async def _rebuild_image(self, role: str) -> None:
-        """Rebuild the role's local sandbox image from the mounted checkout.
+        """Rebuild the role's local sandbox image from the checkout.
 
-        `openfactory reset` prunes these images while the Compose stack can
-        remain up, so a later run would otherwise fail with Docker trying to
-        pull a purely local tag. The checkout is mounted read-only into the
-        backend at the same host path, which gives the Docker daemon a valid
-        build context.
+        `openfactory reset` prunes these images while the backend can remain
+        up, so a later run would otherwise fail with Docker trying to pull a
+        purely local tag.
         """
         image = self._default_image(role)
         context = self._sandbox_context(role)

@@ -133,10 +133,21 @@ func EnsureState(resolved statedir.Resolved, version string) (Seeded, error) {
 	if err != nil {
 		return seeded, err
 	}
-	if err := os.WriteFile(resolved.ComposeFile(), []byte(compose), 0o644); err != nil {
-		return seeded, err
+	return seeded, replaceFile(resolved.ComposeFile(), compose)
+}
+
+// replaceFile puts a new file in place of the old one instead of writing into
+// it: that needs only the directory, and the old file may belong to root when
+// an earlier release was installed from the cockpit.
+func replaceFile(path, content string) error {
+	temp := path + ".new"
+	if err := os.Remove(temp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	return seeded, nil
+	if err := os.WriteFile(temp, []byte(content), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(temp, path)
 }
 
 // ourImage matches the image names earlier versions wrote into .env, where
