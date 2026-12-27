@@ -112,6 +112,12 @@ class RunState(TypedDict, total=False):
     # human's escalation decision, and the event stream see this raw report.
     check_report: str | None
     check_stage: str | None
+    # The checks could not start, even without the run's changes: the report
+    # goes to the human instead of the orchestrator.
+    setup_broken: bool
+    # The human handed that problem to the agents; from then on it is a
+    # failed gate like any other.
+    setup_delegated: bool
     # A stopped rebase's conflict report, waiting for the orchestrator to
     # decide which delegate resolves it.
     conflict_report: ConflictReport | None
@@ -133,8 +139,8 @@ class RunState(TypedDict, total=False):
     # this flag, returning to the role that breached.
     protocol_breach: ProtocolBreach | None
     # Where a surgical escalation Continue returns: the role that breached
-    # the result protocol (`orchestrator` or `reviewer`), rather than always
-    # the hub. Every other escalation returns to `orchestrator`.
+    # the result protocol (`orchestrator` or `reviewer`), or `rebase` to try
+    # checks that could not start again. Otherwise it is the hub.
     escalation_return: str | None
     # Automatic loop-backs since the run began or the human last chose
     # Continue: failed checks, failed tests, reviewer rejections, and stopped

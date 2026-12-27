@@ -100,7 +100,8 @@ class DockerSandbox:
     # hardening, unchanged. The checks (gate) sandbox runs repo toolchains and
     # e2e suites, so `/tmp` allows exec (go test executes the binaries it
     # links into the temp dir; pytest/pnpm do not need it, but compiled test
-    # suites do) and resource limits are roomier for Docker-in-docker.
+    # suites do) and resource limits are roomier for Docker-in-docker. It has
+    # no home of its own: the gate mounts one that the whole round shares.
     _PROFILES: ClassVar[dict[str, dict[str, str]]] = {
         "agent": {
             "memory": "2g",
@@ -117,7 +118,6 @@ class DockerSandbox:
             # default unless exec is requested explicitly. go test links its
             # test binaries into the temp dir and runs them from there.
             "tmp": "/tmp:rw,exec,nosuid,size=512m,mode=1777",
-            "home": "/home/agent:rw,noexec,nosuid,size=1g,mode=1777",
         },
     }
 
@@ -156,7 +156,7 @@ class DockerSandbox:
         """Assemble a hardened `docker run` invocation.
 
         `volumes` are extra `(source, container_path[:ro])` mounts such as
-        an account's storage; `labels` mark the
+        an account's storage or a gate round's home; `labels` mark the
         container for the startup reconciler (`MANAGED_LABEL` is always set);
         `extra_env` sets plain environment variables, never a secret. Without
         a workspace the container gets an empty one. `interactive` attaches
@@ -184,8 +184,7 @@ class DockerSandbox:
             profile["tmp"],
             "--tmpfs",
             "/run:rw,noexec,nosuid,size=64m,mode=755",
-            "--tmpfs",
-            profile["home"],
+            *(["--tmpfs", profile["home"]] if "home" in profile else []),
             *(
                 ["--volume", f"{host_workspace}:/workspace"]
                 if host_workspace

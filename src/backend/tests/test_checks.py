@@ -154,7 +154,6 @@ class _RecordingSandbox:
         run_id,  # noqa: ARG002
         role="agent",  # noqa: ARG002
         on_line=None,  # noqa: ARG002
-        llm_key=None,
         labels=None,
         volumes=(),
         name=None,
@@ -165,7 +164,6 @@ class _RecordingSandbox:
                 "command": command,
                 "labels": labels,
                 "volumes": volumes,
-                "llm_key": llm_key,
                 "name": name,
                 "extra_env": extra_env,
             }
@@ -195,7 +193,6 @@ class _PollutingSandbox:
         run_id,  # noqa: ARG002
         role="agent",  # noqa: ARG002
         on_line=None,  # noqa: ARG002
-        llm_key=None,  # noqa: ARG002
         labels=None,  # noqa: ARG002
         volumes=(),  # noqa: ARG002
         name=None,  # noqa: ARG002
@@ -272,7 +269,6 @@ async def test_docker_gate_runs_all_checks_and_builds_a_report(tmp_path: Path) -
     call = sandbox.calls[0]
     assert call["command"][:3] == ["bash", "-lc", "ruff format --check ."]
     # The gate gets no model key; it is not an agent container.
-    assert call["llm_key"] is None
     assert call["labels"] == {"openfactory.role": "gate"}
     assert call["name"].startswith("openfactory-gate-run_x-format-")
 
@@ -337,6 +333,12 @@ async def test_docker_gate_runs_setup_once_before_checks(tmp_path: Path) -> None
         ["bash", "-lc", "ruff check ."],
         ["bash", "-lc", "pytest"],
     ]
+    # They also share one home, where package managers put the runtimes they
+    # download, and it is gone after the round.
+    ((home, target),) = sandbox.calls[0]["volumes"]
+    assert target == "/home/agent"
+    assert all(call["volumes"] == [(home, target)] for call in sandbox.calls)
+    assert not Path(home).exists()
     assert any("Running checks setup" in str(item) for item in emitted)
     assert any("Setup finished." in str(item) for item in emitted)
 
@@ -363,6 +365,7 @@ async def test_docker_gate_setup_failure_skips_checks(tmp_path: Path) -> None:
     )
 
     assert outcome.passed is False
+    assert outcome.prepared is False
     assert [result.name for result in outcome.results] == ["setup"]
     assert "uv: not found" in outcome.report
     # The check never ran.
@@ -572,6 +575,7 @@ async def test_gate_reports_a_dind_startup_failure(tmp_path: Path) -> None:
     )
 
     assert outcome.passed is False
+    assert outcome.prepared is False
     assert outcome.results[0].name == "docker"
     assert "sidecar" in outcome.results[0].output
     assert sandbox.calls == [], "no check container may run without the daemon"

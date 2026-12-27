@@ -275,6 +275,27 @@ describe("InterruptPanel", () => {
     await waitFor(() => expect(respond).toHaveBeenCalledWith("run_1", "int_1", "Continue"));
   });
 
+  it("leads from checks that cannot start to the preparation command", async () => {
+    renderPanel([
+      anInterrupt({
+        kind: "escalation",
+        payload: {
+          origin: "setup",
+          choices: ["Try again", "Let the agents fix it", "Cancel"],
+          destructive: ["Cancel"],
+          prompt: false,
+        },
+      }),
+    ]);
+
+    expect(
+      screen.getByRole("link", { name: "Open the preparation command" }).getAttribute("href"),
+    ).toBe("/settings/repository");
+    expect(screen.queryByRole("textbox")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(respond).toHaveBeenCalledWith("run_1", "int_1", "Try again"));
+  });
+
   it("sends the user to the accounts when only a new sign-in helps", () => {
     renderPanel([
       anInterrupt({ kind: "blocked", payload: { agent: "tester", retry_at: null, choices: ["Continue"], destructive: [] } }),

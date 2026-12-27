@@ -89,10 +89,15 @@ GATE_CHOICES = [GATE_CONTINUE, GATE_CANCEL]
 # Which listed choice performs a destructive action. The cockpit styles
 # exactly these as danger buttons — it never guesses from the label text.
 GATE_DESTRUCTIVE = [GATE_CANCEL]
+# The escalation of checks that cannot start offers these instead of Continue:
+# usually the user repairs the preparation command or the project, but the
+# run's own task may be that repair.
+SETUP_RETRY = "Try again"
+SETUP_DELEGATE = "Let the agents fix it"
 
 
 class EscalationOrigin(StrEnum):
-    """Which failure loop reached the attempt bound.
+    """What the human is asked to decide about.
 
     The implement workflow's escalation interrupt carries one of these as
     `origin` — a gate's stage label, the reviewer whose rejections piled
@@ -106,6 +111,10 @@ class EscalationOrigin(StrEnum):
 
     CHECKS = "checks"
     TESTS = "tests"
+    # The checks cannot start, with or without the run's changes: nothing
+    # the agents wrote is at fault, so the first failure escalates at once,
+    # with nothing counted.
+    SETUP = "setup"
     REVIEWER = "reviewer"
     CONFLICTS = "conflicts"
     # The relay's own bound: more calls to one delegate than the

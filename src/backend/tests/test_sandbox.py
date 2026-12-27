@@ -76,6 +76,8 @@ def test_the_checks_role_gets_the_gate_profile(tmp_path: Path) -> None:
     assert settings.checks_image in argv
     assert settings.checks_network in argv
     assert "/tmp:rw,exec,nosuid,size=512m,mode=1777" in argv, "gate /tmp must allow exec"
+    # The gate mounts the round's home; a tmpfs there would clash with it.
+    assert not any(value.startswith("/home/agent:") for value in argv)
     index = argv.index("--memory")
     assert argv[index + 1] == "4g"
 

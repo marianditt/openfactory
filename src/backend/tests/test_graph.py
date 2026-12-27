@@ -13,6 +13,7 @@ from openfactory.agents.base import (
     AgentRole,
 )
 from openfactory.automation.runner import GraphRunner
+from openfactory.checks import CheckResult, GateOutcome
 from openfactory.config import Settings
 from openfactory.connectors.github import PullRequest
 from openfactory.connectors.repos import (
@@ -2257,7 +2258,7 @@ async def test_reviewer_escalation_continue_reuses_the_rejection_relay(
         continued = [
             event
             for event in events
-            if event.message == "Continuing after repeated failures"
+            if event.message == "Continuing"
         ]
         assert continued
         assert all(event.data.get("decision") == "Continue" for event in continued)
@@ -3145,6 +3146,118 @@ async def test_repo_checks_setup_command_reaches_the_gate(settings: Settings) ->
     assert finished.status is RunStatus.SUCCEEDED
     assert gate.calls
     assert gate.last_setup_command == "echo install"
+
+
+class _SetupGate:
+    """A gate whose setup fails by a rule about the tree it is given."""
+
+    def __init__(self, broken) -> None:
+        self.broken = broken
+        self.trees: list[set[str]] = []
+
+    async def run(self, workspace, checks, *, run_id, emit, setup_command="") -> GateOutcome:  # noqa: ARG002
+        files = {
+            str(path.relative_to(workspace))
+            for path in workspace.rglob("*")
+            if path.is_file() and ".git" not in path.relative_to(workspace).parts
+        }
+        self.trees.append(files)
+        if self.broken(files):
+            failure = CheckResult("setup", setup_command, passed=False, output="no python")
+            return GateOutcome([failure], prepared=False)
+        return GateOutcome([CheckResult(c.name, c.command, passed=True, output="") for c in checks])
+
+
+async def _until_paused(settings: Settings, gate, orchestrator, checkpointer):
+    settings.checks = [CheckSpec(name="static", command="make lint")]
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    runner = GraphRunner(
+        settings,
+        store,
+        EventRecorder(store, EventBus()),
+        FakeAgent(settings, ask=False),
+        checkpointer,
+        orchestrator=orchestrator,
+        gate=gate,
+    )
+    run = await store.create_run(RunCreate(task="Add a helper"))
+    claimed = await store.claim_next()
+    assert claimed is not None
+    await runner.execute(claimed)
+    return store, runner, run.id
+
+
+async def _answer(store: Store, runner: GraphRunner, run_id: str, choice: str) -> RunStatus:
+    pending = await store.list_interrupts(run_id, InterruptStatus.PENDING)
+    await store.answer_interrupt(run_id, pending[0].id, choice)
+    resumed = await store.claim_next()
+    assert resumed is not None
+    await runner.execute(resumed)
+    run = await store.get_run(run_id)
+    assert run is not None
+    return run.status
+
+
+async def test_checks_that_never_could_start_ask_the_user_not_the_agents(
+    settings: Settings,
+) -> None:
+    """The project's own setup is broken: no agent sees it, nothing counts."""
+    repaired = False
+    gate = _SetupGate(lambda files: not repaired)  # noqa: ARG005
+    orchestrator = FakeOrchestratorAgent(settings)
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        store, runner, run_id = await _until_paused(settings, gate, orchestrator, checkpointer)
+
+        (pending,) = await store.list_interrupts(run_id, InterruptStatus.PENDING)
+        assert pending.kind.value == "escalation"
+        assert pending.payload["origin"] == "setup"
+        assert pending.payload["choices"] == ["Try again", "Let the agents fix it", "Cancel"]
+        assert "no python" in (pending.body or "")
+        assert not any(orchestrator.sent_reports)
+        # The second try got the project as it was before the run.
+        changed, untouched = gate.trees
+        assert "src/demo/factory_report.py" in changed
+        assert untouched
+        assert untouched < changed
+        assert not list((settings.workspaces_dir / ".gate").iterdir())
+        state = await runner.graph.aget_state({"configurable": {"thread_id": run_id}})
+        assert not state.values.get("attempts")
+
+        # Still broken: the user is asked again. Repaired: the run goes on.
+        assert await _answer(store, runner, run_id, "Try again") is RunStatus.NEEDS_INPUT
+        repaired = True
+        assert await _answer(store, runner, run_id, "Try again") is RunStatus.SUCCEEDED
+        assert not any(orchestrator.sent_reports)
+
+
+async def test_a_setup_the_change_broke_goes_back_to_the_agents(settings: Settings) -> None:
+    settings.attempts = 1
+    gate = _SetupGate(lambda files: "src/demo/factory_report.py" in files)
+    orchestrator = FakeOrchestratorAgent(settings)
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        store, _, run_id = await _until_paused(settings, gate, orchestrator, checkpointer)
+
+        # A counted failure of the gate, which here is also the last attempt.
+        (pending,) = await store.list_interrupts(run_id, InterruptStatus.PENDING)
+        assert pending.payload["origin"] == "checks"
+
+
+async def test_the_user_can_hand_a_broken_setup_to_the_agents(settings: Settings) -> None:
+    settings.attempts = 2
+    gate = _SetupGate(lambda files: True)  # noqa: ARG005
+    orchestrator = FakeOrchestratorAgent(settings)
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        store, runner, run_id = await _until_paused(settings, gate, orchestrator, checkpointer)
+
+        status = await _answer(store, runner, run_id, "Let the agents fix it")
+
+        # The agents got the report, and from now on failures count as theirs.
+        assert status is RunStatus.NEEDS_INPUT
+        assert [r for r in orchestrator.sent_reports if r and "no python" in r]
+        (pending,) = await store.list_interrupts(run_id, InterruptStatus.PENDING)
+        assert pending.payload["origin"] == "checks"
 
 
 # ── the reviewer's verdict between the gates and publication ────────────────

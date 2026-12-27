@@ -130,6 +130,14 @@ function InterruptCard({
         </p>
       )}
 
+      {interrupt.kind === "escalation" && fieldOf(interrupt, "origin") === "setup" && (
+        <p className="mt-2 text-xs leading-relaxed text-ink-muted">
+          <Link to="/settings/repository" className="text-glow-soft hover:underline">
+            Open the preparation command
+          </Link>
+        </p>
+      )}
+
       {prUrl && (
         <a
           href={prUrl}

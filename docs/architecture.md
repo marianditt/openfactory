@@ -426,7 +426,7 @@ All human input is an interrupt with a `kind`:
 | --- | --- | --- | --- |
 | `clarify` | any relay agent — orchestrator, tester, implementer, or reviewer — via the `clarify` node | question, `agent` (who asked), `return_to` (the asking role's node) | free-text answer, returned to the asking agent's own session |
 | `agent_question` | the planner (plan workflow's interview) | question text | free-text answer (consumed by the agent) |
-| `escalation` | the implement workflow's `escalation` node | the failing loop's `origin` (`checks`, `tests`, `reviewer`, `conflicts`, `delegates`, `conflict_ignored`, `view_violation`, or `protocol_breach`) with its failure feedback, and the optional-note flag | choice buttons + optional note |
+| `escalation` | the implement workflow's `escalation` node | the failing loop's `origin` (`checks`, `tests`, `setup`, `reviewer`, `conflicts`, `delegates`, `conflict_ignored`, `view_violation`, or `protocol_breach`) with its failure feedback, and the optional-note flag | choice buttons + optional note; for `setup`, a link to the preparation command |
 | `plan_confirm` | the plan workflow's `confirm` node | the proposed plan, rendered as the question | choice buttons only |
 | `blocked` | any agent whose models are all at their limit, or whose account needs a sign-in | `agent`, `retry_at` (the earliest reset, or null) | continue / cancel buttons, the reset time, a link to AI accounts |
 | `pr_review` | the `pr_review` node | PR link/number, summary, branch + choices | approve+merge / reject+close / leave open buttons |
@@ -447,6 +447,9 @@ or **Cancel** (Cancel is the destructive choice), optionally beside the human's 
 the note is recorded on the interrupt and delivered to the next round when the choice is
 Continue — the human's guidance for how the role should proceed, never a substitute for the
 choice itself. A clarify never counts.
+Checks that cannot start even without the run's changes raise the same decision with the origin
+`setup`, at once and uncounted, with the choices **Try again**, **Let the agents fix it**, and
+**Cancel** (see [agents.md](agents.md)).
 The relay carries its own bound on the same threshold: each delegate role counts
 its completed rounds since the last commit decision, and more calls to either than the bound
 escalate with origin `delegates` — an orchestrator that never commits cannot loop the relay
@@ -480,7 +483,7 @@ no other agent ever sees it.
 The agents are untrusted. Layered controls:
 
 1. **Container isolation** — one container per send and per gate round; the work tree is
-   mounted RW; read-only root with tmpfs for `/tmp` and `$HOME`; no Docker socket. The repo's git
+   mounted RW; read-only root with a throwaway `/tmp` and `$HOME`; no Docker socket. The repo's git
    metadata lives **outside the mount** (`.openfactory/data/gitdirs/<run>.git`): the agent edits
    files but can never reach `.git` — config, hooks, or refs. The backend addresses the repo with
    explicit `--git-dir`/`--work-tree`, so nothing inside the agent-owned tree can redirect it.
@@ -500,8 +503,9 @@ The agents are untrusted. Layered controls:
    refuses the rest. The **gate** joins a network with internet access, because dependency
    installs and docker-in-docker need it. No OpenFactory service is reachable from there.
 5. **Process hardening** — non-root user, `--cap-drop ALL`, `no-new-privileges`, pids/memory/CPU
-   limits, wall-clock timeout. The gate's `/tmp` tmpfs allows exec (`go test`
-   executes the binaries it links there; the agent's stays noexec), and its
+   limits, wall-clock timeout. The gate may run programs from its `/tmp` (`go test`
+   links its binaries there) and from its home, a directory that lives for one round (package
+   managers download runtimes there); the agent's stay noexec. The gate's
    e2e Docker is a per-round privileged `docker:dind` sidecar — never the
    host socket, which the gate must not reach because it executes
    agent-written repo code.

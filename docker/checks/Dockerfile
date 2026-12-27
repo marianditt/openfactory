@@ -1,10 +1,11 @@
 # The checks (gate) sandbox: the repo toolchain the gate runs against.
 #
 # Design contract: setup and every check run in separate containers that
-# share only the staged workspace copy — nothing persists in $HOME or /tmp,
-# and the container is non-root with a read-only rootfs. The image is
-# therefore the toolchain (language runtimes, package managers, build
-# tools); the per-repo setup command only pulls dependencies into the copy.
+# share the staged workspace copy and a home directory for one round, and the
+# container is non-root with a read-only rootfs. The image is therefore the
+# package managers, build tools, and default language runtimes; the per-repo
+# setup command pulls dependencies, and its package managers may download
+# other runtime versions into the home.
 # Docker ships here for e2e suites: the backend pairs every gate round with
 # a throwaway privileged docker:dind sidecar and points DOCKER_HOST at it,
 # so checks can build and run containers without ever reaching the host
@@ -45,9 +46,7 @@ RUN set -eux; \
         unzip; \
     # pytest and ruff back the static-checks gate (`checks`/`test` phases);
     # uv and pnpm let repos run their own Makefile targets. Tools ship with
-    # the image (the gate's containers share only the staged workspace copy —
-    # no persistent $HOME, noexec tmpfs, non-root, read-only rootfs — so a
-    # setup command cannot install them).
+    # the image because its rootfs is read-only and the gate is not root.
     pip3 install --break-system-packages pytest ruff uv; \
     npm install -g pnpm; \
     # The gate invokes every check via `bash -lc`, and a login shell sources

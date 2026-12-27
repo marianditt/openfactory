@@ -27,13 +27,12 @@ Checks come from two places:
    these are the whole gate.
 
 An optional per-repository setup command can install dependencies before
-checks; it runs once in the same copy as that round's checks, so installed
-files are visible to the checks (and only to them). The toolchain (language
-runtimes, package managers, build tools) must ship in the checks image —
-setup and each check run in separate containers sharing only the staged
-copy, and the container's hardening leaves no place to install a tool to.
-The image therefore ships uv, pnpm, Go, and Docker; dependencies are what
-the setup command pulls. With Docker-in-docker enabled, every gate round
+checks. Setup and each check run in separate containers, but one round's
+containers share the staged copy and a home directory. Dependencies, and the
+tools and runtimes that package managers download into the home (uv's Python
+versions, Go toolchains), are therefore visible to the round's checks, and
+only to them. The image ships the package managers and build tools: its root
+filesystem is read-only. With Docker-in-docker enabled, every gate round
 also gets a throwaway privileged `docker:dind` sidecar, so e2e suites can
 run containers without the gate ever reaching the host daemon.
 """
@@ -81,6 +80,9 @@ class CheckResult:
 @dataclass
 class GateOutcome:
     results: list[CheckResult]
+    # False when no check could start: the setup command or the round's
+    # Docker daemon failed, and `results` holds that one failure.
+    prepared: bool = True
 
     @property
     def passed(self) -> bool:
@@ -119,8 +121,8 @@ class GateRunner(Protocol):
     ) -> GateOutcome:
         """Run every check; collect per-check results without early exit.
 
-        `setup_command` (when set) is executed in the same gate container as
-        each check, before that check's command.
+        `setup_command` (when set) runs once, before the checks. When it
+        fails, no check runs and the outcome is not `prepared`.
         """
 
 
@@ -223,17 +225,16 @@ def resolve_checks(
 class DockerGate:
     """Runs checks against a throwaway copy of the workspace.
 
-    The copy is staged per gate round and deleted afterwards (including on
-    errors and container timeouts). Setup and the checks of one round share
-    the same copy, so installed dependencies are visible to the checks — and
-    to nothing else.
+    Every gate round gets its own directory with the copy and an empty home,
+    deleted afterwards (including on errors and container timeouts). Setup
+    and the checks of one round share both, so whatever setup installs is
+    visible to the checks — and to nothing else.
 
     When Docker-in-docker is enabled (the default), each round also gets a
     throwaway privileged `docker:dind` sidecar on the gate network, and every
     setup/check container receives `DOCKER_HOST` pointing at it — e2e suites
     can build images and run containers without the gate ever touching the
-    host's daemon. The sidecar's data lives beside the staged copy and dies
-    with the round.
+    host's daemon. The sidecar's data lives in the round's directory too.
     """
 
     def __init__(
@@ -251,8 +252,8 @@ class DockerGate:
         safe = re.sub(r"[^a-zA-Z0-9_.-]", "-", run_id)[:60]
         return self.settings.workspaces_dir / GATE_STAGE_DIR / safe
 
-    async def _stage_copy(self, workspace: Path, run_id: str) -> Path:
-        """One throwaway copy of the workspace for this gate round.
+    async def _stage_round(self, workspace: Path, run_id: str) -> Path:
+        """The directory of one gate round: a workspace copy and a home.
 
         `cp -a --reflink=auto` preserves permissions and symlinks and costs
         almost nothing on filesystems with reflink support (btrfs, XFS); on
@@ -260,8 +261,13 @@ class DockerGate:
         infrastructure problem, not a failed check: it propagates and fails
         the run loudly.
         """
-        copy_dir = self._stage_root(run_id) / uuid.uuid4().hex[:12]
-        copy_dir.mkdir(parents=True, exist_ok=True)
+        round_dir = self._stage_root(run_id) / uuid.uuid4().hex[:12]
+        copy_dir = round_dir / "workspace"
+        copy_dir.mkdir(parents=True)
+        home = round_dir / "home"
+        home.mkdir()
+        # The sandbox user is not the backend's user.
+        home.chmod(0o1777)
         process = await asyncio.create_subprocess_exec(
             "cp",
             "-a",
@@ -273,21 +279,21 @@ class DockerGate:
         )
         _, stderr = await process.communicate()
         if process.returncode != 0:
-            shutil.rmtree(copy_dir, ignore_errors=True)
+            await self._remove_round(round_dir)
             raise SandboxError(
                 "could not stage the gate's workspace copy: "
                 + stderr.decode(errors="replace").strip()[-500:]
             )
-        return copy_dir
+        return round_dir
 
     @staticmethod
-    async def _remove_copy(copy_dir: Path) -> None:
-        """Delete a staged copy; best effort, never raises."""
-        shutil.rmtree(copy_dir, ignore_errors=True)
+    async def _remove_round(round_dir: Path) -> None:
+        """Delete a round's directory; best effort, never raises."""
+        shutil.rmtree(round_dir, ignore_errors=True)
         try:
-            copy_dir.parent.rmdir()
+            round_dir.parent.rmdir()
         except OSError:
-            # Another round's copy still lives under the run's stage root.
+            # Another round still lives under the run's stage root.
             pass
 
     async def run(
@@ -300,17 +306,14 @@ class DockerGate:
         setup_command: str = "",
     ) -> GateOutcome:
         results: list[CheckResult] = []
-        copy_dir = await self._stage_copy(workspace, run_id)
+        round_dir = await self._stage_round(workspace, run_id)
         dind = None
-        dind_data: Path | None = None
         docker_env: dict[str, str] = {}
         try:
             if self.settings.checks_dind:
                 # One nested daemon per round: e2e suites get a real Docker
-                # without the gate ever touching the host daemon. Its data
-                # lives beside the staged copy and is removed with the round.
-                dind_data = copy_dir.parent / f"{copy_dir.name}-dind"
-                dind = self._dind_factory(self.settings, run_id, data_dir=dind_data)
+                # without the gate ever touching the host daemon.
+                dind = self._dind_factory(self.settings, run_id, data_dir=round_dir / "docker")
                 try:
                     docker_env["DOCKER_HOST"] = await dind.start()
                 except SandboxError as exc:
@@ -320,7 +323,8 @@ class DockerGate:
                             CheckResult(
                                 "docker", "docker-in-docker sidecar", passed=False, output=str(exc)
                             )
-                        ]
+                        ],
+                        prepared=False,
                     )
             if setup_command:
                 await emit(
@@ -328,12 +332,10 @@ class DockerGate:
                     "Running checks setup",
                     {"stream": "checks", "command": setup_command},
                 )
-                # Setup runs once per round, in the same copy as the checks:
-                # its installed files are visible to this round's checks (and
-                # are thrown away with the copy afterwards) without mixing
-                # setup noise into check output.
+                # Once per round, apart from the checks, so that setup noise
+                # never mixes into their output.
                 setup_result = await self._run_one(
-                    copy_dir,
+                    round_dir,
                     CheckSpec(name="setup", command=setup_command),
                     run_id,
                     extra_env=docker_env,
@@ -347,7 +349,7 @@ class DockerGate:
                         "Setup failed; checks were not run.",
                         {"stream": "checks", "check": "setup"},
                     )
-                    return GateOutcome(results=[setup_result])
+                    return GateOutcome(results=[setup_result], prepared=False)
                 await emit(
                     "log",
                     "Setup finished.",
@@ -360,7 +362,7 @@ class DockerGate:
                     f"Running check: {check.name}",
                     {"stream": "checks", "check": check.name, "command": check.command},
                 )
-                result = await self._run_one(copy_dir, check, run_id, extra_env=docker_env)
+                result = await self._run_one(round_dir, check, run_id, extra_env=docker_env)
                 if result.output:
                     for line in result.output.splitlines()[-40:]:
                         await emit(
@@ -373,13 +375,11 @@ class DockerGate:
             # ends here; a crashed backend is covered by the boot sweep.
             if dind is not None:
                 await dind.stop()
-            if dind_data is not None:
-                shutil.rmtree(dind_data, ignore_errors=True)
-            await self._remove_copy(copy_dir)
+            await self._remove_round(round_dir)
 
     async def _run_one(
         self,
-        workspace: Path,
+        round_dir: Path,
         check: CheckSpec,
         run_id: str,
         *,
@@ -391,12 +391,13 @@ class DockerGate:
         name = f"{name[:52]}-{uuid.uuid4().hex[:8]}"
         try:
             outcome = await self.sandbox.run(
-                workspace,
+                round_dir / "workspace",
                 command,
                 run_id=run_id,
                 role="checks",
                 labels={"openfactory.role": "gate"},
                 name=name,
+                volumes=[(str(self.settings.host_path_for(round_dir / "home")), "/home/agent")],
                 extra_env=extra_env,
             )
         except SandboxError as exc:

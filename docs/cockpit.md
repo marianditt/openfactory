@@ -167,6 +167,7 @@ Rules:
   role-tagged `clarify` names its asker ("Answer the tester…"), and a plan interview's
   `agent_question` keeps the generic form — and a PR link for
   review. A `blocked` card says when a used-up account works again and links to AI accounts;
+  an `escalation` about checks that cannot start links to the preparation command;
   inbox cards link back to their run. The plan workflow's confirm decision rides
   the same choice-buttons card (`File the issues` / `Keep refining`), and the
   escalation decision's `Continue` / `Cancel` names the failing loop's `origin`, offers

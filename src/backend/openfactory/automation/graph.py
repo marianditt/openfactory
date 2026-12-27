@@ -123,6 +123,7 @@ so restarts, interrupts, and idle waits are harmless.
 from __future__ import annotations
 
 import functools
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -144,7 +145,7 @@ from ..agents.base import (
     DelegateResult,
 )
 from ..agents.dossier import append_outbox_facts
-from ..checks import PRECOMMIT, PREPUSH, GateRunner, resolve_checks
+from ..checks import GATE_STAGE_DIR, PRECOMMIT, PREPUSH, GateRunner, resolve_checks
 from ..config import Settings
 from ..connectors.github import issue_number
 from ..connectors.repos import RebaseResult, RepoProvider, get_repo_provider
@@ -155,6 +156,8 @@ from ..models import (
     GATE_CHOICES,
     GATE_CONTINUE,
     GATE_DESTRUCTIVE,
+    SETUP_DELEGATE,
+    SETUP_RETRY,
     CheckSpec,
     EscalationOrigin,
     ProtocolBreach,
@@ -1122,13 +1125,39 @@ def build_graph(deps: GraphDeps, checkpointer):
             )
         return updates
 
+    async def _setup_fails_without_the_run(state: RunState, setup_command: str, emit_log) -> bool:
+        """Whether the checks cannot start on the untouched project either."""
+        await emit_log(
+            "log",
+            "Preparing the checks failed. Trying the project without this run's changes.",
+            {"stream": "checks", "check": "setup"},
+        )
+        stage_root = settings.workspaces_dir / GATE_STAGE_DIR
+        stage_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=stage_root) as directory:
+            untouched = Path(directory) / "base"
+            untouched.mkdir()
+            await provider_for(state).export_tree(
+                Path(state["workspace"]), str(state["base_sha"]), untouched
+            )
+            outcome = await deps.gate.run(
+                untouched,
+                [],
+                run_id=state["run_id"],
+                emit=emit_log,
+                setup_command=setup_command,
+            )
+        return not outcome.prepared
+
     async def _gate(state: RunState, phase: str, stage: str) -> RunState:
         """Run one QA gate; on failure count it and loop back to orchestrator.
 
         Both gates run after the single post-commit rebase, so the work has
         already moved onto the latest base before any check executes. Stages
         with no checks stay skipped. A failed round increments the count; only
-        the human's Continue resets it.
+        the human's Continue resets it. Checks that cannot start, with or
+        without the run's changes, are not the agents' failure: they go to
+        the human, uncounted.
         """
         run_id = state["run_id"]
         workspace = Path(state["workspace"])
@@ -1144,12 +1173,11 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "No checks configured",
                 {"phase": phase, "skipped": True},
             )
-            return {"check_report": None, "check_stage": None}
+            return {"check_report": None, "check_stage": None, "setup_broken": False}
 
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
 
-        updates: RunState = {}
         provider = provider_for(state)
 
         # "Repo touched" is determined statically (no agent): diff against the
@@ -1170,7 +1198,7 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "No repo changes; checks skipped",
                 {"phase": phase, "skipped": True, "reason": "repo_not_touched"},
             )
-            return {**updates, "check_report": None, "check_stage": None}
+            return {"check_report": None, "check_stage": None, "setup_broken": False}
 
         label = "checks" if stage == PRECOMMIT else "tests"
         await emit(
@@ -1194,15 +1222,22 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "Checks passed",
                 {"phase": phase, "passed": True, "failed": []},
             )
-            return {**updates, "check_report": None, "check_stage": None}
+            return {"check_report": None, "check_stage": None, "setup_broken": False}
 
         report = outcome.report
         failed = [result.name for result in outcome.failures]
-        attempts = (state.get("attempts") or 0) + 1
+        attempts = state.get("attempts") or 0
+        setup_broken = (
+            not outcome.prepared
+            and not state.get("setup_delegated")
+            and await _setup_fails_without_the_run(state, setup_command, agent_emit)
+        )
+        if not setup_broken:
+            attempts += 1
         await emit(
             run_id,
             "phase.finished",
-            "Checks failed",
+            "Checks could not start" if setup_broken else "Checks failed",
             {
                 "phase": phase,
                 "passed": False,
@@ -1215,11 +1250,11 @@ def build_graph(deps: GraphDeps, checkpointer):
         # only the orchestrator, the human's escalation decision, and the
         # event stream see it. No synthesized feedback or static relay.
         return {
-            **updates,
             "check_report": report,
             # The stage, not the phase name: escalation uses it to name the
             # failing gate in its origin.
             "check_stage": stage,
+            "setup_broken": setup_broken,
             "attempts": attempts,
         }
 
@@ -1365,7 +1400,9 @@ def build_graph(deps: GraphDeps, checkpointer):
         (`conflict_ignored`, `view_violation`, or `protocol_breach`): the
         decision was about the violation, not about buying another batch
         of attempts, so only the violation flag clears and the counters
-        keep their counts.
+        keep their counts. Checks that cannot start (`setup`) offer their
+        own two ways on instead: try again, back through the rebase, or let
+        the agents fix it, which makes it a failed gate like any other.
         Cancel ends the run as cancelled
         at escalation, which keeps it eligible to resume later for
         verification only.
@@ -1485,6 +1522,24 @@ def build_graph(deps: GraphDeps, checkpointer):
                 f"round(s) and {implementer_rounds} implementer round(s) "
                 "without committing"
             )
+        elif state.get("setup_broken"):
+            origin = EscalationOrigin.SETUP
+            payload["title"] = "The checks can't start"
+            payload["question"] = (
+                "Preparing the checks fails, even on your project without this "
+                "run's changes. The changes are safe, and no attempt was "
+                "counted.\n\n"
+                "Correct the preparation command or the project, then try "
+                "again. If the project itself needs a change, the agents can "
+                "make it as part of this run.\n\n"
+                f"{report.strip()[:_REPORT_IN_EVENT]}"
+            )
+            payload["choices"] = [SETUP_RETRY, SETUP_DELEGATE, GATE_CANCEL]
+            # Only agents could read a note, and trying again asks none.
+            payload["prompt"] = False
+            cancel_detail = (
+                f"the checks could not start:\n{report.strip()[:_REPORT_IN_EVENT]}"
+            )
         elif stage_of_failure or report or feedback is None:
             stage = stage_of_failure or PRECOMMIT
             origin = (
@@ -1530,10 +1585,10 @@ def build_graph(deps: GraphDeps, checkpointer):
         await emit(
             run_id,
             "phase.finished",
-            "Continuing after repeated failures",
+            "Continuing",
             {
                 "phase": "escalation",
-                "decision": GATE_CONTINUE,
+                "decision": choice,
                 "origin": str(origin),
                 **({"prompt": True} if human_prompt else {}),
             },
@@ -1567,6 +1622,20 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "view_violation": None,
                 "escalation_return": None,
                 "answer": human_prompt,
+            }
+        if origin is EscalationOrigin.SETUP:
+            if choice == SETUP_DELEGATE:
+                return {
+                    "setup_broken": False,
+                    "setup_delegated": True,
+                    "escalation_return": None,
+                }
+            # Through the rebase, which picks up a repair made on the base.
+            return {
+                "check_report": None,
+                "check_stage": None,
+                "setup_broken": False,
+                "escalation_return": "rebase",
             }
         # The orchestrator re-delegates from its own session's context; the
         # failure feedback stays in state for this one Continue and is spent
@@ -1841,6 +1910,8 @@ def build_graph(deps: GraphDeps, checkpointer):
         return str(state.get("question_agent") or AgentRole.IMPLEMENTER)
 
     def after_gate(state: RunState, next_ok: str) -> str:
+        if state.get("setup_broken"):
+            return "escalation"
         if state.get("check_report"):
             if (state.get("attempts") or 0) >= settings.attempts:
                 return "escalation"
@@ -1870,7 +1941,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         return "orchestrator"
 
     def after_escalation(state: RunState) -> str:
-        """Continue re-enters the breaching role, or the orchestrator; Cancel
+        """Back to the breaching role, the gates, or the orchestrator; Cancel
         raised in the node."""
         return state.get("escalation_return") or "orchestrator"
 
@@ -1986,7 +2057,7 @@ def build_graph(deps: GraphDeps, checkpointer):
     graph.add_conditional_edges(
         "escalation",
         after_escalation,
-        {"orchestrator": "orchestrator", "reviewer": "reviewer"},
+        {"orchestrator": "orchestrator", "reviewer": "reviewer", "rebase": "rebase"},
     )
     graph.add_edge("publish", "pr_review")
     graph.add_conditional_edges(

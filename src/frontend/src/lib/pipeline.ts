@@ -121,7 +121,7 @@ const IMPLEMENT: PipelineSpec = {
     {
       id: "escalation",
       label: "Escalate",
-      hint: "the agents need a decision after several attempts — continue or cancel",
+      hint: "the run needs a decision from you to go on",
     },
     { id: "tests", label: "Tests", hint: "run the repository's tests" },
     {
@@ -397,6 +397,13 @@ const IMPLEMENT: PipelineSpec = {
       kind: "curve",
       condition: "continue",
     },
+    {
+      id: "escalation-rebase",
+      from: "escalation",
+      to: "rebase",
+      kind: "curve",
+      condition: "try again",
+    },
     // A rejection loops back to the orchestrator, which decides which
     // delegate — tester, implementer, or both — addresses it.
     {
@@ -578,7 +585,7 @@ function waitingTarget(
     return { id: "pr_review", meta: "approve · reject · leave open" };
   }
   if (note.kind === "escalation" && "escalation" in known) {
-    return { id: "escalation", meta: "continue or cancel" };
+    return { id: "escalation", meta: "waiting for your decision" };
   }
   if (note.kind === "plan_confirm" && "confirm" in known) {
     return { id: "confirm", meta: "file the issues or refine" };

@@ -236,11 +236,19 @@ the Docker CLI with the compose plugin). Every gate round also gets a throwaway 
 - **precommit** (`checks` phase) runs on the rebased commit — lint, format, typecheck.
 - **prepush** (`tests` phase) runs after `checks` on the same commit — heavyweight suites.
 
-The toolchain (language runtimes, package managers, build tools) must ship in the checks
-image: setup and each check run in separate containers sharing only the staged workspace
-copy, with no writable place to install a tool into the image. An optional per-repo
-`setup_command` installs dependencies once into that copy before the checks, so its
-installed files are visible to this round's checks and discarded with the copy afterwards.
+Setup and each check run in separate containers. The containers of one round share the staged
+workspace copy and a home directory; both start fresh and are discarded with the round. An
+optional per-repo `setup_command` runs once before the checks, and what it installs in either
+place is visible to them: dependencies, but also runtimes that a package manager downloads,
+such as the Python version `uv` picks for the project. System packages must ship in the image,
+whose root filesystem is read-only.
+
+When setup fails, no check runs, and the gate tries it once more on the project without the
+run's changes. If it works there, the change broke it, and it is a failed gate like any other.
+If it fails there too, the agents are not at fault: the run asks the user at once (`origin`
+`setup`), and no attempt is counted. **Try again** goes back through the rebase, so a repair on
+the main branch is picked up; **Let the agents fix it** makes it their failed gate for the rest
+of the run.
 
 A failed gate loops back to `orchestrator`: the raw report reaches only the orchestrator,
 the human's decision, and the event stream. The orchestrator relays a fresh brief to the
@@ -253,7 +261,7 @@ pointers.
 Failed gates, reviewer rejections, and stopped rebases all spend one attempt on the shared
 `OPENFACTORY_ATTEMPTS` counter (default 5); a clarifying question never does. When the bound
 is reached, the `escalation` node pauses on an `escalation` interrupt whose payload names
-the failing loop's `origin` — `checks`, `tests`, `reviewer`, `conflicts`, `delegates`,
+the failing loop's `origin` — `checks`, `tests`, `setup`, `reviewer`, `conflicts`, `delegates`,
 `conflict_ignored`, `view_violation`, or `protocol_breach` — and offers
 **Continue** (resetting every counter and re-entering `orchestrator` with the same failure
 context) or **Cancel** (which ends the run as `cancelled`), optionally beside the human's

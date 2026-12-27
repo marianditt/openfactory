@@ -429,9 +429,7 @@ describe("PhaseGraph", () => {
       screen.getByRole("button", { name: /^Escalate — waiting/ }).getAttribute("aria-expanded"),
     ).toBe("true");
     expect(
-      screen.getByText(
-        "the agents need a decision after several attempts — continue or cancel",
-      ),
+      screen.getByText("the run needs a decision from you to go on"),
     ).toBeTruthy();
     expect(screen.getByText("continue → Orchestrator")).toBeTruthy();
     // the escalation's visit is the question the human must answer
