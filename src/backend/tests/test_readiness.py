@@ -87,7 +87,6 @@ async def test_the_fixture_connector_passes_the_worker_gate(store: Store) -> Non
     through instead of holding them queued forever.
     """
     settings = Settings(_env_file=None, testing=True, repo_connector="fixture")
-    await store.set_login("opencode", "login")
     gate = RuntimeReadiness(settings, store, settle_seconds=0, cache_seconds=0)
     status = await gate.check()
     assert status.ready is True

@@ -1,15 +1,18 @@
 """The sign-in terminal, driven over a real socket with a real program."""
 
+import asyncio
 import json
 import logging
 import sys
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
+from websockets.asyncio.client import connect
 
-from openfactory import terminal
 from openfactory.accounts import AccountError
 
 URL = "/api/accounts/claude-code/login?method=Subscription"
@@ -20,8 +23,9 @@ ASK = "code = input('Paste the code: '); print('got', code)"
 class SignIn:
     """Accounts whose sign-in program is a small script."""
 
-    def __init__(self, script: str) -> None:
+    def __init__(self, script: str, preparation: float = 0) -> None:
         self.script = script
+        self.preparation = preparation
         self.finished: list[str] = []
         self.method = ""
 
@@ -29,6 +33,7 @@ class SignIn:
         if name != "claude-code":
             raise AccountError("There is no such AI account.")
         self.method = method
+        await asyncio.sleep(self.preparation)
         return "openfactory-login-test", [sys.executable, "-c", self.script]
 
     async def finish_login(self, name: str) -> bool:
@@ -81,7 +86,9 @@ def test_another_website_cannot_use_the_api(client: TestClient, origin: str) -> 
 
 
 @pytest.mark.parametrize("headers", [{}, OWN])
-def test_the_cockpit_and_the_command_line_can_use_the_api(client: TestClient, headers: dict) -> None:
+def test_the_cockpit_and_the_command_line_can_use_the_api(
+    client: TestClient, headers: dict
+) -> None:
     assert client.get("/api/health", headers=headers).status_code == 200
 
 
@@ -92,24 +99,56 @@ def test_another_website_cannot_open_the_terminal(client, api_stack, headers: di
         pass
 
 
-async def test_closing_the_window_ends_the_program_and_its_container(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.fixture
+async def address(api_stack) -> AsyncIterator[str]:
+    """The API behind the server it really runs on, which is quick to miss a browser."""
+    config = uvicorn.Config(
+        api_stack.app, port=0, log_config=None, ws_ping_interval=0.1, ws_ping_timeout=0.2
+    )
+    server = uvicorn.Server(config)
+    serving = asyncio.create_task(server.serve())
+    while not server.started:  # noqa: ASYNC110 - the server offers no event
+        await asyncio.sleep(0.01)
+    port = server.servers[0].sockets[0].getsockname()[1]
+    yield f"127.0.0.1:{port}"
+    server.should_exit = True
+    await serving
+
+
+async def test_the_window_can_be_used_while_the_sign_in_is_prepared(
+    api_stack, address: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("openfactory.terminal.shutil.which", lambda _name: "true")
+    size = "import os; print('size', *os.get_terminal_size())"
+    api_stack.app.state.accounts = SignIn(size, preparation=1)
+    async with connect(f"ws://{address}{URL}", origin=f"http://{address}") as socket:
+        await socket.send(json.dumps({"columns": 90, "rows": 20}))
+        await socket.send(json.dumps({"input": "too early"}))
+        messages = [message async for message in socket]
+    assert json.loads(messages[-1]) == {"state": "connected"}
+    shown = b"".join(message for message in messages if isinstance(message, bytes))
+    assert shown == b"size 90 20\r\n"
+
+
+async def test_closing_the_window_ends_the_program_and_its_container(
+    api_stack, address: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    called = tmp_path / "called"
     docker = tmp_path / "docker"
-    docker.write_text(f'#!/bin/sh\necho "$@" > {tmp_path}/called\n', encoding="utf-8")
+    # Ends the program as removing its container does.
+    docker.write_text(f'#!/bin/sh\necho "$@" > {called}\nkill $(cat {tmp_path}/pid)\n')
     docker.chmod(0o755)
     monkeypatch.setattr("openfactory.terminal.shutil.which", lambda _name: str(docker))
-
-    class Window:
-        async def send_bytes(self, _data: bytes) -> None: ...
-
-        async def receive_json(self) -> dict:
-            raise WebSocketDisconnect(1001)
-
-    command = [sys.executable, "-c", "input()"]
-    assert not await terminal._session(Window(), "openfactory-login-test", command)
-    called = (tmp_path / "called").read_text(encoding="utf-8")
-    assert called == "rm --force openfactory-login-test\n"
+    script = f"import os; open('{tmp_path}/pid', 'w').write(str(os.getpid())); print('up'); input()"
+    api_stack.app.state.accounts = sign_in = SignIn(script)
+    async with connect(f"ws://{address}{URL}", origin=f"http://{address}") as socket:
+        while not isinstance(await socket.recv(), bytes):
+            pass
+    async with asyncio.timeout(5):
+        while not (called.exists() and called.read_text()):  # noqa: ASYNC110 - a file
+            await asyncio.sleep(0.01)
+    assert called.read_text() == "rm --force openfactory-login-test\n"
+    assert sign_in.finished == []
 
 
 def test_a_problem_is_shown_in_words(client: TestClient, api_stack) -> None:

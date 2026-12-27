@@ -103,7 +103,6 @@ async def test_the_fixture_connector_needs_no_repo_name(tmp_path: Path) -> None:
     settings = Settings(_env_file=None, state_dir=tmp_path, testing=True, repo_connector="fixture")
     settings.ensure_dirs()
     store = await _store(settings)
-    await store.set_login("opencode", "login")
     readiness = await setup.factory_readiness(settings, store)
 
     assert readiness.repo_connected is True

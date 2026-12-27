@@ -59,7 +59,8 @@ def _repo_connected(settings: Settings) -> bool:
 
 
 async def factory_readiness(settings: Settings, store: Store) -> FactoryReadiness:
-    account_ok = bool(await store.get_logins())
+    # The test factory's fake agents work without an account.
+    account_ok = settings.testing or bool(await store.get_logins())
     repo_ok = _repo_connected(settings)
     missing = [
         name for name, ok in (("ai_account", account_ok), ("repository", repo_ok)) if not ok

@@ -37,7 +37,12 @@ def same_origin(connection: HTTPConnection) -> bool:
 
 
 def _resize(descriptor: int, columns: object, rows: object) -> None:
-    if isinstance(columns, int) and isinstance(rows, int) and 0 < columns < 1000 and 0 < rows < 1000:
+    if (
+        isinstance(columns, int)
+        and isinstance(rows, int)
+        and 0 < columns < 1000
+        and 0 < rows < 1000
+    ):
         fcntl.ioctl(descriptor, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
 
 
@@ -65,16 +70,37 @@ async def _show(descriptor: int, websocket: WebSocket) -> None:
         loop.remove_reader(descriptor)
 
 
-async def _type(descriptor: int, websocket: WebSocket) -> None:
-    """Pass on what the user types until the window closes."""
-    while True:
-        message = await websocket.receive_json()
-        if not isinstance(message, dict):
-            continue
-        if isinstance(message.get("input"), str):
-            os.write(descriptor, message["input"].encode())
-        elif "columns" in message:
-            _resize(descriptor, message["columns"], message.get("rows"))
+class _Window:
+    """What the user does in the browser, from the first moment to the last.
+
+    The server stops listening to a browser whose messages wait unread, takes
+    it for gone, and ends the connection. So they are read during the long
+    preparation as well.
+    """
+
+    def __init__(self, websocket: WebSocket) -> None:
+        self._websocket = websocket
+        self._descriptor: int | None = None
+        self._size: tuple[object, object] | None = None
+
+    def attach(self, descriptor: int | None) -> None:
+        """Connect the keyboard and the window's size to a program."""
+        self._descriptor = descriptor
+        if descriptor is not None and self._size:
+            _resize(descriptor, *self._size)
+
+    async def follow(self) -> None:
+        """Pass on what the user does until the window closes."""
+        while True:
+            message = await self._websocket.receive_json()
+            if not isinstance(message, dict):
+                continue
+            if "columns" in message:
+                self._size = (message["columns"], message.get("rows"))
+                if self._descriptor is not None:
+                    _resize(self._descriptor, *self._size)
+            elif isinstance(message.get("input"), str) and self._descriptor is not None:
+                os.write(self._descriptor, message["input"].encode())
 
 
 async def login(websocket: WebSocket, accounts: Accounts, name: str, method: str) -> None:
@@ -83,11 +109,13 @@ async def login(websocket: WebSocket, accounts: Accounts, name: str, method: str
         await websocket.close(_POLICY_VIOLATION)
         return
     await websocket.accept()
+    window = _Window(websocket)
+    closed = asyncio.create_task(window.follow())
     try:
         await websocket.send_json({"state": "preparing"})
         container, command = await accounts.login_command(name, method)
         await websocket.send_json({"state": "ready"})
-        if not await _session(websocket, container, command):
+        if not await _session(websocket, window, closed, container, command):
             return
         await websocket.send_json({"state": "checking"})
         connected = await accounts.finish_login(name)
@@ -96,10 +124,19 @@ async def login(websocket: WebSocket, accounts: Accounts, name: str, method: str
         await websocket.send_json({"state": "failed", "message": str(exc)})
     except (WebSocketDisconnect, RuntimeError):
         return  # the window was closed
+    finally:
+        closed.cancel()
+        await asyncio.gather(closed, return_exceptions=True)
     await websocket.close()
 
 
-async def _session(websocket: WebSocket, container: str, command: list[str]) -> bool:
+async def _session(
+    websocket: WebSocket,
+    window: _Window,
+    closed: asyncio.Task[None],
+    container: str,
+    command: list[str],
+) -> bool:
     """Run the program; whether it ended by itself rather than the window."""
     ours, theirs = pty.openpty()
     os.set_blocking(ours, False)
@@ -113,14 +150,14 @@ async def _session(websocket: WebSocket, container: str, command: list[str]) -> 
     finally:
         os.close(theirs)
     shown = asyncio.create_task(_show(ours, websocket))
-    typed = asyncio.create_task(_type(ours, websocket))
+    window.attach(ours)
     try:
-        await asyncio.wait({shown, typed}, timeout=_TIMEOUT, return_when=asyncio.FIRST_COMPLETED)
-        return shown.done() and not typed.done()
+        await asyncio.wait({shown, closed}, timeout=_TIMEOUT, return_when=asyncio.FIRST_COMPLETED)
+        return shown.done() and not closed.done()
     finally:
-        for task in (shown, typed):
-            task.cancel()
-        await asyncio.gather(shown, typed, return_exceptions=True)
+        window.attach(None)
+        shown.cancel()
+        await asyncio.gather(shown, return_exceptions=True)
         os.close(ours)
         await _stop(process, container)
 

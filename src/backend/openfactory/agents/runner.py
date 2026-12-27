@@ -191,15 +191,18 @@ class SandboxedAgent:
         directory = self.sessions.agent_dir(run_id, self.agent)
         view = project(request.workspace, layout, self.agent, directory / "view")
         dossier.publish_round(request.workspace, role, view.view)
+        writes = self.agent not in READ_ONLY_ROLES
+        # Only the bulk file tool reads the scope, and only writing roles have it.
+        scope = {SCOPE_FILE: json.dumps(workspace_scope(self.agent, layout))} if writes else {}
         write_config(
             directory / "config",
             harness,
             Access(
-                writes=self.agent not in READ_ONLY_ROLES,
+                writes=writes,
                 hidden=role_view(self.agent, layout).deny,
                 memory=dossier.memory_relpath(role),
             ),
-            {SCOPE_FILE: json.dumps(workspace_scope(self.agent, layout))},
+            scope,
         )
         volumes = [
             (storage(self.settings, harness), ACCOUNT),

@@ -70,11 +70,11 @@ fi
 
 # ── checks network ───────────────────────────────────────────────────────────
 internal="$(docker network inspect "$CHECKS_NETWORK" --format '{{.Internal}}' 2>/dev/null || echo missing)"
-if [[ "$internal" == "true" ]]; then
-  say "checks network $CHECKS_NETWORK egress-enabled" "FAIL (internal)"
-  fail=1
-else
+if [[ "$internal" == "false" ]]; then
   say "checks network $CHECKS_NETWORK egress-enabled" "ok"
+else
+  say "checks network $CHECKS_NETWORK egress-enabled" "FAIL (internal: $internal)"
+  fail=1
 fi
 
 if probe "$CHECKS_NETWORK" https://example.com; then
