@@ -1,10 +1,14 @@
 import type {
+  Account,
+  AccountModel,
   AgentInfo,
   DiffResponse,
   FactoryReadiness,
   Interrupt,
   IssueInfo,
+  ModelChoice,
   PublicConfig,
+  Quality,
   RepoChecksConfig,
   Run,
   RunEvent,
@@ -30,26 +34,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(detail || `request failed (${response.status})`);
   }
-  return (await response.json()) as T;
+  // Deletions answer without a body.
+  return (response.status === 204 ? undefined : await response.json()) as T;
 }
 
 export const api = {
   health: () =>
-    request<{
-      status: string;
-      version: string;
-      agent: string;
-      model: string;
-      model_connector: string;
-    }>("/health"),
+    request<{ status: string; version: string }>("/health"),
   config: () => request<PublicConfig>("/config"),
-  connectRuntime: (provider: string, apiKey: string) =>
-    request<FactoryReadiness>("/setup/runtime", {
-      method: "PUT",
-      body: JSON.stringify({ provider, api_key: apiKey }),
-    }),
-  disconnectRuntime: () =>
-    request<FactoryReadiness>("/setup/runtime", { method: "DELETE" }),
+  accounts: () => request<Account[]>("/accounts"),
+  accountModels: (name: string) => request<AccountModel[]>(`/accounts/${name}/models`),
+  disconnectAccount: (name: string) => request<undefined>(`/accounts/${name}`, { method: "DELETE" }),
   connectRepository: (input: {
     connector: string;
     repo: string;
@@ -62,17 +57,14 @@ export const api = {
     }),
   disconnectRepository: () =>
     request<FactoryReadiness>("/setup/repository", { method: "DELETE" }),
-  updateModelConnector: (connector: string) =>
-    request<FactoryReadiness>("/setup/connector", {
-      method: "PUT",
-      body: JSON.stringify({ connector }),
-    }),
   agents: () => request<AgentInfo[]>("/agents"),
-  setAgentModel: (name: string, model: string) =>
-    request<AgentInfo>(`/agents/${name}/model`, {
+  setAgentModels: (name: string, models: ModelChoice[]) =>
+    request<AgentInfo>(`/agents/${name}/models`, {
       method: "PUT",
-      body: JSON.stringify({ model }),
+      body: JSON.stringify({ models }),
     }),
+  setQuality: (quality: Quality) =>
+    request<AgentInfo[]>("/quality", { method: "PUT", body: JSON.stringify({ quality }) }),
   repoChecks: (repo?: string | null) =>
     request<RepoChecksConfig>(`/repo-checks${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`),
   saveRepoChecks: (config: RepoChecksConfig, repo?: string | null) =>
@@ -134,4 +126,9 @@ export const api = {
 
 export function runEventUrl(id: string, after = 0): string {
   return `${BASE}/runs/${id}/events?after=${after}`;
+}
+
+export function signInUrl(account: string, method: string): string {
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  return `${scheme}://${location.host}${BASE}/accounts/${account}/login?${new URLSearchParams({ method })}`;
 }

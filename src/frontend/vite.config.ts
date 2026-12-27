@@ -10,7 +10,8 @@ export default defineConfig(({ mode }) => {
       port: 5173,
       host: true,
       proxy: {
-        "/api": { target, changeOrigin: true },
+        // The backend compares the host with the page's origin.
+        "/api": { target, ws: true },
       },
     },
   };

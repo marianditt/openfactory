@@ -1,5 +1,5 @@
 import { Link, useNavigate } from "react-router-dom";
-import { ArrowRight, CloudOff, PlugZap, ShieldAlert, Sparkles } from "lucide-react";
+import { ArrowRight, CloudOff, PlugZap, ShieldAlert } from "lucide-react";
 import { Composer } from "../components/Composer";
 import { RunList } from "../components/RunList";
 import { useConfig, useInbox, useRuns } from "../hooks/useRuns";
@@ -14,14 +14,14 @@ function SetupPrompt() {
           <PlugZap className="h-5 w-5 text-amber-300" />
         </div>
         <div className="min-w-0 flex-1">
-          <p className="text-[13px] font-semibold text-ink">Activate the factory to dispatch</p>
-          <p className="mt-1 text-[11.5px] leading-relaxed text-ink-muted">
-            Connect a repository and an agent runtime. Agents and runs stay disabled until both are ready.
+          <p className="text-[13px] font-semibold text-ink">Set up your factory</p>
+          <p className="mt-1 text-xs leading-relaxed text-ink-muted">
+            Connect an AI account and your repository. It takes three short steps.
           </p>
         </div>
-        <Link to="/settings/connectors">
+        <Link to="/setup">
           <Button variant="primary" size="sm">
-            Open connectors
+            Start setup
             <ArrowRight className="h-3.5 w-3.5" />
           </Button>
         </Link>
@@ -42,19 +42,13 @@ export default function RunsPage() {
     <div className="page-shell space-y-3">
       <div className="flex items-center justify-between gap-3">
         <div>
-          <h1 className="text-lg font-semibold tracking-tight text-ink">Dispatch</h1>
-          <p className="text-[11px] text-ink-faint">
-            {ready
-              ? `sandboxed ${config.data?.agent_runtime ?? "agent"} · per-agent models · one job at a time`
-              : "connect a repository and an agent runtime to start"}
+          <h1 className="text-lg font-semibold tracking-tight text-ink">Runs</h1>
+          <p className="text-xs text-ink-faint">
+            {config.data?.repo_default
+              ? `Working on ${config.data.repo_default}, one run at a time.`
+              : "Describe a change, and your agents build it."}
           </p>
         </div>
-        {config.data && ready && (
-          <span className="hidden items-center gap-1.5 rounded-full border border-midnight-600/60 bg-midnight-900/60 px-2.5 py-1 text-[10px] font-mono text-ink-muted sm:flex">
-            <Sparkles className="h-3 w-3 text-glow-soft" />
-            {config.data.model_connector}
-          </span>
-        )}
       </div>
 
       {pending > 0 && (
@@ -67,8 +61,8 @@ export default function RunsPage() {
             <p className="text-[13px] font-semibold">
               {pending} {pending === 1 ? "decision" : "decisions"} need you
             </p>
-            <p className="text-[11px] text-amber-200/70">
-              The factory is paused until you answer.
+            <p className="text-xs text-amber-200/70">
+              The run waits until you answer.
             </p>
           </div>
           <ArrowRight className="h-4 w-4 shrink-0" />
@@ -84,8 +78,8 @@ export default function RunsPage() {
       {runs.isError ? (
         <div className="surface flex flex-col items-center gap-2 px-4 py-10 text-center">
           <CloudOff className="h-6 w-6 text-rose-300" />
-          <p className="text-[12px] text-ink-muted">Backend unreachable</p>
-          <p className="text-[11px] text-ink-faint">
+          <p className="text-xs text-ink-muted">OpenFactory is not answering</p>
+          <p className="text-xs text-ink-faint">
             Start it with <span className="font-mono">openfactory up</span>
           </p>
           <Button variant="outline" size="sm" className="mt-1" onClick={() => { void runs.refetch(); }}>

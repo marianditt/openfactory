@@ -68,7 +68,7 @@ async def accounts(api_stack, programs: Programs, monkeypatch: pytest.MonkeyPatc
 
 
 async def test_a_sign_in_connects_the_account_and_chooses_models(accounts, programs) -> None:
-    _, command = await accounts.login_command("claude-code")
+    _, command = await accounts.login_command("claude-code", "Claude subscription")
     assert command[-3:] == ["claude", "auth", "login"]
     assert programs.options["interactive"]
     assert (LOGIN, "/account") in programs.options["volumes"]
@@ -187,3 +187,8 @@ async def test_a_check_leaves_no_files_behind(accounts, api_stack) -> None:
     assert await accounts.check(OPUS) is None
     directory: Path = api_stack.settings.agents_dir
     assert list(directory.iterdir()) == []
+
+
+async def test_an_unknown_way_to_sign_in_starts_nothing(accounts: Accounts) -> None:
+    with pytest.raises(AccountError, match="no such way"):
+        await accounts.login_command("claude-code", "Telepathy")

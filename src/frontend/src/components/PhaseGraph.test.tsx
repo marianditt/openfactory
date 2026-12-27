@@ -150,7 +150,7 @@ describe("PhaseGraph", () => {
       "Tests",
       "Reviewer",
       "Publish",
-      "PR Review",
+      "Your review",
       "Merge",
       "Done",
     ]);
@@ -176,7 +176,7 @@ describe("PhaseGraph", () => {
     ]);
     // the interview is the focused phase: open, with its transitions
     expect(screen.getByRole("button", { name: /^Interview — running/ }).getAttribute("aria-expanded")).toBe("true");
-    expect(screen.getByText("the planner refines the idea")).toBeTruthy();
+    expect(screen.getByText("the planner refines the idea with you")).toBeTruthy();
     expect(screen.getByText("plan proposed → Confirm")).toBeTruthy();
     expect(screen.getByText("planner asks → Clarify")).toBeTruthy();
   });
@@ -193,7 +193,7 @@ describe("PhaseGraph", () => {
     }
 
     expect(
-      screen.getByText("the implementer works from the relayed brief, then reports back"),
+      screen.getByText("writes the code, then reports back"),
     ).toBeTruthy();
     expect(screen.getByText("running — Implementing")).toBeTruthy();
     expect(screen.getByText("result returns → Orchestrator")).toBeTruthy();
@@ -222,13 +222,28 @@ describe("PhaseGraph", () => {
       screen.getByRole("button", { name: /^Clarify — waiting/ }).getAttribute("aria-expanded"),
     ).toBe("true");
     expect(
-      screen.getByText("a question from the orchestrator, the tester, the implementer, or the reviewer — your answer returns to whoever asked"),
+      screen.getByText("an agent has a question — your answer goes back to whoever asked"),
     ).toBeTruthy();
     expect(screen.getByText("waiting — waiting for your answer")).toBeTruthy();
     // the implementer asked, so the card discloses the one return edge the
     // answer will actually take — never the orchestrator's.
     expect(screen.getByText("answered → the implementer → Implementer")).toBeTruthy();
     expect(screen.queryByText("answered → the orchestrator → Orchestrator")).toBeNull();
+  });
+
+  it("shows that a run waits for an AI account, not for an answer", () => {
+    renderGraph(
+      [
+        ...walkToCode(),
+        anEvent("interrupt.created", "Waiting for an AI account", {
+          interrupt: { id: "int_1", kind: "blocked", payload: { agent: "implementer", retry_at: null } },
+        }),
+      ],
+      aRun({ status: "needs_input" }),
+    );
+
+    expect(screen.getByRole("button", { name: /^Clarify — waiting/ })).toBeTruthy();
+    expect(screen.getByText("waiting — waiting for an AI account")).toBeTruthy();
   });
 
   it("parks an orchestrator's question with the answer returning to the Orchestrator", () => {
@@ -415,7 +430,7 @@ describe("PhaseGraph", () => {
     ).toBe("true");
     expect(
       screen.getByText(
-        "a gate, the reviewer, recurring conflicts, or a relay that never commits — continue or cancel",
+        "the agents need a decision after several attempts — continue or cancel",
       ),
     ).toBeTruthy();
     expect(screen.getByText("continue → Orchestrator")).toBeTruthy();
@@ -541,7 +556,7 @@ describe("PhaseGraph", () => {
     // the routing the run passed through stands done
     expect(screen.getByRole("button", { name: /^Orchestrator — done/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Clarify — skipped/ })).toBeTruthy();
-    expect(screen.queryByText("clone the repo, gather context")).toBeNull();
+    expect(screen.queryByText("get a fresh copy of the repository")).toBeNull();
 
     // opening a card reveals where the run ended, never where it could go
     fireEvent.click(screen.getByRole("button", { name: /^Commit — done/ }));
@@ -601,11 +616,11 @@ describe("PhaseGraph", () => {
 
     const prepare = screen.getByRole("button", { name: /^Prepare — done/ });
     expect(prepare.getAttribute("aria-expanded")).toBe("false");
-    expect(screen.queryByText("clone the repo, gather context")).toBeNull();
+    expect(screen.queryByText("get a fresh copy of the repository")).toBeNull();
 
     fireEvent.click(prepare);
     expect(prepare.getAttribute("aria-expanded")).toBe("true");
-    expect(screen.getByText("clone the repo, gather context")).toBeTruthy();
+    expect(screen.getByText("get a fresh copy of the repository")).toBeTruthy();
     // the control is wired to the region it reveals
     const panel = panelOf(prepare);
     expect(panel).toBeTruthy();
@@ -614,7 +629,7 @@ describe("PhaseGraph", () => {
     fireEvent.click(prepare);
     expect(prepare.getAttribute("aria-expanded")).toBe("false");
     expect(panelOf(prepare)).toBeTruthy();
-    expect(screen.queryByText("clone the repo, gather context")).toBeNull();
+    expect(screen.queryByText("get a fresh copy of the repository")).toBeNull();
   });
 
   it("exposes every phase's transitions through its disclosure", () => {
@@ -659,7 +674,7 @@ describe("PhaseGraph", () => {
     expect(screen.getByText("rejected ×N → Escalate")).toBeTruthy();
     expect(screen.getByText("no pull requests → Done")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /^PR Review — pending/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Your review — pending/ }));
     expect(screen.getByText("→ Merge")).toBeTruthy();
     expect(screen.getByText("no PR opened → Done")).toBeTruthy();
   });
@@ -681,12 +696,12 @@ describe("PhaseGraph", () => {
     // card the run left behind folds again
     expect(
       screen.getByText(
-        "the orchestrator's commit decision — message, version impact, MR title — lands as the run's one commit",
+        "save the change as one commit",
       ),
     ).toBeTruthy();
     expect(screen.getByText("→ Rebase")).toBeTruthy();
     expect(
-      screen.queryByText("the implementer works from the relayed brief, then reports back"),
+      screen.queryByText("writes the code, then reports back"),
     ).toBeNull();
   });
 
@@ -707,7 +722,7 @@ describe("PhaseGraph", () => {
     expect(scrollIntoView).toHaveBeenCalledTimes(1);
     expect(
       screen.getByText(
-        "the orchestrator's commit decision — message, version impact, MR title — lands as the run's one commit",
+        "save the change as one commit",
       ),
     ).toBeTruthy();
 

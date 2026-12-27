@@ -54,7 +54,9 @@ class OpenCode:
     }
     session_dir: ClassVar[str | None] = None
     dockerfile: ClassVar[str | None] = None
-    login_command: ClassVar[list[str]] = ["opencode", "auth", "login", "--standalone", "opencode"]
+    login_methods: ClassVar[dict[str, list[str]]] = {
+        "OpenCode": ["opencode", "auth", "login", "--standalone", "opencode"],
+    }
     logout_command: ClassVar[list[str]] = ["opencode", "auth", "logout", "--standalone", "opencode"]
     status_command: ClassVar[list[str]] = [
         "opencode", "auth", "list", "--standalone", "--format", "json",

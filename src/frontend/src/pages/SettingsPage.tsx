@@ -5,16 +5,16 @@ import {
   ArrowUpCircle,
   Bot,
   CheckCircle2,
+  GitBranch,
   Loader2,
   PlugZap,
   RefreshCw,
+  Rocket,
   Settings2,
-  ShieldCheck,
 } from "lucide-react";
 import { api } from "../lib/api";
 import { useConfig } from "../hooks/useRuns";
 import type { SystemVersion } from "../lib/types";
-import { cn } from "../lib/cn";
 
 function CardLink({
   to,
@@ -41,12 +41,12 @@ function CardLink({
         <div className="flex items-center gap-2">
           <p className="text-[13px] font-medium text-ink">{title}</p>
           {meta ? (
-            <span className="rounded-full border border-midnight-600/60 bg-midnight-900/70 px-1.5 py-px text-[9px] uppercase tracking-wider text-ink-faint">
+            <span className="rounded-full border border-midnight-600/60 bg-midnight-900/70 px-1.5 py-px text-xs text-ink-faint">
               {meta}
             </span>
           ) : null}
         </div>
-        <p className="mt-0.5 text-[11px] leading-relaxed text-ink-faint">{description}</p>
+        <p className="mt-0.5 text-xs leading-relaxed text-ink-faint">{description}</p>
       </div>
       <ArrowRight className="h-4 w-4 shrink-0 text-ink-faint" />
     </Link>
@@ -89,7 +89,7 @@ function SystemCard() {
         }
       }
       setPhase("idle");
-      setMessage("The upgrade is still rolling out — this page reconnects when the new backend answers.");
+      setMessage("The upgrade takes longer than usual. This page reconnects when it is done.");
     } catch (error) {
       setPhase("idle");
       setMessage(error instanceof Error ? error.message : "the upgrade could not be started");
@@ -101,10 +101,10 @@ function SystemCard() {
 
   return (
     <section className="surface p-4">
-      <h2 className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
+      <h2 className="text-xs font-semibold uppercase tracking-[0.18em] text-ink-faint">
         System
       </h2>
-      <div className="mt-2 flex flex-wrap items-center gap-2 text-[11.5px]">
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
         <span className="inline-flex items-center gap-1.5 text-ink-muted">
           <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300/80" />
           Running <span className="font-medium text-ink">{current}</span>
@@ -112,7 +112,7 @@ function SystemCard() {
         {phase === "upgrading" ? (
           <span className="inline-flex items-center gap-1.5 text-amber-200/90">
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            Upgrading{latest ? ` to ${latest}` : ""} — the cockpit reconnects when the new version answers.
+            Upgrading{latest ? ` to ${latest}` : ""} — this page reconnects when it is done.
           </span>
         ) : system?.update_available && latest ? (
           <span className="inline-flex items-center gap-1.5 text-amber-200/90">
@@ -127,26 +127,24 @@ function SystemCard() {
         ) : (
           <span className="inline-flex items-center gap-1.5 text-ink-faint">
             <RefreshCw className="h-3 w-3" />
-            Release check unavailable
+            Could not look for updates
           </span>
         )}
         {phase !== "upgrading" && system?.update_available ? (
           <button
             type="button"
             onClick={() => { void upgrade(); }}
-            className="ml-auto rounded-lg border border-glow/40 bg-glow/10 px-2.5 py-1 text-[11px] font-medium text-glow-soft transition hover:bg-glow/20"
+            className="ml-auto rounded-lg border border-glow/40 bg-glow/10 px-2.5 py-1 text-xs font-medium text-glow-soft transition hover:bg-glow/20"
           >
             Upgrade
           </button>
         ) : null}
       </div>
       {message ? (
-        <p className="mt-2 text-[11px] leading-relaxed text-ink-faint">{message}</p>
+        <p className="mt-2 text-xs leading-relaxed text-ink-faint">{message}</p>
       ) : (
-        <p className="mt-2 text-[11px] leading-relaxed text-ink-faint">
-          Upgrading pulls the release images and recreates the stack. The{" "}
-          <span className="font-mono">openfactory</span> command upgrades itself
-          separately with <span className="font-mono">openfactory upgrade</span>.
+        <p className="mt-2 text-xs leading-relaxed text-ink-faint">
+          An upgrade restarts OpenFactory and takes about a minute. Your runs and settings are kept.
         </p>
       )}
     </section>
@@ -165,56 +163,41 @@ export default function SettingsPage() {
         </div>
         <div>
           <h1 className="text-lg font-semibold tracking-tight text-ink">Settings</h1>
-          <p className="text-[11px] text-ink-faint">
-            Configure connectors, agents, and per-repository checks.
+          <p className="text-xs text-ink-faint">
+            Your accounts, your repository, and how the agents work.
           </p>
         </div>
       </div>
 
-      <Link
-        to="/settings/connectors"
-        className={cn(
-          "surface flex items-center gap-3 border px-4 py-3 text-[11.5px] transition hover:text-ink",
-          data?.ready
-            ? "border-emerald-400/25 text-ink-muted"
-            : "border-amber-400/25 text-amber-100/90",
-        )}
-      >
-        <PlugZap
-          className={cn(
-            "h-4 w-4 shrink-0",
-            data?.ready ? "text-emerald-300" : "text-amber-300",
-          )}
+      {data && !data.ready && (
+        <CardLink
+          to="/setup"
+          icon={Rocket}
+          title="Finish the setup"
+          description="Connect an AI account and a repository to start your first run."
         />
-        <span className="min-w-0 flex-1">
-          {data?.ready
-            ? "Factory activated. Manage runtime, repository, and model connector."
-            : "Factory not activated. Connect a repository and an agent runtime."}
-        </span>
-        <span className="shrink-0 font-medium">{data?.ready ? "Manage" : "Activate"}</span>
-        <ArrowRight className="h-3.5 w-3.5 shrink-0" />
-      </Link>
+      )}
 
       <div className="grid gap-2">
         <CardLink
-          to="/settings/connectors"
+          to="/settings/accounts"
           icon={PlugZap}
-          title="Connectors"
-          description="Agent runtime, model connector preset, and repository connection."
-          meta={data?.ready ? "ready" : "setup"}
+          title="AI accounts"
+          description="Connect the accounts your agents work with, and see how much is left."
+          meta={data?.account_connected ? "Connected" : undefined}
+        />
+        <CardLink
+          to="/settings/repository"
+          icon={GitBranch}
+          title="Repository"
+          description="What the factory works on, and the checks a change must pass."
+          meta={data?.repo_default ?? undefined}
         />
         <CardLink
           to="/settings/agents"
           icon={Bot}
           title="Agents"
-          description="Agents grouped by workflow. Choose the model per agent."
-        />
-        <CardLink
-          to="/settings/connectors#static-checks"
-          icon={ShieldCheck}
-          title="Static checks"
-          description="Define or discover static checks per repository. Checks run after rebase when the repo is touched."
-          meta={data?.repo_default ?? "per repo"}
+          description="Choose the quality level, or the models of each agent."
         />
       </div>
 

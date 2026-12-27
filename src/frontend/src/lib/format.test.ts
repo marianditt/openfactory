@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { clockTime, relativeTime, shortId, shortSha, truncate } from "./format";
+import { clockTime, relativeTime, shortId, shortSha, truncate, until } from "./format";
 
 describe("shortId", () => {
   it("drops the run_ prefix and keeps eight characters", () => {
@@ -59,5 +59,20 @@ describe("shortSha", () => {
 
   it("renders nothing without a sha", () => {
     expect(shortSha(null)).toBe("");
+  });
+});
+
+describe("until", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("names the day only when it is not today", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 18, 12, 0));
+
+    expect(until(new Date(2026, 11, 18, 11, 0).toISOString())).toBe("now");
+    expect(until(new Date(2026, 11, 18, 15, 0).toISOString())).toMatch(/^at /);
+    expect(until(new Date(2026, 11, 20, 15, 0).toISOString())).toMatch(/^on .*20.* at /);
   });
 });

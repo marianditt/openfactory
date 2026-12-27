@@ -7,8 +7,9 @@ import json
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, status
 from fastapi.responses import StreamingResponse
+from starlette.requests import HTTPConnection
 
 from .. import __version__, terminal
 from ..accounts import AccountError, Accounts
@@ -61,7 +62,19 @@ from ..setup import (
 )
 from ..system import UpgradeError, start_upgrade, version_status
 
-router = APIRouter(prefix="/api")
+
+async def refuse_other_websites(connection: HTTPConnection) -> None:
+    """Keep a page the user visits elsewhere from driving their factory.
+
+    Browsers name the asking page on every request that could change
+    something. The cockpit is served from the API's own host; the CLI is no
+    browser and names nothing.
+    """
+    if "origin" in connection.headers and not terminal.same_origin(connection):
+        raise HTTPException(status_code=403, detail="Requests from other websites are refused.")
+
+
+router = APIRouter(dependencies=[Depends(refuse_other_websites)], prefix="/api")
 
 
 def _state(request: Request):
@@ -135,6 +148,7 @@ async def list_accounts(request: Request) -> list[AccountPublic]:
             name=harness.name,
             label=harness.label,
             description=harness.description,
+            login_methods=list(harness.login_methods),
             connected=harness.name in logins,
             usage=await store.get_usage(harness.name),
             limited=[
@@ -148,9 +162,9 @@ async def list_accounts(request: Request) -> list[AccountPublic]:
 
 
 @router.websocket("/accounts/{name}/login")
-async def login(name: str, websocket: WebSocket) -> None:
+async def login(name: str, method: str, websocket: WebSocket) -> None:
     """The provider's own sign-in, in a terminal; see `terminal`."""
-    await terminal.login(websocket, websocket.app.state.accounts, name)
+    await terminal.login(websocket, websocket.app.state.accounts, name, method)
 
 
 @router.delete("/accounts/{name}", status_code=status.HTTP_204_NO_CONTENT)
@@ -223,7 +237,6 @@ async def config(request: Request) -> PublicConfig:
     readiness = await factory_readiness(settings, _state(request).store)
     return PublicConfig(
         version=__version__,
-        sandbox_enabled=not settings.testing,
         repo_connector=settings.repo_connector,
         repo_default=settings.repo_default,
         github_configured=bool(settings.github_token),

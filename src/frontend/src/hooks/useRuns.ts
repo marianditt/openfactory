@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
-import type { RepoChecksConfig, Run, RunWorkflow } from "../lib/types";
+import type { ModelChoice, Quality, RepoChecksConfig, Run, RunWorkflow } from "../lib/types";
 
 const ACTIVE = new Set<Run["status"]>(["queued", "running", "needs_input"]);
 
@@ -8,28 +8,47 @@ export function useConfig() {
   return useQuery({ queryKey: ["config"], queryFn: api.config, staleTime: 60_000 });
 }
 
-function useSetupMutation<TInput>(mutationFn: (input: TInput) => Promise<unknown>) {
+/** Refresh everything that depends on what is connected. */
+export function useRefreshSetup() {
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn,
-    onSuccess: () => {
-      // Activation changes what every screen may do, so refresh the derived
-      // readiness and the agent/model/catalog data together.
-      void queryClient.invalidateQueries({ queryKey: ["config"] });
-      void queryClient.invalidateQueries({ queryKey: ["agents"] });
-      void queryClient.invalidateQueries({ queryKey: ["repo-checks"] });
-    },
+  return () => {
+    for (const key of ["config", "accounts", "account-models", "agents", "repo-checks", "issues"]) {
+      void queryClient.invalidateQueries({ queryKey: [key] });
+    }
+  };
+}
+
+function useSetupMutation<TInput>(mutationFn: (input: TInput) => Promise<unknown>) {
+  // Also after a failure: a refused step may have changed something before it.
+  return useMutation({ mutationFn, onSettled: useRefreshSetup() });
+}
+
+export function useAccounts() {
+  return useQuery({ queryKey: ["accounts"], queryFn: api.accounts, refetchInterval: 30_000 });
+}
+
+export function useAccountModels(name: string | undefined) {
+  return useQuery({
+    queryKey: ["account-models", name],
+    queryFn: () => api.accountModels(name!),
+    enabled: Boolean(name),
+    // The account itself has to be asked, which takes a few seconds.
+    staleTime: 10 * 60_000,
   });
 }
 
-export function useConnectRuntime() {
-  return useSetupMutation((input: { provider: string; apiKey: string }) =>
-    api.connectRuntime(input.provider, input.apiKey),
-  );
+export function useDisconnectAccount() {
+  return useSetupMutation((name: string) => api.disconnectAccount(name));
 }
 
-export function useDisconnectRuntime() {
-  return useSetupMutation(() => api.disconnectRuntime());
+export function useSetQuality() {
+  return useSetupMutation((quality: Quality) => api.setQuality(quality));
+}
+
+export function useSetAgentModels() {
+  return useSetupMutation((input: { name: string; models: ModelChoice[] }) =>
+    api.setAgentModels(input.name, input.models),
+  );
 }
 
 export function useConnectRepository() {
@@ -41,12 +60,6 @@ export function useConnectRepository() {
 
 export function useDisconnectRepository() {
   return useSetupMutation(() => api.disconnectRepository());
-}
-
-export function useSwitchModelConnector() {
-  return useSetupMutation((input: { connector: string }) =>
-    api.updateModelConnector(input.connector),
-  );
 }
 
 export function useRuns() {
@@ -139,17 +152,6 @@ export function useRespond(runId: string | null) {
 
 export function useAgents() {
   return useQuery({ queryKey: ["agents"], queryFn: api.agents, staleTime: 30_000 });
-}
-
-export function useSetAgentModel() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (input: { name: string; model: string }) =>
-      api.setAgentModel(input.name, input.model),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["agents"] });
-    },
-  });
 }
 
 export function useRepoChecks(repo?: string | null) {

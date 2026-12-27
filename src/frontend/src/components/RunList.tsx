@@ -37,10 +37,10 @@ export function RunList({
   return (
     <section className="surface flex min-h-0 flex-1 flex-col">
       <div className="flex items-center justify-between px-4 pt-3.5">
-        <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
+        <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.18em] text-ink-faint">
           <ListFilter className="h-3.5 w-3.5" />
           Runs
-          <span className="rounded-full border border-midnight-600/60 bg-midnight-800/60 px-1.5 py-px text-[10px] text-ink-muted">
+          <span className="rounded-full border border-midnight-600/60 bg-midnight-800/60 px-1.5 py-px text-xs text-ink-muted">
             {runs.length}
           </span>
         </div>
@@ -53,7 +53,7 @@ export function RunList({
             type="button"
             onClick={() => setFilter(item.id)}
             className={cn(
-              "rounded-md px-2 py-1 text-[10px] font-medium uppercase tracking-wider transition",
+              "rounded-md px-2 py-1 text-xs font-medium uppercase tracking-wider transition",
               filter === item.id
                 ? "bg-midnight-700/70 text-glow-soft shadow-glow-sm"
                 : "text-ink-faint hover:bg-midnight-800/60 hover:text-ink-muted",
@@ -69,7 +69,7 @@ export function RunList({
           <div className="flex flex-col items-center gap-2 px-4 py-10 text-center">
             <Inbox className="h-6 w-6 text-ink-faint" />
             <p className="text-xs text-ink-faint">
-              {runs.length === 0 ? "Dispatch your first run to begin." : "Nothing in this filter."}
+              {runs.length === 0 ? "Your runs appear here." : "Nothing in this filter."}
             </p>
           </div>
         )}
@@ -104,29 +104,29 @@ export function RunList({
                   >
                     {truncate(run.task, 96)}
                   </p>
-                  <div className="mt-1.5 flex items-center gap-2 text-[10px] text-ink-faint">
+                  <div className="mt-1.5 flex items-center gap-2 text-xs text-ink-faint">
                     <span className="font-mono">{shortId(run.id)}</span>
                     <span className="h-2.5 w-px bg-midnight-600/70" />
                     <span>{relativeTime(run.updated_at)}</span>
                     {run.status === "needs_input" && (
-                      <span className="rounded-full border border-amber-400/40 bg-amber-400/15 px-1.5 py-px text-[9px] font-semibold uppercase tracking-wider text-amber-300">
+                      <span className="rounded-full border border-amber-400/40 bg-amber-400/15 px-1.5 py-px text-xs font-semibold uppercase tracking-wider text-amber-300">
                         needs you
                       </span>
                     )}
                     {run.cancel_requested && (
-                      <span className="rounded-full border border-rose-400/40 bg-rose-400/15 px-1.5 py-px text-[9px] font-semibold uppercase tracking-wider text-rose-300">
+                      <span className="rounded-full border border-rose-400/40 bg-rose-400/15 px-1.5 py-px text-xs font-semibold uppercase tracking-wider text-rose-300">
                         cancelling
                       </span>
                     )}
                     {run.workflow === "plan" && (
-                      <span className="rounded-full border border-violet-400/40 bg-violet-400/15 px-1.5 py-px text-[9px] font-semibold uppercase tracking-wider text-violet-300">
+                      <span className="rounded-full border border-violet-400/40 bg-violet-400/15 px-1.5 py-px text-xs font-semibold uppercase tracking-wider text-violet-300">
                         plan
                       </span>
                     )}
                     {run.pr_number && (
                       <span
                         className={cn(
-                          "rounded-full border px-1.5 py-px text-[9px] font-semibold uppercase tracking-wider",
+                          "rounded-full border px-1.5 py-px text-xs font-semibold uppercase tracking-wider",
                           run.pr_state === "merged"
                             ? "border-emerald-400/40 bg-emerald-400/15 text-emerald-300"
                             : "border-sky-400/40 bg-sky-400/15 text-sky-300",
@@ -135,7 +135,7 @@ export function RunList({
                         {run.pr_state === "merged" ? "merged" : `pr #${run.pr_number}`}
                       </span>
                     )}
-                    <span className="ml-auto truncate font-mono text-[9px] uppercase tracking-wider">
+                    <span className="ml-auto truncate font-mono text-xs uppercase tracking-wider">
                       {run.repo || "no repo"}
                     </span>
                   </div>

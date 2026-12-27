@@ -39,11 +39,12 @@ describe("StatusDot", () => {
 
 describe("KindBadge", () => {
   it.each([
-    ["agent_question", "Agent question"],
-    ["clarify", "Clarify"],
-    ["escalation", "Escalation"],
-    ["plan_confirm", "Plan decision"],
-    ["pr_review", "PR review"],
+    ["agent_question", "Question"],
+    ["clarify", "Question"],
+    ["escalation", "Your decision"],
+    ["plan_confirm", "Your plan"],
+    ["pr_review", "Your review"],
+    ["blocked", "AI account"],
   ] as [InterruptKind, string][])("labels a %s as %s", (kind, label) => {
     render(<KindBadge kind={kind} />);
     expect(screen.getByText(label)).toBeTruthy();

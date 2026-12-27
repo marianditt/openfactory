@@ -90,49 +90,49 @@ export interface PipelineRuntime {
 const IMPLEMENT: PipelineSpec = {
   workflow: "implement",
   nodes: [
-    { id: "prepare", label: "Prepare", hint: "clone the repo, gather context" },
+    { id: "prepare", label: "Prepare", hint: "get a fresh copy of the repository" },
     {
       id: "orchestrator",
       label: "Orchestrator",
-      hint: "the hub routes every round — tester, implementer, or commit — read-only, seeing every change",
+      hint: "leads the run: decides who works next and when the change is ready",
     },
     {
       id: "tester",
       label: "Tester",
-      hint: "the tester writes falsifying tests from the relayed brief — before any code",
+      hint: "writes the tests that prove the change works, before it exists",
     },
     {
       id: "implementer",
       label: "Implementer",
-      hint: "the implementer works from the relayed brief, then reports back",
+      hint: "writes the code, then reports back",
     },
     {
       id: "clarify",
       label: "Clarify",
-      hint: "a question from the orchestrator, the tester, the implementer, or the reviewer — your answer returns to whoever asked",
+      hint: "an agent has a question — your answer goes back to whoever asked",
     },
     {
       id: "commit",
       label: "Commit",
-      hint: "the orchestrator's commit decision — message, version impact, MR title — lands as the run's one commit",
+      hint: "save the change as one commit",
     },
-    { id: "rebase", label: "Rebase", hint: "move it onto the latest base" },
-    { id: "checks", label: "Checks", hint: "pre-commit gate" },
+    { id: "rebase", label: "Rebase", hint: "combine it with the latest version of the main branch" },
+    { id: "checks", label: "Checks", hint: "run the repository's checks" },
     {
       id: "escalation",
       label: "Escalate",
-      hint: "a gate, the reviewer, recurring conflicts, or a relay that never commits — continue or cancel",
+      hint: "the agents need a decision after several attempts — continue or cancel",
     },
-    { id: "tests", label: "Tests", hint: "pre-push gate" },
+    { id: "tests", label: "Tests", hint: "run the repository's tests" },
     {
       id: "reviewer",
       label: "Reviewer",
-      hint: "the reviewer judges the diff against the prompt — approval publishes",
+      hint: "reviews the change before you do",
     },
     { id: "publish", label: "Publish", hint: "open the pull request" },
     {
       id: "pr_review",
-      label: "PR Review",
+      label: "Your review",
       hint: "you approve, reject, or leave it open",
     },
     {
@@ -429,15 +429,15 @@ const IMPLEMENT: PipelineSpec = {
 const PLAN: PipelineSpec = {
   workflow: "plan",
   nodes: [
-    { id: "prepare", label: "Prepare", hint: "clone the repo, gather context" },
-    { id: "interview", label: "Interview", hint: "the planner refines the idea" },
+    { id: "prepare", label: "Prepare", hint: "get a fresh copy of the repository" },
+    { id: "interview", label: "Interview", hint: "the planner refines the idea with you" },
     {
       id: "clarify",
       label: "Clarify",
       hint: "a question or your revision notes — both return to Interview",
     },
     { id: "confirm", label: "Confirm", hint: "you approve the plan" },
-    { id: "file", label: "File", hint: "issues land on the tracker" },
+    { id: "file", label: "File", hint: "create the issues on GitHub" },
     { id: "done", label: "Done", hint: "run complete" },
   ],
   rows: [
@@ -571,6 +571,9 @@ function waitingTarget(
   if ((note.kind === "clarify" || note.kind === "agent_question") && "clarify" in known) {
     return { id: "clarify", meta: "waiting for your answer" };
   }
+  if (note.kind === "blocked" && "clarify" in known) {
+    return { id: "clarify", meta: "waiting for an AI account" };
+  }
   if (note.kind === "pr_review" && "pr_review" in known) {
     return { id: "pr_review", meta: "approve · reject · leave open" };
   }
@@ -585,7 +588,7 @@ function waitingTarget(
 
 function skippedMeta(id: string, run: Run | undefined): string {
   if (id === "clarify") return "no question";
-  if (id === "escalation") return "gates held";
+  if (id === "escalation") return "not needed";
   if (id === "publish" || id === "pr_review" || id === "merge") {
     return run?.pr_number ? "not reached" : "no pull request";
   }

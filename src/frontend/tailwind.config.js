@@ -21,8 +21,8 @@ export default {
         },
         ink: {
           DEFAULT: "#e7ebf7",
-          muted: "#8d97b3",
-          faint: "#5b6480",
+          muted: "#a7b0c9",
+          faint: "#8089a6",
         },
       },
       fontFamily: {

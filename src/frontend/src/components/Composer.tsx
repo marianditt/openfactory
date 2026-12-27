@@ -13,6 +13,7 @@ import { IssuePicker } from "./IssuePicker";
 import { Button } from "./ui/button";
 import { Textarea } from "./ui/input";
 import { cn } from "../lib/cn";
+import { SUBMIT_KEY } from "../lib/platform";
 
 const WORKFLOWS: {
   id: RunWorkflow;
@@ -23,13 +24,13 @@ const WORKFLOWS: {
   {
     id: "implement",
     label: "Implement",
-    hint: "Code the change, checks-gated, merged by review.",
+    hint: "Your agents write and test the change. You review it before it is merged.",
     Icon: Wrench,
   },
   {
     id: "plan",
     label: "Plan",
-    hint: "Interview the idea, file one issue per planned item.",
+    hint: "Talk the idea through and get one GitHub issue per step.",
     Icon: ListChecks,
   },
 ];
@@ -84,7 +85,7 @@ export function Composer({ onCreated }: { onCreated: (run: Run) => void }) {
     <div className="surface relative overflow-hidden">
       <div className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-glow/60 to-transparent" />
       <div className="flex items-center justify-between px-4 pt-3.5">
-        <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
+        <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.18em] text-ink-faint">
           <Sparkles className="h-3.5 w-3.5 text-glow-soft" />
           New run
         </div>
@@ -92,12 +93,12 @@ export function Composer({ onCreated }: { onCreated: (run: Run) => void }) {
           type="button"
           onClick={() => setPicking((value) => !value)}
           className={cn(
-            "flex items-center gap-1 text-[11px] transition",
+            "flex items-center gap-1 text-xs transition",
             picking ? "text-glow-soft" : "text-ink-faint hover:text-ink-muted",
           )}
         >
           <CircleDot className="h-3 w-3" />
-          pick a GitHub issue
+          Pick a GitHub issue
         </button>
       </div>
 
@@ -125,7 +126,7 @@ export function Composer({ onCreated }: { onCreated: (run: Run) => void }) {
                 </button>
               ))}
             </div>
-            <p className="mb-2 text-[11px] text-ink-faint">{active.hint}</p>
+            <p className="mb-2 text-xs text-ink-faint">{active.hint}</p>
             <Textarea
               value={task}
               onChange={(event) => setTask(event.target.value)}
@@ -153,14 +154,14 @@ export function Composer({ onCreated }: { onCreated: (run: Run) => void }) {
 
       {!picking && (
         <div className="flex items-center justify-between px-4 pb-3.5 pt-3">
-          <span className="hidden items-center gap-1.5 text-[11px] text-ink-faint sm:flex">
-            <kbd className="rounded border border-midnight-600/70 bg-midnight-800/80 px-1.5 py-0.5 font-mono text-[10px] text-ink-muted">
-              ⌘
+          <span className="hidden items-center gap-1.5 text-xs text-ink-faint sm:flex">
+            <kbd className="rounded border border-midnight-600/70 bg-midnight-800/80 px-1.5 py-0.5 font-mono text-xs text-ink-muted">
+              {SUBMIT_KEY}
             </kbd>
-            <kbd className="rounded border border-midnight-600/70 bg-midnight-800/80 px-1.5 py-0.5 font-mono text-[10px] text-ink-muted">
-              ↵
+            <kbd className="rounded border border-midnight-600/70 bg-midnight-800/80 px-1.5 py-0.5 font-mono text-xs text-ink-muted">
+              Enter
             </kbd>
-            to dispatch
+            to start
           </span>
           <Button variant="primary" onClick={submit} disabled={!task.trim() || create.isPending}>
             {create.isPending ? (
@@ -168,7 +169,7 @@ export function Composer({ onCreated }: { onCreated: (run: Run) => void }) {
             ) : (
               <CornerDownLeft className="h-4 w-4" />
             )}
-            Dispatch
+            Start
           </Button>
         </div>
       )}

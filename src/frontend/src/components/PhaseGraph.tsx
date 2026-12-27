@@ -147,7 +147,7 @@ function cardClass(state: PhaseState): string {
     case "error":
       return "border-rose-500/40 bg-rose-950/25 text-rose-200";
     case "skipped":
-      return "border-midnight-700/40 bg-transparent text-ink-faint/80";
+      return "border-midnight-700/40 bg-transparent text-ink-faint";
     case "cancelled":
       return "border-midnight-700/50 bg-midnight-900/40 text-ink-faint";
     default:
@@ -166,7 +166,7 @@ function iconClass(state: PhaseState): string {
     case "error":
       return "text-rose-300";
     default:
-      return "text-ink-faint/80";
+      return "text-ink-faint";
   }
 }
 
@@ -181,7 +181,7 @@ function metaClass(state: PhaseState): string {
     case "error":
       return "text-rose-200/80";
     default:
-      return "text-ink-faint/80";
+      return "text-ink-faint";
   }
 }
 
@@ -364,12 +364,12 @@ function TimelineItem({
             className="flex w-full items-center gap-1.5 rounded-xl px-2.5 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-glow/45 focus-visible:ring-offset-2 focus-visible:ring-offset-void"
           >
             <Icon className={cn("h-4 w-4 shrink-0", iconClass(state))} />
-            <span className="min-w-0 truncate text-[12px] font-medium tracking-wide">
+            <span className="min-w-0 truncate text-xs font-medium tracking-wide">
               {node.label}
             </span>
             <span
               className={cn(
-                "shrink-0 text-[9px] font-semibold uppercase tracking-[0.14em]",
+                "shrink-0 text-xs font-semibold uppercase tracking-[0.14em]",
                 iconClass(state),
               )}
             >
@@ -378,7 +378,7 @@ function TimelineItem({
             {runtime.meta && (
               <span
                 className={cn(
-                  "ml-auto min-w-0 truncate text-[10px] leading-none",
+                  "ml-auto min-w-0 truncate text-xs leading-none",
                   metaClass(state),
                 )}
               >
@@ -387,7 +387,7 @@ function TimelineItem({
             )}
             <ChevronDown
               className={cn(
-                "h-3.5 w-3.5 shrink-0 text-ink-faint/70 transition-transform duration-200",
+                "h-3.5 w-3.5 shrink-0 text-ink-faint transition-transform duration-200",
                 open && "rotate-180",
               )}
             />
@@ -398,11 +398,11 @@ function TimelineItem({
           <div id={panelId}>
             {open && (
               <div className="space-y-2.5 border-t border-midnight-700/40 px-3 py-2.5">
-                <p className="text-[11px] leading-relaxed text-ink-muted">{node.hint}</p>
-                <p className={cn("text-[10.5px] leading-relaxed", metaClass(state))}>{status}</p>
+                <p className="text-xs leading-relaxed text-ink-muted">{node.hint}</p>
+                <p className={cn("text-xs leading-relaxed", metaClass(state))}>{status}</p>
                 {visits.length > 0 && (
                   <div className="space-y-1.5">
-                    <p className="text-[9px] font-semibold uppercase tracking-[0.18em] text-ink-faint/70">
+                    <p className="text-xs font-semibold uppercase tracking-[0.18em] text-ink-faint">
                       Visits
                     </p>
                     {visits.map((visit) => {
@@ -410,7 +410,7 @@ function TimelineItem({
                       return (
                         <p
                           key={visit.round}
-                          className="flex gap-1.5 text-[10.5px] leading-relaxed text-ink-muted"
+                          className="flex gap-1.5 text-xs leading-relaxed text-ink-muted"
                         >
                           <span className="shrink-0 font-medium text-ink-faint">
                             Round {visit.round}
@@ -424,13 +424,13 @@ function TimelineItem({
                 {canProceed ? (
                   edges.length > 0 && (
                     <div className="space-y-1.5">
-                      <p className="text-[9px] font-semibold uppercase tracking-[0.18em] text-ink-faint/70">
+                      <p className="text-xs font-semibold uppercase tracking-[0.18em] text-ink-faint">
                         Next
                       </p>
                       {edges.map((edge) => (
                         <p
                           key={edge.id}
-                          className="min-w-0 break-words text-[10.5px] leading-relaxed text-ink-muted"
+                          className="min-w-0 break-words text-xs leading-relaxed text-ink-muted"
                         >
                           {transitionText(spec, edge)}
                         </p>
@@ -438,7 +438,7 @@ function TimelineItem({
                     </div>
                   )
                 ) : (
-                  <p className="text-[10.5px] leading-relaxed text-ink-faint">
+                  <p className="text-xs leading-relaxed text-ink-faint">
                     The run has ended — no further transitions.
                   </p>
                 )}
@@ -589,15 +589,15 @@ export function PhaseGraph({ events, run }: { events: RunEvent[]; run: Run | und
                     : "bg-glow",
               )}
             />
-            <span className="shrink-0 text-[9px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
+            <span className="shrink-0 text-xs font-semibold uppercase tracking-[0.18em] text-ink-faint">
               Current
             </span>
-            <span className="min-w-0 truncate text-[11.5px] font-medium text-ink">
+            <span className="min-w-0 truncate text-xs font-medium text-ink">
               {focusNode.label}
             </span>
             <span
               className={cn(
-                "shrink-0 text-[9px] font-semibold uppercase tracking-[0.14em]",
+                "shrink-0 text-xs font-semibold uppercase tracking-[0.14em]",
                 iconClass(focusRuntime.state),
               )}
             >
@@ -606,7 +606,7 @@ export function PhaseGraph({ events, run }: { events: RunEvent[]; run: Run | und
             <button
               type="button"
               onClick={() => setAutoFollow(true)}
-              className="ml-auto flex shrink-0 items-center gap-1 rounded-lg border border-glow/40 bg-glow/10 px-2 py-1 text-[10.5px] font-medium text-glow-soft transition hover:bg-glow/20 active:translate-y-px"
+              className="ml-auto flex shrink-0 items-center gap-1 rounded-lg border border-glow/40 bg-glow/10 px-2 py-1 text-xs font-medium text-glow-soft transition hover:bg-glow/20 active:translate-y-px"
             >
               <LocateFixed className="h-3 w-3" />
               Jump to current

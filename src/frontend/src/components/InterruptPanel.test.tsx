@@ -180,7 +180,7 @@ describe("InterruptPanel", () => {
     expect(screen.getByRole("button", { name: "Continue" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
     const note = screen.getByPlaceholderText(
-      "Optional note for the orchestrator (sent with your choice)…",
+      "Optional note for the agents, sent with Continue…",
     );
 
     // when the human continues with a note
@@ -257,5 +257,30 @@ describe("InterruptPanel", () => {
     await waitFor(() =>
       expect(screen.getByText("Respond with one of the defined choices.")).toBeTruthy(),
     );
+  });
+
+  it("says when a used-up AI account works again, and how to go on sooner", async () => {
+    const retryAt = new Date(Date.now() + 60_000).toISOString();
+    renderPanel([
+      anInterrupt({
+        kind: "blocked",
+        title: "Waiting for an AI account",
+        payload: { agent: "tester", retry_at: retryAt, choices: ["Continue", "Cancel"], destructive: ["Cancel"] },
+      }),
+    ]);
+
+    expect(screen.getByText(/It works again (at|on) /)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Connect another AI account" }).getAttribute("href")).toBe("/settings/accounts");
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(respond).toHaveBeenCalledWith("run_1", "int_1", "Continue"));
+  });
+
+  it("sends the user to the accounts when only a new sign-in helps", () => {
+    renderPanel([
+      anInterrupt({ kind: "blocked", payload: { agent: "tester", retry_at: null, choices: ["Continue"], destructive: [] } }),
+    ]);
+
+    expect(screen.queryByText(/works again/)).toBeNull();
+    expect(screen.getByRole("link", { name: "Open AI accounts" })).toBeTruthy();
   });
 });

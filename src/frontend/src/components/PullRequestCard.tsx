@@ -25,7 +25,7 @@ export function PullRequestCard({ run }: { run: Run }) {
     <section className="surface overflow-hidden">
       <div className="flex items-center gap-2 border-b border-midnight-700/50 px-4 py-2.5">
         <GitPullRequest className="h-3.5 w-3.5 text-glow-soft/80" />
-        <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
+        <span className="text-xs font-semibold uppercase tracking-[0.18em] text-ink-faint">
           Pull request
         </span>
         <Badge tone={stateTone(run.pr_state)} className="ml-auto uppercase">
@@ -40,16 +40,16 @@ export function PullRequestCard({ run }: { run: Run }) {
           ) : (
             <GitPullRequest className="h-4 w-4 shrink-0 text-sky-300" />
           )}
-          <span className="truncate font-mono text-[12px] text-ink">
+          <span className="truncate font-mono text-xs text-ink">
             {number ? `#${number}` : "pull request"}
           </span>
         </span>
 
         {run.branch && (
-          <span className="truncate font-mono text-[10.5px] text-ink-faint">{run.branch}</span>
+          <span className="truncate font-mono text-xs text-ink-faint">{run.branch}</span>
         )}
         {run.merged_sha && (
-          <span className="font-mono text-[10.5px] text-emerald-300/80">
+          <span className="font-mono text-xs text-emerald-300/80">
             merged {shortSha(run.merged_sha)}
           </span>
         )}
@@ -61,7 +61,7 @@ export function PullRequestCard({ run }: { run: Run }) {
               target="_blank"
               rel="noreferrer"
               className={cn(
-                "inline-flex items-center gap-1 rounded-md border border-midnight-600/60 bg-midnight-800/60 px-2 py-1 text-[11px] text-ink-muted transition hover:text-ink",
+                "inline-flex items-center gap-1 rounded-md border border-midnight-600/60 bg-midnight-800/60 px-2 py-1 text-xs text-ink-muted transition hover:text-ink",
               )}
             >
               Open
@@ -101,7 +101,7 @@ export function PullRequestCard({ run }: { run: Run }) {
         </div>
 
         {actionError && (
-          <p className="w-full text-[11px] text-rose-300">{actionError.message}</p>
+          <p className="w-full text-xs text-rose-300">{actionError.message}</p>
         )}
       </div>
     </section>

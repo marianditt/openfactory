@@ -109,7 +109,7 @@ describe("RunList", () => {
   it("invites the first dispatch when there are no runs", () => {
     renderList([]);
 
-    expect(screen.getByText("Dispatch your first run to begin.")).toBeTruthy();
+    expect(screen.getByText("Your runs appear here.")).toBeTruthy();
   });
 
   it("says when a filter has nothing to show", () => {

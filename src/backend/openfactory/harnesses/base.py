@@ -96,7 +96,8 @@ class Harness(Protocol):
     # A Dockerfile to build the image from on this machine, for a program its
     # vendor does not let others redistribute.
     dockerfile: ClassVar[str | None]
-    login_command: ClassVar[list[str]]
+    # The ways to sign in, by the name the user chooses from.
+    login_methods: ClassVar[dict[str, list[str]]]
     logout_command: ClassVar[list[str]]
     status_command: ClassVar[list[str]]
 

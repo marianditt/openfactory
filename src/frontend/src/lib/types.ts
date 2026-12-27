@@ -20,7 +20,8 @@ export type InterruptKind =
   | "clarify"
   | "escalation"
   | "plan_confirm"
-  | "pr_review";
+  | "pr_review"
+  | "blocked";
 export type InterruptStatus = "pending" | "answered" | "cancelled";
 
 /** The payload of a role-tagged clarify interrupt. */
@@ -63,6 +64,15 @@ export interface PlanConfirmPayload {
 export interface PrReviewPayload {
   pr_url: string | null;
   pr_number: number | null;
+  choices: string[];
+  destructive: string[];
+}
+
+/** The payload of a run that waits until an AI account can be used again. */
+export interface BlockedPayload {
+  agent: string;
+  /** When the first limit resets; null when only the user can fix it. */
+  retry_at: string | null;
   choices: string[];
   destructive: string[];
 }
@@ -130,7 +140,7 @@ export interface Interrupt {
   title: string;
   body: string | null;
   // Discriminated by `kind`: AgentQuestionPayload, ClarifyPayload,
-  // EscalationPayload, PlanConfirmPayload, or PrReviewPayload. Components
+  // EscalationPayload, PlanConfirmPayload, PrReviewPayload, or BlockedPayload. Components
   // read payload fields defensively, so a row written by an older backend
   // can never break the card.
   payload:
@@ -138,7 +148,8 @@ export interface Interrupt {
     | ClarifyPayload
     | EscalationPayload
     | PlanConfirmPayload
-    | PrReviewPayload;
+    | PrReviewPayload
+    | BlockedPayload;
   status: InterruptStatus;
   response: string | null;
   // The optional note the human attached to an escalation decision —
@@ -154,37 +165,58 @@ export interface DiffResponse {
   files: string[];
 }
 
-export interface AgentModelInfo {
-  current: string;
-  default: string;
-  available: string[];
+/** One model of one AI account. */
+export interface ModelChoice {
+  account: string;
+  model: string;
 }
 
 export interface AgentInfo {
   name: string;
+  description: string;
   skill: string;
-  model: AgentModelInfo;
+  // In the order they are tried.
+  models: ModelChoice[];
 }
 
-export interface RuntimeOption {
+export type Quality = "economical" | "balanced" | "best";
+
+export interface UsageWindow {
+  name: string;
+  // From 0 to 1.
+  used: number;
+  resets_at: string | null;
+}
+
+export interface Account {
   name: string;
   label: string;
   description: string;
-  available: boolean;
+  // The ways to sign in, to choose from when there is more than one.
+  login_methods: string[];
   connected: boolean;
+  usage: UsageWindow[];
+  // Models that reached their limit, and when they work again.
+  limited: { model: string; until: string }[];
+}
+
+export interface AccountModel {
+  id: string;
+  // A warning to show beside the model, or empty.
+  note: string;
+}
+
+/** What a sign-in window reports beside the program's own output. */
+export interface SignInState {
+  state: "preparing" | "ready" | "checking" | "connected" | "failed";
+  message?: string;
 }
 
 export interface FactoryReadiness {
   ready: boolean;
-  missing: Array<"agent_runtime" | "repository" | string>;
-  agent_runtime: string;
-  runtime_connected: boolean;
+  missing: ("ai_account" | "repository")[];
+  account_connected: boolean;
   repo_connected: boolean;
-}
-
-export interface ConnectorOption {
-  name: string;
-  description: string;
 }
 
 export interface SystemVersion {
@@ -211,30 +243,19 @@ export interface RepoChecksConfig {
   setup_command: string;
 }
 
-export interface PublicConfig {
-  agent: string;
-  agent_runtime: string;
+export interface PublicConfig extends FactoryReadiness {
   // The factory's release version (baked into the backend image).
   version: string;
-  model: string;
-  sandbox_enabled: boolean;
-  model_connector: string;
-  model_requires_key: boolean;
   repo_connector: string;
   repo_default: string | null;
   github_configured: boolean;
   pr_review: boolean;
-  virtual_keys: boolean;
   // Bound on automatic failure/retry loops; a clarify never counts.
   attempts: number;
-  ready: boolean;
-  missing: string[];
-  runtime_connected: boolean;
-  repo_connected: boolean;
   // Every agent the factory runs, keyed by name.
   agents: string[];
-  runtimes: RuntimeOption[];
-  model_connectors: ConnectorOption[];
+  // Null once the user chose the models of an agent.
+  quality: Quality | null;
 }
 
 // The pipeline the cockpit renders for each workflow — its nodes, side

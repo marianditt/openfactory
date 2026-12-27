@@ -123,9 +123,12 @@ class Accounts:
 
     # ── signing in and out ──────────────────────────────────────────────────
 
-    async def login_command(self, name: str) -> tuple[str, list[str]]:
+    async def login_command(self, name: str, method: str) -> tuple[str, list[str]]:
         """The container name and command line of an interactive sign-in."""
         harness = get_harness(name)
+        command = harness.login_methods.get(method)
+        if command is None:
+            raise AccountError("There is no such way to sign in.")
         image = await self.ensure_image(harness)
         # Created here so `openfactory reset` finds and deletes it by label.
         await self._docker(
@@ -135,7 +138,7 @@ class Accounts:
         container = f"openfactory-login-{name}-{uuid.uuid4().hex[:8]}"
         return container, self.sandbox.build_command(
             None,
-            harness.login_command,
+            command,
             name=container,
             image=image,
             labels={"openfactory.run": "account"},

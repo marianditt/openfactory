@@ -501,6 +501,7 @@ class AccountPublic(BaseModel):
     name: str
     label: str
     description: str
+    login_methods: list[str]
     connected: bool
     usage: list[UsageWindow] = Field(default_factory=list)
     limited: list[LimitedModel] = Field(default_factory=list)

@@ -136,7 +136,7 @@ def test_claude_reports_how_much_of_the_allowance_is_used() -> None:
         '"unifiedWindows":{"five_hour":{"utilization":0.4,"resetsAt":1798326064}}}}'
     )
     assert event.limit is None
-    assert [(usage.window, usage.used) for usage in event.usage] == [("five_hour", 0.4)]
+    assert [(usage.window, usage.used) for usage in event.usage] == [("5-hour limit", 0.4)]
 
 
 def test_opencode_denies_every_tool_it_was_not_given() -> None:

@@ -47,7 +47,7 @@ function messageTone(event: RunEvent): string {
   if (event.type === "interrupt.created") return "text-amber-200";
   const stream = event.data.stream;
   if (stream === "stderr") return "text-rose-200";
-  if (stream === "system" || stream === "opencode") return "text-sky-100/80";
+  if (stream === "system" || stream === "agent") return "text-sky-100/80";
   if (stream === "checks") return "text-violet-200/90";
   return "text-ink-muted";
 }
@@ -92,10 +92,10 @@ export function LogStream({
             connection === "live" ? "text-emerald-400" : "text-amber-400",
           )}
         />
-        <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
+        <span className="text-xs font-semibold uppercase tracking-[0.18em] text-ink-faint">
           Live stream
         </span>
-        <span className="text-[10px] text-ink-faint">
+        <span className="text-xs text-ink-faint">
           {connection === "live" ? "streaming" : connection === "reconnecting" ? "reconnecting…" : "not connected"}
         </span>
         <div className="ml-auto flex gap-1">
@@ -105,7 +105,7 @@ export function LogStream({
               type="button"
               onClick={() => setFilter(item.id)}
               className={cn(
-                "rounded-md px-2 py-1 text-[10px] font-medium uppercase tracking-wider transition",
+                "rounded-md px-2 py-1 text-xs font-medium uppercase tracking-wider transition",
                 filter === item.id
                   ? "bg-midnight-700/70 text-glow-soft shadow-glow-sm"
                   : "text-ink-faint hover:bg-midnight-800/60 hover:text-ink-muted",
@@ -139,24 +139,24 @@ export function LogStream({
               key={event.id}
               className="group flex items-start gap-2 rounded-md px-2 py-1.5 transition hover:bg-midnight-800/40"
             >
-              <span className="w-[58px] shrink-0 pt-px font-mono text-[10px] text-ink-faint/80">
+              <span className="w-[66px] shrink-0 pt-px font-mono text-xs text-ink-faint">
                 {clockTime(event.created_at)}
               </span>
               <Icon className={cn("mt-0.5 h-3.5 w-3.5 shrink-0", tone)} />
               <div className="min-w-0 flex-1">
                 <div className="flex items-baseline gap-2">
-                  <span className="shrink-0 font-mono text-[9px] uppercase tracking-wider text-ink-faint/80">
+                  <span className="shrink-0 font-mono text-xs uppercase tracking-wider text-ink-faint">
                     {typeLabel(event)}
                   </span>
                   {event.data.stream === "agent" && (
-                    <span className="rounded bg-glow/10 px-1 text-[9px] uppercase tracking-wider text-glow-soft/90">
+                    <span className="rounded bg-glow/10 px-1 text-xs uppercase tracking-wider text-glow-soft/90">
                       agent
                     </span>
                   )}
                 </div>
                 <p
                   className={cn(
-                    "whitespace-pre-wrap break-words font-mono text-[11.5px] leading-relaxed",
+                    "whitespace-pre-wrap break-words font-mono text-xs leading-relaxed",
                     messageTone(event),
                   )}
                 >
@@ -166,7 +166,7 @@ export function LogStream({
             </div>
           );
         })}
-        <div className="flex items-center gap-2 px-2 py-2 text-[10px] text-ink-faint/70">
+        <div className="flex items-center gap-2 px-2 py-2 text-xs text-ink-faint">
           <Circle className="h-2 w-2 fill-current" />
           end of stream
         </div>

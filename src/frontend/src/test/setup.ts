@@ -5,3 +5,8 @@ import { cleanup } from "@testing-library/react";
 afterEach(() => {
   cleanup();
 });
+
+// The test browser knows <dialog>, but not how to open one as a window.
+HTMLDialogElement.prototype.showModal = function showModal() {
+  this.open = true;
+};

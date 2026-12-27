@@ -18,7 +18,7 @@ const ITEMS: NavItem[] = [
 function Badge({ count }: { count: number }) {
   if (count <= 0) return null;
   return (
-    <span className="absolute -right-2.5 -top-1 flex h-4 min-w-[1rem] items-center justify-center rounded-full border border-amber-300/40 bg-amber-400 px-1 text-[9px] font-bold leading-none text-amber-950 shadow-[0_0_10px_1px_rgba(251,191,36,0.55)]">
+    <span className="absolute -right-2.5 -top-1 flex h-5 min-w-[1.25rem] items-center justify-center rounded-full border border-amber-300/40 bg-amber-400 px-1 text-xs font-bold leading-none text-amber-950 shadow-[0_0_10px_1px_rgba(251,191,36,0.55)]">
       {count > 9 ? "9+" : count}
     </span>
   );
@@ -37,7 +37,7 @@ export function MobileNav({ pending }: { pending: number }) {
               end={item.end}
               className={({ isActive }) =>
                 cn(
-                  "relative flex flex-col items-center gap-1 rounded-xl py-1.5 text-[10px] font-medium tracking-wide transition-colors",
+                  "relative flex flex-col items-center gap-1 rounded-xl py-1.5 text-xs font-medium tracking-wide transition-colors",
                   isActive ? "text-glow-soft" : "text-ink-faint",
                 )
               }
@@ -65,10 +65,6 @@ export function MobileNav({ pending }: { pending: number }) {
 export function SideNav({ pending }: { pending: number }) {
   return (
     <aside className="hidden w-[216px] shrink-0 flex-col gap-1 border-r border-midnight-700/50 bg-void/30 p-3 lg:flex">
-      <p className="px-3 pb-2 pt-1 text-[10px] font-semibold uppercase tracking-[0.22em] text-ink-faint">
-        Control room
-      </p>
-
       {ITEMS.map((item) => {
         const showBadge = item.to === "/inbox" && pending > 0;
         return (
@@ -102,17 +98,15 @@ export function SideNav({ pending }: { pending: number }) {
           >
             <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 animate-pulse" />
             <div className="leading-tight">
-              <p className="text-[12px] font-semibold">
+              <p className="text-xs font-semibold">
                 {pending} {pending === 1 ? "decision" : "decisions"} waiting
               </p>
-              <p className="mt-0.5 text-[10px] text-amber-200/70">The factory is paused until you answer.</p>
+              <p className="mt-0.5 text-xs text-amber-200/70">The run waits until you answer.</p>
             </div>
           </NavLink>
         )}
-        <p className="px-3 text-[10px] leading-relaxed text-ink-faint/70">
-          Cockpit-run factory
-          <br />
-          One job at a time
+        <p className="px-3 text-xs leading-relaxed text-ink-faint">
+          One run at a time
         </p>
       </div>
     </aside>

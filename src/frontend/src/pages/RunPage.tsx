@@ -88,7 +88,7 @@ function RunView({ runId }: { runId: string }) {
     <div className="page-shell space-y-3">
       <Link
         to="/"
-        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-ink-faint transition hover:text-ink-muted"
+        className="inline-flex items-center gap-1.5 text-xs font-medium text-ink-faint transition hover:text-ink-muted"
       >
         <ArrowLeft className="h-3.5 w-3.5" />
         All runs
@@ -106,14 +106,14 @@ function RunView({ runId }: { runId: string }) {
           <button
             type="button"
             onClick={() => { void copyId(); }}
-            className="flex items-center gap-1 rounded-md px-1 py-0.5 font-mono text-[10px] text-ink-faint transition hover:text-ink-muted"
+            className="flex items-center gap-1 rounded-md px-1 py-0.5 font-mono text-xs text-ink-faint transition hover:text-ink-muted"
             title="Copy run id"
           >
             {shortId(runId)}
             <ClipboardCopy className={cn("h-2.5 w-2.5", copied && "text-emerald-400")} />
           </button>
           {run && (
-            <span className="text-[10px] text-ink-faint">started {relativeTime(run.created_at)}</span>
+            <span className="text-xs text-ink-faint">started {relativeTime(run.created_at)}</span>
           )}
           <div className="ml-auto flex items-center gap-2">
             {run?.repo && (
@@ -181,7 +181,7 @@ function RunView({ runId }: { runId: string }) {
           {run?.task ?? "Loading run…"}
         </h1>
 
-        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-ink-faint">
+        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-faint">
           {run?.issue && (
             <span className="flex items-center gap-1">
               <Hash className="h-3 w-3" />
@@ -203,7 +203,7 @@ function RunView({ runId }: { runId: string }) {
                 <ScrollText className="h-3 w-3" />
                 plan
               </summary>
-              <pre className="mt-2 max-h-48 w-full overflow-y-auto whitespace-pre-wrap rounded-lg border border-midnight-700/60 bg-midnight-950/70 p-2.5 font-mono text-[10.5px] leading-relaxed text-ink-muted">
+              <pre className="mt-2 max-h-48 w-full overflow-y-auto whitespace-pre-wrap rounded-lg border border-midnight-700/60 bg-midnight-950/70 p-2.5 font-mono text-xs leading-relaxed text-ink-muted">
                 {plan}
               </pre>
             </details>
@@ -211,13 +211,13 @@ function RunView({ runId }: { runId: string }) {
         </div>
 
         {run?.error && (
-          <div className="mt-2.5 flex items-start gap-2 rounded-lg border border-rose-500/25 bg-rose-500/[0.07] px-2.5 py-2 text-[11px] text-rose-200">
+          <div className="mt-2.5 flex items-start gap-2 rounded-lg border border-rose-500/25 bg-rose-500/[0.07] px-2.5 py-2 text-xs text-rose-200">
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span className="whitespace-pre-wrap">{run.error}</span>
           </div>
         )}
         {!run?.error && run?.summary && (
-          <div className="mt-2.5 flex items-start gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/[0.06] px-2.5 py-2 text-[11px] text-emerald-200/90">
+          <div className="mt-2.5 flex items-start gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/[0.06] px-2.5 py-2 text-xs text-emerald-200/90">
             <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span className="whitespace-pre-wrap">{run.summary}</span>
           </div>
@@ -235,7 +235,7 @@ function RunView({ runId }: { runId: string }) {
 
       <div className="surface shrink-0 px-3 py-3">
         <div className="mb-2 flex items-center gap-2 px-1">
-          <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
+          <span className="text-xs font-semibold uppercase tracking-[0.18em] text-ink-faint">
             Pipeline
           </span>
           <span
@@ -247,7 +247,7 @@ function RunView({ runId }: { runId: string }) {
                 : "bg-amber-400",
             )}
           />
-          <span className="text-[10px] text-ink-faint/70">
+          <span className="text-xs text-ink-faint">
             {connection === "live"
               ? "live — tracks the run as it moves"
               : connection === "reconnecting"
@@ -263,7 +263,7 @@ function RunView({ runId }: { runId: string }) {
           type="button"
           onClick={() => setTab("stream")}
           className={cn(
-            "flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-[11px] font-medium transition",
+            "flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition",
             tab === "stream"
               ? "bg-control text-ink shadow-glow-sm"
               : "text-ink-faint hover:text-ink-muted",
@@ -276,7 +276,7 @@ function RunView({ runId }: { runId: string }) {
           type="button"
           onClick={() => setTab("changes")}
           className={cn(
-            "flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-[11px] font-medium transition",
+            "flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition",
             tab === "changes"
               ? "bg-control text-ink shadow-glow-sm"
               : "text-ink-faint hover:text-ink-muted",
@@ -285,7 +285,7 @@ function RunView({ runId }: { runId: string }) {
           <GitCompareArrows className="h-3.5 w-3.5" />
           Changes
           {changedFiles > 0 && (
-            <span className="rounded-full border border-midnight-600/60 bg-midnight-800/70 px-1.5 text-[9px] text-ink-muted">
+            <span className="rounded-full border border-midnight-600/60 bg-midnight-800/70 px-1.5 text-xs text-ink-muted">
               {changedFiles}
             </span>
           )}
@@ -305,7 +305,7 @@ function RunView({ runId }: { runId: string }) {
           <button
             type="button"
             onClick={focusAttention}
-            className="pointer-events-auto flex items-center gap-2 rounded-full border border-amber-300/50 bg-amber-400 px-4 py-2.5 text-[12px] font-semibold text-amber-950 shadow-[0_8px_30px_-6px_rgba(251,191,36,0.6)] active:translate-y-px"
+            className="pointer-events-auto flex items-center gap-2 rounded-full border border-amber-300/50 bg-amber-400 px-4 py-2.5 text-xs font-semibold text-amber-950 shadow-[0_8px_30px_-6px_rgba(251,191,36,0.6)] active:translate-y-px"
           >
             <MessageSquareDot className="h-4 w-4 animate-pulse" />
             {pending.length} {pending.length === 1 ? "decision" : "decisions"} waiting — answer

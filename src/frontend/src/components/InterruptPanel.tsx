@@ -10,7 +10,8 @@ import {
 } from "lucide-react";
 import type { Interrupt } from "../lib/types";
 import { useRespond } from "../hooks/useRuns";
-import { relativeTime, shortId } from "../lib/format";
+import { relativeTime, shortId, until } from "../lib/format";
+import { SUBMIT_KEY } from "../lib/platform";
 import { cn } from "../lib/cn";
 import { KindBadge } from "./StatusBadge";
 import { Button } from "./ui/button";
@@ -46,7 +47,8 @@ function InterruptCard({
   const prNumber = typeof fieldOf(interrupt, "pr_number") === "number"
     ? (fieldOf(interrupt, "pr_number") as number)
     : null;
-  // Deterministic decisions (`pr_review`, `escalation`, `plan_confirm`) are
+  // Deterministic decisions (`pr_review`, `escalation`, `plan_confirm`,
+  // `blocked`) are
   // answered with one of their defined choices, rendered as buttons below —
   // never free text, which the backend refuses and could otherwise be read
   // into an action. Free text is reserved for the question kinds —
@@ -64,6 +66,9 @@ function InterruptCard({
   // so the input says who the human is talking to.
   const asker = typeof fieldOf(interrupt, "agent") === "string"
     ? (fieldOf(interrupt, "agent") as string)
+    : null;
+  const retryAt = typeof fieldOf(interrupt, "retry_at") === "string"
+    ? (fieldOf(interrupt, "retry_at") as string)
     : null;
   // The backend marks which choices are destructive; the styling is defined,
   // not guessed from the label text.
@@ -95,13 +100,13 @@ function InterruptCard({
         {showRunLink && (
           <Link
             to={`/runs/${interrupt.run_id}`}
-            className="flex items-center gap-0.5 rounded-md border border-midnight-600/60 bg-midnight-800/60 px-1.5 py-0.5 font-mono text-[10px] text-ink-muted transition hover:text-ink"
+            className="flex items-center gap-0.5 rounded-md border border-midnight-600/60 bg-midnight-800/60 px-1.5 py-0.5 font-mono text-xs text-ink-muted transition hover:text-ink"
           >
             run {shortId(interrupt.run_id)}
             <ArrowUpRight className="h-2.5 w-2.5" />
           </Link>
         )}
-        <span className="ml-auto text-[10px] text-ink-faint">
+        <span className="ml-auto text-xs text-ink-faint">
           {relativeTime(interrupt.created_at)}
         </span>
       </div>
@@ -110,8 +115,18 @@ function InterruptCard({
         {interrupt.title}
       </h3>
       {interrupt.body && (
-        <p className="mt-1.5 whitespace-pre-wrap text-[12px] leading-relaxed text-ink-muted">
+        <p className="mt-1.5 whitespace-pre-wrap text-xs leading-relaxed text-ink-muted">
           {interrupt.body}
+        </p>
+      )}
+
+      {interrupt.kind === "blocked" && (
+        <p className="mt-2 text-xs leading-relaxed text-ink-muted">
+          {retryAt ? `It works again ${until(retryAt)}. ` : ""}
+          <Link to="/settings/accounts" className="text-glow-soft hover:underline">
+            {retryAt ? "Connect another AI account" : "Open AI accounts"}
+          </Link>
+          {retryAt ? " to continue now." : ", then continue the run."}
         </p>
       )}
 
@@ -120,7 +135,7 @@ function InterruptCard({
           href={prUrl}
           target="_blank"
           rel="noreferrer"
-          className="mt-2 inline-flex items-center gap-1.5 rounded-md border border-midnight-600/60 bg-midnight-800/60 px-2 py-1 font-mono text-[11px] text-ink-muted transition hover:text-ink"
+          className="mt-2 inline-flex items-center gap-1.5 rounded-md border border-midnight-600/60 bg-midnight-800/60 px-2 py-1 font-mono text-xs text-ink-muted transition hover:text-ink"
         >
           <GitPullRequest className="h-3.5 w-3.5 text-sky-300" />
           {prNumber ? `PR #${prNumber}` : "pull request"}
@@ -134,8 +149,8 @@ function InterruptCard({
             value={note}
             onChange={(event) => setNote(event.target.value)}
             rows={2}
-            placeholder="Optional note for the orchestrator (sent with your choice)…"
-            className="border-midnight-600/60 bg-midnight-950/70 text-[12px]"
+            placeholder="Optional note for the agents, sent with Continue…"
+            className="border-midnight-600/60 bg-midnight-950/70 text-xs"
           />
         </div>
       )}
@@ -169,10 +184,10 @@ function InterruptCard({
             }}
             rows={2}
             placeholder={asker ? `Answer the ${asker}…` : "Answer the agent…"}
-            className="border-midnight-600/60 bg-midnight-950/70 text-[12px]"
+            className="border-midnight-600/60 bg-midnight-950/70 text-xs"
           />
           <div className="mt-2 flex items-center justify-between gap-2">
-            <span className="hidden text-[10px] text-ink-faint sm:inline">⌘↵ to send</span>
+            <span className="hidden text-xs text-ink-faint sm:inline">{SUBMIT_KEY} + Enter to send</span>
             <Button
               size="sm"
               variant="primary"
@@ -192,7 +207,7 @@ function InterruptCard({
       )}
 
       {respond.error && (
-        <p className="mt-1.5 text-[11px] text-rose-300">{(respond.error).message}</p>
+        <p className="mt-1.5 text-xs text-rose-300">{(respond.error).message}</p>
       )}
     </article>
   );
@@ -211,12 +226,12 @@ export function InterruptPanel({
     <section className="surface overflow-hidden">
       <div className="flex items-center gap-2 border-b border-midnight-700/50 px-4 py-2.5">
         <MessageSquareDot className="h-3.5 w-3.5 text-amber-300/90" />
-        <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
-          {scope === "run" ? "Attention" : "Interrupt inbox"}
+        <span className="text-xs font-semibold uppercase tracking-[0.18em] text-ink-faint">
+          {scope === "run" ? "Needs your input" : "Waiting for you"}
         </span>
         <span
           className={cn(
-            "ml-auto rounded-full border px-1.5 py-px text-[10px]",
+            "ml-auto rounded-full border px-1.5 py-px text-xs",
             pending.length > 0
               ? "border-amber-400/30 bg-amber-400/10 text-amber-300"
               : "border-midnight-600/60 bg-midnight-800/60 text-ink-faint",
@@ -230,7 +245,7 @@ export function InterruptPanel({
         {pending.length === 0 ? (
           <div className="flex flex-col items-center gap-2 rounded-xl border border-midnight-700/50 bg-midnight-900/40 px-4 py-7 text-center">
             <CircleCheck className="h-5 w-5 text-emerald-400/70" />
-            <p className="text-[11px] text-ink-faint">
+            <p className="text-xs text-ink-faint">
               {scope === "run" ? "Nothing needs your input." : "No pending questions across runs."}
             </p>
           </div>

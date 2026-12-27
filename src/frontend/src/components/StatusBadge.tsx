@@ -51,11 +51,12 @@ export function StatusDot({ status }: { status: RunStatus }) {
 }
 
 const KIND: Record<InterruptKind, { label: string; tone: "warning" | "accent" | "info" }> = {
-  agent_question: { label: "Agent question", tone: "warning" },
-  clarify: { label: "Clarify", tone: "warning" },
-  escalation: { label: "Escalation", tone: "accent" },
-  plan_confirm: { label: "Plan decision", tone: "accent" },
-  pr_review: { label: "PR review", tone: "info" },
+  agent_question: { label: "Question", tone: "warning" },
+  clarify: { label: "Question", tone: "warning" },
+  escalation: { label: "Your decision", tone: "accent" },
+  plan_confirm: { label: "Your plan", tone: "accent" },
+  pr_review: { label: "Your review", tone: "info" },
+  blocked: { label: "AI account", tone: "warning" },
 };
 
 export function KindBadge({ kind }: { kind: InterruptKind }) {

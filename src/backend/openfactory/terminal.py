@@ -16,6 +16,7 @@ import termios
 from urllib.parse import urlsplit
 
 from fastapi import WebSocket, WebSocketDisconnect
+from starlette.requests import HTTPConnection
 
 from .accounts import AccountError, Accounts
 from .sandbox import SandboxError
@@ -25,14 +26,14 @@ _TIMEOUT = 15 * 60
 _POLICY_VIOLATION = 1008
 
 
-def same_origin(websocket: WebSocket) -> bool:
+def same_origin(connection: HTTPConnection) -> bool:
     """Whether the page asking is the factory's own.
 
-    Browsers let any website open a socket to any host, so without this check
-    a foreign page could drive the sign-in of whoever visits it.
+    Browsers let any website open a socket or send a simple request to any
+    host, so without this check a foreign page could act for whoever visits it.
     """
-    origin = urlsplit(websocket.headers.get("origin", "")).hostname
-    return origin is not None and origin == websocket.url.hostname
+    origin = urlsplit(connection.headers.get("origin", "")).hostname
+    return origin is not None and origin == connection.url.hostname
 
 
 def _resize(descriptor: int, columns: object, rows: object) -> None:
@@ -76,7 +77,7 @@ async def _type(descriptor: int, websocket: WebSocket) -> None:
             _resize(descriptor, message["columns"], message.get("rows"))
 
 
-async def login(websocket: WebSocket, accounts: Accounts, name: str) -> None:
+async def login(websocket: WebSocket, accounts: Accounts, name: str, method: str) -> None:
     """Run one sign-in in the browser and report how it ended."""
     if not same_origin(websocket):
         await websocket.close(_POLICY_VIOLATION)
@@ -84,7 +85,7 @@ async def login(websocket: WebSocket, accounts: Accounts, name: str) -> None:
     await websocket.accept()
     try:
         await websocket.send_json({"state": "preparing"})
-        container, command = await accounts.login_command(name)
+        container, command = await accounts.login_command(name, method)
         await websocket.send_json({"state": "ready"})
         if not await _session(websocket, container, command):
             return

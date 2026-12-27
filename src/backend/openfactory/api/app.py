@@ -9,7 +9,6 @@ import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from .. import __version__, egress
@@ -198,13 +197,6 @@ def create_app() -> FastAPI:
         version=__version__,
         description="A cockpit-driven factory for agentic software development.",
         lifespan=lifespan,
-    )
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
     )
     app.include_router(router)
 

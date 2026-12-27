@@ -31,3 +31,12 @@ export function truncate(value: string, length: number): string {
 export function shortSha(sha: string | null): string {
   return sha ? sha.slice(0, 7) : "";
 }
+
+/** When something in the future happens: a time today, else day and time. */
+export function until(value: string): string {
+  const date = new Date(value);
+  const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (date.getTime() <= Date.now()) return "now";
+  if (date.toDateString() === new Date().toDateString()) return `at ${time}`;
+  return `on ${date.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })} at ${time}`;
+}

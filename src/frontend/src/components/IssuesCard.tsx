@@ -13,7 +13,7 @@ export function IssuesCard({ run }: { run: Run }) {
     <section className="surface overflow-hidden">
       <div className="flex items-center gap-2 border-b border-midnight-700/50 px-4 py-2.5">
         <ListChecks className="h-3.5 w-3.5 text-glow-soft/80" />
-        <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ink-faint">
+        <span className="text-xs font-semibold uppercase tracking-[0.18em] text-ink-faint">
           Filed issues
         </span>
         {label && (
@@ -30,7 +30,7 @@ export function IssuesCard({ run }: { run: Run }) {
         {links.map((link, index) => (
           <li key={link.url} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5">
             <CircleDot className="h-3.5 w-3.5 shrink-0 text-emerald-400/80" />
-            <span className="min-w-0 flex-1 truncate text-[12px] text-ink">
+            <span className="min-w-0 flex-1 truncate text-xs text-ink">
               {link.number ? `#${link.number} ` : ""}
               {link.title || `Issue ${index + 1}`}
             </span>
@@ -38,7 +38,7 @@ export function IssuesCard({ run }: { run: Run }) {
               href={link.url}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 rounded-md border border-midnight-600/60 bg-midnight-800/60 px-2 py-1 text-[11px] text-ink-muted transition hover:text-ink"
+              className="inline-flex items-center gap-1 rounded-md border border-midnight-600/60 bg-midnight-800/60 px-2 py-1 text-xs text-ink-muted transition hover:text-ink"
             >
               Open
               <ExternalLink className="h-3 w-3" />

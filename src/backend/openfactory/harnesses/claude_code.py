@@ -50,10 +50,16 @@ COPY --from=base /usr/local/bin/bulkfiles /usr/local/bin/bulkfiles
 COPY --from=fetch /claude /usr/local/bin/claude
 WORKDIR /workspace
 """
+_WINDOWS = {"five_hour": "5-hour limit", "seven_day": "Weekly limit"}
 
 
 def _time(value: object) -> datetime | None:
     return datetime.fromtimestamp(value, UTC) if isinstance(value, int | float) else None
+
+
+def _window_name(name: str) -> str:
+    """The allowance window in the user's words."""
+    return _WINDOWS.get(name) or name.replace("_", " ").capitalize()
 
 
 class ClaudeCode:
@@ -71,7 +77,11 @@ class ClaudeCode:
     }
     session_dir: ClassVar[str | None] = "projects"
     dockerfile: ClassVar[str | None] = DOCKERFILE
-    login_command: ClassVar[list[str]] = ["claude", "auth", "login"]
+    login_methods: ClassVar[dict[str, list[str]]] = {
+        "Claude subscription": ["claude", "auth", "login"],
+        "Anthropic Console (pay as you go)": ["claude", "auth", "login", "--console"],
+        "Single sign-on (SSO)": ["claude", "auth", "login", "--sso"],
+    }
     logout_command: ClassVar[list[str]] = ["claude", "auth", "logout"]
     status_command: ClassVar[list[str]] = ["claude", "auth", "status"]
 
@@ -153,7 +163,7 @@ class ClaudeCode:
         return Event(
             limit=Limit(_time(info.get("resetsAt"))) if info.get("status") == "rejected" else None,
             usage=tuple(
-                Usage(name, float(window["utilization"]), _time(window.get("resetsAt")))
+                Usage(_window_name(name), float(window["utilization"]), _time(window.get("resetsAt")))
                 for name, window in windows.items()
                 if isinstance(window, dict) and isinstance(window.get("utilization"), int | float)
             ),

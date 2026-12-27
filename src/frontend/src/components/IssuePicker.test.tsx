@@ -54,13 +54,19 @@ describe("IssuePicker", () => {
     expect(screen.getByText("api")).toBeTruthy();
   });
 
-  it("reports the issue the user selects", () => {
+  it("asks before an issue starts a run", () => {
     const onPick = vi.fn();
     const issue = anIssue();
     renderPicker(aQuery({ isSuccess: true, data: [issue] }), onPick);
 
     fireEvent.click(screen.getByRole("button", { name: /Add pagination/ }));
+    expect(onPick).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onPick).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
 
+    fireEvent.click(screen.getByRole("button", { name: /Add pagination/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
     expect(onPick).toHaveBeenCalledWith(issue);
   });
 

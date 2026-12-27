@@ -12,7 +12,7 @@ from starlette.websockets import WebSocketDisconnect
 from openfactory import terminal
 from openfactory.accounts import AccountError
 
-URL = "/api/accounts/claude-code/login"
+URL = "/api/accounts/claude-code/login?method=Subscription"
 OWN = {"origin": "http://testserver"}
 ASK = "code = input('Paste the code: '); print('got', code)"
 
@@ -23,10 +23,12 @@ class SignIn:
     def __init__(self, script: str) -> None:
         self.script = script
         self.finished: list[str] = []
+        self.method = ""
 
-    async def login_command(self, name: str):
+    async def login_command(self, name: str, method: str):
         if name != "claude-code":
             raise AccountError("There is no such AI account.")
+        self.method = method
         return "openfactory-login-test", [sys.executable, "-c", self.script]
 
     async def finish_login(self, name: str) -> bool:
@@ -67,7 +69,20 @@ def test_the_user_talks_to_the_program_and_nothing_is_logged(
     assert b"got s3cret-code" in shown
     assert states == [{"state": "checking"}, {"state": "connected"}]
     assert sign_in.finished == ["claude-code"]
+    assert sign_in.method == "Subscription"
     assert "s3cret" not in caplog.text
+
+
+@pytest.mark.parametrize("origin", ["https://evil.example", "null"])
+def test_another_website_cannot_use_the_api(client: TestClient, origin: str) -> None:
+    refused = client.post("/api/runs/run_1/cancel", headers={"origin": origin})
+    assert refused.status_code == 403
+    assert "access-control-allow-origin" not in refused.headers
+
+
+@pytest.mark.parametrize("headers", [{}, OWN])
+def test_the_cockpit_and_the_command_line_can_use_the_api(client: TestClient, headers: dict) -> None:
+    assert client.get("/api/health", headers=headers).status_code == 200
 
 
 @pytest.mark.parametrize("headers", [{}, {"origin": "https://evil.example"}, {"origin": "null"}])
@@ -99,6 +114,6 @@ async def test_closing_the_window_ends_the_program_and_its_container(
 
 def test_a_problem_is_shown_in_words(client: TestClient, api_stack) -> None:
     api_stack.app.state.accounts = SignIn(ASK)
-    with client.websocket_connect("/api/accounts/other/login", headers=OWN) as socket:
+    with client.websocket_connect("/api/accounts/other/login?method=x", headers=OWN) as socket:
         _, states = drain(socket)
     assert states[-1] == {"state": "failed", "message": "There is no such AI account."}

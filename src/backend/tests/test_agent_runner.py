@@ -380,4 +380,4 @@ async def test_the_used_allowance_is_remembered_for_the_cockpit(factory: Fixture
     await factory.start(OPUS, script=[(code, [line, *lines])])
     await factory.send()
     [window] = await factory.store.get_usage("claude-code")
-    assert (window.name, window.used) == ("five_hour", 0.25)
+    assert (window.name, window.used) == ("5-hour limit", 0.25)
