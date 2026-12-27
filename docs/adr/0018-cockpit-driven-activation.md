@@ -1,6 +1,6 @@
 # ADR 0018 — Cockpit-driven factory activation
 
-- Status: Accepted
+- Status: Accepted; amended by ADR 0035 (AI accounts instead of a runtime and its key)
 - Date: 2026-12-13
 
 ## Context

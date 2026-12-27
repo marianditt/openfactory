@@ -1,6 +1,6 @@
 # ADR 0011 — Per-invocation LiteLLM keys and sandbox hardening
 
-- Status: Accepted
+- Status: Accepted; the virtual keys are superseded by ADR 0035
 - Date: 2026-12-10
 
 ## Context

@@ -15,7 +15,7 @@ for how the pieces fit together.
   and may pause on an **interrupt**.
 - **Agents (roles)** — the factory runs five: the **orchestrator**, **tester**, **implementer**, and
   **reviewer** relay of the implement workflow, and the **planner** of the plan workflow. Each
-  role has its own skill (its complete, factory-owned contract), its own model alias, its own
+  role has its own skill (its complete, factory-owned contract), its own models, its own
   view of the workspace, and its own persistent session per run — no agent ever continues
   another agent's conversation. The orchestrator is the relay's hub: both delegates run only
   when it routes to them, every completed round reports back to it, and it alone decides when
@@ -39,19 +39,16 @@ for how the pieces fit together.
   of code, an issue tracker is the destination of planned work: the plan workflow depends on the
   `IssueTracker` protocol, never on GitHub, so Jira/Azure-style trackers can register later without
   touching the graph.
-- **Model connector** — the source of models behind the stable aliases (`factory/implementer`,
-  `factory/planner`, and the relay's `factory/orchestrator`, `factory/tester`, `factory/reviewer`).
-  Exactly
-  like a repo connector is the source of code, a model connector decides
-  what the alias resolves to (OpenCode Console/Go, an OpenAI-compatible gateway, later
-  Anthropic/AWS…). See [`models.md`](models.md).
+- **AI account** — an account at a model provider, connected through the provider's own program.
+  Agents use the accounts' models in the order the user chose. See [`ai-accounts.md`](ai-accounts.md).
+- **Harness** — the adapter to one such program. Only adapters know its name, command line, hosts,
+  and output.
 - **Sandbox** — an ephemeral container with a per-role profile. The *agent*
-  sandbox runs headless OpenCode: a minimal image on an internal network.
+  sandbox runs a provider's program headless: a minimal image on an internal network.
   The *checks* (gate) sandbox runs repo toolchains: a full image on an
   egress-enabled network, with a per-round docker-in-docker sidecar.
-- **Gateway proxy** — the backend's built-in forwarding proxy. All model traffic flows through
-  it; it validates per-run gateway tokens, resolves the stable aliases, and holds the only copy
-  of the upstream credential.
+- **Host filter** — the agents' only way out. It tunnels TLS to the hosts the adapters list and
+  refuses everything else.
 
 ## 2. Components
 
@@ -63,17 +60,17 @@ Cockpit ──REST + SSE──▶ Backend ──SQLite──▶ runs / events / 
                           │                                  ├─ AgentRunner, one per role
                           │                                  │   (orchestrator | tester | implementer |
                           │                                  │    reviewer; planner for plan runs;
-                          │                                  │   OpenCode; test: Fake*Agent)
+                          │                                  │   test: Fake*Agent)
                           │                                  ├─ GateRunner (checks container; test: FakeGate)
                           │                                  ├─ RepoProvider (GitHub: clone/PR + issue pull/list; test: fixture)
                           │                                  └─ IssueTracker (plan runs; GitHub; test: fake)
                           │
                           ├─ SandboxDriver ──docker run──▶ agent sandbox (minimal image, internal network,
-                          │                                OpenCode, persistent per-(run, agent) session)
+                          │                                one conversation per (run, agent))
                           │                          └──▶ gate sandbox (toolchain image, egress network,
                           │                                bash -lc checks; dind sidecar for e2e)
                           │
-                          └─ Gateway proxy (in-process) ──▶ upstream provider(s)
+                          └─ Host filter (in-process) ◀── agent sandbox ──TLS──▶ AI providers
 ```
 
 ### Backend (modular monolith)
@@ -88,10 +85,13 @@ time, this is simple and adequate.
 - `worker` — claims queued runs, executes/resumes the graph, marks results.
 - `automation` — LangGraph state, one graph per workflow (`build_graph` for `implement`,
   `build_plan_graph` for `plan`), and the runner, which dispatches on `run.workflow`.
-- `agents` — the production OpenCode AgentRunner, one per role (implementer, orchestrator, tester,
-  reviewer, planner), plus the persistent-session runtime (`open` / `send` / `close`, one
-  session per (run, agent) with per-agent instance directories and gateway tokens, startup
-  reconciliation).
+- `agents` — the sandboxed AgentRunner, one per role, with the skills, the run dossier, the result
+  protocol, and one conversation per (run, agent).
+- `accounts` — connected AI accounts: sign-in, storage, models, quality levels.
+- `harnesses` — one adapter per program behind the `Harness` protocol.
+- `presets` — the default models of the quality levels.
+- `terminal` — the sign-in window's connection to the program.
+- `egress` — the agents' host filter.
 - `layout` — the workspace layout contract: the root `apps:` registry, its validation at
   `prepare`, and the source/test classification every view and report filter is derived from.
 - `views` — role-specific workspace projections built from the manifest: the paths each role
@@ -107,24 +107,14 @@ time, this is simple and adequate.
   Production code never imports it unless `Settings.testing` is on.
 - `sandbox` — Docker invocation with security flags; labels every container it
   manages for the startup reconciler.
-- `opencode` — config injection, command building, result-protocol parsing.
-- `connectors` — repo providers (GitHub plus the shared local-directory base), issue trackers
-  (`IssueTracker` protocol + registry, GitHub built in), and model connectors
-  (upstream endpoints, presets, and catalog/preflight calls), plus the local plugin registry.
-- `tokens` — per-run gateway tokens: minting, scoping, expiry, and revocation,
-  backed by the `gateway_tokens` table (SHA-256 hashes only).
-- `proxy` — the model-gateway proxy: sandbox tokens in, provider keys out.
-  Validates the bearer token, rewrites the `implementer`/`planner`/`orchestrator`/`tester`/
-  `reviewer`/`switch/*` aliases to concrete models, attaches the upstream
-  credential and session header, and streams the response back.
+- `connectors` — repo providers (GitHub plus the shared local-directory base) and issue trackers
+  (`IssueTracker` protocol + registry, GitHub built in), plus the local plugin registry.
 - `paths` / `manifest` — canonical state layout and the manifest schema. The
   lifecycle CLI is a separate Go module in `src/cli/`; connector scaffolding ships
   as a documented template instead of generated code.
 - `system` — release version reporting and cockpit-driven stack upgrades.
-- `setup` / `runtimes` — cockpit-driven activation: readiness, runtime and repository
-  connections, and the model connector preset (persisted in the database, `.env`, and the
-  manifest; the proxy resolves the preset from the live settings, so changes
-  apply without a restart).
+- `setup` / `readiness` — cockpit-driven activation: the repository connection, and whether the
+  factory can accept work.
 - `api` — FastAPI routes + SSE.
 
 ### Packaging
@@ -141,8 +131,8 @@ Runtime is packaged with Docker images built from each directory.
 
 ### Cockpit
 
-Single-page app. TanStack Query owns server state; SSE pushes live events. React Flow renders the
-LangGraph phases. Interrupts render as typed cards. A small unified-diff viewer shows changes.
+Single-page app. TanStack Query owns server state; SSE pushes live events. A timeline shows the
+run's phases. Interrupts render as typed cards. A small unified-diff viewer shows changes.
 
 The visual language is a dark control room: a near-black canvas, midnight-blue control surfaces, and
 a light-blue glow reserved for what is live. The cockpit is the *only* user entry point. Layout,
@@ -349,8 +339,7 @@ commit (ADR 0024).
 The same queue, state machine, interrupt machinery, and cancellation semantics — a different
 graph and a different agent. The task is a feature idea, not a coding assignment:
 
-1. The planner agent (its own skill, its own `factory/planner` alias behind a
-   cheap-but-effective model) interviews the human through the same `agent_question`
+1. The planner agent (its own skill, its own models) interviews the human through the same `agent_question`
    interrupts: **one focused question per round**, about anything unclear, conflicting, or
    blocking — anywhere a plan would otherwise rest on an implicit assumption. Answers return
    into the same planner session, so the interview accumulates context.
@@ -425,9 +414,8 @@ interrupts(id, run_id, kind, title, body, payload, status, response, created_at,
 - `events` is append-only and drives SSE replay (`Last-Event-ID`).
 - LangGraph checkpoints live in a separate SQLite database managed by the checkpointer.
 - Persistent agent sessions live on disk, one per (run, agent), under
-  `.openfactory/data/agents/<run>/<agent>/`: `session/` (the OpenCode session store, mounted
-  per send) and `meta.json` (backend-private: session id, the agent, per-instance key). Small
-  role-keyed handles `{instance_id, session_id, agent}` ride in the LangGraph state.
+  `.openfactory/data/agents/<run>/<agent>/`: the state of the conversation, the role's
+  view, and its configuration. The graph's state holds none of it.
 - JSON payloads are stored as TEXT and (de)serialized at the repository boundary.
 
 ## 6. Human-in-the-loop protocol
@@ -440,6 +428,7 @@ All human input is an interrupt with a `kind`:
 | `agent_question` | the planner (plan workflow's interview) | question text | free-text answer (consumed by the agent) |
 | `escalation` | the implement workflow's `escalation` node | the failing loop's `origin` (`checks`, `tests`, `reviewer`, `conflicts`, `delegates`, `conflict_ignored`, `view_violation`, or `protocol_breach`) with its failure feedback, and the optional-note flag | choice buttons + optional note |
 | `plan_confirm` | the plan workflow's `confirm` node | the proposed plan, rendered as the question | choice buttons only |
+| `blocked` | any agent whose models are all at their limit, or whose account needs a sign-in | `agent`, `retry_at` (the earliest reset, or null) | continue / cancel buttons, the reset time, a link to AI accounts |
 | `pr_review` | the `pr_review` node | PR link/number, summary, branch + choices | approve+merge / reject+close / leave open buttons |
 
 Deterministic actions are answered **only** with the interrupt's defined `choices` — rendered as
@@ -479,9 +468,9 @@ rebases onto the (possibly fixed) latest base and re-runs the gates and the agen
 prompt to any agent and the attempt count kept — the operator's recourse when the checks, not
 the change, were broken. The first failing gate escalates again immediately (ADR 0024).
 
-OpenCode headless is one-shot, so agent questions are mediated by the graph: agents emit a
+Every round is one-shot, so agent questions are mediated by the graph: agents emit a
 structured sentinel, the runner parses it, and the dedicated `clarify` node raises the interrupt
-(see `docs/opencode-integration.md`). On resume, `interrupt()` returns the answer and the graph
+(see `docs/agents.md`). On resume, `interrupt()` returns the answer and the graph
 continues without re-running side effects that happened before the pause — `clarify` routes the
 answer back to the asking role's own session, so the answer joins that agent's conversation and
 no other agent ever sees it.
@@ -496,25 +485,20 @@ The agents are untrusted. Layered controls:
    files but can never reach `.git` — config, hooks, or refs. The backend addresses the repo with
    explicit `--git-dir`/`--work-tree`, so nothing inside the agent-owned tree can redirect it.
    Each role's persistent session store (`data/agents/<run>/<agent>/session`) is the one additional mount: it
-   holds only that agent's own OpenCode session, and the backend-private `meta.json` beside it (with
-   the per-instance gateway key) is never mounted. Every container the backend launches carries
+   holds only that agent's own conversation. Every container the backend launches carries
    an `openfactory.managed` label; a startup reconciler removes strays after a crash.
 2. **Clean environment** — launched with an explicit allowlist of variables; no user session env,
    no SSH keys, no cloud credentials.
-3. **Scoped credentials** — only a per-run gateway token is injected,
-   minted when the run's session opens and revoked when it closes. The token
-   is only useful against the backend's own proxy, which swaps in the real
-   upstream credential server-side; the provider key never enters the
-   sandbox. A token that expires while the run is paused on an interrupt is
-   re-minted on the next send. GitHub tokens never enter the sandbox (or the
-   gate).
-4. **Network egress** — the split sandboxes have opposite needs, so they get
-   opposite networks. The **agent** joins an *internal* Docker network with no
-   internet route; its only other member is the backend's gateway proxy,
-   which is the only place a provider credential exists. The **gate** joins an
-   egress-enabled network: dependency installs and docker-in-docker image
-   pulls need it, and no OpenFactory service — so no model token — is
-   reachable from there.
+3. **Credentials** — no container receives a GitHub token, and gate containers receive no
+   credential at all. **An agent container does hold the login of its AI account**, because the
+   provider's own program needs it. OpenFactory never reads that login. The agents' file tools
+   cannot open the account's directory or `/proc`, and there is no shell to go around them. A flaw
+   in the program itself could still expose the login, so revoke it at the provider if you suspect
+   that. Earlier versions kept the credential in the backend; ADR 0035 explains the trade-off.
+4. **Network** — the **agent** joins an *internal* Docker network with no internet route. Its only
+   other member is the backend, whose host filter tunnels TLS to the AI providers' hosts and
+   refuses the rest. The **gate** joins a network with internet access, because dependency
+   installs and docker-in-docker need it. No OpenFactory service is reachable from there.
 5. **Process hardening** — non-root user, `--cap-drop ALL`, `no-new-privileges`, pids/memory/CPU
    limits, wall-clock timeout. The gate's `/tmp` tmpfs allows exec (`go test`
    executes the binaries it links there; the agent's stays noexec), and its
@@ -547,16 +531,10 @@ The agents are untrusted. Layered controls:
     it flags, and the filter fails closed. Nothing one agent says is visible to another —
     sessions are per (run, agent), a delegate's report-back reaches only the orchestrator, and
     reviewer feedback reaches the relay as one actionable section per role.
-7. **OpenCode permissions** — an allow-list: everything is denied, then `read`, `glob`, and
-   `grep` are allowed, plus `edit` and the bulk file tool for the implementer and the tester.
-   There is no shell (the gate owns checks, the backend owns git), no network tool, and no
-   tool a later OpenCode release adds; `--auto` never overrides a deny. The container, the
-   role's view, and the git-dir split are
-   the real boundaries; permissions are defense in depth — and the agent image
-   contains no shell to run anything with even if one leaked through. The
-   factory-injected `workspace_bulk_fs` tool adds workspace-relative,
-   role-scoped bulk file operations under the same boundary: it rejects escapes
-   and protected paths, validates atomically, and never invokes a command.
+7. **Tool rules** — an allow-list: everything is denied, then reading, listing, and searching
+   files are allowed, plus editing and the bulk file tool for the implementer and the tester.
+   There is no shell, no network tool, and no tool that a later version of a program adds. The
+   container, the role's view, and the git-dir split are the real boundaries.
 8. **Git credential isolation** — the backend keeps a token-bearing mirror. Jobs get a
    credential-free clone (git metadata outside the mount, no `.git` in the workspace). The backend
    commits via the separate git dir, then pushes from the backend and opens the PR. The token is
@@ -590,56 +568,31 @@ and never written to config or remotes.
 Local-directory providers (including the test factory's fixture) skip mirror/push/PR; the
 workspace/commit/diff path is the same.
 
-## 9. OpenCode integration
+9. **Access to the factory** — OpenFactory has no user accounts. It assumes **one user on a
+   machine or private network (VPN) that nobody else can reach**. Compose publishes the cockpit and
+   the API on all interfaces, so never expose their ports to the internet. The API refuses requests
+   from other websites, which protects against pages open in the same browser, not against people
+   on the network.
 
-Per send the backend writes a factory-owned bundle into the role's view (never into the
-workspace, so a repository's own files of the same name stay untouched): `opencode.json`
-(providers → the backend's gateway, permissions, model/agent defaults),
-`.opencode/agents/*.md` (one definition per role, all five shipped), the selected role's
-built-in skill under `.opencode/skills/openfactory/SKILL.md`, the workspace-scoped bulk
-filesystem tool under `.opencode/plugins/` for the implementer and tester, and `AGENTS.md`
-(repository instructions, routing to the run's skill). The skills are factory constants —
-the operator cannot edit them, and the cockpit shows them read-only.
+## 9. How agents run
 
-Each send runs one-shot headless OpenCode with `--agent factory-<role> --model
-factory/<role>`, continuing that role's persistent session via `--session`. Details —
-exact config, agent definitions, result protocol, sessions, and the checks gate:
-[`opencode-integration.md`](opencode-integration.md).
+One container per round runs the provider's program with a constant prompt, the role's view, and
+the role's rules. Skills, dossier, result protocol, conversations, and the checks gate:
+[`agents.md`](agents.md).
 
-## 10. Model-gateway proxy
+## 10. AI accounts and fallbacks
 
-The backend itself is the in-process model gateway (`/gateway/v1`): there is no sidecar
-and no gateway key database. The sandbox presents a short-lived per-run token and never
-holds the upstream provider credential; the proxy validates the token, resolves the
-request's stable alias to the selected connector's concrete model, attaches the credential,
-and streams the provider's response through unchanged. Connector presets, aliases, runtime
-model switching, and failure handling: [`models.md`](models.md). Token lifecycle and
-sandbox scope: [`opencode-integration.md#persistent-sessions`](opencode-integration.md#persistent-sessions).
+Accounts, quality levels, model lists, and what happens at a usage limit:
+[`ai-accounts.md`](ai-accounts.md).
 
 ## 11. Extension points
 
-- **Connectors** — implement `RepoProvider`, `IssueTracker`, or `ModelConnector` and register
-  through a local plugin module dropped into `<state>/openfactory_plugins/` (issue trackers
-  register through the same plugin mechanism and `OPENFACTORY_ISSUE_TRACKER`). See ADR 0010
-  and ADR 0020.
-- **Agents and skills** — factory-owned, not operator-editable: the bundle
-  writer injects the five role definitions and their skills on every run,
-  and the cockpit displays each skill read-only. Extending the roster means
-  changing the factory itself — the definitions and skill texts are constants
-  in the factory's source (`opencode/bundle.py`), and a new role joins the same
-  relay contracts (view, session, result protocol) rather than dropping a file
-  into the workspace.
-- **Tools** — OpenCode built-ins, MCP servers, or plugins (`mcp` / `plugins` config).
-  Factory agent bundles add one workspace-scoped bulk filesystem plugin tool
-  (`workspace_bulk_fs`) for the implementer and tester: it performs batch
-  move/copy/delete/rename with glob/regex selectors, validates the whole batch
-  before mutating, rolls back on failure, and enforces a generated per-role path
-  policy plus protected-path denies. It uses the checked-out workspace as its
-  root (never a hardcoded path), needs no shell or extra runtime in the
-  distroless agent image, and is not exposed to read-only roles or to the
-  operator's own OpenCode session.
-- **Models** — add a model connector that describes an upstream endpoint and
-  its default models; agents keep the stable aliases.
+- **Connectors** — implement `RepoProvider` or `IssueTracker` and register it through a local
+  plugin module in `<state>/openfactory_plugins/`. See ADR 0010 and ADR 0020.
+- **AI accounts** — add an adapter in `harnesses/`. See
+  [`ai-accounts.md`](ai-accounts.md#add-an-account-type).
+- **Agents and skills** — factory-owned, not operator-editable. They are constants in
+  `agents/skills.py`; a new role joins the same contracts (view, conversation, result protocol).
 - **Generated project state** — `openfactory up` initializes and writes everything under
   the state directory: `openfactory.yaml` (`apiVersion: openfactory/v1`, non-secret choices),
   `.env` (secrets, mode `0600`), the rendered `compose.yaml`,
@@ -659,7 +612,7 @@ sandbox scope: [`opencode-integration.md#persistent-sessions`](opencode-integrat
 
 ## 12. Explicit non-goals
 
-- Jira, AWS, and Grafana repo/model connectors (the interfaces and plugin registry exist —
+- Jira, AWS, and Grafana repo connectors (the interfaces and plugin registry exist —
   and the issue-tracker seam is deliberately protocol-shaped for Jira/Azure-style trackers;
   see ADR 0020).
 - Multi-repo runs, parallel jobs, multi-user/auth.

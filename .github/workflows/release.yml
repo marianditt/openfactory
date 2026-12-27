@@ -35,6 +35,10 @@ jobs:
         working-directory: src/cli
       - run: go test ./...
         working-directory: src/cli
+      - run: go vet ./... && go run honnef.co/go/tools/cmd/staticcheck@v0.6.1 -checks=all ./...
+        working-directory: docker/agent/bulkfiles
+      - run: go test ./...
+        working-directory: docker/agent/bulkfiles
 
       - uses: actions/setup-node@v4
         with:

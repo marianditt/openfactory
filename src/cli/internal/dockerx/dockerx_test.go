@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -112,5 +113,47 @@ func TestEnsureManagedNetworkCreatesAndIsIdempotent(t *testing.T) {
 	created, err = EnsureManagedNetwork(name)
 	if err != nil || created {
 		t.Fatalf("second ensure must be a no-op: created=%v err=%v", created, err)
+	}
+}
+
+// fakeDocker puts a docker on the PATH that records its calls and lists one
+// volume per label, so a cleanup can be tested without cleaning this machine.
+func fakeDocker(t *testing.T) (calls func() string) {
+	t.Helper()
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls")
+	script := `#!/bin/sh
+echo "$*" >> "` + log + `"
+case "$*" in
+"volume ls -q --filter label=` + ManagedLabel + `") echo login-volume ;;
+"volume ls -q --filter label=com.docker.compose.project=` + ProjectName + `") echo stack-volume ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() string {
+		content, err := os.ReadFile(log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(content)
+	}
+}
+
+func TestCleanupDeletesTheAILogins(t *testing.T) {
+	calls := fakeDocker(t)
+	Cleanup(t.TempDir(), t.TempDir(), "missing.yaml", nil, false)
+	if !strings.Contains(calls(), "volume rm -f stack-volume login-volume") {
+		t.Fatalf("the login volume was not removed:\n%s", calls())
+	}
+}
+
+func TestCleanupCanKeepTheData(t *testing.T) {
+	calls := fakeDocker(t)
+	Cleanup(t.TempDir(), t.TempDir(), "missing.yaml", nil, true)
+	if strings.Contains(calls(), "volume") {
+		t.Fatalf("volumes were touched:\n%s", calls())
 	}
 }

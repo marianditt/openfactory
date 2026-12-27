@@ -23,7 +23,7 @@ OpenFactory, start with the [README](README.md).
 | git | Of course |
 
 The cockpit image pins `pnpm@12.8.2`; for local work use a recent pnpm (`npm install -g pnpm`).
-The **test factory** (deterministic agent + fixture repository) needs no model key and no Docker
+The **test factory** (deterministic agent + fixture repository) needs no AI account and no Docker
 sandbox, so you can do most backend work with only Python and `uv`. It is opt-in and never part of
 a production configuration.
 
@@ -34,16 +34,18 @@ src/backend/       Python control plane
   openfactory/
     api/            FastAPI routes + SSE
     automation/     LangGraph graphs (implement relay, plan interview), runner, state
-    agents/         per-role OpenCode agent runner, prompts, persistent-session runtime
+    agents/         the agent runner, skills, run dossier, result protocol, conversations
+    accounts.py     connected AI accounts: sign-in, models, quality levels
+    harnesses/      one adapter per AI program
+    presets.py      the default models of the quality levels
+    terminal.py     the sign-in window's connection
+    egress.py       the agents' host filter
     views.py        role-specific workspace projections built from the manifest
     layout.py       the apps: layout contract — parsing, validation, classification
     reports.py      gate reports reduced to the implementer's view (fail closed)
     checks.py       the static-checks gate: specs, discovery, containerized runner
-    tokens.py       per-run gateway tokens (mint, scope, revoke)
-    proxy.py        the in-process model-gateway proxy
     testing/        test-only fake relay + planner agents, fixture provider, installer
-    connectors/     repo providers, issue trackers, model connectors, plugin loader
-    opencode/       bundle injection (agents/skills/config/plugin), NDJSON parsing
+    connectors/     repo providers, issue trackers, plugin loader
     sandbox/        hardened Docker invocation
     manifest.py     manifest schema
     paths.py        canonical state locations for generated files
@@ -55,17 +57,17 @@ src/backend/       Python control plane
 src/cli/           The openfactory CLI — one static Go binary
   cmd/openfactory/ entrypoint and command dispatch
   internal/        state resolution, bootstrap, compose/docker wrappers, upgrade
-  internal/assets/ the release Compose template, default gateway config, completions
+  internal/assets/ the release Compose template, completions
 src/frontend/      React + TypeScript cockpit (pnpm project)
   src/
-    pages/          Runs, Run detail, Inbox, Settings
+    pages/          Runs, Run detail, Inbox, Setup, and the settings pages
     components/     nav, composer, phase graph, log stream, diff, interrupts, PR card
     hooks/          TanStack Query + SSE
     lib/            API client, types, pipeline specs, formatting
-docker/agent/         the minimal OpenCode agent sandbox image
+docker/agent/         the minimal agent sandbox image and its bulk file tool
 docker/checks/        the checks (gate) toolchain sandbox image
 fixtures/           Fixture repo used only by the test factory
-docs/               Architecture, API, OpenCode integration, models, cockpit, ADRs
+docs/               Architecture, API, agents, AI accounts, cockpit, ADRs
 scripts/            Installer, demo, smoke test, sandbox verification
 ```
 
@@ -91,7 +93,7 @@ same way; the first `pnpm install` after a cockpit dependency change refreshes
 `src/frontend/pnpm-lock.yaml`, so commit the refreshed lockfile alongside `package.json` to keep image
 and CI installs pinned. A local env file is optional for test-factory work; copy `.env.example` to
 `.openfactory/.env` (or a root `.env` for quick overrides) when you need non-default settings.
-Generated project state — manifest, secrets, Compose stack, gateway config, plugins, and data —
+Generated project state — manifest, secrets, Compose stack, plugins, and data —
 all lives under `.openfactory/` when you work in the checkout (dev mode); delete it with
 `./bin/openfactory reset`. Check your setup with:
 
@@ -101,7 +103,7 @@ make doctor
 
 ## Run locally with hot reload
 
-The production path needs a real model and repository configuration. For backend work without
+The production path needs a real AI account and repository. For backend work without
 either, run the explicit test factory:
 
 ```bash
@@ -119,8 +121,8 @@ make demo
 OPENFACTORY_DEMO_ANSWER="Yes, add a test" make demo   # answer the clarify interrupt automatically
 ```
 
-Without `OPENFACTORY_TESTING=1`, `make dev-backend` runs the real OpenCode agent. You then need a
-model key (a local endpoint can be keyless) and the sandbox images
+Without `OPENFACTORY_TESTING=1`, `make dev-backend` runs real agents. You then connect an
+AI account in the cockpit and need the sandbox images
 (`make sandbox-images` — the minimal agent image and the gate's toolchain image).
 
 ## Tests and checks
@@ -140,7 +142,7 @@ End-to-end and sandbox checks (need a running stack/Docker):
 
 ```bash
 make smoke            # create → interrupt → answer → diff against a running backend
-make sandbox-check    # verify the agent network blocks egress, the gate network allows it
+make sandbox-check    # verify that agents reach their AI providers only
 ```
 
 Guidelines:
@@ -163,29 +165,26 @@ GitHub Release.
 
 ## Extending OpenFactory
 
-### Add a model or repository connector
+### Add a repository connector
 
 Connector plugins are Python modules dropped into `<state>/openfactory_plugins/` (or the path in
 `OPENFACTORY_PLUGIN_PATH`); they are imported at backend startup and register themselves with
-`register_model_connector` or `register_repo_provider`. Copy the pattern from an existing connector
-in `src/backend/openfactory/connectors/models.py`, then select yours with
-`OPENFACTORY_MODEL_CONNECTOR` / `OPENFACTORY_REPO_CONNECTOR`. See
-[`docs/models.md`](docs/models.md) and
+`register_repo_provider`. Copy the pattern from an existing provider in
+`src/backend/openfactory/connectors/`, then select yours with `OPENFACTORY_REPO_CONNECTOR`. See
 [`docs/architecture.md`](docs/architecture.md#11-extension-points).
 
-### Add agents, skills, or tools
+### Add an AI account type
 
-Agents and skills are **factory-owned**: the five role definitions and their skills are
-constants in `src/backend/openfactory/opencode/bundle.py`, injected into every run
-workspace and displayed read-only in the cockpit. Extending the roster means changing
-the factory — a new role joins the relay's contracts (view, session, result protocol)
-rather than dropping a file into a workspace. Each agent rides a stable gateway alias
-(`factory/implementer`, `factory/planner`, `factory/orchestrator`, `factory/tester`,
-`factory/reviewer`), so changing upstream models never touches prompts. The writing
-roles also get the factory-injected `workspace_bulk_fs` tool: workspace-relative bulk
-move/copy/delete/rename with glob/regex selectors, a per-role path policy, and
-whole-batch validation that fails atomically — see
-[`docs/opencode-integration.md`](docs/opencode-integration.md).
+Write an adapter in `src/backend/openfactory/harnesses/`; see
+[`docs/ai-accounts.md`](docs/ai-accounts.md#add-an-account-type). Keep names of programs, providers,
+and models inside `harnesses/` and `presets.py`.
+
+### Add agents or skills
+
+Agents and skills are **factory-owned**: they are constants in
+`src/backend/openfactory/agents/skills.py`, shown read-only in the cockpit. A new role joins the
+relay's contracts (view, conversation, result protocol) and is a change to the factory. See
+[`docs/agents.md`](docs/agents.md).
 
 ### Larger changes
 
@@ -204,13 +203,13 @@ decisions, and review steps must surface there as interrupts.
   `eslint` (`@eslint/js` recommended, `typescript-eslint` strictTypeChecked, React Hooks rules);
   unused code is an error. Run `make lint`.
 - **Security boundaries** — the sandbox is untrusted. Keep mounts workspace-only (each
-  role mounts exactly its own session directory), pass secrets only through the backend,
-  and never hand the sandbox a GitHub token or the provider credential. Keep the role
+  role mounts exactly its own session directory), never hand a sandbox a GitHub token,
+  and never read, log, or copy the login in an account's volume. Keep the role
   views intact: the implementer must never see a declared test path, the tester never a
   source path, and gate reports reach the implementer only through the sanitizer. See
   [`docs/architecture.md#7-security-model`](docs/architecture.md#7-security-model).
 - **Generated/runtime files** — do not commit the state directory; it contains the generated
-  manifest, secrets, Compose stack, gateway config, plugins, and databases, and is gitignored.
+  manifest, secrets, Compose stack, plugins, and databases, and is gitignored.
 
 ## Pull request workflow
 

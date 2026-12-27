@@ -1,6 +1,6 @@
 # ADR 0016 — Runtime model switching per agent
 
-- Status: Accepted
+- Status: Superseded by ADR 0035
 - Date: 2026-12-13
 
 ## Context

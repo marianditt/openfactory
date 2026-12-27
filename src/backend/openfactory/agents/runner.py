@@ -135,9 +135,7 @@ class SandboxedAgent:
         earliest = min(limits[choice] for choice in usable)
         names = ", ".join(_label(choice) for choice in usable)
         return None, self._blocked(
-            f"The {self.agent} is out of allowance on {names}. The first one is available again "
-            f"{_clock(earliest)}.",
-            retry_at=earliest,
+            f"The {self.agent} has used up its allowance on {names}.", retry_at=earliest
         )
 
     def _wait(self, limit: Limit, retries: int) -> float | None:

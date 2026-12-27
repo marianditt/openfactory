@@ -1,6 +1,7 @@
 # API contract
 
-Base URL: `/api`. JSON in/out unless noted. The cockpit is the only client.
+Base URL: `/api`. JSON in/out unless noted. The cockpit is the only client. Requests that a browser
+sends from another website get `403`.
 
 ## Models
 
@@ -66,7 +67,7 @@ so merging it closes the issue. `null` for prompt-dispatched runs and all plan r
 {
   "id": "int_...",
   "run_id": "run_...",
-  "kind": "agent_question|clarify|escalation|plan_confirm|pr_review",
+  "kind": "agent_question|clarify|escalation|plan_confirm|pr_review|blocked",
   "title": "string",
   "body": "string|null",
   "payload": { },
@@ -81,14 +82,7 @@ so merging it closes the issue. `null` for prompt-dispatched runs and all plan r
 
 ### `GET /api/health`
 ```json
-{
-  "status": "ok",
-  "version": "v1.2.3",
-  "agent": "opencode",
-  "agent_runtime": "opencode",
-  "model": "claude-opus-5",
-  "model_connector": "opencode-zen"
-}
+{ "status": "ok", "version": "v1.2.3" }
 ```
 
 `version` is the unified release version, baked into the backend image as
@@ -98,38 +92,26 @@ so merging it closes the issue. `null` for prompt-dispatched runs and all plan r
 probe the conventional health path instead of the API prefix.
 
 ### `GET /api/config`
-Non-secret runtime info for the cockpit: active agent runtime, model connector, sandbox/repo
-status, the agent roster's names, legacy/global static-check settings, and derived factory
-readiness.
+Non-secret information for the cockpit.
 ```json
 {
-  "agent": "opencode",
-  "agent_runtime": "opencode",
   "version": "v1.2.3",
-  "model": "claude-opus-5",
-  "sandbox_enabled": true,
-  "model_connector": "opencode-zen",
-  "model_requires_key": true,
   "repo_connector": "github",
   "repo_default": "acme/widgets",
   "github_configured": true,
   "pr_review": true,
-  "virtual_keys": true,
-  "agents": ["implementer", "orchestrator", "tester", "reviewer", "planner"],
-  "attempts": 3,
+  "attempts": 5,
   "ready": true,
   "missing": [],
-  "runtime_connected": true,
+  "account_connected": true,
   "repo_connected": true,
-  "runtimes": [],
-  "model_connectors": []
+  "agents": ["implementer", "orchestrator", "tester", "reviewer", "planner"],
+  "quality": "balanced"
 }
 ```
 
-`agents` is the roster's names only — the skills and per-agent models live on
-`/api/agents`. `model` is the implementer's effective model (the database choice if the
-operator switched one, else the connector default). Agent model selection is per-agent via
-`/api/agents`.
+`agents` is the roster's names only; `/api/agents` has the rest. `quality` is `economical`,
+`balanced`, `best`, or `null` once the user chose models of their own.
 `attempts` is the `OPENFACTORY_ATTEMPTS` bound: every automatic loop-back (failed checks,
 failed tests, reviewer rejection, stopped rebase) spends one attempt and the `escalation`
 interrupt asks the human once it is reached; the same bound also limits the relay — more
@@ -137,17 +119,38 @@ calls to either delegate than this without a commit decision escalates; a clarif
 question never counts.
 Static checks are configured per repository via `/api/repo-checks` (discover/edit/save); with
 no saved config, the manifest's `checks:` entries are the whole gate.
-`ready` is true only when a repository and an agent runtime are both connected; `missing` names the
-requirement ids (`agent_runtime`, `repository`).
+`ready` is true only when a repository and an AI account are both connected; `missing` names what
+is not (`ai_account`, `repository`).
 
-### `PUT /api/setup/runtime`
-Connect or replace the agent runtime. The credential is validated live against the provider,
-written to `.openfactory/.env`, and never returned. Request: `{"provider": "opencode", "api_key":
-"..."}`. Returns the updated readiness. A failed validation returns `409` with the provider's
-message and writes nothing.
+### `GET /api/accounts`
+Every AI account the user can connect.
+```json
+[
+  {
+    "name": "claude-code",
+    "label": "Claude",
+    "description": "A Claude subscription or an Anthropic Console account.",
+    "login_methods": ["Claude subscription", "Anthropic Console (pay as you go)"],
+    "connected": true,
+    "usage": [{ "name": "5-hour limit", "used": 0.25, "resets_at": "ISO-8601|null" }],
+    "limited": [{ "model": "opus", "until": "ISO-8601" }]
+  }
+]
+```
+`usage` is what the provider last reported, from 0 to 1, and is empty when it reports nothing.
 
-### `DELETE /api/setup/runtime`
-Disconnect the agent runtime and clear its credential. Returns the updated readiness.
+### `WS /api/accounts/{name}/login?method=<login method>`
+The provider's own sign-in in a terminal. The server sends the program's output as binary messages
+and its progress as JSON: `{"state": "preparing|ready|checking|connected|failed", "message": "…"}`.
+The client sends `{"input": "…"}` and `{"columns": 80, "rows": 24}`. Only the cockpit's own page may
+connect. Nothing is logged or stored. The sign-in ends after 15 minutes or when the socket closes.
+
+### `DELETE /api/accounts/{name}`
+Sign out and delete the stored login. `204`; `409` when a run still uses the storage.
+
+### `GET /api/accounts/{name}/models`
+The models the account offers: `[{ "id": "opus", "note": "" }]`. `note` is a warning to show.
+`502` when the account cannot be asked.
 
 ### `PUT /api/setup/repository`
 Connect or switch the default repository. Request:
@@ -160,62 +163,30 @@ already connected. Returns the updated readiness; failures return `409`.
 Disconnect the repository and clear its token and default. Returns the updated readiness.
 
 ### `GET /api/agents`
-Every agent the factory runs: its built-in skill (shown read-only in the cockpit —
-there is no operator-editable skill file) and its model choice. `available` is every id
-the picker can offer — the connector's catalog (its live `/models` listing merged best-effort
-with OpenCode's published catalog, `https://models.opencode.ai`) plus the bindings in force, so
-a listing that lags or hides ids never narrows the choice. `current` is the effective model —
-the database choice if the operator switched one, else the connector default.
+Every agent: what it does, its built-in skill (read-only), and its models in the order they are
+tried.
 ```json
 [
   {
     "name": "implementer",
-    "skill": "# OpenFactory implementer contract\n\nYou are the implementer inside OpenFactory…",
-    "model": {
-      "current": "kimi-k3",
-      "default": "claude-opus-5",
-      "available": ["claude-opus-5", "glm-5.3", "kimi-k3"]
-    }
-  },
-  {
-    "name": "orchestrator",
-    "skill": "# OpenFactory orchestrator contract\n\nYou are the orchestrator inside OpenFactory…",
-    "model": { "current": "claude-haiku-5-5", "default": "claude-haiku-5-5", "available": ["…"] }
-  },
-  {
-    "name": "tester",
-    "skill": "# OpenFactory tester contract\n\nYou are the tester inside OpenFactory…",
-    "model": { "current": "claude-opus-5", "default": "claude-opus-5", "available": ["…"] }
-  },
-  {
-    "name": "reviewer",
-    "skill": "# OpenFactory reviewer contract\n\nYou are the reviewer inside OpenFactory…",
-    "model": { "current": "claude-opus-5", "default": "claude-opus-5", "available": ["…"] }
-  },
-  {
-    "name": "planner",
-    "skill": "# OpenFactory planner contract\n\nYou are the planner inside OpenFactory…",
-    "model": {
-      "current": "claude-haiku-5-5",
-      "default": "claude-haiku-5-5",
-      "available": ["claude-opus-5", "glm-5.3", "kimi-k3"]
-    }
+    "description": "Writes the code. It never sees the tests.",
+    "skill": "# OpenFactory implementer contract\n\n…",
+    "models": [
+      { "account": "claude-code", "model": "sonnet" },
+      { "account": "opencode", "model": "opencode/big-pickle" }
+    ]
   }
 ]
 ```
-The orchestrator, tester, implementer, and reviewer run the `implement` workflow as a
-relay; the planner runs the `plan` workflow's interview. Each rides its own gateway alias
-(`factory/orchestrator`, `factory/tester`, `factory/implementer` for the implementer,
-`factory/reviewer`, `factory/planner`) behind its own default model, switchable per agent.
 
-### `PUT /api/agents/{name}/model`
-Switch one agent's model. The choice is persisted in the database and used from the next run
-on — no restart, no gateway re-render. Any id may be tried, including ones the catalog listings
-omit: the model is proven with a one-token completion against the connector's upstream before it
-is saved, and a rejected or unreachable model is not saved — the provider's message is returned
-instead. Request: `{"model": "kimi-k3"}`. Returns the updated agent entry.
+### `PUT /api/agents/{name}/models`
+Replace one agent's list: `{"models": [{"account": "claude-code", "model": "opus"}]}`. Each new model
+has to answer a short test first. Returns the agent; `409` with the reason when a model does not
+answer, `422` for an empty list or a duplicate. Applies from the next round on.
 
-`GET /api/health` reports the implementer's *effective* model (the database choice if any).
+### `PUT /api/quality`
+Set the models of every agent by level: `{"quality": "economical|balanced|best"}`. Returns the
+agents; `409` when none of the level's models answers.
 
 ### `GET /api/issues`
 The connected repository's open issues, for the dispatch picker — the third way an
@@ -271,7 +242,7 @@ workflow only: a `plan` dispatch with `issue` returns `400`, because the plan wo
 input is the idea itself.
 
 `repo` may be omitted when a default repository is configured. Production runs require an
-activated factory: if no repository or agent runtime is connected, the API returns `409` with
+activated factory: if no repository or AI account is connected, the API returns `409` with
 guidance back to cockpit setup. A missing `repo` with a connected default returns `400` instead
 of inventing one. Test-mode processes (`OPENFACTORY_TESTING=1`) may omit it when using the
 fixture provider.
@@ -318,7 +289,7 @@ Response: `200` + updated `Interrupt`. `409` if not pending.
 The question kinds — `clarify` (implement runs: role-tagged, the payload's `agent`
 names who asked and `return_to` where the answer goes) and `agent_question` (plan
 interviews) — take any free-text answer; it is consumed by the asking agent.
-Decision interrupts (`pr_review`, `escalation`, `plan_confirm`) take **only one of their listed
+Decision interrupts (`pr_review`, `escalation`, `plan_confirm`, `blocked`) take **only one of their listed
 `choices`** (exactly, e.g. `"Reject and close"`, the escalation's `"Continue"` /
 `"Cancel"`, or the plan confirm's `"File the issues"` /
 `"Keep refining"`); anything else is refused with `409` and the interrupt stays pending.

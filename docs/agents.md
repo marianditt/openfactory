@@ -1,0 +1,311 @@
+# How agents run
+
+Every agent runs headless in a container, with one of the programs described in
+[AI accounts](ai-accounts.md). This page describes what is the same for all of them.
+
+Every round's information travels as files, the **run dossier** under `.openfactory/run/`
+(ADR 0033). The command line carries a constant prompt that names the round's inbox file. The
+`OPENFACTORY_RESULT:` line is the decision protocol.
+
+## The five roles
+
+Four agents form the relay of the **implement** workflow; one drives the **plan** workflow. Each
+has its own skill, models, view of the workspace, and conversation per run.
+
+| Role | Writes | Result |
+| --- | --- | --- |
+| orchestrator | nothing (read-only) | `delegate` (`role` + `brief`, or `commit` + the structured `CommitDecision`) |
+| tester | declared test paths only | `summary` |
+| implementer | anything except declared test paths | `summary` |
+| reviewer | nothing (read-only) | `approved` + per-role `feedback` |
+| planner | nothing (read-only) | `goal_title`/`plan`/`items` |
+
+## One round
+
+1. The runner picks the first usable model of the role ([when a limit is
+   reached](ai-accounts.md#when-a-limit-is-reached)).
+2. It writes the round's inbox and builds the role's **view**: a directory with exactly the files
+   the role may see (ADR 0034). The workspace itself is never mounted.
+3. The adapter translates the role's access rules into its program's configuration.
+4. A new container runs the program once and continues the role's conversation.
+5. The changed files are merged into the workspace, also after a failure. The graph then compares
+   the workspace before and after the round and checks the changes against the role's view. That
+   covers the whole round, whichever models worked on it.
+
+The view contains, beside the repository's files:
+
+```
+.openfactory/skill.md                 # the role's contract
+.openfactory/run/                     # the run dossier, kept in the workspace
+  prompt.md                           # the original task, for every role
+  orchestrator/peers/{README,tester,implementer}.md   # hub only
+  <role>/view.md                      # the role's file listing, per round
+  <role>/memory.md                    # written by the agent, per run
+  <role>/frames/NNNN-inbox.md         # written before the round
+  <role>/frames/NNNN-outbox.md        # written after it, from the result
+```
+
+A view receives only `prompt.md` and the acting role's own directory, and only `memory.md` is
+taken back. The dossier never reaches git.
+
+A repository's own agent instructions, settings, hooks, and tool servers (`AGENTS.md`,
+`CLAUDE.md`, `.claude/`, `.opencode/`, `.mcp.json`, and the like) are neither loaded nor shown to
+agents, and a commit never changes them.
+
+## Tools
+
+Agents read, list, and search files. The implementer and the tester also edit files. Nobody has a
+shell or web access. The rules are allow-lists, so a tool added by a new version of a program
+stays unavailable. They are defense in depth: what a role must not see is absent from its
+container.
+
+The writing roles have one more tool, `bulk_files`, to move, copy, rename, and delete many files
+at once. It is a small MCP server (`docker/agent/bulkfiles/`) in the agent image, the same for
+every program. It accepts paths relative to the workspace only, refuses links, follows the role's
+scope, checks the whole batch before it changes anything, and undoes the batch if a step fails.
+
+## Skills
+
+The skill is the selected role's complete contract, and it is **factory-owned and
+immutable**: it is a constant in the factory's source (`agents/skills.py`), written
+verbatim into the role's view. There is no operator-editable file behind it — `up`
+seeds nothing, and the factory never reads a skill from disk. The cockpit shows each skill
+read-only under **Details**; the only operator decision per agent is its models.
+
+Each skill is the only place a policy or a protocol shape lives. The skills are
+self-contained — nothing in them refers to another document — and ordered general to
+specific: identity and always-rules first, **the dossier** (the role's files and its
+memory protocol), the role's view and round policies next,
+the exact `OPENFACTORY_RESULT:` shapes last. Concretely:
+
+- **Identity and boundaries** — who the agent is inside OpenFactory, what the
+  automation owns around it (commits, pushes, PRs, and the checks; relaying questions;
+  filing the issues), the sandbox's deliberate limits, the factory-managed files it
+  must never touch, and the standard for its own output: professional, concise,
+  relevant only.
+- **The dossier (ADR 0033)** — "Your files": where the round arrives (the inbox file
+  the frame names), where the original prompt lives (`prompt.md` — every role's
+  context; a delegate's instruction is always its brief), the recomputed `view.md`,
+  the immutable frames as the look-back record, and the **memory protocol**: one
+  `memory.md` per role, per run, fully replaced every round — keep what matters,
+  drop what doesn't, correct what was wrong — strictly private, the only file the
+  agent may write, rebuildable from the previous outbox, and always outranked by the
+  current round. The orchestrator additionally carries `peers/` — the tester's and
+  implementer's own contracts, verbatim — and reads one before relaying to that role;
+  the reviewer is a black box in both directions and its contract never crosses out.
+- **Role views** — the implementer learns the tests are the tester's: every declared
+  test path is outside its view, never to be read or written (naming one as a
+  pointer is fine). The tester
+  learns the reverse: it writes only at the declared test paths, and the source is
+  deliberately absent from its view. The orchestrator, reviewer, and planner read the
+  full repository — every role's listing is recomputed from
+  the live workspace on every round, so they see every change — and the read-only
+  roles have no
+  mutating tool at all: every `edit` is denied but their own memory file, no `shell`
+  is ever granted, and the bulk filesystem tool is not injected for them.
+- **Round policies** — the orchestrator is the read-only hub every round flows
+  through: its inbox receives the raw task/issue text, gate reports, reviewer feedback,
+  rebase conflicts, and each delegate's report-back (role, summary, derived changed
+  paths) — never another role's session —
+  then routes one of three ways: a delegate round for `tester` or `implementer` with a
+  per-role brief, or `commit` — the relay's completion signal, carrying the commit
+  message, the version impact, and the merge request's title and description. Both
+  delegates work only from that brief (never raw reports, never another delegate's
+  result), always report back to the hub, and ask at most one
+  question per round — only when the answer would change what they do.
+  Questions are unlimited across rounds — asking ends the round and the
+  answer begins the next — so no agent rations its questions, and no
+  agent ever forces a solution to something it cannot solve. A rebase-conflict
+  round is delegated by the orchestrator; the human is asked only when the delegation
+  is unclear, and committing is not an option while the conflict is unresolved — a
+  decision that ignores that escalates to the human instead of executing. The
+  reviewer judges against the **authoritative prompt** alone — the
+  original task or issue, beside the run's diff in its inbox. The planner's interview
+  and item-balance rules are unchanged from before.
+- **The result protocol** — the exact JSON lines for that role (see below).
+
+The prompt of every round only names the skill and the inbox file, so an agent meets every
+fact exactly once.
+
+## Result protocol
+
+Headless agents cannot block on interactive `question`/permission prompts, so OpenFactory defines a
+sentinel the agent must emit as its **final line**. Each role has its own `done`
+shape; the question shape is shared:
+
+```text
+OPENFACTORY_RESULT: {"status":"question","question":"…"}
+```
+
+The relay's shapes:
+
+```text
+# orchestrator — a delegate round and its complete brief…
+OPENFACTORY_RESULT: {"status":"done","summary":"…","delegate":{
+  "role":"tester"|"implementer","brief":"<the full instruction for that role>"}}
+
+# …or the relay's completion signal, carrying the commit instruction
+OPENFACTORY_RESULT: {"status":"done","summary":"…","delegate":{"role":"commit","commit":{
+  "message":"<the commit message>","version":"patch"|"minor"|"major",
+  "mr_title":"<the merge request title>","mr_description":"<the merge request description>"}}}
+
+# tester — the test files it created, updated, or deleted are derived by
+# the factory from the workspace; the payload carries the summary alone
+OPENFACTORY_RESULT: {"status":"done","summary":"<the round's context for the orchestrator>"}
+
+# implementer — same: the changed files are derived, never reported
+OPENFACTORY_RESULT: {"status":"done","summary":"<the round's context for the orchestrator>"}
+
+# reviewer — the binary verdict; a rejection carries one actionable
+# section per delegate, or the explicit "none"
+OPENFACTORY_RESULT: {"status":"done","approved":true}
+OPENFACTORY_RESULT: {"status":"done","approved":false,"feedback":{"tester":"…","implementer":"…"}}
+```
+
+- The orchestrator's `delegate` is validated whole: `role` must be `tester`,
+  `implementer`, or `commit`; a delegate decision needs a non-empty brief and a commit
+  decision needs its complete commit payload (message, version, merge-request title and
+  description) — an unshaped decision is never guessed into a routing. A brief may
+  name relevant paths (including declared test paths for the implementer or source paths
+  for the tester); only file *content* is gated by the role views. A `commit` decision
+  while a rebase conflict is unresolved is never executed — it escalates to the human
+  instead of committing past the conflict.
+- The delegates never report changed files: their `done` payload is the summary alone,
+  and the factory derives the round's changed paths from the workspace's before/after
+  diff — validated against the acting role's view (the tester's paths must match a
+  declared test glob; none of the implementer's may). A derived change outside the
+  role's view is never accepted: the round is uncounted and escalates to the human at
+  once with origin `view_violation`, rather than failing the run. Accepted paths are
+  relayed to the orchestrator beside the summary as the round's `DelegateResult`. The summary is the agent's
+  context for the orchestrator and any follow-up round: what changed, what still needs
+  attention, what the next delegate should know.
+- The reviewer's rejection needs both sections (`tester`, `implementer`); each is
+  one actionable instruction for that delegate or the explicit word `none`, and a
+  rejection whose every section is `none` — or a verdict without its shape — is
+  rejected instead of looping without content. Every valid rejection re-enters
+  `orchestrator`, which reads the sections and decides the next routing.
+
+The planner's shape is the structured plan proposal — `goal_title`, `plan`, and
+`items` (a `title` and a `contribution` each) — which become one filed issue per
+item with a GitHub-safe grouping label derived from the goal title.
+
+The driver parses the **last** occurrence of `OPENFACTORY_RESULT:` (falling back to the last fenced
+JSON block). A deeply nested decision whose only flaw is a dropped closing brace is completed
+structurally — never by inventing a field or a value — and the parsed line becomes a typed
+`AgentResult` whose `done` payload is validated against the role's Pydantic model, the same
+contract the graph enforces. Malformed output degrades gracefully only for the plain working
+roles: the implementer treats the whole reply as a summary.
+
+For a structured role (orchestrator, reviewer), a done result that still fails its contract
+gets **one correction round in that role's own session**: the exact violation and the closed
+set of valid options are delivered as a **protocol-correction section of the next round's
+inbox** — factory voice, never the human's reply section — keeping the round's
+original input and conversation intact. No degraded decision is ever substituted. If the
+second round also fails, the run escalates with origin `protocol_breach` — uncounted and
+surgical on Continue, which returns to the role that breached with the human's optional
+note rather than failing the run.
+
+The graph maps `status=question` from any agent into a LangGraph `interrupt()`. On
+resume the answer is passed back into the **asking agent's own session** — the
+`clarify` node routes on the role tag the interrupt carries, so the answer joins the
+next round's inbox as its "The human's reply" section and
+that agent's conversation alone. This keeps every
+send one-shot while still supporting human-in-the-loop through the cockpit.
+
+## Conversations
+
+Each role has one conversation per run and never continues another role's. Its state is in
+`data/agents/<run>/<agent>/`. A conversation continues while model, account, and sign-in stay the
+same. After a switch of the model a new one starts, and the inbox tells the agent that it takes
+over and which files were already changed.
+
+Where the conversation itself is stored depends on the program: in the run's own directory, or in
+the account's storage. Either way it is deleted when the run ends. A startup check removes what a
+crash left behind and keeps the conversations of runs that can still continue.
+
+## The checks gate
+
+After the run's single commit is rebased onto the latest base, the graph runs the configured
+**static checks** in a gate container — the toolchain image (`openfactory-gate`) with the workspace
+mounted, but no login and no conversation. Commands run with `bash -lc`; the image must contain
+the toolchain (it ships `ruff`-ready Python, `pytest`, `uv`, `git`, `ripgrep`, Node/`pnpm`, Go, and
+the Docker CLI with the compose plugin). Every gate round also gets a throwaway privileged
+`docker:dind` sidecar, so e2e suites can build images and run containers via
+`DOCKER_HOST` without the gate ever touching the host daemon.
+
+- **precommit** (`checks` phase) runs on the rebased commit — lint, format, typecheck.
+- **prepush** (`tests` phase) runs after `checks` on the same commit — heavyweight suites.
+
+The toolchain (language runtimes, package managers, build tools) must ship in the checks
+image: setup and each check run in separate containers sharing only the staged workspace
+copy, with no writable place to install a tool into the image. An optional per-repo
+`setup_command` installs dependencies once into that copy before the checks, so its
+installed files are visible to this round's checks and discarded with the copy afterwards.
+
+A failed gate loops back to `orchestrator`: the raw report reaches only the orchestrator,
+the human's decision, and the event stream. The orchestrator relays a fresh brief to the
+delegate that should fix it, and the rounds amend the single run commit, re-rebase and
+re-run both gates. Every check runs (no early exit); failures are aggregated into a short
+report for the human's escalation decision. Raw output and file content never
+reach a delegate — only the orchestrator's brief does, and it may name paths as
+pointers.
+
+Failed gates, reviewer rejections, and stopped rebases all spend one attempt on the shared
+`OPENFACTORY_ATTEMPTS` counter (default 5); a clarifying question never does. When the bound
+is reached, the `escalation` node pauses on an `escalation` interrupt whose payload names
+the failing loop's `origin` — `checks`, `tests`, `reviewer`, `conflicts`, `delegates`,
+`conflict_ignored`, `view_violation`, or `protocol_breach` — and offers
+**Continue** (resetting every counter and re-entering `orchestrator` with the same failure
+context) or **Cancel** (which ends the run as `cancelled`), optionally beside the human's
+free-text note: recorded on the interrupt and delivered to the next round on Continue. Rebase conflicts go to
+`orchestrator` like any other failure loop, so they can escalate too. The relay itself is
+bounded the same way: more calls to either delegate than the bound without a commit decision
+escalates with origin `delegates`. And a `commit` decision that ignores an unresolved
+conflict is never executed: the first violation escalates at once with origin
+`conflict_ignored`, uncounted — its Continue is surgical, clearing only the violation flag
+while the counters keep their counts. A delegate whose real file changes cross its role
+view escalates the same way, at once and uncounted, with origin `view_violation`; its
+Continue clears only the violation flag with the offending files still in place. A role
+that still cannot produce a valid decision after its in-session correction escalates with
+origin `protocol_breach`, also uncounted; its Continue clears only the breach flag and
+returns to that role (`orchestrator` or `reviewer`) with the human's note.
+
+Where the checks come from (the repository's saved config first, by name):
+
+1. The repository's saved checks (edited or discovered in the cockpit).
+2. `checks:` in `openfactory.yaml` (or `OPENFACTORY_CHECKS`) — named entries with a stage, for
+   multi-language repos; with no saved repository config these are the whole gate.
+3. Per-repo discovery through the same cockpit: ruff config → `ruff check .` and
+   `ruff format --check .`; `Makefile` `lint:`/`test:` targets; `package.json` `lint`/`typecheck`
+   scripts; a `tests/` directory → `python3 -m pytest -q` (prepush).
+
+Nothing configured — the default — means no checks are executed.
+
+## The agent container
+
+```bash
+docker run --rm --init \
+  --label openfactory.managed=true --label openfactory.run=<run> \
+  --network openfactory-agent \                    # no route to the internet
+  --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,size=256m \
+  --tmpfs /home/agent:rw,noexec,nosuid,size=256m \
+  --volume <agents>/<run>/<agent>/view:/workspace \
+  --volume <agents>/<run>/<agent>/config:/factory:ro \
+  --volume openfactory-account-<name>:/account \   # the program's own login
+  --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges:true \
+  --pids-limit 256 --memory 2g --memory-swap 2g --cpus 2 \
+  --env HTTPS_PROXY=http://backend:3128 \          # the only way out
+  <image> <the program's command line>
+```
+
+The image is minimal: no shell, no Node, no Python. `HTTPS_PROXY` leads to the backend's host
+filter (`egress.py`). It tunnels TLS to the hosts the adapters list and refuses everything else.
+It cannot read the traffic.
+
+Gate containers use the same shape with `openfactory.role=gate`, the toolchain image, the
+`openfactory-gate` network with internet access, roomier limits, an executable `/tmp`, and
+`bash -lc <check>`. They hold no login. Each gate round has its own `docker:dind` container.
+
+Bind sources must be **host** paths. When the backend runs in a container,
+`OPENFACTORY_HOST_WORKSPACES_DIR` and `OPENFACTORY_HOST_AGENTS_DIR` translate them.

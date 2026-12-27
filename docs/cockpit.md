@@ -11,11 +11,13 @@ Pages, reachable from a persistent navigation shell:
 
 | Page | Route | Purpose |
 | --- | --- | --- |
-| Runs | `/` | Dispatch a task, browse runs, jump into one. |
+| Runs | `/` | Start a task, browse runs, jump into one. |
 | Inbox | `/inbox` | Every pending interrupt across all runs. |
-| Settings | `/settings` | Settings hub (links to connectors/agents/checks). |
-| Connectors | `/settings/connectors` | Activate/manage runtime, model connector, repository, and per-repo static checks. |
-| Agents | `/settings/agents` | Agents grouped by workflow; model selected per agent. |
+| Setup | `/setup` | Three steps from a new installation to the first run. |
+| Settings | `/settings` | Links to accounts, repository, and agents; version and upgrade. |
+| AI accounts | `/settings/accounts` | Connect accounts and see how much of each limit is used. |
+| Repository | `/settings/repository` | Connect the repository and define its checks. |
+| Agents | `/settings/agents` | Quality level, and the models of each agent under Customize. |
 | Run detail | `/runs/:id` | One run: status, phases, live stream, changes, attention. |
 
 - **Mobile (< lg)** — a fixed bottom tab bar with Runs / Inbox / Settings.
@@ -25,34 +27,24 @@ Pages, reachable from a persistent navigation shell:
 
 Deep links work: the dev server and nginx both fall back to `index.html`.
 
-## Activation and connectors
+## Setup
 
-A fresh factory boots disconnected: no repository and no agent runtime, so it cannot
-run anything. Connectors (under Settings) is the place to change that, and it is repeatable —
-the operator can switch the runtime or repository at any time without restarting the stack.
+A new factory has no AI account and no repository, so it cannot run anything. The start page and a
+banner lead to **Setup**, which opens one step after the other:
 
-- **Factory status** shows two requirements: agent runtime and repository, each with a
-  connected/not-connected state. The factory is ready only when both are connected.
-- **Agent runtime** — pick a coding-agent runtime (OpenCode is the available runtime), paste its API key, and the key is validated live before it is saved.
-  The key is write-only: it goes to `.openfactory/.env` and is never returned by the API.
-  Saving or clearing it updates the settings the backend's gateway proxy reads, so the new
-  credential applies immediately.
-- **Model connector** — the preset the backend's gateway proxy routes through. Switching
-  applies the preset immediately, with no service restart. Model choice is per agent
-  (Agents page), not global.
-- **Repository** — enter `owner/name`, an optional default branch, and a repository token.
-  The token is validated for read and push access before it is saved.
-- **Static checks (per repository)** — define or discover static checks for the connected repo.
-  Discover applies static strategies (npm lint/typecheck/test, pytest, ruff, make lint/test);
-  Edit lets you add/remove/change commands and stage (`precommit`/`prepush`). An optional setup
-  command installs dependencies before each check in the gate container; keep it idempotent and
-  ensure its output is git-ignored. Saved checks run after rebase and only when the repo is
-  touched (static `base_sha..HEAD` diff is non-empty).
-- **Gating** — while either requirement is missing, an amber banner and a Runs-page prompt
-  replace the composer, Inbox explains that nothing can pause yet, agent model switches are
-  disabled, and `POST /api/runs` returns guidance instead of creating a run.
-- Setup never exposes secrets, and an install configured before cockpit activation is adopted
-  as connected on first boot.
+1. **Connect an AI account.** A window shows the provider's own sign-in in a terminal
+   (`SignInWindow`). When an account has several ways to sign in, the window asks first.
+2. **Connect your repository**, with a link to GitHub's token form that has the needed permissions
+   filled in. The token is checked before it is saved, and never shown again.
+3. **Choose the quality.** Balanced is preselected.
+
+The same parts make up the settings pages, so every step can be repeated at any time. While setup
+is incomplete, `POST /api/runs` returns guidance instead of creating a run.
+
+**Checks** belong to the repository. *Find checks* looks for the usual commands; they can be edited,
+and an optional preparation command installs dependencies before them.
+
+Disconnecting, starting a run from an issue, and replacing your own model choices ask first.
 
 ## Always know when you're needed
 
@@ -60,11 +52,10 @@ The factory pauses on interrupts; the cockpit is the only place to answer them. 
 signal is persistent, never hidden behind a tab:
 
 1. **Bottom tab badge (mobile)** — the Inbox tab carries a pulsing amber count.
-2. **Top bar pill** — "needs you" with a count (links to the inbox); "all clear" otherwise.
-3. **Left-rail callout (desktop)** — "N decisions waiting / the factory is paused".
-4. **Runs page banner** — "N decisions need you" above the composer.
-5. **Run list chip** — a `needs you` label on any run awaiting input.
-6. **Run page** — the attention card sits directly under the header, plus a floating
+2. **Left-rail callout (desktop)** — "N decisions waiting".
+3. **Runs page banner** — "N decisions need you" above the composer.
+4. **Run list chip** — a `needs you` label on any run awaiting input.
+5. **Run page** — the attention card sits directly under the header, plus a floating
    "N decisions waiting — answer" button on mobile that scrolls to it.
 
 These all derive from the same pending-interrupt query, so they appear and clear
@@ -115,7 +106,7 @@ its place on mobile.
 | `midnight.950 → 500` | `#050912 → #27408c` | panels, control surfaces |
 | `glow` | `#6f8cff` | active borders, focus rings, live indicators |
 | `ink` | `#e7ebf7` | primary text |
-| `ink.muted` / `ink.faint` | `#8d97b3` / `#5b6480` | secondary text |
+| `ink.muted` / `ink.faint` | `#a7b0c9` / `#8089a6` | secondary text |
 | amber 400 | tailwind | attention / needs a human |
 | emerald / rose | tailwind 400s | success / failure |
 
@@ -131,19 +122,22 @@ Rules:
    always reachable from the current page.
 5. **Monospace for machines.** Run ids, branches, SHAs, logs, diffs, and model ids use the
    mono font; prose stays in Inter.
-6. **Motion is quiet.** 150–300 ms fades/translations, one pulsing active phase, no bouncing.
+6. **Text is readable.** Nothing is smaller than 12 px, and secondary text keeps a contrast of at
+   least 4.5:1.
+7. **Plain words.** No page asks the user to know how OpenFactory works inside.
+8. **Motion is quiet.** 150–300 ms fades/translations, one pulsing active phase, no bouncing.
 
 ## Components
 
 - `ui/button`, `ui/input`, `ui/badge`, `ui/card` — shadcn-style copied primitives (cva + cn).
-- `TopBar` — brand and the persistent "needs you / all clear" pill.
+- `TopBar` — brand, version, and the way to an unfinished setup.
 - `AppNav` (`SideNav`, `MobileNav`) — routed navigation with the pending badge.
 - `Composer` — the dispatch surface, one of two entry points at a time: a typed task
   with the workflow picker (Implement / Plan), or the GitHub issue picker. Picking an
-  issue dispatches an implement run for it; the workflow pulls the issue's content and
-  the merged PR closes it. ⌘↵ dispatches the typed task.
+  issue asks, then starts an implement run for it; the workflow pulls the issue's content and
+  the merged PR closes it. ⌘/Ctrl + Enter starts the typed task.
 - `IssuePicker` — the connected repository's open issues (number, title, labels, an
-  external link); a pick dispatches `Issue #N: title` with the issue number.
+  external link); a confirmed pick starts `Issue #N: title` with the issue number.
 - `RunList` — status dots, filters, a `needs you` chip, a `plan` chip for plan runs,
   relative timestamps.
 - `PhaseGraph` — the run pipeline as a mobile-first, single-column timeline: one
@@ -172,16 +166,17 @@ Rules:
   payload's `destructive` list), a free-text answer for the question kinds — a
   role-tagged `clarify` names its asker ("Answer the tester…"), and a plan interview's
   `agent_question` keeps the generic form — and a PR link for
-  review; inbox cards link back to their run. The plan workflow's confirm decision rides
+  review. A `blocked` card says when a used-up account works again and links to AI accounts;
+  inbox cards link back to their run. The plan workflow's confirm decision rides
   the same choice-buttons card (`File the issues` / `Keep refining`), and the
   escalation decision's `Continue` / `Cancel` names the failing loop's `origin`, offers
   the human's optional note for the orchestrator (sent with the choice, delivered to
   the orchestrator's next round on `Continue`), and
   the plan workflow's confirm decision is its own `plan_confirm` kind.
-- `AgentsPage` — the five factory agents grouped by workflow (implement relay, plan),
-  each with its built-in skill shown read-only in a details block — there is no
-  operator-editable skill — and a model picker whose **Check & use** preflights the
-  choice before it is saved.
+- `setup/` — `AccountList`, `RepositoryForm`, `ChecksCard`, and `QualityPicker`, shared by Setup and
+  the settings pages.
+- `ModelList` — one agent's models in order: move, remove, add, save.
+- `ui/dialog` — `Dialog` and `ConfirmDialog` on the browser's own `<dialog>`.
 - `DiffPanel` — custom unified-diff viewer with per-file stats and line numbers.
 
 ## Realtime
@@ -194,4 +189,4 @@ inbox, and diff queries so the UI converges even if a stream is interrupted.
 ## Stack
 
 React 19, TypeScript, Vite, Tailwind v3, TanStack Query, React Router,
-`@xyflow/react`, `lucide-react`. No component library runtime — primitives live in the repo.
+`@xterm/xterm` (loaded only for the sign-in window), `lucide-react`. No component library runtime — primitives live in the repo.

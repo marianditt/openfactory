@@ -23,6 +23,9 @@ func Reset(flags Flags, force, keepData, noDocker bool) error {
 		what := "configuration and runtime data under " + resolved.Dir
 		if !noDocker {
 			what += " and OpenFactory Docker artifacts"
+			if !keepData {
+				what += ", and sign out of your AI accounts"
+			}
 		}
 		if !Confirm("Delete " + what + "? [y/N]") {
 			ui.Warn("Cancelled.")

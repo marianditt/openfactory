@@ -2,8 +2,8 @@
 //
 // It is a single static binary with one job: own the lifecycle — up, down,
 // status, doctor, reset, upgrade, uninstall — and otherwise stay out of the
-// way. Docker is the only runtime dependency; connecting repositories,
-// agent runtimes, and models happens in the cockpit.
+// way. Docker is the only runtime dependency; connecting AI accounts
+// and repositories happens in the cockpit.
 package main
 
 import (

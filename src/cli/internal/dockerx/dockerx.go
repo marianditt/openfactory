@@ -245,8 +245,13 @@ func Cleanup(stateDir, projectDir, composeFile string, networks []string, keepDa
 	}
 
 	if !keepData {
-		filter := "label=com.docker.compose.project=" + ProjectName
-		if ids := lines(mustRun("volume", "ls", "-q", "--filter", filter)); len(ids) > 0 {
+		// The stack's own volumes, and the ones holding the user's AI logins.
+		// Docker combines two label filters with "and", so each has its own query.
+		var ids []string
+		for _, label := range []string{"com.docker.compose.project=" + ProjectName, ManagedLabel} {
+			ids = append(ids, lines(mustRun("volume", "ls", "-q", "--filter", "label="+label))...)
+		}
+		if len(ids) > 0 {
 			if _, err := run(append([]string{"volume", "rm", "-f"}, ids...)...); err == nil {
 				notes = append(notes, fmt.Sprintf("removed %d Docker volume(s)", len(ids)))
 			}

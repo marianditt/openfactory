@@ -1,6 +1,6 @@
 # ADR 0005 — Models are supplied by connectors, fronted by LiteLLM
 
-- Status: Accepted
+- Status: Superseded by ADR 0035
 - Date: 2026-12-10
 
 ## Context

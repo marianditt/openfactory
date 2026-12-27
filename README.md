@@ -54,8 +54,7 @@ cockpit — so you stay in control without babysitting a terminal.
    or leave the pull request open; or read the issues the planner filed and follow
    their links.
 
-OpenFactory executes the work in an isolated workspace and uses pluggable connectors for
-repositories, issue trackers, and models.
+OpenFactory works in an isolated workspace, with the AI accounts you connect.
 
 ## Get started
 
@@ -74,18 +73,19 @@ directory — `<repo>/.openfactory/` when run inside a source checkout,
 back up, or delete. The directory is safe to remove at any time — `openfactory reset`
 does exactly that, without sudo.
 
-The factory boots **disconnected**: it has no repository and no agent runtime, so its functions
-stay disabled. Open the cockpit (default `http://localhost:5173`) and use **Settings > Connectors** to:
+Then open the cockpit (default `http://localhost:5173`). **Setup** leads you through three steps:
 
-1. **Connect a repository.** For GitHub, provide a fine-grained token with Contents,
-   Issues, and Pull requests access. The token is validated live and written only to the
-   state directory's `.env`.
-2. **Connect an agent runtime.** Pick a provider (OpenCode today) and paste its API key. The key
-   is validated against the provider before it is saved.
+1. **Connect an AI account.** Sign in with OpenCode (free models, Go, or pay as you go) or with
+   Claude (a subscription or an Anthropic Console account). The sign-in is the provider's own, and
+   OpenFactory never sees your password or key.
+2. **Connect your repository.** You need a fine-grained GitHub token with Contents, Issues, and
+   Pull requests access. Setup links to GitHub's form with these permissions filled in.
+3. **Choose the quality**: Economical, Balanced, or Best quality.
 
-Once both are connected the factory is activated. Coding agents, their models, repository and
-runtime switches, and runs are all managed here — not in the CLI. Settings are repeatable: switch
-the repository, runtime, or an agent's model at any time without restarting the stack.
+You can change all of it later under **Settings**, without a restart.
+
+> **Keep it private.** OpenFactory has no user accounts. Run it on your own machine or on a server
+> that only you can reach, for example behind a VPN. Never expose its ports to the internet.
 
 ```bash
 openfactory up       # initialize, start, or update
@@ -111,8 +111,10 @@ One version tags the CLI binary, the backend, cockpit, and sandbox images. Upgra
 for the latest release, and can roll the stack to it (the cockpit reconnects and shows the new
 version). The CLI binary upgrades itself with `openfactory upgrade`.
 
-To start over, `openfactory reset` removes the state directory and OpenFactory Docker artifacts
-(containers, networks, volumes, images); add `--keep-data` to keep run history/workspaces, or
+Coming from an earlier release? See [Upgrading](docs/upgrading.md).
+
+To start over, `openfactory reset` removes the state directory, OpenFactory's Docker artifacts, and
+the stored AI logins; add `--keep-data` to keep run history/workspaces, or
 `--no-docker` to skip Docker cleanup. `openfactory uninstall` goes further and also removes the
 command and its shell completions. Neither ever requires sudo.
 
@@ -120,29 +122,25 @@ command and its shell completions. Neither ever requires sudo.
 
 The cockpit is the single place to set up and work with OpenFactory:
 
-- **Connectors** (Settings) — activate/manage the repository, agent runtime, model connector, and per-repo static checks.
+- **AI accounts** (Settings) — connect accounts and see how much of your limits is used.
+- **Repository** (Settings) — connect the repository and choose the checks a change must pass.
+- **Agents** (Settings) — choose the quality level, or each agent's own list of models.
 - **Runs** — submit work and follow its progress. The composer picks the workflow:
-  **Implement** (code the change, checks-gated, merged by review) or **Plan** (interview
+  **Implement** (code the change, tested before you review it) or **Plan** (interview
   the idea, file one issue per planned step).
 - **Run detail** — see live activity, changes, and the resulting pull request; for a plan
   run, the issues the planner filed with links back to your tracker; cancel
   the run from here if it goes off the rails, even mid-phase.
 - **Inbox** — answer questions and review decisions that are waiting on you.
-- **Agents** (Settings) — see agents grouped by workflow and choose each agent's model.
-- **Settings** — factory status and navigation to connectors/agents.
+- **Settings** — the pages above, the running version, and upgrades.
 
-Runs and model changes are blocked with guidance until Connectors has both a repository and an
-agent runtime. When OpenFactory needs your input, the run pauses and the request appears in the
+When OpenFactory needs your input, the run pauses and the request appears in the
 Inbox until you respond.
 
 ## Connect a repository
 
-Use **Settings > Connectors** in the cockpit to connect a repository; for GitHub, provide the token there. You can
-switch the repository at any time. Static checks are configured per repository there (discover or edit commands).
-The factory owns its agents — the orchestrator, tester, implementer, and reviewer of the implement
-workflow, plus the planner of the plan workflow. You cannot add agents or edit their skills
-(each skill is a factory-owned contract, shown read-only in Settings > Agents), but you pick
-each agent's model there.
+Use **Settings > Repository**. You can switch the repository at any time, and define its checks
+there or let OpenFactory find them.
 
 For a GitHub repository, pick an open issue in the composer (or just type a task).
 OpenFactory pulls the issue's content itself and the relay works from it, prepares an
@@ -152,11 +150,22 @@ its confirmed issues in the repository instead, one issue per planned item, each
 with the plan's goal title.
 Repository credentials stay with OpenFactory — the agents never see them.
 
+## AI accounts and limits
+
+Connect one account or several. Every agent has a list of models across them. When one reaches its
+limit, the agent continues with the next, keeps the work done so far, and returns to its preferred
+model later. When all are used up, the run pauses and the Inbox tells you when it can go on. Details
+and how to customize it: [AI accounts and models](docs/ai-accounts.md).
+
+You use each account under its provider's terms. Free models may use your prompts and code to
+improve the provider's models; the cockpit marks them.
+
 ## Safety
 
-The agents are treated as untrusted. Each runs in an isolated workspace with restricted
-access, sees only the role's view of the repository, receives only short-lived model
-credentials, and never receives repository credentials. See the
+The agents are treated as untrusted. Each runs in an isolated container, sees only its role's part
+of the repository, has no shell, and reaches only its AI provider. It never receives your GitHub
+credentials. The provider's own program in that container does hold the login of its AI account,
+which the agent's tools cannot open. See the
 [security model](docs/architecture.md#7-security-model).
 
 ## Contributing
