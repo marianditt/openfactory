@@ -57,6 +57,10 @@ export interface EscalationPayload {
 
 /** The payload of the plan workflow's file-or-refine decision. */
 export interface PlanConfirmPayload {
+  goal: string;
+  repo: string | null;
+  /** Each proposed issue with its full markdown body, as it would be filed. */
+  issues: { title: string; body: string }[];
   choices: string[];
   destructive: string[];
 }

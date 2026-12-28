@@ -50,7 +50,12 @@ def test_planner_skill_sets_the_planning_policy() -> None:
     assert '"contribution"' in skill
     # And it explains how the fields become the filed issues.
     assert "tracker label" in skill
-    assert "in-scope section" in skill
+    assert re.search(r"\bScope\b", skill)
+    assert "in-scope section" not in skill
+
+
+def test_the_plan_reviewer_skill_asks_for_a_boolean_verdict() -> None:
+    assert '"approved"' in AGENT_SKILLS[AgentRole.PLAN_REVIEWER]
 
 
 def test_every_factory_agent_has_a_self_contained_skill() -> None:
@@ -60,6 +65,7 @@ def test_every_factory_agent_has_a_self_contained_skill() -> None:
         "tester": "tester",
         "reviewer": "reviewer",
         "planner": "planner",
+        "plan_reviewer": "plan reviewer",
     }
     for name, skill in AGENT_SKILLS.items():
         assert role_names[name] in skill.lower()

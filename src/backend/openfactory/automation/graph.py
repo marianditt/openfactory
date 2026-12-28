@@ -214,6 +214,12 @@ def _protocol_breach(result: AgentDone, detail: str = "") -> RuntimeError:
             "section (the explicit word none when a role has nothing to "
             "address; at least one section must be actionable)"
         )
+    elif result.agent == AgentRole.PLAN_REVIEWER:
+        lead = "the plan reviewer returned no usable verdict"
+        contract = (
+            "the result protocol requires status 'done', approved true or false "
+            "and, on a rejection, feedback with a non-empty 'planner' text"
+        )
     elif result.agent == AgentRole.PLANNER:
         lead = "the planner returned no usable plan proposal"
         contract = "the result protocol requires goal_title, plan, and shaped items"
@@ -246,20 +252,71 @@ def _validate_done(result: AgentDone) -> AgentResultDone:
     return payload
 
 
-def _validated_decision(result: AgentDone) -> AgentResultDone:
-    """The role's complete decision, including the reviewer's binary verdict.
+def validated_decision(result: AgentDone) -> AgentResultDone:
+    """The role's complete decision, including a reviewer's binary verdict.
 
     A structured role has a closed set of valid decisions: one of the
-    orchestrator's three routes, or the reviewer's approval / shaped
+    orchestrator's three routes, or a reviewer's approval / shaped
     rejection. Anything else is a protocol breach, never a degraded guess.
     """
     done = _validate_done(result)
-    if done.agent == AgentRole.REVIEWER:
+    if done.agent in (AgentRole.REVIEWER, AgentRole.PLAN_REVIEWER):
         if done.approved is None:
             raise _protocol_breach(result)
         if not done.approved and done.feedback is None:
             raise _protocol_breach(result, "rejected the change without shaped feedback")
     return done
+
+
+async def send_validated_round(
+    runner: AgentRunner,
+    emit_fn,
+    *,
+    phase: str,
+    request: AgentSend,
+) -> tuple[AgentResult, str | None]:
+    """One decision round, with a single in-session correction on breach.
+
+    The role keeps its own session and its full context, so a malformed
+    line can be corrected without losing the round's input or guessing a
+    decision from partial wire data. The correction prompt states the
+    exact contract violation and the closed set of valid options; if the
+    second round still fails the contract, the caller parks the run on
+    the human instead of failing it.
+    """
+    result = await runner.send(request=request, emit=emit_fn)
+    if not isinstance(result, AgentDone):
+        return result, None
+    try:
+        validated_decision(result)
+        return result, None
+    except RuntimeError as exc:
+        detail = str(exc)
+        await emit_fn(
+            "log",
+            f"Invalid {phase} decision; requesting correction round",
+            {"stream": "system", "phase": phase},
+        )
+        correction = (
+            f"{detail}\n\n"
+            "Reply with a single valid OPENFACTORY_RESULT line and nothing "
+            "else. Choose exactly one of the options in your role contract, "
+            "include every required field, close every JSON object, or ask "
+            "the human one focused question with a valid question line."
+        )
+        # The correction rides the next inbox as its own section — never
+        # in the human's voice — while a human note riding in the answer
+        # (a surgical Continue) stays beside it, never replaced.
+        retried = await runner.send(
+            request=request.model_copy(update={"correction": correction}), emit=emit_fn
+        )
+        if not isinstance(retried, AgentDone):
+            return retried, None
+        try:
+            validated_decision(retried)
+        except RuntimeError as breach:
+            return retried, str(breach)
+        return retried, None
 
 
 def failed_round(
@@ -446,56 +503,6 @@ def build_graph(deps: GraphDeps, checkpointer):
         node.__name__ = name
         return node
 
-    async def _send_validated_round(
-        runner: AgentRunner,
-        emit_fn,
-        *,
-        phase: str,
-        request: AgentSend,
-    ) -> tuple[AgentResult, str | None]:
-        """One decision round, with a single in-session correction on breach.
-
-        The role keeps its own session and its full context, so a malformed
-        line can be corrected without losing the round's input or guessing a
-        decision from partial wire data. The correction prompt states the
-        exact contract violation and the closed set of valid options; if the
-        second round still fails the contract, the caller parks the run on
-        the human instead of failing it.
-        """
-        result = await runner.send(request=request, emit=emit_fn)
-        if not isinstance(result, AgentDone):
-            return result, None
-        try:
-            _validated_decision(result)
-            return result, None
-        except RuntimeError as exc:
-            detail = str(exc)
-            await emit_fn(
-                "log",
-                f"Invalid {phase} decision; requesting correction round",
-                {"stream": "system", "phase": phase},
-            )
-            correction = (
-                f"{detail}\n\n"
-                "Reply with a single valid OPENFACTORY_RESULT line and nothing "
-                "else. Choose exactly one of the options in your role contract, "
-                "include every required field, close every JSON object, or ask "
-                "the human one focused question with a valid question line."
-            )
-            # The correction rides the next inbox as its own section — never
-            # in the human's voice — while a human note riding in the answer
-            # (a surgical Continue) stays beside it, never replaced.
-            retried = await runner.send(
-                request=request.model_copy(update={"correction": correction}), emit=emit_fn
-            )
-            if not isinstance(retried, AgentDone):
-                return retried, None
-            try:
-                _validated_decision(retried)
-            except RuntimeError as breach:
-                return retried, str(breach)
-            return retried, None
-
     async def prepare(state: RunState) -> RunState:
         run_id = state["run_id"]
         await emit(run_id, "phase.started", "Preparing workspace", {"phase": "prepare"})
@@ -584,7 +591,7 @@ def build_graph(deps: GraphDeps, checkpointer):
 
         feedback = state.get("review_feedback")
         workspace = Path(state["workspace"])
-        result, breach = await _send_validated_round(
+        result, breach = await send_validated_round(
             deps.orchestrator,
             agent_emit,
             phase="orchestrator",
@@ -631,7 +638,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             }
 
         assert isinstance(result, AgentDone)
-        decision = _validated_decision(result).delegate
+        decision = validated_decision(result).delegate
         assert decision is not None
         updates: RunState = {
             "answer": None,
@@ -1231,7 +1238,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         diff, _files = await provider_for(state).diff(
             Path(state["workspace"]), state.get("base_sha")
         )
-        result, breach = await _send_validated_round(
+        result, breach = await send_validated_round(
             deps.reviewer,
             agent_emit,
             phase="reviewer",
@@ -1267,7 +1274,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             }
 
         assert isinstance(result, AgentDone)
-        done = _validated_decision(result)
+        done = validated_decision(result)
         if done.approved:
             await emit(
                 run_id,

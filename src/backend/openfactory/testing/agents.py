@@ -285,7 +285,7 @@ class FakePlannerAgent:
         self.sent_corrections.append(inp.correction)
         await self._log(emit, "Reading the repository and the idea…")
 
-        if self.ask and not inp.answer:
+        if self.ask and not inp.answer and not inp.review_feedback:
             await self._log(emit, "One thing is unclear before I can plan this.")
             return AgentQuestion(
                 agent=self.agent,
@@ -312,20 +312,75 @@ class FakePlannerAgent:
                             title="Add the report module",
                             contribution=(
                                 "Add `src/demo/factory_report.py` with a `describe()` "
-                                "function that returns a short human-readable summary."
+                                "function.\n\nAcceptance criteria:\n"
+                                "- `describe()` returns a short human-readable summary."
                             ),
                         ),
                         PlanItem(
                             title="Cover the report module with a test",
                             contribution=(
-                                "Add `tests/test_factory_report.py` asserting that "
-                                "`describe()` mentions OpenFactory."
+                                "Add `tests/test_factory_report.py`.\n\n"
+                                "Acceptance criteria:\n"
+                                "- The test asserts that `describe()` mentions OpenFactory.\n\n"
+                                'Depends on "Add the report module"'
                             ),
                         ),
                     ],
                 ),
             ),
         )
+
+
+class FakePlanReviewerAgent:
+    """Deterministic plan reviewer for the test factory.
+
+    Approves by default; `script` sets verdicts, one step per send, each
+    `{"approved": True}`, `{"approved": False, "feedback": {"planner": ...}}`,
+    or `{"question": "..."}`. An unshaped rejection is returned as malformed
+    wire data.
+    """
+
+    def __init__(self, settings: Settings, *, script: list[dict] | None = None) -> None:
+        if not settings.testing:
+            raise RuntimeError(
+                "FakePlanReviewerAgent belongs to the test factory; set "
+                "Settings(testing=True) in tests instead of production configuration."
+            )
+        self.settings = settings
+        self.agent = AgentRole.PLAN_REVIEWER
+        self.script = list(script or [])
+        self.sent_runs: list[str] = []
+        self.closed_runs: list[str] = []
+        self.sent_answers: list[str | None] = []
+        self.sent_corrections: list[str | None] = []
+        self.sent_proposals: list[PlanProposal | None] = []
+
+    async def close_run(self, run_id: str) -> None:
+        self.closed_runs.append(run_id)
+
+    async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
+        inp = request.for_role(self.agent)
+        self.sent_runs.append(inp.run_id)
+        self.sent_answers.append(inp.answer)
+        self.sent_corrections.append(inp.correction)
+        self.sent_proposals.append(inp.proposal)
+        await emit("log", "Judging the plan's readiness…", {"stream": "agent"})
+        await asyncio.sleep(PACE)
+
+        step = self.script.pop(0) if self.script else {"approved": True}
+        if step.get("question"):
+            question = str(step["question"])
+            return AgentQuestion(agent=self.agent, question=question, text=question)
+        approved = step.get("approved", True)
+        summary = "Approved the plan" if approved else "Rejected the plan"
+        data = {"summary": summary, "approved": approved}
+        if not approved:
+            data["feedback"] = step.get("feedback")
+        try:
+            payload = AgentResultDone(agent=self.agent, **data)
+        except ValueError:
+            return malformed_result(data, agent=self.agent, summary=summary)
+        return AgentDone(agent=self.agent, text=summary, payload=payload)
 
 
 # The brief the fake orchestrator relays by default: the demo app's report

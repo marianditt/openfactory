@@ -42,6 +42,7 @@ class GraphRunner:
         tester: AgentRunner | None = None,
         reviewer: AgentRunner | None = None,
         settings_loader: Callable[[], Awaitable[Settings]] | None = None,
+        plan_reviewer: AgentRunner | None = None,
     ) -> None:
         self.settings = settings
         self.settings_loader = settings_loader
@@ -65,6 +66,9 @@ class GraphRunner:
         )
         self.reviewer = reviewer or get_agent_runner(
             settings, store=store, agent=AgentRole.REVIEWER
+        )
+        self.plan_reviewer = plan_reviewer or get_agent_runner(
+            settings, store=store, agent=AgentRole.PLAN_REVIEWER
         )
         self.gate = gate or get_gate_runner(settings)
         self.checkpointer = checkpointer
@@ -90,6 +94,7 @@ class GraphRunner:
                 store=self.store,
                 recorder=self.recorder,
                 planner=self.planner,
+                plan_reviewer=self.plan_reviewer,
             ),
             self.checkpointer,
         )

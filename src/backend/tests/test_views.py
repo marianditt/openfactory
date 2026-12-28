@@ -79,7 +79,12 @@ def test_every_role_gets_the_view_the_manifest_grants(tmp_path: Path) -> None:
     assert implementer.owns("src/demo/app.py") == "**"
     assert implementer.owns("README.md") == "**"
 
-    for role in (AgentRole.PLANNER, AgentRole.ORCHESTRATOR, AgentRole.REVIEWER):
+    for role in (
+        AgentRole.PLANNER,
+        AgentRole.PLAN_REVIEWER,
+        AgentRole.ORCHESTRATOR,
+        AgentRole.REVIEWER,
+    ):
         view = role_view(role, layout)
         assert view.include == ("**",)
         assert view.deny == ()
@@ -149,7 +154,12 @@ def test_read_only_views_carry_everything_but_the_factorys_files(tmp_path: Path)
     root, layout = _workspace(tmp_path)
     (root / "AGENTS.md").write_text("the repository's own instructions\n", encoding="utf-8")
 
-    for role in (AgentRole.PLANNER, AgentRole.ORCHESTRATOR, AgentRole.REVIEWER):
+    for role in (
+        AgentRole.PLANNER,
+        AgentRole.PLAN_REVIEWER,
+        AgentRole.ORCHESTRATOR,
+        AgentRole.REVIEWER,
+    ):
         projection = project(root, layout, role, tmp_path / "views" / role)
         assert projection.content == (
             "README.md",

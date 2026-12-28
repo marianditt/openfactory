@@ -65,6 +65,7 @@ const ICONS: Record<string, LucideIcon> = {
   tests: FlaskConical,
   // The agent reviewer: a bot judges the diff before anything publishes.
   reviewer: Bot,
+  plan_reviewer: Bot,
   publish: GitPullRequestArrow,
   // The human's review of the pull request, after the agent's own.
   pr_review: Eye,

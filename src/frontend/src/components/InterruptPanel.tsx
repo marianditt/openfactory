@@ -8,7 +8,8 @@ import {
   MessageSquareDot,
   Send,
 } from "lucide-react";
-import type { Interrupt } from "../lib/types";
+import type { Interrupt, PlanConfirmPayload } from "../lib/types";
+import { FormattedContent } from "./FormattedContent";
 import { useRespond } from "../hooks/useRuns";
 import { relativeTime, shortId, until } from "../lib/format";
 import { SUBMIT_KEY } from "../lib/platform";
@@ -29,6 +30,26 @@ function fieldOf(interrupt: Interrupt, key: string): unknown {
 function stringsOf(interrupt: Interrupt, key: string): string[] {
   const raw = fieldOf(interrupt, key);
   return Array.isArray(raw) ? raw.map(String) : [];
+}
+
+/** The proposed issues of a plan, each opening to its full formatted body. */
+function ProposedIssues({ issues }: { issues: { title: string; body: string }[] }) {
+  return (
+    <ul className="mt-2 space-y-1.5">
+      {issues.map((issue, index) => (
+        <li key={index}>
+          <details className="rounded-lg border border-midnight-700/60 bg-midnight-950/70">
+            <summary className="cursor-pointer px-2.5 py-2 text-xs font-medium text-ink">
+              {index + 1}. {issue.title}
+            </summary>
+            <div className="max-h-96 overflow-y-auto break-words border-t border-midnight-700/60 p-2.5 text-xs leading-relaxed text-ink-muted">
+              <FormattedContent content={issue.body} />
+            </div>
+          </details>
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 function InterruptCard({
@@ -73,6 +94,16 @@ function InterruptCard({
   // The backend marks which choices are destructive; the styling is defined,
   // not guessed from the label text.
   const destructive = new Set(stringsOf(interrupt, "destructive"));
+  // A plan confirmation lists its issues; older rows carry only the text body.
+  const rawIssues = fieldOf(interrupt, "issues");
+  const issues =
+    interrupt.kind === "plan_confirm" && Array.isArray(rawIssues)
+      ? (rawIssues as PlanConfirmPayload["issues"])
+      : [];
+  const rawGoal = fieldOf(interrupt, "goal");
+  const goal = typeof rawGoal === "string" ? rawGoal : "";
+  const rawRepo = fieldOf(interrupt, "repo");
+  const repo = typeof rawRepo === "string" ? rawRepo : "the default repository";
 
   const submit = (value?: string) => {
     const response = (value ?? answer).trim();
@@ -114,10 +145,19 @@ function InterruptCard({
       <h3 className="mt-2.5 text-[13px] font-medium leading-snug text-ink">
         {interrupt.title}
       </h3>
-      {interrupt.body && (
-        <p className="mt-1.5 whitespace-pre-wrap text-xs leading-relaxed text-ink-muted">
-          {interrupt.body}
-        </p>
+      {issues.length > 0 ? (
+        <>
+          <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
+            {goal}: file {issues.length} {issues.length === 1 ? "issue" : "issues"} on {repo}?
+          </p>
+          <ProposedIssues issues={issues} />
+        </>
+      ) : (
+        interrupt.body && (
+          <p className="mt-1.5 whitespace-pre-wrap text-xs leading-relaxed text-ink-muted">
+            {interrupt.body}
+          </p>
+        )
       )}
 
       {interrupt.kind === "blocked" && (

@@ -1,5 +1,9 @@
 """The result line every agent ends a round with, parsed into a typed result."""
 
+import json
+
+import pytest
+
 from openfactory.agents.base import AgentFailure, AgentRole
 from openfactory.agents.protocol import parse_result
 from openfactory.models import CommitDecision, DelegateDecision
@@ -134,7 +138,8 @@ def test_parses_the_planner_plan() -> None:
     text = (
         'Plan ready.\nOPENFACTORY_RESULT: {"status":"done",'
         '"goal_title":"Add reporting","plan":"1. Add the module.",'
-        '"items":[{"title":"Add a report","contribution":"Add factory_report.py"}]}'
+        '"items":[{"title":"Add a report","contribution":'
+        '"Add factory_report.py\\n\\nAcceptance criteria:\\n- The report prints"}]}'
     )
     result = parse_result(text, agent=AgentRole.PLANNER)
     assert result.status == "done"
@@ -143,20 +148,33 @@ def test_parses_the_planner_plan() -> None:
     assert proposal.goal_title == "Add reporting"
     assert proposal.plan == "1. Add the module."
     assert [item.model_dump() for item in proposal.items] == [
-        {"title": "Add a report", "contribution": "Add factory_report.py"}
+        {
+            "title": "Add a report",
+            "contribution": (
+                "Add factory_report.py\n\nAcceptance criteria:\n- The report prints"
+            ),
+        }
     ]
 
     malformed = parse_result(
-        text.replace(
-            '"items":[{"title":"Add a report","contribution":"Add factory_report.py"}]',
-            '"items":[{"title":"Add a report","contribution":"Add factory_report.py"},'
-            '"junk","not-a-dict"]',
-        ),
+        text.replace('prints"}]', 'prints"},"junk","not-a-dict"]'),
         agent=AgentRole.PLANNER,
     )
     assert malformed.status == "done"
     assert malformed.payload.proposal is None
     assert not malformed.payload.completed()
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_parses_the_plan_reviewer_verdict(approved: bool) -> None:
+    line = {"status": "done", "approved": approved}
+    if not approved:
+        line["feedback"] = {"planner": "Name the error behaviour."}
+    result = parse_result(
+        f"OPENFACTORY_RESULT: {json.dumps(line)}", agent=AgentRole.PLAN_REVIEWER
+    )
+    assert result.status == "done"
+    assert result.payload.approved is approved
 
 
 def test_an_error_without_a_message_still_parses() -> None:

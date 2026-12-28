@@ -271,6 +271,20 @@ class DelegateDecision(BaseModel):
         return self
 
 
+class PlanReviewFeedback(BaseModel):
+    """The plan reviewer's rejection: what the planner has to change."""
+
+    planner: str = Field(min_length=1, max_length=20_000)
+
+    @field_validator("planner")
+    @classmethod
+    def section_must_have_content(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("feedback section must not be blank")
+        return stripped
+
+
 class ReviewFeedback(BaseModel):
     """The reviewer's structured rejection: one section per delegate role.
 

@@ -5,7 +5,12 @@ from __future__ import annotations
 import json
 import re
 
-from ..models import DelegateDecision, PlanProposal, ReviewFeedback
+from ..models import (
+    DelegateDecision,
+    PlanProposal,
+    PlanReviewFeedback,
+    ReviewFeedback,
+)
 from .base import (
     AgentDone,
     AgentFailure,
@@ -160,14 +165,15 @@ def parse_result(text: str, *, agent: AgentRole) -> AgentResult:
                 done_data["delegate"] = DelegateDecision.model_validate(delegate)
             except ValueError:
                 pass
-    elif agent == AgentRole.REVIEWER:
+    elif agent in (AgentRole.REVIEWER, AgentRole.PLAN_REVIEWER):
         approved = payload.get("approved")
         if isinstance(approved, bool):
             done_data["approved"] = approved
         feedback = payload.get("feedback")
         if isinstance(feedback, dict):
+            shape = ReviewFeedback if agent == AgentRole.REVIEWER else PlanReviewFeedback
             try:
-                done_data["feedback"] = ReviewFeedback.model_validate(feedback)
+                done_data["feedback"] = shape.model_validate(feedback)
             except ValueError:
                 pass
     elif agent == AgentRole.PLANNER:

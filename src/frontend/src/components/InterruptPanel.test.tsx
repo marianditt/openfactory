@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Interrupt } from "../lib/types";
@@ -64,6 +64,30 @@ function renderPanel(interrupts: Interrupt[], scope: "run" | "inbox" = "run") {
       </MemoryRouter>
     </QueryClientProvider>,
   );
+}
+
+/** A plan confirmation proposing the given issues. */
+function aPlanConfirm(issues: { title: string; body: string }[]): Interrupt {
+  return anInterrupt({
+    id: "int_plan",
+    kind: "plan_confirm",
+    title: "Confirm the issue plan",
+    body: "The planner proposes issues.",
+    payload: { choices: ["File the issues", "Keep refining"], destructive: [], goal: "Reporting", repo: "owner/repo", issues },
+  });
+}
+
+/** The collapsible entries of the proposed issues, found by their numbered summary. */
+function issueSummaries(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll("summary")).filter((summary) =>
+    /^\d+\./.test(summary.textContent?.trim() ?? ""),
+  );
+}
+
+/** Rendered and not tucked inside a closed disclosure. */
+function isShown(text: string): boolean {
+  const element = screen.queryByText(text);
+  return element !== null && element.closest("details:not([open])") === null;
 }
 
 describe("InterruptPanel", () => {
@@ -172,7 +196,7 @@ describe("InterruptPanel", () => {
         kind: "escalation",
         title: "QA gate keeps failing",
         body: "The agent did not make the checks gate pass 2 attempt(s).",
-        payload: { choices: ["Continue", "Cancel"], destructive: ["Cancel"], prompt: true },
+        payload: { origin: "checks", choices: ["Continue", "Cancel"], destructive: ["Cancel"], prompt: true },
       }),
     ]);
 
@@ -206,7 +230,7 @@ describe("InterruptPanel", () => {
         kind: "escalation",
         title: "QA gate keeps failing",
         body: "The agent did not make the checks gate pass 2 attempt(s).",
-        payload: { choices: ["Continue", "Cancel"], destructive: ["Cancel"], prompt: true },
+        payload: { origin: "checks", choices: ["Continue", "Cancel"], destructive: ["Cancel"], prompt: true },
       }),
     ]);
 
@@ -216,6 +240,79 @@ describe("InterruptPanel", () => {
     await waitFor(() =>
       expect(respond).toHaveBeenCalledWith("run_1", "int_escalation", "Continue"),
     );
+  });
+
+  it("lists the proposed issues numbered and in order", () => {
+    // given titles whose order differs from their alphabetical order
+    const { container } = renderPanel([
+      aPlanConfirm([
+        { title: "Add the report module", body: "First body." },
+        { title: "Expose the report command", body: "Second body." },
+        { title: "Document the report", body: "Third body." },
+      ]),
+    ]);
+
+    expect(issueSummaries(container).map((summary) => summary.textContent?.trim())).toEqual([
+      "1. Add the report module",
+      "2. Expose the report command",
+      "3. Document the report",
+    ]);
+  });
+
+  it("reveals each proposed issue's own body only once it is opened", () => {
+    const { container } = renderPanel([
+      aPlanConfirm([
+        { title: "Add the report module", body: "Adds the describe function." },
+        { title: "Expose the report command", body: "Wires up the report command." },
+      ]),
+    ]);
+    const [first, second] = issueSummaries(container);
+
+    expect(isShown("Adds the describe function.")).toBe(false);
+    expect(isShown("Wires up the report command.")).toBe(false);
+
+    fireEvent.click(first);
+    expect(isShown("Adds the describe function.")).toBe(true);
+    expect(isShown("Wires up the report command.")).toBe(false);
+
+    fireEvent.click(second);
+    expect(isShown("Wires up the report command.")).toBe(true);
+  });
+
+  it("renders an opened issue body as formatted Markdown", () => {
+    const body = [
+      "## Plan",
+      "",
+      "The whole plan.",
+      "",
+      "## Scope",
+      "",
+      "- describe() returns the summary",
+      "- the command exits cleanly",
+      "",
+      "## Out of scope",
+      "",
+      "Run `make report` elsewhere.",
+      "",
+      "## Dependencies",
+      "",
+      "None.",
+    ].join("\n");
+    const { container } = renderPanel([aPlanConfirm([{ title: "Add the report module", body }])]);
+    const [summary] = issueSummaries(container);
+
+    fireEvent.click(summary);
+
+    const entry = within(summary.closest("details") as HTMLElement);
+    for (const name of ["Plan", "Scope", "Out of scope", "Dependencies"]) {
+      expect(entry.getByRole("heading", { name })).toBeTruthy();
+    }
+    expect(
+      within(entry.getByRole("list"))
+        .getAllByRole("listitem")
+        .map((item) => item.textContent?.trim()),
+    ).toEqual(["describe() returns the summary", "the command exits cleanly"]);
+    expect(entry.getByText("make report").tagName).toBe("CODE");
   });
 
   it("links to the pull request under review", () => {
