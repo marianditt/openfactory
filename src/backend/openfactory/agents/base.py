@@ -131,6 +131,8 @@ class AgentSend(BaseModel):
     task: str
     answer: str | None = None
     check_report: str | None = None
+    # The gate that wrote `check_report`.
+    check_stage: str | None = None
     conflict_report: ConflictReport | None = None
     brief: str | None = None
     review_feedback: str | None = None

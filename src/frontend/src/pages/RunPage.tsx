@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   ClipboardCopy,
+  Download,
   GitBranch,
   GitCompareArrows,
   Hash,
@@ -27,6 +28,7 @@ import {
   useRunInterrupts,
 } from "../hooks/useRuns";
 import { useRunEvents } from "../hooks/useRunEvents";
+import { qualityReportUrl } from "../lib/api";
 import { relativeTime, shortId, shortSha } from "../lib/format";
 import { cn } from "../lib/cn";
 import { PhaseGraph } from "../components/PhaseGraph";
@@ -63,6 +65,14 @@ function RunView({ runId }: { runId: string }) {
   const resumable = Boolean(canResume.data?.eligible);
   const pending = (interrupts.data ?? []).filter((item) => item.status === "pending");
   const changedFiles = diff.data?.files.length ?? 0;
+  // A report exists once the quality gate has found something, and stays.
+  const hasQualityReport = events.some(
+    (event) =>
+      event.type === "phase.finished" &&
+      event.data.phase === "quality" &&
+      event.data.passed === false &&
+      event.data.unavailable !== true,
+  );
 
   const copyId = async () => {
     try {
@@ -256,6 +266,16 @@ function RunView({ runId }: { runId: string }) {
           </span>
         </div>
         <PhaseGraph events={events} run={run} />
+        {hasQualityReport && (
+          <a
+            href={qualityReportUrl(runId)}
+            download={`quality-report-${shortId(runId)}.txt`}
+            className="mt-2 flex w-fit items-center gap-1.5 rounded-lg border border-midnight-700/60 px-3 py-2 text-xs font-medium text-ink-muted transition hover:text-ink"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Download quality report
+          </a>
+        )}
       </div>
 
       <div className="flex items-center gap-1 rounded-xl border border-midnight-700/60 bg-midnight-950/50 p-1">

@@ -128,6 +128,15 @@ class DockerSandbox:
             # test binaries into the temp dir and runs them from there.
             "tmp": "/tmp:rw,exec,nosuid,size=512m,mode=1777",
         },
+        # The quality analyzers read the workspace copy and nothing else: they
+        # get no network at all.
+        "quality": {
+            "memory": "4g",
+            "cpus": "2",
+            "pids_limit": "256",
+            "tmp": "/tmp:rw,noexec,nosuid,size=1g,mode=1777",
+            "home": "/home/agent:rw,noexec,nosuid,size=64m,mode=1777",
+        },
     }
 
     def __init__(self, settings: Settings) -> None:
@@ -187,7 +196,7 @@ class DockerSandbox:
             argv.extend(["--label", f"{key}={value}"])
         argv += [
             "--network",
-            self.settings.checks_network if role == "checks" else self.settings.agent_network,
+            self._network(role),
             "--read-only",
             "--tmpfs",
             profile["tmp"],
@@ -231,8 +240,14 @@ class DockerSandbox:
         argv.extend([image or self._default_image(role), *command])
         return argv
 
+    def _network(self, role: str) -> str:
+        if role == "quality":
+            return "none"
+        return self.settings.checks_network if role == "checks" else self.settings.agent_network
+
     def _default_image(self, role: str) -> str:
-        return self.settings.checks_image if role == "checks" else self.settings.agent_image
+        images = {"checks": self.settings.checks_image, "quality": self.settings.quality_image}
+        return images.get(role, self.settings.agent_image)
 
     def _chown_tree(self, workspace: Path) -> None:
         """When the backend runs as root, hand the workspace to the sandbox user."""
@@ -330,7 +345,7 @@ class DockerSandbox:
         Looks at the project directory, its parents, and one level below each
         for the usual `openfactory/docker/<role>` layout.
         """
-        subdir = "checks" if role == "checks" else "agent"
+        subdir = role if role in ("checks", "quality") else "agent"
         override = getattr(self.settings, f"{role}_build_context", None)
         candidates: list[Path] = [override] if override is not None else []
         project = self.settings.project_dir
@@ -359,7 +374,12 @@ class DockerSandbox:
                 "OpenFactory checkout to rebuild it."
             )
         logger.info("rebuilding sandbox image %s from %s", image, context)
-        await self.build_image(image, [str(context)])
+        arguments = [str(context)]
+        if role == "quality":
+            # Its Dockerfile copies the scanner out of the backend's sources.
+            sources = context.parent.parent / "src" / "backend"
+            arguments = ["-f", str(context / "Dockerfile"), str(sources)]
+        await self.build_image(image, arguments)
 
     async def build_image(
         self, image: str, arguments: list[str], *, dockerfile: str | None = None
@@ -511,7 +531,8 @@ class DockerSandbox:
             volumes=volumes,
             extra_env=extra_env,
         )
-        timeout = self.settings.checks_timeout if role == "checks" else self.settings.agent_timeout
+        gate = role in ("checks", "quality")
+        timeout = self.settings.checks_timeout if gate else self.settings.agent_timeout
 
         result = await self._execute(argv, name, on_line, timeout)
         ours = image in (None, self._default_image(role))

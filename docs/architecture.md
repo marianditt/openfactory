@@ -99,6 +99,10 @@ time, this is simple and adequate.
   filesystem tool enforces.
 - `checks` — the static-checks gate: spec resolution, per-repo discovery, and
   the containerized gate runner. Plan runs skip it entirely.
+- `quality` / `quality_scan` — the factory's quality gate (ADR 0039): the scanner that runs Lizard
+  and jscpd in the `openfactory-quality` image without network, and the gate that stages the copy
+  and reports the findings. Full reports are kept in the `quality_reports` table and served by
+  `GET /api/runs/{run_id}/quality-report`.
 - `toolchain` — the project's own tools, installed once per list into an image for the checks.
 - `testing` — test-only FakeAgent, FakePlannerAgent, FakeOrchestratorAgent, FakeTesterAgent,
   FakeImplementationReviewerAgent, FakeGate, fixture repo
@@ -151,7 +155,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
 2. Backend inserts a `queued` run and emits `run.created`.
 3. Worker claims it (atomically `queued → running`) and emits `run.status` + `phase.started`.
 4. LangGraph runs the implement graph
-   `prepare → orchestrator ⇄ {tester, implementer} → commit → rebase → checks → tests → implementation_reviewer → publish → pr_review → merge → done`
+   `prepare → orchestrator ⇄ {tester, implementer} → commit → rebase → checks → quality → tests → implementation_reviewer → publish → pr_review → merge → done`
    (with `clarify` and `escalation` as the pause points between). Every node checks cancellation
    on entry, so there is no separate guard phase. For an issue-driven run, `prepare` pulls the
    issue's content with the backend-owned token — the agents have no GitHub access — and that
@@ -242,7 +246,11 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
     Each stopped rebase spends one attempt on the shared `OPENFACTORY_ATTEMPTS` counter. This
     repeats until clean or the attempt bound is reached, at which point the `escalation` node
     offers **Continue** or **Cancel** with origin `conflicts`.
-12. `checks` (precommit) and `tests` (prepush) are static-check gates over the rebased commit.
+12. `checks` (precommit) and `tests` (prepush) are static-check gates over the rebased commit,
+    and `quality`, between them, is the factory's own gate (ADR 0039). It runs on every project:
+    Lizard and jscpd judge a throwaway copy of the tracked and non-ignored files without network
+    access. Its findings spend an attempt and escalate with origin `quality`; analyzers that
+    cannot answer escalate uncounted with origin `unavailable`.
     - **Repo-touched (static, no agent).** The gate checks for committed diff against `base_sha`
       (and uncommitted workspace changes). If no files are touched, checks are skipped.
     - **Run configured checks.** Static checks are defined per repository (manual or discovered
@@ -254,7 +262,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       the human's decision, and the event stream.
     - When the shared `attempts` counter reaches `OPENFACTORY_ATTEMPTS` (default 5), an
       `escalation` node — a real phase with its own events — raises an interrupt carrying the loop's `origin` —
-      `checks`, `tests`, `implementation_reviewer`, `conflicts`, `delegates`, `conflict_ignored`,
+      `checks`, `quality`, `tests`, `implementation_reviewer`, `conflicts`, `delegates`, `conflict_ignored`,
       `view_violation`, or `protocol_breach` — and that loop's failure feedback,
       offering **Continue** or **Cancel**, optionally beside the human's free-text note (recorded
       on the interrupt, delivered to the next round on Continue). Every automatic loop-back counts: a failed gate,
@@ -272,7 +280,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       in-session correction escalates at once with origin `protocol_breach`, also uncounted.
       Continue behaves as if the human were not in the loop: every counter resets and the run
       re-enters `orchestrator` with the same report or the implementation reviewer's own sections,
-      then the amended commit moves through rebase → checks → tests → implementation_reviewer again. The
+      then the amended commit moves through rebase → checks → quality → tests → implementation_reviewer again. The
       surgical exception is a violation Continue (`conflict_ignored`, `view_violation`, or
       `protocol_breach`) — only the violation flag clears, the counters keep their counts, and
       Continue returns to the role that needs to act (`orchestrator`, or the breaching role). Cancel ends the

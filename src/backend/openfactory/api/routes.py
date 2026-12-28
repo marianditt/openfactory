@@ -7,7 +7,7 @@ import json
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from starlette.requests import HTTPConnection
 
 from .. import __version__, terminal
@@ -653,6 +653,18 @@ async def get_diff(run_id: str, request: Request) -> DiffResponse:
     except GitError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return DiffResponse(diff=diff, files=files)
+
+
+@router.get("/runs/{run_id}/quality-report", response_class=PlainTextResponse)
+async def get_quality_report(run_id: str, request: Request) -> PlainTextResponse:
+    """The complete report of the run's last failed quality gate."""
+    report = await _state(request).store.get_quality_report(run_id)
+    if report is None:
+        raise HTTPException(status_code=404, detail="this run has no quality report")
+    return PlainTextResponse(
+        report,
+        headers={"Content-Disposition": 'attachment; filename="quality-report.txt"'},
+    )
 
 
 @router.post("/runs/{run_id}/pull-request/sync", response_model=Run)

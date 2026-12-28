@@ -63,6 +63,8 @@ from .skills import AGENT_SKILLS
 
 DOSSIER_DIR = ".openfactory/run"
 SKILL_FILE = ".openfactory/skill.md"
+# Heads the part of a quality report that one delegate's brief may draw on.
+QUALITY_SECTION = "Findings for the"
 
 # The delegates whose contracts the orchestrator relays to. The implementation reviewer
 # is deliberately not among them: its judgment is a black box on purpose,
@@ -289,7 +291,18 @@ def _conflict_section(report) -> str:
 
 def _orchestrator_frame(request: AgentSend) -> tuple[str, list[str]]:
     """The orchestrator's framing line and payload sections, by round type."""
-    if request.conflict_report:
+    if request.check_report and request.check_stage == "quality":
+        framing = (
+            "From: the quality gate. It found the problems below in the rebased "
+            "commit. Every quality finding is in scope for this run, even in "
+            f"code the run did not touch. Brief the tester from the section "
+            f"'{QUALITY_SECTION} tester' alone and the implementer from the "
+            f"section '{QUALITY_SECTION} implementer' alone: no path or content "
+            "of one section goes into the other role's brief. When both "
+            "sections exist, delegate to both in sequence."
+        )
+        sections = [_section("Quality report", request.check_report)]
+    elif request.conflict_report:
         framing = (
             "From: the rebase. The rebase onto the latest base stopped with "
             "conflicts. Decide which delegate — the tester, the implementer, "

@@ -17,7 +17,7 @@ from .models import CheckSpec
 from .paths import ENV_NAME, ENV_PATH, STATE_DIR
 
 _OUR_SANDBOX_IMAGE = re.compile(
-    r"^(ghcr\.io/marianditt/)?openfactory-(agent|gate|sandbox):(dev$|v\d)"
+    r"^(ghcr\.io/marianditt/)?openfactory-(agent|gate|quality|sandbox):(dev$|v\d)"
 )
 
 
@@ -222,7 +222,11 @@ class Settings(BaseSettings):
         outlived every upgrade: a new backend kept using the sandbox of the
         first install. Such an entry is not a choice, so it does not count.
         """
-        for role, field in (("agent", "agent_image"), ("gate", "checks_image")):
+        for role, field in (
+            ("agent", "agent_image"),
+            ("gate", "checks_image"),
+            ("quality", "quality_image"),
+        ):
             chosen = getattr(self, field)
             if chosen is None or _OUR_SANDBOX_IMAGE.match(chosen):
                 release = (self.self_image or "").replace("-backend:", f"-{role}:")
@@ -257,6 +261,8 @@ class Settings(BaseSettings):
         ),
     )
     checks_image: str | None = None
+    # The quality gate's analyzers; follows the release like the images above.
+    quality_image: str | None = None
     # The image this backend runs from, set by the release's Compose file.
     self_image: str | None = None
     checks_network: str = Field(

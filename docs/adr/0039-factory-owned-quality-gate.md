@@ -1,0 +1,50 @@
+# ADR 0039: A factory-owned quality gate
+
+- Status: accepted
+- Date: 2026-12-28
+- Amends: ADR 0021 (the rebase before the gates)
+
+## Context
+
+Between lint and tests nothing judged complexity or duplication, so weaknesses accumulated and
+code drifted. The project's own checks cannot do this: they differ per project, and the agents can
+loosen them.
+
+## Decision
+
+- **A `quality` phase between `checks` and `tests`,** for every run with repository changes,
+  including verification-only resumes and projects without checks. The rebase therefore always
+  runs.
+- **Factory limits, not configurable:** Lizard (cyclomatic complexity at most 10, at most 50
+  non-comment lines and 5 parameters per function) and jscpd (no duplicated block of 50 tokens or
+  more; comments, blanks, and newlines are not tokens). Lizard reads the languages it knows, jscpd
+  the formats it knows. No SonarQube server and no third-party rule set.
+- **The whole project is judged,** test files and untouched code included.
+- **An image of its own.** `openfactory-quality` is built with the release and pinned to it. It
+  uses nothing of the project's tools, setup, or checks.
+- **Pinned by checksum.** Lizard 1.17.31, jscpd 4.0.5, and every package they need are locked in
+  `src/backend/analyzers`: `requirements.txt` (SHA-256, `pip --require-hashes`) and
+  `package-lock.json` (npm's SHA-512 integrity, `npm ci`). A file that does not
+  match fails the image build. No package's install script runs.
+- **Isolation.** The analyzers get a throwaway copy of the tracked and non-ignored files, and no
+  network.
+- **Nothing in the project silences them.** The factory writes all analyzer configuration and runs
+  the analyzers outside the project's directory. In the copy, suppression markers are defused and
+  `.gitignore` files removed.
+- **One finding format** (analyzer, rule, file, line, code, measured, required, fix), so later
+  analyzers join the same report. A duplicate yields a finding for each of its two places, and a
+  finding names no other file.
+- **Failures are the other gates' failures:** the shared attempt counter, then escalation. An
+  analyzer that cannot run or gives unreadable output never passes; the human gets it, uncounted,
+  as an escalation with origin `unavailable`.
+- **Reports.** The orchestrator gets a bounded report with one section per delegate role, so no
+  test path or source content crosses views. The full report is stored with the run and
+  downloadable.
+
+## Consequences
+
+- The first run on an existing codebase may report many findings. All are in scope.
+- There are no exceptions yet; humans granting them is a later step.
+- An analyzer update needs new checksums, and with them network access that the agents do not have:
+  `npm install --package-lock-only --ignore-scripts` in `src/backend/analyzers` writes the lock file, and
+  PyPI lists the SHA-256 of each wheel. The versions in `mise.toml` follow.

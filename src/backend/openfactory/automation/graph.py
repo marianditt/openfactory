@@ -1,6 +1,9 @@
 """The run graph.
 
-    prepare → orchestrator ⇄ {tester, implementer} → commit → rebase → checks → tests → implementation_reviewer → publish → pr_review → merge → done
+    prepare → orchestrator ⇄ {tester, implementer} → commit → rebase → checks → quality → tests → implementation_reviewer → publish → pr_review → merge → done
+
+`quality` is the factory's own gate (ADR 0039): it runs on every project,
+and its failures count and escalate like those of the two check stages.
 
 A run begins one of three ways: a typed prompt, a verification-only resume
 of a run cancelled at escalation (ADR 0024), or a selected GitHub issue. In
@@ -145,7 +148,7 @@ from ..agents.base import (
     DelegateResult,
     HumanAnswer,
 )
-from ..agents.dossier import append_outbox_facts
+from ..agents.dossier import QUALITY_SECTION, append_outbox_facts
 from ..checks import PRECOMMIT, PREPUSH, GateRunner, resolve_checks
 from ..config import Settings
 from ..connectors.github import issue_number
@@ -165,6 +168,7 @@ from ..models import (
     ProtocolBreach,
     ViewViolation,
 )
+from ..quality import QualityGate, QualityOutcome, get_quality_gate
 from ..store import Store
 from ..views import (
     inventory,
@@ -360,6 +364,29 @@ class GraphDeps:
     # (run, agent), like every role.
     implementation_reviewer: AgentRunner
     gate: GateRunner
+    # The factory's own gate between checks and tests; the settings' one
+    # when none is given.
+    quality_gate: QualityGate | None = None
+
+
+def _quality_report(workspace: Path, outcome: QualityOutcome) -> str:
+    """The quality report, split by the role whose view holds each file.
+
+    The orchestrator briefs one role from one section, so neither a test path
+    nor its content reaches the implementer, and no source reaches the tester.
+    """
+    view = role_view(AgentRole.TESTER, parse_layout(workspace))
+    sections = []
+    for role, title, owned in (
+        (AgentRole.TESTER, "test files", True),
+        (AgentRole.IMPLEMENTER, "source files", False),
+    ):
+        findings = [f for f in outcome.findings if (view.owns(f.file) is not None) is owned]
+        if findings:
+            sections.append(
+                f"### {QUALITY_SECTION} {role} ({title})\n\n{QualityOutcome(findings).report}"
+            )
+    return "\n\n".join(sections)
 
 
 def _round_start(state: RunState, workspace: Path) -> dict[str, str]:
@@ -492,6 +519,7 @@ def build_graph(deps: GraphDeps, checkpointer):
     settings = deps.settings
     store = deps.store
     recorder = deps.recorder
+    quality_gate = deps.quality_gate or get_quality_gate(settings)
 
     async def emit(run_id: str, type: str, message: str | None = None, data: dict | None = None):
         return await recorder.emit(run_id, type, message=message, data=data or {})
@@ -624,6 +652,7 @@ def build_graph(deps: GraphDeps, checkpointer):
                 task=state.get("issue_text") or state["task"],
                 answer=state.get("answer"),
                 check_report=state.get("check_report"),
+                check_stage=state.get("check_stage"),
                 conflict_report=state.get("conflict_report"),
                 delegate_result=state.get("delegate_result"),
                 review_feedback=feedback.render() if feedback else None,
@@ -1009,33 +1038,17 @@ def build_graph(deps: GraphDeps, checkpointer):
         )
 
     async def rebase(state: RunState) -> RunState:
-        """Move the one run commit onto the latest base before both gates.
+        """Move the one run commit onto the latest base before the gates.
 
-        Runs immediately after `commit`. With no checks configured at either
-        stage there is nothing to judge, so the move is skipped entirely. A
-        stopped rebase hands its typed conflict report to `orchestrator`,
-        which delegates resolution to the tester, the implementer, or both;
+        Runs immediately after `commit`, always: the quality gate judges every
+        project, with or without configured checks. A stopped rebase hands
+        its typed conflict report to `orchestrator`, which delegates resolution to the tester, the implementer, or both;
         each resolution round returns here to continue the rebase. A conflict
         is one automatic attempt on the shared `attempts` counter.
         """
         run_id = state["run_id"]
         workspace = Path(state["workspace"])
         phase = "rebase"
-        repo_checks, _ = await _load_repo_checks(store, state.get("repo"))
-        precommit_specs = resolve_checks(settings, PRECOMMIT, repo_checks)
-        prepush_specs = resolve_checks(settings, PREPUSH, repo_checks)
-        if not precommit_specs and not prepush_specs:
-            await emit(
-                run_id, "phase.started", "Rebase skipped", {"phase": phase, "skipped": True}
-            )
-            await emit(
-                run_id,
-                "phase.finished",
-                "No checks configured",
-                {"phase": phase, "skipped": True},
-            )
-            return {}
-
         provider = provider_for(state)
         pending = state.get("conflict_report")
         report = (
@@ -1128,6 +1141,78 @@ def build_graph(deps: GraphDeps, checkpointer):
         # No log line here: the phase's finish reports the move with its SHAs.
         return updates
 
+    async def _repo_touched(state: RunState, provider: RepoProvider) -> bool:
+        """Whether the run changed the repository, committed or not.
+
+        Determined statically (no agent), against the recorded base.
+        """
+        workspace = Path(state["workspace"])
+        _, committed = await provider.diff(workspace, state.get("base_sha"))
+        has_uncommitted = getattr(provider, "has_uncommitted_changes", None)
+        dirty = True if has_uncommitted is None else await has_uncommitted(workspace)
+        return bool(committed or dirty)
+
+    async def quality(state: RunState) -> RunState:
+        """The factory's gate: complexity and duplication, on every project.
+
+        A failure counts as one attempt and loops back like the other gates.
+        Analyzers that cannot answer go to the human, uncounted.
+        """
+        run_id = state["run_id"]
+        workspace = Path(state["workspace"])
+        passed: RunState = {"check_report": None, "check_stage": None, "checks_unavailable": False}
+
+        async def agent_emit(*args, **kwargs):
+            return await emit(run_id, *args, **kwargs)
+
+        if not await _repo_touched(state, provider_for(state)):
+            await emit(
+                run_id,
+                "phase.finished",
+                "Quality skipped: no repository changes",
+                {"phase": "quality", "skipped": True, "reason": "repo_not_touched"},
+            )
+            return passed
+
+        await emit(run_id, "phase.started", "Checking code quality", {"phase": "quality"})
+        outcome = await quality_gate.run(workspace, run_id=run_id, emit=agent_emit)
+        if outcome.passed:
+            await emit(
+                run_id,
+                "phase.finished",
+                "Quality passed",
+                {"phase": "quality", "passed": True, "failed": []},
+            )
+            return passed
+
+        attempts = state.get("attempts") or 0
+        if outcome.unavailable:
+            report = outcome.report
+        else:
+            attempts += 1
+            report = _quality_report(workspace, outcome)
+            await store.save_quality_report(run_id, outcome.full_report)
+        await emit(
+            run_id,
+            "phase.finished",
+            "Quality gate could not run" if outcome.unavailable else "Quality failed",
+            {
+                "phase": "quality",
+                "passed": False,
+                "failed": ["quality"],
+                "attempts": attempts,
+                "report": report[:_REPORT_IN_EVENT],
+                "findings": len(outcome.findings),
+                "unavailable": outcome.unavailable,
+            },
+        )
+        return {
+            "check_report": report,
+            "check_stage": "quality",
+            "checks_unavailable": outcome.unavailable,
+            "attempts": attempts,
+        }
+
     async def _gate(state: RunState, phase: str, stage: str) -> RunState:
         """Run one QA gate; on failure count it and loop back to orchestrator.
 
@@ -1158,18 +1243,7 @@ def build_graph(deps: GraphDeps, checkpointer):
 
         provider = provider_for(state)
 
-        # "Repo touched" is determined statically (no agent): diff against the
-        # recorded base branch/sha. Skip checks when nothing in the repo changed.
-        # Includes committed and uncommitted workspace changes.
-        base = state.get("base_sha")
-        _, committed = await provider.diff(workspace, base)
-        dirty = False
-        has_uncommitted = getattr(provider, "has_uncommitted_changes", None)
-        if has_uncommitted is not None:
-            dirty = await has_uncommitted(workspace)
-        else:
-            dirty = True
-        if not committed and not dirty:
+        if not await _repo_touched(state, provider):
             await emit(
                 run_id,
                 "phase.finished",
@@ -1494,9 +1568,14 @@ def build_graph(deps: GraphDeps, checkpointer):
             )
         elif state.get("checks_unavailable"):
             origin = EscalationOrigin.UNAVAILABLE
-            payload["title"] = "The checks can't start"
+            subject = "quality gate" if stage_of_failure == "quality" else "checks"
+            payload["title"] = (
+                "The quality gate can't run"
+                if stage_of_failure == "quality"
+                else "The checks can't start"
+            )
             payload["question"] = (
-                "Docker could not run the checks. The change is safe, and no "
+                f"Docker could not run the {subject}. The change is safe, and no "
                 "attempt was counted. Solve the problem below on the machine "
                 "that runs OpenFactory, then try again.\n\n"
                 f"{report.strip()[:_REPORT_IN_EVENT]}"
@@ -1509,9 +1588,10 @@ def build_graph(deps: GraphDeps, checkpointer):
             )
         elif stage_of_failure or report or feedback is None:
             stage = stage_of_failure or PRECOMMIT
-            origin = (
-                EscalationOrigin.TESTS if stage == PREPUSH else EscalationOrigin.CHECKS
-            )
+            origin = {
+                PREPUSH: EscalationOrigin.TESTS,
+                "quality": EscalationOrigin.QUALITY,
+            }.get(stage, EscalationOrigin.CHECKS)
             payload["title"] = "QA gate keeps failing"
             payload["question"] = (
                 f"The agent did not make the {origin} gate pass "
@@ -1880,6 +1960,9 @@ def build_graph(deps: GraphDeps, checkpointer):
         return next_ok
 
     def after_checks(state: RunState) -> str:
+        return after_gate(state, "quality")
+
+    def after_quality(state: RunState) -> str:
         return after_gate(state, "tests")
 
     def after_tests(state: RunState) -> str:
@@ -1930,6 +2013,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         ("commit", commit),
         ("rebase", rebase),
         ("checks", checks),
+        ("quality", quality),
         ("tests", tests),
         ("implementation_reviewer", implementation_reviewer),
         ("escalation", escalation),
@@ -1992,6 +2076,11 @@ def build_graph(deps: GraphDeps, checkpointer):
     graph.add_conditional_edges(
         "checks",
         after_checks,
+        {"orchestrator": "orchestrator", "escalation": "escalation", "quality": "quality"},
+    )
+    graph.add_conditional_edges(
+        "quality",
+        after_quality,
         {"orchestrator": "orchestrator", "escalation": "escalation", "tests": "tests"},
     )
     graph.add_conditional_edges(

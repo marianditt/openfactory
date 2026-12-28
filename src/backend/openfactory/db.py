@@ -56,6 +56,13 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_run_id
     ON events (run_id, id);
 
+-- The full report of the run's last failed quality gate.
+CREATE TABLE IF NOT EXISTS quality_reports (
+    run_id     TEXT PRIMARY KEY,
+    report     TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 -- Process-level diagnostics. Unlike `events`, these are not run-scoped: they
 -- record backend boots, startup reconciliation, stale-run recovery, and other
 -- factory-wide signals that used to exist only in ephemeral container logs.

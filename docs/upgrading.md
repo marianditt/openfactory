@@ -27,6 +27,24 @@ reviewer**. It sees everything you answered in the run and follows your decision
 
 - Your model choices and the history of earlier runs are kept.
 
+## To the release with the quality gate
+
+Every run now checks the whole project for complexity and duplication, between the checks and the
+tests. See [ADR 0039](adr/0039-factory-owned-quality-gate.md).
+
+**What you do**
+
+- Nothing to set up. `openfactory up` pulls the new `openfactory-quality` image.
+
+**What changes**
+
+- The first run on an existing codebase may report many findings, also in code the run did not
+  touch. All of them are fixed in that run; it asks you when the attempt limit is reached.
+- The limits cannot be configured, and analyzer files or comments in the project have no effect.
+- Projects without checks are now rebased before review too.
+- The cockpit offers the full quality report as a download.
+- Analyzer versions (Lizard 1.17.31, jscpd 4.0.5) change only through a release.
+
 ## To the release with project tools
 
 The image of the checks no longer contains Python, Node, or Go. Each project declares its tools in

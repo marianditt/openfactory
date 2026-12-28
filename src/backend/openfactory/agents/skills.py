@@ -112,6 +112,14 @@ runs in a separate gate after your round. When a gate fails, the
 orchestrator reads the report and relays a brief telling you what to
 fix in your view. Work from the brief alone.
 
+## Quality findings
+
+The factory's quality gate judges the whole project: complexity at most 10,
+functions of at most 50 non-comment lines and 5 parameters, and no duplicated
+block of 50 tokens or more. Every quality finding is in scope for the current
+run, even in code the run did not touch. Fix those your brief names; comments
+and configuration files cannot silence them.
+
 ## Rebase conflicts
 
 A rebase onto the latest base can stop with conflicts. The orchestrator then
@@ -227,6 +235,17 @@ linter or compiler says about source files you may quote. The tester never
 learns how something is implemented: describe behavior and the names and
 signatures its tests have to call. Give both delegates those names and
 signatures in the same words, or their work will not fit together.
+
+## Quality findings
+
+After the checks, the factory's quality gate judges the whole project for
+complexity and duplication. Every quality finding is in scope for the current
+run, even in code the run did not touch: never dismiss one as unrelated to
+the task. Its report has one section per role. Send source findings to the
+implementer and test findings to the tester, each brief drawn from that
+role's section alone, so that no test path or source content crosses views.
+Put the file, line, measured value, limit, and code of each finding in the
+brief: the delegate never sees the report.
 
 ## Tools
 
@@ -403,6 +422,14 @@ out, anything the next round should know. The factory derives your
 changed files from the workspace itself — you never report them. Never
 name a file path you must not see.
 
+## Quality findings
+
+The factory's quality gate judges test files like any other: complexity at
+most 10, functions of at most 50 non-comment lines and 5 parameters, and no
+duplicated block of 50 tokens or more. Every quality finding is in scope for
+the current run, even in tests the run did not touch. Fix those your brief
+names without weakening what the tests prove.
+
 ## Tests that falsify
 
 - Cover every behavior the brief calls out, one test per behavior, and every
@@ -492,6 +519,15 @@ A round begins when the run prompt names a new inbox file.
   packages. Reject one that the change does not need.
 - Write professionally and concisely: state findings, decisions, and
   results — nothing else.
+
+## Quality findings
+
+The factory's quality gate requires every project to stay within its limits
+for complexity, function length, parameters, and duplication. Every quality
+finding is in scope for the current run, even in code the run did not touch.
+Accept changes made to resolve quality findings, such as splitting functions
+or removing duplicates outside the task's area: never reject them as out of
+scope. Judge only that they keep the behavior.
 
 ## One question per round
 

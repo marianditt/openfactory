@@ -7,6 +7,7 @@ import (
 	"github.com/marianditt/openfactory/cli/internal/bootstrap"
 	"github.com/marianditt/openfactory/cli/internal/dockerx"
 	"github.com/marianditt/openfactory/cli/internal/envfile"
+	"github.com/marianditt/openfactory/cli/internal/product"
 	"github.com/marianditt/openfactory/cli/internal/statedir"
 	"github.com/marianditt/openfactory/cli/internal/ui"
 	"github.com/marianditt/openfactory/cli/internal/version"
@@ -38,6 +39,11 @@ func Up(flags Flags, foreground bool) error {
 	agentImage, gateImage := bootstrap.SandboxImages(resolved.Dev, version.Version)
 	agentImage = envfile.Get(envValues, "OPENFACTORY_AGENT_IMAGE", agentImage)
 	gateImage = envfile.Get(envValues, "OPENFACTORY_CHECKS_IMAGE", gateImage)
+	qualityImage := product.QualityImage(version.Version)
+	if resolved.Dev {
+		qualityImage = product.DevQualityImage
+	}
+	qualityImage = envfile.Get(envValues, "OPENFACTORY_QUALITY_IMAGE", qualityImage)
 	agentNetwork := envfile.Get(envValues, "OPENFACTORY_AGENT_NETWORK", "openfactory-agent")
 	checksNetwork := envfile.Get(envValues, "OPENFACTORY_CHECKS_NETWORK", "openfactory-gate")
 
@@ -48,8 +54,11 @@ func Up(flags Flags, foreground bool) error {
 		if err := ensureDevSandboxImage(resolved, "checks", gateImage); err != nil {
 			return err
 		}
+		if err := ensureDevQualityImage(resolved, qualityImage); err != nil {
+			return err
+		}
 	} else {
-		for _, image := range []string{agentImage, gateImage} {
+		for _, image := range []string{agentImage, gateImage, qualityImage} {
 			if !dockerx.ImageExists(image) {
 				ui.Step("pulling sandbox image %s", image)
 				if _, err := dockerx.Run("pull", image); err != nil {
@@ -141,6 +150,22 @@ func activationHint(firstBoot bool) string {
 		return "The factory boots disconnected: open the cockpit and connect an AI account and a repository."
 	}
 	return "Existing factory setup and run state were preserved."
+}
+
+// ensureDevQualityImage builds the quality analyzer image from the checkout.
+// Its context is the backend's sources, which hold the scanner.
+func ensureDevQualityImage(resolved statedir.Resolved, image string) error {
+	dockerfile := filepath.Join(resolved.Checkout, "docker", "quality", "Dockerfile")
+	if _, err := os.Stat(dockerfile); err != nil {
+		if !dockerx.ImageExists(image) {
+			ui.Warn("image %s is missing and the checkout has no docker/quality/Dockerfile", image)
+		}
+		return nil
+	}
+	ui.Step("ensuring quality image %s", image)
+	context := filepath.Join(resolved.Checkout, "src", "backend")
+	_, err := dockerx.Run("build", "-t", image, "-f", dockerfile, context)
+	return err
 }
 
 // ensureDevSandboxImage builds one role's sandbox image from the checkout so

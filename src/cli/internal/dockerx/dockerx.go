@@ -227,8 +227,9 @@ func Cleanup(stateDir, projectDir, composeFile string, networks []string, keepDa
 
 	images := map[string]bool{
 		// Current split images.
-		"openfactory-agent:dev": true,
-		"openfactory-gate:dev":  true,
+		"openfactory-agent:dev":   true,
+		"openfactory-gate:dev":    true,
+		"openfactory-quality:dev": true,
 		// Retired names kept here so `reset` still sweeps them from older
 		// installs (the pre-split image and the anticipated names early
 		// cleanups listed).

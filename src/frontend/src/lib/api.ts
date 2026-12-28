@@ -124,6 +124,10 @@ export const api = {
     }),
 };
 
+export function qualityReportUrl(id: string): string {
+  return `${BASE}/runs/${id}/quality-report`;
+}
+
 export function runEventUrl(id: string, after = 0): string {
   return `${BASE}/runs/${id}/events?after=${after}`;
 }

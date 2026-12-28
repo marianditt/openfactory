@@ -146,6 +146,7 @@ describe("PhaseGraph", () => {
       "Commit",
       "Rebase",
       "Checks",
+      "Quality",
       "Escalate",
       "Tests",
       "Implementation reviewer",
@@ -548,7 +549,7 @@ describe("PhaseGraph", () => {
 
     // nothing is in progress, so no card opens itself and the page never moves
     const headers = within(screen.getByRole("list")).getAllByRole("button");
-    expect(headers).toHaveLength(15);
+    expect(headers).toHaveLength(16);
     expect(headers.every((button) => button.getAttribute("aria-expanded") === "false")).toBe(true);
     expect(scrollIntoView).not.toHaveBeenCalled();
 
@@ -582,7 +583,7 @@ describe("PhaseGraph", () => {
       screen.getByRole("button", { name: /^Checks — failed/ }).getAttribute("aria-expanded"),
     ).toBe("true");
     expect(screen.getByText("The run has ended — no further transitions.")).toBeTruthy();
-    expect(screen.queryByText("checks pass → Tests")).toBeNull();
+    expect(screen.queryByText("checks pass → Quality")).toBeNull();
     expect(screen.queryByText("fails → route back → Orchestrator")).toBeNull();
   });
 
@@ -658,9 +659,28 @@ describe("PhaseGraph", () => {
     expect(implementerPanel?.textContent).toContain("rounds ×N → Escalate");
 
     fireEvent.click(screen.getByRole("button", { name: /^Checks — pending/ }));
-    expect(screen.getByText("checks pass → Tests")).toBeTruthy();
+    expect(screen.getByText("checks pass → Quality")).toBeTruthy();
     expect(screen.getByText("fails → route back → Orchestrator")).toBeTruthy();
     expect(screen.getByText("fails ×N → Escalate")).toBeTruthy();
+    expect(screen.queryByText("checks pass → Tests")).toBeNull();
+
+    // scoped to its panel: the Checks card, still open, shares two strings
+    const quality = screen.getByRole("button", { name: /^Quality — pending/ });
+    fireEvent.click(quality);
+    const qualityPanel = panelOf(quality)!;
+    expect(
+      within(qualityPanel).getByText("check the code for complexity and duplication"),
+    ).toBeTruthy();
+    const transitions = [
+      "quality passes → Tests",
+      "fails → route back → Orchestrator",
+      "fails ×N → Escalate",
+    ];
+    const positions = transitions.map((text) => {
+      expect(within(qualityPanel).getByText(text)).toBeTruthy();
+      return qualityPanel.textContent.indexOf(text);
+    });
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
 
     fireEvent.click(screen.getByRole("button", { name: /^Rebase — pending/ }));
     expect(screen.getByText("→ Checks")).toBeTruthy();

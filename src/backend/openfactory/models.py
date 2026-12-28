@@ -108,6 +108,7 @@ class EscalationOrigin(StrEnum):
 
     CHECKS = "checks"
     TESTS = "tests"
+    QUALITY = "quality"
     # Docker cannot run the checks: nothing in the project is at fault, so
     # the first failure escalates at once, with nothing counted.
     UNAVAILABLE = "unavailable"

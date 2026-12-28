@@ -24,7 +24,7 @@ from ..agents.base import (
     EmitFn,
     HumanAnswer,
 )
-from ..agents.dossier import view_listing
+from ..agents.dossier import QUALITY_SECTION, view_listing
 from ..config import Settings
 from ..models import (
     CommitDecision,
@@ -421,6 +421,18 @@ def _conflict_role(report: ConflictReport, round_number: int) -> str:
     return AgentRole.TESTER if round_number % 2 == 1 else AgentRole.IMPLEMENTER
 
 
+def _quality_briefs(report: str) -> list[tuple[str, str]]:
+    """One brief per role section of a quality report, in the report's order."""
+    briefs = []
+    for part in report.split(f"### {QUALITY_SECTION} ")[1:]:
+        role, _, body = part.partition(" ")
+        findings = body.partition("\n")[2].strip()
+        brief = f"Fix every quality finding below.\n\n{findings}"
+        limit = DelegateDecision.model_fields["brief"].metadata[0].max_length
+        briefs.append((role, brief[:limit]))
+    return briefs
+
+
 class FakeOrchestratorAgent:
     """Deterministic orchestrator for the test factory.
 
@@ -470,6 +482,7 @@ class FakeOrchestratorAgent:
         self.decisions: list[dict] = []
         self.conflict_rounds = 0
         self.asked = False
+        self.pending_quality: list[tuple[str, str]] = []
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
         await emit("log", message, {"stream": "agent", **data})
@@ -540,6 +553,14 @@ class FakeOrchestratorAgent:
                     "Git or checks."
                 ),
             )
+        elif inp.check_report and inp.check_stage == "quality":
+            # One brief per section: the tester first, then the implementer.
+            briefs = _quality_briefs(inp.check_report)
+            (role, brief), *self.pending_quality = briefs
+            decision = DelegateDecision(role=role, brief=brief)
+        elif self.pending_quality and inp.delegate_result is not None:
+            role, brief = self.pending_quality.pop(0)
+            decision = DelegateDecision(role=role, brief=brief)
         elif self.role:
             role = self.role
             target = "the declared test paths" if role == AgentRole.TESTER else "the source view"

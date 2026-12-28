@@ -3,9 +3,12 @@ import re
 import subprocess
 from pathlib import Path
 
+import httpx
 import pytest
+from fastapi import FastAPI
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
+from openfactory.accounts import Accounts
 from openfactory.agents.base import (
     AgentDone,
     AgentFailure,
@@ -13,6 +16,7 @@ from openfactory.agents.base import (
     AgentResultDone,
     AgentRole,
 )
+from openfactory.api.routes import router
 from openfactory.automation.runner import GraphRunner
 from openfactory.checks import CheckResult, GateOutcome
 from openfactory.config import Settings
@@ -32,6 +36,7 @@ from openfactory.models import (
     RunCreate,
     RunStatus,
 )
+from openfactory.quality import Finding, QualityOutcome
 from openfactory.store import Store
 from openfactory.testing import (
     FakeAgent,
@@ -2587,24 +2592,335 @@ async def test_cancel_wins_over_a_pending_question(settings: Settings) -> None:
 # ── the gate's rebase onto the latest selected base ─────────────────────────
 
 
-async def test_empty_gate_stage_skips_rebase_and_checks(settings: Settings) -> None:
-    """A stage with no configured checks is skipped without running git/gate work."""
+class _QualityGate:
+    """A scripted quality gate: one outcome per round, then passing."""
 
-    settings.checks = []
+    def __init__(self, order: list[str], outcomes: list[QualityOutcome] | None = None) -> None:
+        self.order = order
+        self.outcomes = list(outcomes or [])
+
+    async def run(self, workspace, *, run_id, emit) -> QualityOutcome:  # noqa: ARG002
+        self.order.append("quality")
+        return self.outcomes.pop(0) if self.outcomes else QualityOutcome([])
+
+
+@pytest.mark.parametrize(
+    ("checks", "expected"),
+    [
+        ([], ["rebase", "quality"]),
+        (
+            [
+                CheckSpec(name="static", command="make lint"),
+                CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush"),
+            ],
+            ["rebase", "gate:precommit", "quality", "gate:prepush"],
+        ),
+    ],
+    ids=["no-checks", "both-stages"],
+)
+async def test_quality_runs_after_the_rebase_and_before_tests(
+    settings: Settings, checks: list, expected: list
+) -> None:
+    settings.checks = checks
     settings.ensure_dirs()
     store = Store(settings.db_path)
     await store.init()
     provider = _scripted(settings)
-    agent = FakeAgent(settings, ask=False)
     gate = RecordingGate(settings, provider.order)
 
-    run_id = await _drive(settings, store, agent, gate)
+    run_id = await _drive(
+        settings,
+        store,
+        FakeAgent(settings, ask=False),
+        gate,
+        quality_gate=_QualityGate(provider.order),
+    )
 
     finished = await store.get_run(run_id)
     assert finished is not None
     assert finished.status is RunStatus.SUCCEEDED
-    # No checks configured => no rebase, no gate execution.
-    assert provider.order == []
+    assert provider.order == expected
+    assert _gate_events(await store.list_events(run_id), "quality")
+
+
+def _quality_finding(file: str, marker: str, line: int = 1) -> Finding:
+    return Finding(
+        analyzer="lizard",
+        rule="complexity",
+        file=file,
+        line=line,
+        code=f"def {marker}(value):",
+        measured=11,
+        required=10,
+        fix="Split the function.",
+    )
+
+
+async def _quality_report(settings: Settings, store: Store, run_id: str) -> httpx.Response:
+    app = FastAPI()
+    app.include_router(router)
+    app.state.settings = settings
+    app.state.store = store
+    app.state.recorder = EventRecorder(store, EventBus())
+    app.state.accounts = Accounts(settings, store)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        return await client.get(f"/api/runs/{run_id}/quality-report")
+
+
+async def test_quality_findings_are_relayed_in_sections_by_role(settings: Settings) -> None:
+    findings = [
+        _quality_finding("tests/test_greeting.py", "in_first_test"),
+        _quality_finding("src/demo/greeting.py", "in_first_source"),
+        _quality_finding("tests/test_other.py", "in_second_test"),
+        _quality_finding("src/demo/other.py", "in_second_source"),
+    ]
+    settings.attempts = 2
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    agent = FakeAgent(settings, ask=False)
+    orchestrator = FakeOrchestratorAgent(settings)
+
+    await _drive(
+        settings,
+        store,
+        agent,
+        FakeGate(settings),
+        orchestrator=orchestrator,
+        quality_gate=_QualityGate([], [QualityOutcome(findings)]),
+    )
+
+    (report,) = [report for report in orchestrator.sent_reports if report]
+    titles = ("Findings for the tester", "Findings for the implementer")
+    starts = {title: report.index(title) for title in titles}
+    tester, implementer = (
+        report[start : min((s for s in starts.values() if s > start), default=len(report))]
+        for start in starts.values()
+    )
+    for text in ("tests/test_greeting.py", "tests/test_other.py"):
+        assert text in tester
+        assert text not in implementer
+    for text in ("src/demo/greeting.py", "src/demo/other.py"):
+        assert text in implementer
+        assert text not in tester
+    # Flagged code must not cross the views either.
+    assert "_source" not in tester
+    assert "_test(" not in implementer
+    assert not any(agent.sent_reports)
+
+
+async def test_a_failed_quality_gate_is_counted_and_escalates_at_the_limit(
+    settings: Settings,
+) -> None:
+    failed = QualityOutcome([_quality_finding("app.py", "too_complex")])
+    order: list[str] = []
+    orchestrator = FakeOrchestratorAgent(settings)
+    settings.attempts = 2
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+
+    run_id = await _drive(
+        settings,
+        store,
+        FakeAgent(settings, ask=False),
+        FakeGate(settings),
+        orchestrator=orchestrator,
+        quality_gate=_QualityGate(order, [failed, failed]),
+    )
+
+    assert order == ["quality", "quality"]
+    reports = [report for report in orchestrator.sent_reports if report]
+    assert len(reports) == 1
+    assert "too_complex" in reports[0]
+    (pending,) = await store.list_interrupts(run_id, InterruptStatus.PENDING)
+    assert pending.kind is InterruptKind.ESCALATION
+    assert pending.payload["choices"] == ["Continue", "Cancel"]
+    assert pending.payload["destructive"] == ["Cancel"]
+    assert "too_complex" in (pending.body or "")
+
+
+async def test_quality_and_checks_share_the_attempt_counter(settings: Settings) -> None:
+    failed = QualityOutcome([_quality_finding("app.py", "too_complex")])
+    order: list[str] = []
+    settings.checks = [CheckSpec(name="static", command="make lint")]
+    settings.attempts = 2
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+
+    run_id = await _drive(
+        settings,
+        store,
+        FakeAgent(settings, ask=False),
+        FakeGate(settings, fail_times=1),
+        quality_gate=_QualityGate(order, [failed, failed]),
+    )
+
+    # One failed check plus one failed quality round is the limit of two.
+    assert order == ["quality"]
+    (pending,) = await store.list_interrupts(run_id, InterruptStatus.PENDING)
+    assert pending.kind is InterruptKind.ESCALATION
+
+
+async def test_a_passing_quality_gate_reaches_tests_and_counts_nothing(
+    settings: Settings,
+) -> None:
+    order: list[str] = []
+    settings.checks = [
+        CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")
+    ]
+    settings.attempts = 2
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+
+    # The one failed test round stays below the limit only if passes are free.
+    run_id = await _drive(
+        settings,
+        store,
+        FakeAgent(settings, ask=False),
+        RecordingGate(settings, order, fail_stages={"prepush": 1}),
+        quality_gate=_QualityGate(order),
+    )
+
+    assert order == ["quality", "gate:prepush", "quality", "gate:prepush"]
+    finished = await store.get_run(run_id)
+    assert finished is not None
+    assert finished.status is RunStatus.SUCCEEDED
+    assert await store.list_interrupts(run_id, InterruptStatus.PENDING) == []
+
+
+async def test_verification_resume_runs_quality_before_tests(settings: Settings) -> None:
+    order: list[str] = []
+    quality = _QualityGate(order, [QualityOutcome([_quality_finding("app.py", "too_complex")])])
+    agent = FakeAgent(settings, ask=False)
+    settings.checks = [
+        CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")
+    ]
+    settings.attempts = 1
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings,
+            store,
+            EventRecorder(store, EventBus()),
+            agent,
+            checkpointer,
+            gate=RecordingGate(settings, order),
+            quality_gate=quality,
+        )
+        run = await store.create_run(RunCreate(task="Resume the quality gate"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+        assert await _answer(store, runner, run.id, "Cancel") is RunStatus.CANCELLED
+
+        order.clear()
+        rounds_before = len(agent.sent_runs)
+        events_before = len(await store.list_events(run.id))
+        await store.requeue_for_verification(run.id)
+        queued = await store.claim_next()
+        assert queued is not None
+        assert queued.resume_verify is True
+        await runner.execute(queued)
+
+    assert order == ["quality", "gate:prepush"]
+    assert len(agent.sent_runs) == rounds_before
+    resumed_events = (await store.list_events(run.id))[events_before:]
+    assert _gate_events(resumed_events, "quality")
+    finished = await store.get_run(run.id)
+    assert finished is not None
+    assert finished.status is RunStatus.SUCCEEDED
+
+
+async def test_the_complete_quality_report_is_kept_and_downloadable(
+    settings: Settings,
+) -> None:
+    failed = QualityOutcome(
+        [_quality_finding("app.py", f"marker_{i}_", line=i + 1) for i in range(2000)]
+    )
+    # The fixture is only meaningful if the bounded report really omits some.
+    assert not all(f"marker_{i}_" in failed.report for i in range(2000))
+    settings.attempts = 1
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings,
+            store,
+            EventRecorder(store, EventBus()),
+            FakeAgent(settings, ask=False),
+            checkpointer,
+            quality_gate=_QualityGate([], [failed]),
+        )
+        run = await store.create_run(RunCreate(task="Keep the report"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        after_failure = await _quality_report(settings, store, run.id)
+        assert await _answer(store, runner, run.id, "Continue") is RunStatus.SUCCEEDED
+
+    after_pass = await _quality_report(settings, store, run.id)
+    for response in (after_failure, after_pass):
+        assert response.status_code == 200
+        assert all(f"marker_{i}_" in response.text for i in range(2000))
+
+
+async def test_a_run_without_a_quality_report_answers_404(settings: Settings) -> None:
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    run = await store.create_run(RunCreate(task="Never gated"))
+
+    response = await _quality_report(settings, store, run.id)
+
+    assert response.status_code == 404
+
+
+async def test_a_quality_gate_that_cannot_run_asks_the_user_uncounted(
+    settings: Settings,
+) -> None:
+    broken = QualityOutcome([], unavailable=True, error="analyzer crashed")
+    gate = _QualityGate([], [broken, broken])
+    orchestrator = FakeOrchestratorAgent(settings)
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        runner = GraphRunner(
+            settings,
+            store,
+            EventRecorder(store, EventBus()),
+            FakeAgent(settings, ask=False),
+            checkpointer,
+            orchestrator=orchestrator,
+            quality_gate=gate,
+        )
+        run = await store.create_run(RunCreate(task="Add a helper"))
+        claimed = await store.claim_next()
+        assert claimed is not None
+        await runner.execute(claimed)
+
+        (pending,) = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        assert pending.kind.value == "escalation"
+        assert pending.payload["origin"] == "unavailable"
+        assert "analyzer crashed" in (pending.body or "")
+        state = await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
+        assert not state.values.get("attempts")
+
+        assert await _answer(store, runner, run.id, "Try again") is RunStatus.NEEDS_INPUT
+        assert await _answer(store, runner, run.id, "Try again") is RunStatus.SUCCEEDED
+        state = await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
+        assert not state.values.get("attempts")
+        assert not any(orchestrator.sent_reports)
 
 
 async def test_rebase_runs_before_both_gates_on_every_round(
@@ -3382,19 +3698,21 @@ async def test_an_implementer_rejection_routes_through_the_orchestrator(
             "commit",
             "rebase",
             "checks",
+            "quality",
             "tests",
             "implementation_reviewer",
         ]
         # The relay went through the orchestrator to the implementer's node,
         # and the amended commit moved through rebase and both gates before
         # the second judgment.
-        assert order[first + 1 : first + 8] == [
+        assert order[first + 1 : first + 9] == [
             "orchestrator",
             "implementer",
             "orchestrator",
             "commit",
             "rebase",
             "checks",
+            "quality",
             "tests",
         ]
         assert order.count("implementation_reviewer") == 2

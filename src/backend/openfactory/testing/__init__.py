@@ -19,7 +19,7 @@ from .agents import (
     FakeTesterAgent,
     malformed_result,
 )
-from .gate import FakeGate
+from .gate import FakeGate, FakeQualityGate
 from .repos import FixtureRepoProvider
 from .trackers import FakeIssueTracker
 
@@ -31,6 +31,7 @@ __all__ = [
     "FakeOrchestratorAgent",
     "FakePlanReviewerAgent",
     "FakePlannerAgent",
+    "FakeQualityGate",
     "FakeTesterAgent",
     "FixtureRepoProvider",
     "install_test_factory",

@@ -20,6 +20,7 @@ from ..checks import GateRunner, get_gate_runner
 from ..config import Settings
 from ..events import EventRecorder
 from ..models import InterruptKind, Run, RunStatus, RunWorkflow
+from ..quality import QualityGate, get_quality_gate
 from ..sandbox import remove_run_containers
 from ..store import Store
 from .graph import GraphDeps, RunCancelled, build_graph
@@ -43,6 +44,7 @@ class GraphRunner:
         implementation_reviewer: AgentRunner | None = None,
         settings_loader: Callable[[], Awaitable[Settings]] | None = None,
         plan_reviewer: AgentRunner | None = None,
+        quality_gate: QualityGate | None = None,
     ) -> None:
         self.settings = settings
         self.settings_loader = settings_loader
@@ -71,6 +73,7 @@ class GraphRunner:
             settings, store=store, agent=AgentRole.PLAN_REVIEWER
         )
         self.gate = gate or get_gate_runner(settings)
+        self.quality_gate = quality_gate or get_quality_gate(settings)
         self.checkpointer = checkpointer
         self.graph, self.plan_graph, self.graphs = self._build_graphs(settings)
 
@@ -85,6 +88,7 @@ class GraphRunner:
                 tester=self.tester,
                 implementation_reviewer=self.implementation_reviewer,
                 gate=self.gate,
+                quality_gate=self.quality_gate,
             ),
             self.checkpointer,
         )

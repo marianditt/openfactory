@@ -41,6 +41,7 @@ export interface EscalationPayload {
   origin:
     | "checks"
     | "tests"
+    | "quality"
     | "unavailable"
     | "implementation_reviewer"
     | "plan_reviewer"

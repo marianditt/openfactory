@@ -13,6 +13,27 @@ from pathlib import Path
 from ..checks import CheckResult, GateOutcome
 from ..config import Settings
 from ..models import CheckSpec
+from ..quality import QualityOutcome
+
+
+class FakeQualityGate:
+    """A quality gate that needs no analyzers and finds nothing."""
+
+    def __init__(self, settings: Settings) -> None:
+        if not settings.testing:
+            raise RuntimeError(
+                "FakeQualityGate belongs to the test factory; set Settings(testing=True) "
+                "in tests instead of production configuration."
+            )
+
+    async def run(
+        self,
+        workspace: Path,  # noqa: ARG002 - interface signature
+        *,
+        run_id: str,  # noqa: ARG002 - interface signature
+        emit,  # noqa: ARG002 - interface signature
+    ) -> QualityOutcome:
+        return QualityOutcome(findings=[])
 
 
 class FakeGate:

@@ -4,7 +4,7 @@ STATE_DIR ?= .openfactory
 COMPOSE ?= env OPENFACTORY_STATE_DIR=$(abspath $(STATE_DIR)) docker compose -f $(if $(wildcard $(STATE_DIR)/compose.yaml),$(STATE_DIR)/compose.yaml,compose.yaml) --project-directory .
 CLI ?= ./bin/openfactory
 
-.PHONY: help install cli dev-backend dev-cockpit agent-image gate-image sandbox-images up down logs test test-cli test-tool test-cockpit lint demo smoke sandbox-check reset status doctor
+.PHONY: help install cli dev-backend dev-cockpit agent-image gate-image quality-image sandbox-images up down logs test test-cli test-tool test-cockpit lint demo smoke sandbox-check reset status doctor
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -28,7 +28,10 @@ agent-image: ## Build the agents' minimal sandbox image
 gate-image: ## Build the checks (gate) toolchain sandbox image
 	docker build -t $${OPENFACTORY_CHECKS_IMAGE:-openfactory-gate:dev} docker/checks
 
-sandbox-images: agent-image gate-image ## Build both sandbox images
+quality-image: ## Build the quality gate's analyzer image
+	docker build -t $${OPENFACTORY_QUALITY_IMAGE:-openfactory-quality:dev} -f docker/quality/Dockerfile src/backend
+
+sandbox-images: agent-image gate-image quality-image ## Build the sandbox images
 
 up: cli ## Start the full stack (dev: builds from the checkout via the CLI)
 	$(CLI) up

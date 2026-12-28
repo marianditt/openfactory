@@ -25,6 +25,7 @@ import {
   FilePlus2,
   Flag,
   FlaskConical,
+  Gauge,
   GitBranch,
   GitCommitHorizontal,
   GitMerge,
@@ -61,6 +62,7 @@ const ICONS: Record<string, LucideIcon> = {
   commit: GitCommitHorizontal,
   rebase: GitBranch,
   checks: ShieldCheck,
+  quality: Gauge,
   escalation: ShieldAlert,
   tests: FlaskConical,
   // The implementation reviewer: a bot judges the diff before anything publishes.
