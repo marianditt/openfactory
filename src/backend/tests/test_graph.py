@@ -1,4 +1,5 @@
 import asyncio
+import re
 import subprocess
 from pathlib import Path
 
@@ -353,6 +354,33 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
             "prepare", "orchestrator", "tester", "clarify", "implementer", "commit", "rebase",
             "checks", "tests", "done",
         } <= phases
+
+
+@pytest.mark.parametrize(
+    "expected",
+    ["Routing round", "Writing tests", "Running checks (1)", "Running tests (1)"],
+)
+async def test_phases_are_announced_in_consistent_wording(
+    settings: Settings, expected: str
+) -> None:
+    settings.checks = [
+        CheckSpec(name="static", command="make lint"),
+        CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush"),
+    ]
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    await store.init()
+
+    run_id = await _drive(
+        settings,
+        store,
+        FakeAgent(settings, ask=False),
+        FakeGate(settings),
+        orchestrator=FakeOrchestratorAgent(settings),
+        tester=FakeTesterAgent(settings),
+    )
+
+    assert expected in [event.message for event in await store.list_events(run_id)]
 
 
 async def test_the_orchestrator_brief_reaches_each_delegate(settings: Settings) -> None:
@@ -884,6 +912,7 @@ async def test_an_implementer_change_at_a_test_path_escalates(
         }
         assert phases == {"prepare", "orchestrator", "tester", "implementer", "escalation"}
         assert "commit" not in phases
+        assert "Changes refused: outside implementer view" in [e.message for e in events]
 
 
 async def test_a_rogue_write_before_a_question_escalates_too(
@@ -1880,6 +1909,9 @@ async def test_cancelled_escalation_can_resume_verification(settings: Settings) 
         events = await store.list_events(run.id)
         types = [e.type for e in events]
         assert "run.resumed_verification" in types
+        assert "Resuming verification: rebasing and rerunning checks" in [
+            e.message for e in events
+        ]
 
 
 async def test_resume_verification_failure_escalates_immediately(settings: Settings) -> None:
@@ -2509,7 +2541,7 @@ async def test_cancel_interrupts_a_run_stuck_inside_a_node(settings: Settings) -
         # never checkpointed, is gone with the run.
         assert agent.closed_runs == [run.id]
         messages = [event.message for event in await store.list_events(run.id)]
-        assert "Cancellation requested; stopping the run." in messages
+        assert "Cancellation requested; stopping run" in messages
 
 
 async def test_cancel_wins_over_a_pending_question(settings: Settings) -> None:
@@ -2684,8 +2716,14 @@ async def test_rebase_conflict_in_a_fix_round_resolves_before_checks(
     # Conflicts produce no human interrupt — the run simply finished.
     assert await store.list_interrupts(run_id, InterruptStatus.PENDING) == []
     messages = [event.message or "" for event in await store.list_events(run_id)]
-    assert any("stopped with 1 conflict(s)" in message for message in messages)
-    assert any("conflicts were resolved" in message for message in messages)
+    stopped = re.compile(
+        r"Rebase onto \S+ stopped with 1 conflict\(s\); "
+        r"delegating resolution \(attempt \d of 3\)"
+    )
+    assert any(stopped.fullmatch(message) for message in messages)
+    assert "Resolved rebase conflicts" in messages
+    assert "Already on latest base" in messages
+    assert not any("conflicts were resolved" in message for message in messages)
 
 
 async def test_test_stage_rebase_conflict_resolves_before_push(
@@ -3031,7 +3069,8 @@ async def test_checks_stage_rebase_move_is_reflected_in_the_diff(
     old_base = prepare.data["base_sha"]
     assert finished.base_sha != old_base
     messages = [event.message or "" for event in events]
-    assert any("The base moved to" in message for message in messages)
+    assert "Rebased onto latest base" in messages
+    assert not any("The base moved" in message for message in messages)
 
     workspace = settings.workspaces_dir / run_id
     # The API diff is computed from the stored base: the upstream file is now
@@ -3104,7 +3143,7 @@ async def test_test_rebase_rewrite_refreshes_the_commit(
     assert finished.commit_sha != stale
     assert finished.base_sha == provider.saw["base"]
     messages = [event.message or "" for event in events]
-    assert any("rewrote the run commit" in message for message in messages)
+    assert not any("rewrote the run commit" in message for message in messages)
 
     # The committed diff metadata was recomputed against the moved base: the
     # upstream file is part of the base, not part of the run.

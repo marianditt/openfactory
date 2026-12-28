@@ -391,8 +391,10 @@ async def test_docker_gate_runs_setup_once_before_checks(tmp_path: Path) -> None
     assert target == "/home/agent"
     assert all(call["volumes"] == [(home, target)] for call in sandbox.calls)
     assert not Path(home).exists()
-    assert any("Running checks setup" in str(item) for item in emitted)
-    assert any("Setup finished." in str(item) for item in emitted)
+    messages = [_message(item) for item in emitted]
+    assert messages.index("Running check: setup") < messages.index("Check passed: setup")
+    assert "Running checks setup" not in messages
+    assert "Setup finished." not in messages
 
 
 async def test_docker_gate_setup_failure_skips_checks(tmp_path: Path) -> None:
@@ -404,9 +406,10 @@ async def test_docker_gate_setup_failure_skips_checks(tmp_path: Path) -> None:
     gate = DockerGate(settings, sandbox=sandbox)
     workspace = tmp_path / "ws"
     workspace.mkdir()
+    emitted: list[tuple] = []
 
-    async def emit(*args, **kwargs):  # noqa: ARG001
-        return None
+    async def emit(*args, **kwargs):
+        emitted.append((args, kwargs))
 
     outcome = await gate.run(
         workspace,
@@ -424,6 +427,92 @@ async def test_docker_gate_setup_failure_skips_checks(tmp_path: Path) -> None:
     assert [call["command"] for call in sandbox.calls] == [
         ["bash", "-c", _RUN_CHECK, "check", "make install"],
     ]
+    messages = [_message(item) for item in emitted]
+    assert "Check failed: setup" in messages
+    assert "Setup failed; checks were not run." not in messages
+
+
+def _message(item: tuple) -> str | None:
+    args, kwargs = item
+    return args[1] if len(args) > 1 else kwargs.get("message")
+
+
+def _progress(item: tuple) -> dict:
+    args, kwargs = item
+    data = args[2] if len(args) > 2 else kwargs.get("data")
+    return data if data and data.get("kind") == "progress" else {}
+
+
+@pytest.mark.parametrize(
+    ("returncode", "state", "final"),
+    [(0, "passed", "Check passed: lint"), (1, "failed", "Check failed: lint")],
+)
+async def test_a_check_reports_its_progress(
+    tmp_path: Path, returncode: int, state: str, final: str
+) -> None:
+    settings = _settings(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    sandbox = _RecordingSandbox(settings, [SandboxResult(returncode, "", "", [])])
+    emitted: list[tuple] = []
+
+    async def emit(*args, **kwargs):
+        emitted.append((args, kwargs))
+
+    await DockerGate(settings, sandbox=sandbox).run(
+        workspace, [CheckSpec(name="lint", command="x")], run_id="run_x", emit=emit
+    )
+
+    # Project-tools preparation is a step of its own; only the check's count here.
+    steps = [
+        (_message(i), _progress(i).get("state"))
+        for i in emitted
+        if _progress(i).get("check") == "lint"
+    ]
+    assert steps == [("Running check: lint", "running"), (final, state)]
+
+
+@pytest.mark.parametrize(
+    ("returncode", "final"),
+    [(0, "Prepared project tools"), (1, "Failed to prepare project tools")],
+)
+async def test_tool_installation_reports_its_progress(
+    tmp_path: Path, returncode: int, final: str
+) -> None:
+    settings = _settings(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "mise.toml").write_text('[tools]\nnode = "24"\n', encoding="utf-8")
+    sandbox = _RecordingSandbox(settings, [SandboxResult(0, "", "", [])])
+    sandbox.install_result = SandboxResult(returncode, "", "", [])
+    emitted: list[tuple] = []
+
+    async def emit(*args, **kwargs):
+        emitted.append((args, kwargs))
+
+    await DockerGate(settings, sandbox=sandbox).run(
+        workspace, [CheckSpec(name="lint", command="x")], run_id="run_x", emit=emit
+    )
+
+    messages = [_message(item) for item in emitted]
+    assert messages.index("Preparing project tools") < messages.index(final)
+
+
+@pytest.mark.parametrize("command", [None, "make lint"])
+async def test_gate_progress_event_shape(tmp_path: Path, command: str | None) -> None:
+    emitted: list[tuple] = []
+
+    async def emit(*args, **kwargs):
+        emitted.append((args, kwargs))
+
+    gate = DockerGate(_settings(tmp_path), sandbox=None)
+    await gate._emit_state(emit, "lint", "running", command=command)
+
+    ((args, kwargs),) = emitted
+    assert (args[0] if args else kwargs["kind"]) == "log"
+    data = _progress(emitted[0])
+    assert (data["stream"], data["check"], data["state"]) == ("checks", "lint", "running")
+    assert data.get("command") == command
 
 
 async def test_gate_pollution_dies_with_the_copy(tmp_path: Path) -> None:

@@ -166,7 +166,7 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
     async def interview(state: RunState) -> RunState:
         """One interview round: a question, or the plan proposal."""
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Refining the idea", {"phase": "interview"})
+        await emit(run_id, "phase.started", "Refining idea", {"phase": "interview"})
 
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
