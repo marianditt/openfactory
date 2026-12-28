@@ -22,12 +22,13 @@ export function IssuePicker({
   pending: boolean;
   onPick: (issue: IssueInfo) => void;
 }) {
-  const open = issues.data ?? [];
+  // Newest first: issue numbers rise with creation.
+  const open = [...(issues.data ?? [])].sort((a, b) => b.number - a.number);
   const [asking, setAsking] = useState<IssueInfo | null>(null);
 
   return (
     <div>
-      <p className="mb-2 text-xs leading-relaxed text-ink-faint">
+      <p className="mb-2 text-[13px] leading-relaxed text-ink-faint">
         Your agents work on the issue you pick. Nothing is merged without your review.
       </p>
 
@@ -52,7 +53,7 @@ export function IssuePicker({
       )}
 
       {issues.isSuccess && open.length > 0 && (
-        <div className="max-h-64 space-y-1.5 overflow-y-auto pr-0.5">
+        <div className="max-h-[55dvh] space-y-2 overflow-y-auto pr-0.5 sm:max-h-80">
           {open.map((issue) => (
             <div key={issue.number} className="group relative">
               <button
@@ -60,13 +61,14 @@ export function IssuePicker({
                 disabled={pending}
                 onClick={() => setAsking(issue)}
                 className={cn(
-                  "flex w-full items-start gap-2.5 rounded-xl border border-midnight-700/50 bg-midnight-900/40 px-3 py-2.5 pr-9 text-left transition",
+                  "flex min-h-14 w-full items-start gap-2.5 rounded-xl border border-midnight-700/50 bg-midnight-900/40 px-3 py-2.5 text-left transition",
+                  issue.url && "pr-12",
                   pending ? "opacity-60" : "hover:border-glow/40 hover:bg-midnight-850/70",
                 )}
               >
-                <CircleDot className="mt-0.5 h-3.5 w-3.5 shrink-0 text-glow-soft" />
+                <CircleDot className="mt-0.5 h-4 w-4 shrink-0 text-glow-soft" />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[12.5px] leading-snug text-ink-muted group-hover:text-ink">
+                  <span className="line-clamp-2 break-words text-sm leading-snug text-ink-muted group-hover:text-ink">
                     {issue.title}
                   </span>
                   <span className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-ink-faint">
@@ -88,9 +90,10 @@ export function IssuePicker({
                   target="_blank"
                   rel="noreferrer"
                   title="Open the issue on GitHub"
-                  className="absolute right-2.5 top-2.5 rounded-md p-1 text-ink-faint opacity-0 transition hover:text-ink-muted focus-visible:opacity-100 group-hover:opacity-100"
+                  aria-label={`Open issue #${issue.number} on GitHub`}
+                  className="absolute right-1 top-1 flex h-11 w-11 items-center justify-center rounded-md text-ink-faint transition hover:text-ink-muted"
                 >
-                  <ExternalLink className="h-3 w-3" />
+                  <ExternalLink className="h-4 w-4" />
                 </a>
               )}
             </div>

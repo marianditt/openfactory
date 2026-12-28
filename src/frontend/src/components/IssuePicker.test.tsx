@@ -54,6 +54,23 @@ describe("IssuePicker", () => {
     expect(screen.getByText("api")).toBeTruthy();
   });
 
+  it("lists the highest issue number first, whatever order they arrive in", () => {
+    renderPicker(
+      aQuery({
+        isSuccess: true,
+        data: [
+          anIssue({ number: 12, title: "Backlog item b" }),
+          anIssue({ number: 101, title: "Backlog item c" }),
+          anIssue({ number: 3, title: "Backlog item a" }),
+        ],
+      }),
+    );
+
+    const rows = screen.getAllByRole("button", { name: /Backlog item/ });
+
+    expect(rows.map((row) => row.textContent?.match(/#(\d+)/)?.[1])).toEqual(["101", "12", "3"]);
+  });
+
   it("asks before an issue starts a run", () => {
     const onPick = vi.fn();
     const issue = anIssue();

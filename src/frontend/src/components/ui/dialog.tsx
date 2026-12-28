@@ -39,7 +39,7 @@ export function Dialog({
           type="button"
           onClick={onClose}
           aria-label="Close"
-          className="rounded-md p-1 text-ink-faint transition hover:text-ink"
+          className="-my-2 -mr-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-ink-faint transition hover:text-ink sm:m-0 sm:h-6 sm:w-6"
         >
           <X className="h-4 w-4" />
         </button>
@@ -69,12 +69,13 @@ export function ConfirmDialog({
     <Dialog title={title} onClose={onClose}>
       <div className="text-[13px] leading-relaxed text-ink-muted">{children}</div>
       <div className="mt-4 flex justify-end gap-2">
-        <Button variant="ghost" size="sm" onClick={onClose}>
+        <Button variant="ghost" size="sm" className="h-11 sm:h-8" onClick={onClose}>
           Cancel
         </Button>
         <Button
           variant={variant}
           size="sm"
+          className="h-11 min-w-24 sm:h-8 sm:min-w-0"
           onClick={() => {
             onConfirm();
             onClose();
