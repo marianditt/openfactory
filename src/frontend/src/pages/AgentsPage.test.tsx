@@ -138,28 +138,82 @@ describe("AgentsPage skill copy button", () => {
     await actAndFlush(() => write.reject(new Error("denied")));
 
     expect(screen.queryByText("Copied")).toBeNull();
-    expect(within(node).getByRole("button", { name: "Copy skill" })).toBeTruthy();
+    expect(within(node).getByRole("button", { name: "Copy skill" }).textContent?.trim()).toBe("Copy");
   });
 
-  it("returns to Copy 1200 ms after each successful copy", async () => {
+  /** One agent's copy button, looked up by the accessible name it has now. */
+  function copyButton(agent: string) {
+    const { node } = skillSection(agent);
+    return (name: "Copy skill" | "Copied") => within(node).getByRole("button", { name });
+  }
+
+  const press = (button: HTMLElement) => actAndFlush(() => fireEvent.click(button));
+  const elapse = (ms: number) => actAndFlush(() => vi.advanceTimersByTime(ms));
+
+  it("returns to Copy exactly 2000 ms after each press", async () => {
     await openPage();
-    const { node } = skillSection("coder");
-    const button = (name: string) => within(node).getByRole("button", { name });
+    const button = copyButton("coder");
     // Only once the page has loaded: waiting for it needs real timers.
     vi.useFakeTimers();
 
     expect(button("Copy skill").textContent?.trim()).toBe("Copy");
 
     for (const copy of [1, 2]) {
-      await actAndFlush(() => fireEvent.click(button("Copy skill")));
+      await press(button("Copy skill"));
       expect(writeText.mock.calls).toEqual(Array(copy).fill([AGENTS[1].skill]));
       expect(button("Copied").textContent?.trim()).toBe("Copied");
 
-      await actAndFlush(() => vi.advanceTimersByTime(1199));
+      await elapse(1999);
       expect(button("Copied").textContent?.trim()).toBe("Copied");
 
-      await actAndFlush(() => vi.advanceTimersByTime(1));
+      await elapse(1);
       expect(button("Copy skill").textContent?.trim()).toBe("Copy");
     }
+  });
+
+  it("restarts the 2000 ms window on a second press while Copied", async () => {
+    await openPage();
+    const button = copyButton("coder");
+    vi.useFakeTimers();
+
+    await press(button("Copy skill"));
+    await elapse(1500);
+    await press(button("Copied"));
+    expect(writeText.mock.calls).toEqual(Array(2).fill([AGENTS[1].skill]));
+
+    // The first press's deadline: its timer must no longer reset the button.
+    await elapse(500);
+    expect(button("Copied").textContent?.trim()).toBe("Copied");
+
+    await elapse(1499);
+    expect(button("Copied").textContent?.trim()).toBe("Copied");
+
+    await elapse(1);
+    expect(button("Copy skill").textContent?.trim()).toBe("Copy");
+  });
+
+  it("times each agent's button independently", async () => {
+    await openPage();
+    const coder = copyButton("coder");
+    const planner = copyButton("planner");
+    vi.useFakeTimers();
+
+    await press(coder("Copy skill"));
+    await elapse(1500);
+    await press(planner("Copy skill"));
+
+    await elapse(499);
+    expect(coder("Copied").textContent?.trim()).toBe("Copied");
+    expect(planner("Copied").textContent?.trim()).toBe("Copied");
+
+    await elapse(1);
+    expect(coder("Copy skill").textContent?.trim()).toBe("Copy");
+    expect(planner("Copied").textContent?.trim()).toBe("Copied");
+
+    await elapse(1499);
+    expect(planner("Copied").textContent?.trim()).toBe("Copied");
+
+    await elapse(1);
+    expect(planner("Copy skill").textContent?.trim()).toBe("Copy");
   });
 });

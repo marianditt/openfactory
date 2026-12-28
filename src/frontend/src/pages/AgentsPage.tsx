@@ -12,6 +12,7 @@ function CopySkillButton({ skill }: { skill: string }) {
 
   const resetTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const mounted = useRef(true);
+  const latestPress = useRef(0);
 
   useEffect(() => {
     mounted.current = true;
@@ -22,17 +23,22 @@ function CopySkillButton({ skill }: { skill: string }) {
   }, []);
 
   async function copy() {
+    const press = ++latestPress.current;
+    // The window is counted from the press, so a slow write cannot extend it.
+    clearTimeout(resetTimer.current);
+    resetTimer.current = setTimeout(() => {
+      latestPress.current++; // a write still pending is too late to show "Copied"
+      setCopied(false);
+    }, 2000);
     let succeeded = true;
     try {
       await navigator.clipboard.writeText(skill);
     } catch {
       succeeded = false;
     }
-    // The write can settle after unmount: no state update or new timer then.
-    if (!mounted.current) return;
-    clearTimeout(resetTimer.current);
+    // No state update after unmount, after the window closed, or from a superseded press.
+    if (!mounted.current || press !== latestPress.current) return;
     setCopied(succeeded);
-    if (succeeded) resetTimer.current = setTimeout(() => setCopied(false), 1200);
   }
 
   const Icon = copied ? Check : Copy;
