@@ -140,6 +140,7 @@ class Manifest(BaseModel):
             "orchestrator": AgentConfig(),
             "tester": AgentConfig(),
             "reviewer": AgentConfig(),
+            "plan_reviewer": AgentConfig(),
         }
     )
     plugins: PluginsConfig = Field(default_factory=PluginsConfig)
@@ -160,7 +161,7 @@ class Manifest(BaseModel):
         # A manifest written before an agent existed still gets its entry so
         # the cockpit lists it. Old manifests may carry a `skill` key per
         # agent; it is ignored (skills are factory-owned built-ins now).
-        for name in ("planner", "orchestrator", "tester", "reviewer"):
+        for name in ("planner", "orchestrator", "tester", "reviewer", "plan_reviewer"):
             upgraded.setdefault(name, {})
         return {**data, "agents": upgraded}
 

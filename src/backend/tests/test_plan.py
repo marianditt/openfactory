@@ -1,5 +1,6 @@
 """The plan workflow: interview, confirm, file issues on the tracker."""
 
+import re
 from pathlib import Path
 
 import httpx
@@ -24,6 +25,7 @@ from openfactory.testing import (
     FakeAgent,
     FakeIssueTracker,
     FakePlannerAgent,
+    FakePlanReviewerAgent,
     FixtureRepoProvider,
 )
 
@@ -32,6 +34,20 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 register_repo_provider("fixture", FixtureRepoProvider)
 register_issue_tracker("fake", FakeIssueTracker)
+
+
+class ConventionalPlanner(FakePlannerAgent):
+    """The fake planner, its items guaranteed to carry acceptance criteria."""
+
+    async def send(self, *, request, emit):
+        result = await super().send(request=request, emit=emit)
+        if result.status == "done" and result.payload.proposal is not None:
+            for item in result.payload.proposal.items:
+                if "Acceptance criteria:" not in item.contribution:
+                    item.contribution += (
+                        f"\n\nAcceptance criteria:\n- {item.title} is covered by a test"
+                    )
+        return result
 
 
 @pytest.fixture
@@ -92,9 +108,15 @@ async def test_plan_run_interviews_then_files_issues(settings: Settings) -> None
     recorder = EventRecorder(store, EventBus())
 
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        planner = FakePlannerAgent(settings)
+        planner = ConventionalPlanner(settings)
         runner = GraphRunner(
-            settings, store, recorder, FakeAgent(settings), checkpointer, planner=planner
+            settings,
+            store,
+            recorder,
+            FakeAgent(settings),
+            checkpointer,
+            planner=planner,
+            plan_reviewer=FakePlanReviewerAgent(settings),
         )
 
         run = await store.create_run(
@@ -133,17 +155,24 @@ async def test_plan_run_interviews_then_files_issues(settings: Settings) -> None
         first = FakeIssueTracker.filed[0]
         assert first["label"] == "Reporting for the demo app"
         # The body: the plan as the introduction, the contribution as the
-        # in-scope section, and every other step fenced out.
-        assert "## Plan: Reporting for the demo app" in first["body"]
+        # scope section, and every other step fenced out.
+        assert re.search(r"(?m)^## Plan\b", first["body"])
         assert "1. Add the report module." in first["body"]
         assert "2. Cover the report module with a test." in first["body"]
-        assert "## In scope" in first["body"]
+        assert re.search(r"(?m)^## Scope\b", first["body"])
         assert "describe()" in first["body"]
         assert "## Out of scope" in first["body"]
         assert "step 1 of the plan" in first["body"]
         second = FakeIssueTracker.filed[1]
         assert "step 2 of the plan" in second["body"]
         assert len(finished.issue_links) == 2
+        # The human confirmed exactly what was filed, in the same order.
+        assert [issue["title"] for issue in decision["issues"]] == [
+            link.title for link in finished.issue_links
+        ]
+        assert [issue["body"] for issue in decision["issues"]] == [
+            issue["body"] for issue in FakeIssueTracker.filed
+        ]
         assert finished.issue_links[0].title == "Add the report module"
         assert finished.issue_links[0].label == "Reporting for the demo app"
         assert finished.issue_links[0].url
@@ -178,7 +207,8 @@ async def test_plan_run_reports_label_warning_without_failing(settings: Settings
             recorder,
             FakeAgent(settings),
             checkpointer,
-            planner=FakePlannerAgent(settings),
+            planner=ConventionalPlanner(settings),
+            plan_reviewer=FakePlanReviewerAgent(settings),
         )
         run = await store.create_run(
             RunCreate(task="A reporting feature", workflow=RunWorkflow.PLAN)
@@ -207,9 +237,15 @@ async def test_plan_run_revision_loop_closes_only_on_confirmation(
     recorder = EventRecorder(store, EventBus())
 
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        planner = FakePlannerAgent(settings)
+        planner = ConventionalPlanner(settings)
         runner = GraphRunner(
-            settings, store, recorder, FakeAgent(settings), checkpointer, planner=planner
+            settings,
+            store,
+            recorder,
+            FakeAgent(settings),
+            checkpointer,
+            planner=planner,
+            plan_reviewer=FakePlanReviewerAgent(settings),
         )
 
         run = await store.create_run(
@@ -280,9 +316,15 @@ async def test_partial_tracker_failure_keeps_the_filed_links(settings: Settings)
 
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
         # The planner proposes without interviewing, so the only pause is confirm.
-        planner = FakePlannerAgent(settings, ask=False)
+        planner = ConventionalPlanner(settings, ask=False)
         runner = GraphRunner(
-            settings, store, recorder, FakeAgent(settings), checkpointer, planner=planner
+            settings,
+            store,
+            recorder,
+            FakeAgent(settings),
+            checkpointer,
+            planner=planner,
+            plan_reviewer=FakePlanReviewerAgent(settings),
         )
         run = await store.create_run(
             RunCreate(task="A reporting feature", workflow=RunWorkflow.PLAN)

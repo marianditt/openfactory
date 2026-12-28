@@ -29,7 +29,13 @@ from typing import Annotated, Literal, Protocol
 from pydantic import BaseModel, Field
 
 from ..config import Settings
-from ..models import CheckSpec, DelegateDecision, PlanProposal, ReviewFeedback
+from ..models import (
+    CheckSpec,
+    DelegateDecision,
+    PlanProposal,
+    PlanReviewFeedback,
+    ReviewFeedback,
+)
 
 EmitFn = Callable[..., Awaitable[None]]
 
@@ -49,6 +55,7 @@ class AgentRole(StrEnum):
     ORCHESTRATOR = "orchestrator"
     TESTER = "tester"
     REVIEWER = "reviewer"
+    PLAN_REVIEWER = "plan_reviewer"
 
 
 class Blocked(BaseModel):
@@ -118,6 +125,9 @@ class AgentSend(BaseModel):
     # round the orchestrator receives, and one no other role may see.
     delegate_result: DelegateResult | None = None
     diff: str | None = None
+    # Plan reviewer: the proposal to judge, and what the human said so far.
+    proposal: PlanProposal | None = None
+    interview: list[str] = Field(default_factory=list)
     # The commands that judge the change. The implementer never learns them:
     # it works to the brief, not to its measurement.
     checks: list[CheckSpec] = Field(default_factory=list)
@@ -136,28 +146,33 @@ class AgentSend(BaseModel):
         """The view of this input allowed to cross into `role`'s session."""
         if role == AgentRole.ORCHESTRATOR:
             return self
-        if role == AgentRole.REVIEWER:
-            return self.model_copy(
-                update={
-                    "check_report": None,
-                    "conflict_report": None,
-                    "brief": None,
-                    "review_feedback": None,
-                    "delegate_result": None,
-                }
-            )
+        if role in (AgentRole.REVIEWER, AgentRole.PLAN_REVIEWER):
+            update: dict = {
+                "check_report": None,
+                "conflict_report": None,
+                "brief": None,
+                "review_feedback": None,
+                "delegate_result": None,
+            }
+            if role == AgentRole.REVIEWER:
+                update |= {"proposal": None, "interview": []}
+            return self.model_copy(update=update)
         # Delegates (tester, implementer) and the planner receive only the
         # relayed brief and their clarification answer — never raw reports
         # and never another delegate's result. The tester also learns how its
-        # tests are run.
+        # tests are run, and the planner the plan reviewer's feedback.
         return self.model_copy(
             update={
                 "checks": self.checks if role == AgentRole.TESTER else [],
                 "check_report": None,
                 "conflict_report": None,
-                "review_feedback": None,
+                "review_feedback": (
+                    self.review_feedback if role == AgentRole.PLANNER else None
+                ),
                 "delegate_result": None,
                 "diff": None,
+                "proposal": None,
+                "interview": [],
             }
         )
 
@@ -176,9 +191,10 @@ class AgentResultDone(BaseModel):
     changed_files: list[str] = Field(default_factory=list)
     # Orchestrator: a validated `DelegateDecision` (role + brief).
     delegate: DelegateDecision | None = None
-    # Reviewer: a binary verdict and, on rejection, shaped feedback.
+    # Reviewer and plan reviewer: a binary verdict and, on rejection, the
+    # role's shaped feedback.
     approved: bool | None = None
-    feedback: ReviewFeedback | None = None
+    feedback: ReviewFeedback | PlanReviewFeedback | None = None
     # Planner: a validated `PlanProposal` (goal_title, plan, items).
     proposal: PlanProposal | None = None
 
@@ -186,10 +202,13 @@ class AgentResultDone(BaseModel):
         """The role's done payload is complete and internally consistent."""
         if self.agent == AgentRole.ORCHESTRATOR:
             return self.delegate is not None
-        if self.agent == AgentRole.REVIEWER:
+        if self.agent in (AgentRole.REVIEWER, AgentRole.PLAN_REVIEWER):
             if self.approved is None:
                 return False
-            return self.approved or self.feedback is not None
+            shape = (
+                ReviewFeedback if self.agent == AgentRole.REVIEWER else PlanReviewFeedback
+            )
+            return self.approved or isinstance(self.feedback, shape)
         if self.agent == AgentRole.PLANNER:
             return self.proposal is not None
         return True
@@ -256,6 +275,7 @@ def get_agent_runner(
             FakeAgent,
             FakeOrchestratorAgent,
             FakePlannerAgent,
+            FakePlanReviewerAgent,
             FakeReviewerAgent,
             FakeTesterAgent,
         )
@@ -268,6 +288,8 @@ def get_agent_runner(
             return FakeTesterAgent(settings)
         if agent == AgentRole.REVIEWER:
             return FakeReviewerAgent(settings)
+        if agent == AgentRole.PLAN_REVIEWER:
+            return FakePlanReviewerAgent(settings)
         return FakeAgent(settings, agent=agent)
 
     from .runner import SandboxedAgent

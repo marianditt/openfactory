@@ -170,6 +170,8 @@ describe("PhaseGraph", () => {
       "Prepare",
       "Interview",
       "Clarify",
+      "Plan review",
+      "Escalation",
       "Confirm",
       "File",
       "Done",
@@ -177,7 +179,7 @@ describe("PhaseGraph", () => {
     // the interview is the focused phase: open, with its transitions
     expect(screen.getByRole("button", { name: /^Interview — running/ }).getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByText("the planner refines the idea with you")).toBeTruthy();
-    expect(screen.getByText("plan proposed → Confirm")).toBeTruthy();
+    expect(screen.getByText("plan proposed → Plan review")).toBeTruthy();
     expect(screen.getByText("planner asks → Clarify")).toBeTruthy();
   });
 

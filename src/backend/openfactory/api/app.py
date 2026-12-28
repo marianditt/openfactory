@@ -116,13 +116,14 @@ async def lifespan(app: FastAPI):
     )
     bus = EventBus()
     recorder = EventRecorder(store, bus)
-    # One wiring path for all five roles: each role's runner comes from the
+    # One wiring path for all six roles: each role's runner comes from the
     # same factory with its own per-agent model override and test double.
     agent = get_agent_runner(settings, store=store, agent="implementer")
     planner = get_agent_runner(settings, store=store, agent="planner")
     orchestrator = get_agent_runner(settings, store=store, agent="orchestrator")
     tester = get_agent_runner(settings, store=store, agent="tester")
     reviewer = get_agent_runner(settings, store=store, agent="reviewer")
+    plan_reviewer = get_agent_runner(settings, store=store, agent="plan_reviewer")
 
     # The agents' only way out; the test factory's agents need none.
     proxy = None if settings.testing else await egress.serve()
@@ -137,6 +138,7 @@ async def lifespan(app: FastAPI):
             orchestrator=orchestrator,
             tester=tester,
             reviewer=reviewer,
+            plan_reviewer=plan_reviewer,
             settings_loader=settings_loader,
         )
         worker = Worker(

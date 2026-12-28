@@ -88,7 +88,14 @@ def test_agent_entries_roundtrip_and_backfill_every_agent(tmp_path: Path) -> Non
     # given a default manifest: one entry per factory agent. Skills are
     # factory-owned built-ins now; the manifest carries no skill bodies and
     # no skills directory exists anywhere.
-    every_agent = {"implementer", "planner", "orchestrator", "tester", "reviewer"}
+    every_agent = {
+        "implementer",
+        "planner",
+        "plan_reviewer",
+        "orchestrator",
+        "tester",
+        "reviewer",
+    }
     manifest = Manifest()
     assert set(manifest.agents) == every_agent
 

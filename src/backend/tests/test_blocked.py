@@ -19,6 +19,7 @@ from openfactory.testing import (
     FakeIssueTracker,
     FakeOrchestratorAgent,
     FakePlannerAgent,
+    FakePlanReviewerAgent,
     FakeReviewerAgent,
     FakeTesterAgent,
     FixtureRepoProvider,
@@ -32,7 +33,9 @@ FAKES = {
     AgentRole.TESTER: FakeTesterAgent,
     AgentRole.REVIEWER: FakeReviewerAgent,
     AgentRole.PLANNER: FakePlannerAgent,
+    AgentRole.PLAN_REVIEWER: FakePlanReviewerAgent,
 }
+PLAN_ROLES = (AgentRole.PLANNER, AgentRole.PLAN_REVIEWER)
 
 register_repo_provider("fixture", FixtureRepoProvider)
 register_issue_tracker("fake", FakeIssueTracker)
@@ -71,13 +74,20 @@ def blocked_once(role: AgentRole, settings: Settings, partial: dict[str, str] | 
                 status="blocked", agent=role, error="Out of allowance.", retry_at=RETRY_AT
             )
 
-    return Blocked(settings, ask=False)
+    return build(Blocked, role, settings)
+
+
+def build(fake: type, role: AgentRole, settings: Settings):
+    """A fake that asks no questions; the plan reviewer's takes no `ask`."""
+    if role is AgentRole.PLAN_REVIEWER:
+        return fake(settings)
+    return fake(settings, ask=False)
 
 
 async def start(settings: Settings, role: AgentRole, agent, checkpointer):
     store = Store(settings.db_path)
     await store.init()
-    agents = {name: fake(settings, ask=False) for name, fake in FAKES.items()} | {role: agent}
+    agents = {name: build(fake, name, settings) for name, fake in FAKES.items()} | {role: agent}
     runner = GraphRunner(
         settings,
         store,
@@ -86,7 +96,7 @@ async def start(settings: Settings, role: AgentRole, agent, checkpointer):
         checkpointer,
         **{str(name): fake for name, fake in agents.items()},
     )
-    workflow = RunWorkflow.PLAN if role is AgentRole.PLANNER else RunWorkflow.IMPLEMENT
+    workflow = RunWorkflow.PLAN if role in PLAN_ROLES else RunWorkflow.IMPLEMENT
     run = await store.create_run(RunCreate(task="Add a report", workflow=workflow))
     return store, runner, run
 
@@ -113,7 +123,7 @@ async def test_every_agent_waits_and_repeats_its_round(settings: Settings, role:
 
         await store.answer_interrupt(run.id, waiting.id, "Continue")
         following = await proceed(store, runner, run.id)
-        if role is AgentRole.PLANNER:
+        if role in PLAN_ROLES:
             assert following.kind.value == "plan_confirm"
             return
         assert following is None
@@ -149,4 +159,5 @@ async def test_work_from_before_the_wait_is_reviewed_and_still_checked(settings:
         following = await proceed(store, runner, run.id)
         assert agent.unfinished == ["src/demo/half.py", "tests/planted.py"]
         assert following.kind.value == "escalation"
-        assert "tests/planted.py" in str(following.payload)
+        assert following.payload["origin"] == "view_violation"
+        assert "tests/planted.py" in (following.body or "")

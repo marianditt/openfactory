@@ -49,6 +49,7 @@ from pathlib import Path
 
 from ..layout import parse_layout
 from ..models import CheckSpec
+from ..plan_issues import issue_body
 from ..views import repo_listing, role_view, tester_listing
 from .base import (
     AgentDone,
@@ -347,6 +348,17 @@ def _reviewer_frame(request: AgentSend) -> tuple[str, list[str]]:
 
 
 def _planner_frame(request: AgentSend) -> tuple[str, list[str]]:
+    if request.review_feedback:
+        framing = (
+            "From: the plan reviewer's verdict. Your proposal was rejected and "
+            "the human has not seen it. Interview again: ask the human what "
+            "only they can answer, and propose a revised plan once the "
+            "feedback is resolved."
+        )
+        return framing, [
+            _section("The idea", request.task),
+            _section("Plan reviewer feedback", request.review_feedback),
+        ]
     if request.answer:
         framing = (
             "From: the human's reply to your last question. Continue the "
@@ -364,6 +376,27 @@ def _planner_frame(request: AgentSend) -> tuple[str, list[str]]:
     return framing, sections
 
 
+def _plan_reviewer_frame(request: AgentSend) -> tuple[str, list[str]]:
+    framing = (
+        "From: the factory. Judge the proposed plan against the readiness "
+        "criteria of your contract. The issues below are shown exactly as "
+        "they would be filed."
+    )
+    sections = [_section("The idea", request.task)]
+    if request.interview:
+        sections.append(_section("What the human said", "\n\n".join(request.interview)))
+    proposal = request.proposal
+    if proposal is not None:
+        for step, item in enumerate(proposal.items, start=1):
+            sections.append(
+                _section(
+                    f"Proposed issue {step}: {item.title.strip()}",
+                    f"~~~~~~markdown\n{issue_body(proposal, step, item)}\n~~~~~~",
+                )
+            )
+    return framing, sections
+
+
 def write_inbox(
     workspace: Path, role: str, round_no: int, request: AgentSend, *, newcomer: bool = False
 ) -> Path:
@@ -374,6 +407,8 @@ def write_inbox(
         framing, sections = _reviewer_frame(request)
     elif role == AgentRole.PLANNER:
         framing, sections = _planner_frame(request)
+    elif role == AgentRole.PLAN_REVIEWER:
+        framing, sections = _plan_reviewer_frame(request)
     else:
         framing, sections = _delegate_frame(request)
 
@@ -463,7 +498,11 @@ def _delivery_target(role: str, result: AgentResult) -> str:
             return "the factory — publication"
         return "the orchestrator — the next round's inbox"
     if role == AgentRole.PLANNER:
-        return "the factory — the plan proposal and the human's confirmation"
+        return "the plan reviewer — the next round's inbox"
+    if role == AgentRole.PLAN_REVIEWER:
+        if result.payload.approved:
+            return "the factory — the human's confirmation"
+        return "the planner — the next round's inbox"
     return "the orchestrator — the next round's inbox"
 
 

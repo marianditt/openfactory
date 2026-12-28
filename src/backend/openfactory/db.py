@@ -190,6 +190,14 @@ async def _migrate(conn: aiosqlite.Connection) -> None:
         await conn.execute("ALTER TABLE interrupts ADD COLUMN prompt TEXT")
 
     await _migrate_models(conn)
+    # An install that chose its models before the plan reviewer existed gets
+    # the reviewer's list, so plan runs keep working after an upgrade.
+    await conn.execute(
+        "INSERT INTO agent_models (agent, position, account, model) "
+        "SELECT 'plan_reviewer', position, account, model FROM agent_models "
+        "WHERE agent = 'reviewer' AND NOT EXISTS "
+        "(SELECT 1 FROM agent_models WHERE agent = 'plan_reviewer')"
+    )
 
 
 # What each role ran when the operator had not chosen a model, for the release
@@ -200,6 +208,7 @@ _OLD_DEFAULTS = {
     "orchestrator": "claude-haiku-5-5",
     "tester": "claude-opus-5",
     "reviewer": "claude-opus-5",
+    "plan_reviewer": "claude-opus-5",
 }
 _OLD_PROVIDERS = {"opencode-zen": "opencode", "opencode-go": "opencode-go"}
 

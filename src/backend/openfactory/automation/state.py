@@ -160,3 +160,10 @@ class RunState(TypedDict, total=False):
     issue_links: list[IssueLink] | None
     # The human's confirmation of the proposed plan (a PLAN choice).
     plan_decision: str | None
+    # The plan reviewer's feedback, waiting for the planner's next round.
+    plan_feedback: str | None
+    # Plan reviewer rejections since the run began or the human last chose
+    # Continue. Reaching `attempts` asks the human.
+    plan_rejections: int
+    # The human's answers and revision notes, which the plan reviewer judges with.
+    interview_log: list[str]
