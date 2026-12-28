@@ -134,12 +134,13 @@ Rules:
 - `ui/button`, `ui/input`, `ui/badge`, `ui/card` — shadcn-style copied primitives (cva + cn).
 - `TopBar` — brand, version, and the way to an unfinished setup.
 - `AppNav` (`SideNav`, `MobileNav`) — routed navigation with the pending badge.
-- `Composer` — the dispatch surface, one of two entry points at a time: a typed task
-  with the workflow picker (Implement / Plan), or the GitHub issue picker. Picking an
+- `Composer` — the dispatch surface, laid out for a phone first: the workflow switcher
+  (Plan / Implement, Implement by default), then the input. Plan takes a typed task.
+  Implement takes a typed task (the default) or, instead, a GitHub issue. Picking an
   issue asks, then starts an implement run for it; the workflow pulls the issue's content and
-  the merged PR closes it. ⌘/Ctrl + Enter starts the typed task.
-- `IssuePicker` — the connected repository's open issues (number, title, labels, an
-  external link); a confirmed pick starts `Issue #N: title` with the issue number.
+  the merged PR closes it. Actions sit on the right; ⌘/Ctrl + Enter starts the typed task.
+- `IssuePicker` — the connected repository's open issues, newest first (number, title,
+  labels, an external link); a confirmed pick starts `Issue #N: title` with the issue number.
 - `RunList` — status dots, filters, a `needs you` chip, a `plan` chip for plan runs,
   relative timestamps.
 - `PhaseGraph` — the run pipeline as a mobile-first, single-column timeline: one
