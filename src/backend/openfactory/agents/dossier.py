@@ -298,8 +298,12 @@ def _orchestrator_frame(request: AgentSend) -> tuple[str, list[str]]:
             f"code the run did not touch. Brief the tester from the section "
             f"'{QUALITY_SECTION} tester' alone and the implementer from the "
             f"section '{QUALITY_SECTION} implementer' alone: no path or content "
-            "of one section goes into the other role's brief. When both "
-            "sections exist, delegate to both in sequence."
+            "of one section goes into the other role's brief. Give every file "
+            "by its full path from the workspace root, exactly as the report "
+            "does, never by its name alone. The gate scanned the test files and "
+            "the source files in two separate runs, so every duplicate lies "
+            "within one section: never propose code shared between tests and "
+            "source. When both sections exist, delegate to both in sequence."
         )
         sections = [_section("Quality report", request.check_report)]
     elif request.conflict_report:

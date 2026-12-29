@@ -20,6 +20,15 @@ loosen them.
   more; comments, blanks, and newlines are not tokens). Lizard reads the languages it knows, jscpd
   the formats it knows. No SonarQube server and no third-party rule set.
 - **The whole project is judged,** test files and untouched code included.
+- **Tests and source are scanned apart,** each as the view of the role that writes it (ADR 0027).
+  They are developed independently, so what they repeat of each other is intended; sharing it would
+  tie the tests to the code they are to falsify. One scan with the mixed pairs dropped is not
+  enough: jscpd does not report every pair of three equal blocks, so a source file can hide that
+  two tests repeat each other. It remains one phase, one result, and one attempt, and a scan that
+  cannot run makes the whole gate unavailable. Sharing code within the source, such as between two
+  services or layers, or among the tests, remains the fix for a duplicate there.
+- **Full paths only.** Every finding names its file by the full path from the workspace root, and
+  the gate refuses a scanner's answer that does not. The orchestrator passes the paths on unchanged.
 - **An image of its own.** `openfactory-quality` is built with the release and pinned to it. It
   uses nothing of the project's tools, setup, or checks.
 - **Pinned by checksum.** Lizard 1.17.31, jscpd 4.0.5, and every package they need are locked in
@@ -32,8 +41,8 @@ loosen them.
   the analyzers outside the project's directory. In the copy, suppression markers are defused and
   `.gitignore` files removed.
 - **One finding format** (analyzer, rule, file, line, code, measured, required, fix), so later
-  analyzers join the same report. A duplicate yields a finding for each of its two places, and a
-  finding names no other file.
+  analyzers join the same report. A duplicate yields a finding for each of its two places, and each
+  names the other: both are in the same role's view.
 - **Failures are the other gates' failures:** the shared attempt counter, then escalation. An
   analyzer that cannot run or gives unreadable output never passes; the human gets it, uncounted,
   as an escalation with origin `unavailable`.

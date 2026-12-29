@@ -100,8 +100,8 @@ time, this is simple and adequate.
 - `checks` — the static-checks gate: spec resolution, per-repo discovery, and
   the containerized gate runner. Plan runs skip it entirely.
 - `quality` / `quality_scan` — the factory's quality gate (ADR 0039): the scanner that runs Lizard
-  and jscpd in the `openfactory-quality` image without network, and the gate that stages the copy
-  and reports the findings. Full reports are kept in the `quality_reports` table and served by
+  and jscpd in the `openfactory-quality` image without network, and the gate that stages one
+  copy per role view (tests and source apart) and reports the findings. Full reports are kept in the `quality_reports` table and served by
   `GET /api/runs/{run_id}/quality-report`.
 - `toolchain` — the project's own tools, installed once per list into an image for the checks.
 - `testing` — test-only FakeAgent, FakePlannerAgent, FakeOrchestratorAgent, FakeTesterAgent,
@@ -248,8 +248,8 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
     offers **Continue** or **Cancel** with origin `conflicts`.
 12. `checks` (precommit) and `tests` (prepush) are static-check gates over the rebased commit,
     and `quality`, between them, is the factory's own gate (ADR 0039). It runs on every project:
-    Lizard and jscpd judge a throwaway copy of the tracked and non-ignored files without network
-    access. Its findings spend an attempt and escalate with origin `quality`; analyzers that
+    Lizard and jscpd judge throwaway copies of the tracked and non-ignored files without network
+    access, tests and source apart, so a duplicate counts only within one of them. Its findings spend an attempt and escalate with origin `quality`; analyzers that
     cannot answer escalate uncounted with origin `unavailable`.
     - **Repo-touched (static, no agent).** The gate checks for committed diff against `base_sha`
       (and uncommitted workspace changes). If no files are touched, checks are skipped.

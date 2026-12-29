@@ -279,7 +279,7 @@ def _jscpd(root: Path, copy: Path, work: Path) -> Iterator[Finding]:
             f"{_console(done)}"
         ) from exc
     for tokens, sides in clones:
-        for rel, start, end in sides:
+        for (rel, start, end), (other, other_start, _) in (sides, sides[::-1]):
             yield Finding(
                 analyzer="jscpd",
                 rule="duplication",
@@ -288,8 +288,12 @@ def _jscpd(root: Path, copy: Path, work: Path) -> Iterator[Finding]:
                 code=_snippet(root / rel, start, end),
                 measured=tokens,
                 required=DUPLICATE_TOKENS,
-                # Names no other file: a finding crosses into one role's view only.
-                fix="Extract the duplicated block into one shared definition and use it.",
+                # Safe to name: the gate scans each role's view on its own, so
+                # whoever sees one place sees the other.
+                fix=(
+                    f"The block also stands at {other}:{other_start}. "
+                    "Extract it into one shared definition and use it."
+                ),
             )
 
 

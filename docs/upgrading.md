@@ -40,6 +40,8 @@ tests. See [ADR 0039](adr/0039-factory-owned-quality-gate.md).
 
 - The first run on an existing codebase may report many findings, also in code the run did not
   touch. All of them are fixed in that run; it asks you when the attempt limit is reached.
+- Test files and source are compared only among themselves. Tests may repeat what the source
+  contains, as far as `openfactory.yaml` declares them as tests.
 - The limits cannot be configured, and analyzer files or comments in the project have no effect.
 - Projects without checks are now rebased before review too.
 - The cockpit offers the full quality report as a download.

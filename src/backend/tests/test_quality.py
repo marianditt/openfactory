@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import subprocess
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -253,7 +254,7 @@ class _Sandbox:
         # An analyzer that writes all over whatever it was given.
         if (mount / "app.py").exists():
             (mount / "app.py").write_text("rewritten\n", encoding="utf-8")
-            (mount / "tests" / "test_app.py").unlink()
+        (mount / "tests" / "test_app.py").unlink(missing_ok=True)
         (mount / "junk.json").write_text("{}", encoding="utf-8")
         if isinstance(self.answer, Exception):
             raise self.answer
@@ -305,7 +306,7 @@ async def test_analyzers_work_on_a_copy_of_the_workspace(tmp_path: Path) -> None
         }
 
     before = snapshot()
-    sandbox = _Sandbox(SandboxResult(0, "", "", []))
+    sandbox = _Sandbox(SandboxResult(0, '{"findings": []}', "", []))
 
     await QualityGate(_settings(tmp_path), sandbox=sandbox).run(
         workspace, run_id="run_x", emit=_emit
@@ -316,6 +317,109 @@ async def test_analyzers_work_on_a_copy_of_the_workspace(tmp_path: Path) -> None
     assert {"app.py", "tests/test_app.py"} <= sandbox.seen
     assert snapshot() == before
     assert not any(mount.exists() for mount in sandbox.mounts)
+
+
+# ── tests and source apart ──────────────────────────────────────────────────
+
+_MANIFEST = """apiVersion: openfactory/v1
+apps:
+  shop:
+    path: src/shop
+    tests:
+      - src/shop/**/*.test.js
+"""
+
+
+class _ScanningSandbox:
+    """Runs the real scanner over whatever is mounted, without a container."""
+
+    def __init__(self, *, broken_call: int | None = None) -> None:
+        self.broken_call = broken_call
+        self.calls = 0
+
+    async def run(self, workspace, command, **kwargs):  # noqa: ARG002
+        self.calls += 1
+        if self.calls == self.broken_call:
+            return SandboxResult(2, "", "analyzer crashed\n", [])
+        findings = [asdict(finding) for finding in scan(Path(workspace))]
+        return SandboxResult(0, json.dumps({"findings": findings}), "", [])
+
+
+async def _judge(
+    tmp_path: Path, names: list[str], sandbox: _ScanningSandbox | None = None
+) -> QualityOutcome:
+    """The gate's outcome for a project whose named files share one block."""
+    workspace = tmp_path / "ws"
+    _write(workspace, "openfactory.yaml", _MANIFEST)
+    for index, name in enumerate(names):
+        _write(workspace, f"src/shop/{name}", f"head{index}\n{_block(40)}\ntail{index}\n")
+    gate = QualityGate(_settings(tmp_path), sandbox=sandbox or _ScanningSandbox())
+    return await gate.run(workspace, run_id="run_x", emit=_emit)
+
+
+async def test_a_test_may_repeat_the_source(tmp_path: Path) -> None:
+    outcome = await _judge(tmp_path, ["cart.js", "cart.test.js"])
+
+    assert outcome.passed, outcome.full_report
+
+
+@pytest.mark.parametrize(
+    ("names", "repeated"),
+    [
+        (["a.js", "b.js"], {"a.js", "b.js"}),
+        (["a.test.js", "b.test.js"], {"a.test.js", "b.test.js"}),
+        # One scan of everything can pair each test with the source alone, and
+        # the tests' own duplicate would go unseen.
+        (["a.test.js", "b.test.js", "c.js"], {"a.test.js", "b.test.js"}),
+        (["a.js", "b.test.js", "c.test.js"], {"b.test.js", "c.test.js"}),
+    ],
+)
+async def test_a_duplicate_within_one_view_names_its_other_place(
+    tmp_path: Path, names: list[str], repeated: set[str]
+) -> None:
+    outcome = await _judge(tmp_path, names)
+
+    assert not outcome.unavailable, outcome.error
+    places = {f"src/shop/{name}" for name in repeated}
+    assert {finding.file for finding in outcome.findings} == places
+    for finding in outcome.findings:
+        (other,) = places - {finding.file}
+        assert f"{other}:2" in finding.fix
+
+
+async def test_files_of_one_name_are_told_apart_by_their_full_paths(tmp_path: Path) -> None:
+    outcome = await _judge(tmp_path, ["cart/index.js", "order/index.js"])
+
+    places = {"src/shop/cart/index.js", "src/shop/order/index.js"}
+    assert {finding.file for finding in outcome.findings} == places
+    for report in (outcome.report, outcome.full_report):
+        named = re.findall(r"\S*index\.js", report)
+        assert set(named) == places
+
+
+@pytest.mark.parametrize("file", ["index.js", "/workspace/src/shop/index.js", "./src/shop/index.js"])
+async def test_a_finding_without_the_full_path_is_refused(tmp_path: Path, file: str) -> None:
+    workspace = tmp_path / "ws"
+    _write(workspace, "src/shop/index.js", "VALUE\n")
+    answer = json.dumps({"findings": [asdict(_finding(file, 0))]})
+
+    outcome = await QualityGate(
+        _settings(tmp_path), sandbox=_Sandbox(SandboxResult(0, answer, "", []))
+    ).run(workspace, run_id="run_x", emit=_emit)
+
+    assert outcome.unavailable is True
+    assert file in outcome.error
+
+
+@pytest.mark.parametrize("broken_call", [1, 2])
+async def test_half_a_result_never_counts(tmp_path: Path, broken_call: int) -> None:
+    sandbox = _ScanningSandbox(broken_call=broken_call)
+
+    outcome = await _judge(tmp_path, ["a.js", "b.js", "a.test.js", "b.test.js"], sandbox)
+
+    assert outcome.unavailable is True
+    assert outcome.passed is False
+    assert outcome.findings == []
 
 
 # ── the image ───────────────────────────────────────────────────────────────

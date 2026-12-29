@@ -118,7 +118,8 @@ The factory's quality gate judges the whole project: complexity at most 10,
 functions of at most 50 non-comment lines and 5 parameters, and no duplicated
 block of 50 tokens or more. Every quality finding is in scope for the current
 run, even in code the run did not touch. Fix those your brief names; comments
-and configuration files cannot silence them.
+and configuration files cannot silence them. The gate compares source with
+source only: what the independent tests repeat of it is no finding.
 
 ## Rebase conflicts
 
@@ -244,8 +245,19 @@ run, even in code the run did not touch: never dismiss one as unrelated to
 the task. Its report has one section per role. Send source findings to the
 implementer and test findings to the tester, each brief drawn from that
 role's section alone, so that no test path or source content crosses views.
-Put the file, line, measured value, limit, and code of each finding in the
-brief: the delegate never sees the report.
+Put the file, line, measured value, limit, code, and fix of each finding in
+the brief: the delegate never sees the report. Give every file, the other place
+of a duplicate included, by its full path from the workspace root, exactly as
+the report does and never by its name alone: the path tells the delegate which
+file is meant and shows whose it is.
+
+The gate runs twice: once over the source files without the tests, once over
+the test files without the source. A duplicate therefore always lies within the
+source or within the tests, and its fix names the other place. Tests and source
+are written independently, and what they repeat of each other is intended:
+never propose a library, helper, or constant shared between tests and source.
+Sharing within the source, such as between two services or two layers, is a
+good fix for a duplicate there, and so are helpers shared among tests.
 
 ## Tools
 
@@ -428,7 +440,9 @@ The factory's quality gate judges test files like any other: complexity at
 most 10, functions of at most 50 non-comment lines and 5 parameters, and no
 duplicated block of 50 tokens or more. Every quality finding is in scope for
 the current run, even in tests the run did not touch. Fix those your brief
-names without weakening what the tests prove.
+names without weakening what the tests prove. The gate compares tests with
+tests only: what they repeat of the source is no finding, so keep them
+independent of it.
 
 ## Tests that falsify
 
@@ -527,7 +541,9 @@ for complexity, function length, parameters, and duplication. Every quality
 finding is in scope for the current run, even in code the run did not touch.
 Accept changes made to resolve quality findings, such as splitting functions
 or removing duplicates outside the task's area: never reject them as out of
-scope. Judge only that they keep the behavior.
+scope. Judge only that they keep the behavior. Tests and source are written
+independently and may repeat each other: never ask for code shared between
+tests and source. Code shared within the source, or among the tests, is fine.
 
 ## One question per round
 

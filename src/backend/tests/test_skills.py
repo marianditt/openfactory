@@ -152,3 +152,12 @@ def test_each_delegate_manages_its_own_tools_and_accepts_no_license() -> None:
     # The implementer is never told that the tests have a tool file.
     assert "mise.test.toml" not in implementer
     assert "Never name the test" in skills[AgentRole.ORCHESTRATOR]
+
+
+def test_the_orchestrator_knows_that_tests_and_source_are_judged_apart() -> None:
+    skill = " ".join(AGENT_SKILLS[AgentRole.ORCHESTRATOR].split())
+
+    assert "The gate runs twice" in skill
+    assert "never propose a library, helper, or constant shared between tests and source" in skill
+    assert "between two services or two layers, is a good fix" in skill
+    assert "by its full path from the workspace root" in skill
