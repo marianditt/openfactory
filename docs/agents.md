@@ -59,10 +59,17 @@ shell or web access. The rules are allow-lists, so a tool added by a new version
 stays unavailable. They are defense in depth: what a role must not see is absent from its
 container.
 
-The writing roles have one more tool, `bulk_files`, to move, copy, rename, and delete many files
-at once. It is a small MCP server (`docker/agent/bulkfiles/`) in the agent image, the same for
-every program. It accepts paths relative to the workspace only, refuses links, follows the role's
+Three roles have one factory tool each. Both tools come from a small MCP server
+(`docker/agent/tools/`) in the agent image, the same for every program.
+
+The implementer and the tester have `bulk_files`, to move, copy, rename, and delete many files at
+once. It accepts paths relative to the workspace only, refuses links, follows the role's
 scope, checks the whole batch before it changes anything, and undoes the batch if a step fails.
+
+The orchestrator has `set_test_globs`, to change which files of an app are its tests or to register
+a new app in `openfactory.yaml` (ADR 0041). It refuses a change that would turn an existing source
+file into a test or a test into source, names the files, and says what to do instead. The change is
+part of the run's commit, so you review it with the pull request.
 
 ## Skills
 
@@ -100,8 +107,9 @@ the exact `OPENFACTORY_RESULT:` shapes last. Concretely:
   full repository — every role's listing is recomputed from
   the live workspace on every round, so they see every change — and the read-only
   roles have no
-  mutating tool at all: every `edit` is denied but their own memory file, no `shell`
-  is ever granted, and the bulk filesystem tool is not injected for them.
+  tool to edit files: every `edit` is denied but their own memory file, no `shell`
+  is ever granted, and the bulk file tool is not injected for them. Only the
+  orchestrator can change something, the test globs, through `set_test_globs`.
 - **Round policies** — the orchestrator is the read-only hub every round flows
   through: its inbox receives the raw task/issue text, gate reports, implementation reviewer feedback,
   rebase conflicts, and each delegate's report-back (role, summary, derived changed

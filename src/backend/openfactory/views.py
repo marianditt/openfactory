@@ -16,7 +16,9 @@ same declared globs so no role can bypass its view through bulk selectors:
   scaffolded so it can create new tests there, and blind to everything
   else;
 - the **orchestrator**, the **implementation reviewer**, the **planner**, and the **plan
-  implementation reviewer** read the full repository and never write.
+  implementation reviewer** read the full repository and never write. The one
+  exception is the orchestrator's change to the manifest's test globs, made with
+  the factory's own tool, which lets no existing file change sides.
 A view is more than a listing. ``project`` materializes it as the
 directory the agent sandbox mounts — the workspace itself is never mounted,
 so what a view hides does not exist for the agent, whatever its tools can
@@ -343,11 +345,18 @@ class Projection:
 
     ``content`` records the files the view was built from, which is how
     ``copy_back`` tells a file the role deleted from one it never had.
+    ``owns_manifest`` lets the role's change to the layout manifest cross:
+    the orchestrator's, made with the factory's own tool.
     """
 
     root: Path
     view: Path
     content: tuple[str, ...]
+    owns_manifest: bool = False
+
+    def may_return(self, rel: str) -> bool:
+        """Whether a change to ``rel`` may cross into the workspace."""
+        return not is_factory_path(rel) or (self.owns_manifest and rel == MANIFEST_NAME)
 
 
 def _copy_entry(source: Path, target: Path) -> None:
@@ -397,14 +406,19 @@ def project(root: Path, layout: Layout, role: str, target: Path) -> Projection:
     manifest = root / MANIFEST_NAME
     if manifest.is_file() and not manifest.is_symlink() and not spec.deny:
         _copy_entry(manifest, target / MANIFEST_NAME)
-    return Projection(root=root, view=target, content=content)
+    return Projection(
+        root=root,
+        view=target,
+        content=content,
+        owns_manifest=role == AgentRole.ORCHESTRATOR,
+    )
 
 
 def copy_back(projection: Projection) -> None:
     """Merge the round's written changes back into the workspace.
 
-    Everything the round wrote crosses, except the factory's own files,
-    so the graph's before/after diff sees every change and is the one
+    Everything the round wrote crosses, except the factory's own files
+    (the layout manifest does cross for the role that owns it), so the graph's before/after diff sees every change and is the one
     place that judges it against the role's view. What never crosses is a
     path that would leave the workspace: a link the round created, or a
     file below a workspace symlink that points outside. Both are refused
@@ -414,7 +428,7 @@ def copy_back(projection: Projection) -> None:
     view = projection.view
     incoming: list[str] = []
     for rel in all_files(view):
-        if is_factory_path(rel) or _same_entry(view / rel, root / rel):
+        if not projection.may_return(rel) or _same_entry(view / rel, root / rel):
             continue
         if (view / rel).is_symlink() or not _stays_inside(
             root, (root / rel).parent, strict=False

@@ -259,6 +259,28 @@ never propose a library, helper, or constant shared between tests and source.
 Sharing within the source, such as between two services or two layers, is a
 good fix for a duplicate there, and so are helpers shared among tests.
 
+## Where tests live
+
+`openfactory.yaml` declares every app: its source directory (`path`) and the
+globs that name its tests. A file is a test when a glob matches it, and source
+otherwise. The tester can write only where a glob matches, and the implementer
+only where none does.
+
+Change the globs with the injected `set_test_globs` tool, when the task asks for
+it or when a delegate could not do its work otherwise: the tester needs a place
+no glob covers yet, or the change adds a new app under `src/`. Do it before you
+delegate, because a delegate's view is built when its round starts.
+
+- The globs you give replace the app's whole list. For a new app, also give its
+  path, and have the implementer create it in this run.
+- No existing file may change sides. The tool refuses such a change and names
+  the files and the way out. To move tests to another place, add the new glob,
+  have the tester move them, then remove the old glob.
+- The change takes effect at once and becomes part of the run's commit. It needs
+  no delegate: when it is the whole task, commit.
+- Tell the tester where to put its tests. Never tell the implementer about
+  globs or test paths.
+
 ## Tools
 
 The project declares its tools and system packages itself: `mise.toml` is
@@ -286,7 +308,7 @@ resolution rounds continue the rebase, and only a landed rebase reopens
 ## Always
 
 - Read the repository freely for context; never modify, commit, or push
-  anything.
+  anything. The test globs are the one exception, through their tool.
 - The sandbox is deliberately minimal: there is no network access, and
   the project's toolchain may be absent. Treat both as expected, never as
   errors to work around.

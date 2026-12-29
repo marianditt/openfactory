@@ -104,6 +104,11 @@ def test_the_relay_skills_set_their_role_contracts() -> None:
     assert "entire final message" in orchestrator
     assert "one correction round" in orchestrator
     assert "escalates to the human" in orchestrator
+    # It alone decides which files are tests, through the factory's tool.
+    for role, skill in AGENT_SKILLS.items():
+        owner = role == AgentRole.ORCHESTRATOR
+        assert ("set_test_globs" in skill) is owner
+        assert ("The test globs are the one exception" in skill) is owner
     # The human's escalation note arrives like an answer.
     assert "note for you" in orchestrator
 

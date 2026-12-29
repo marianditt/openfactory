@@ -11,6 +11,12 @@ cd ~ && openfactory upgrade
 
 Upgrades from the cockpit work from then on. Settings, accounts, and runs are kept.
 
+## To the release where the orchestrator sets the test globs
+
+Upgrade as usual. Only if you use your own image in `OPENFACTORY_AGENT_IMAGE`, rebuild it from the
+new `ghcr.io/marianditt/openfactory-agent`: the agents' tools are now one program,
+`factory-tools`, in place of `bulkfiles`.
+
 ## To the release with two named reviewers
 
 The reviewer of a finished change is now the **implementation reviewer**, next to the **plan

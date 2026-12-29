@@ -8,9 +8,8 @@ from typing import TYPE_CHECKING, ClassVar
 
 from .base import (
     ACCOUNT,
-    BULK_COMMAND,
-    BULK_TOOL,
     FACTORY,
+    TOOL_COMMANDS,
     Access,
     Event,
     Limit,
@@ -69,7 +68,9 @@ class OpenCode:
     def files(self, access: Access) -> dict[str, str]:
         allowed = ["read", "glob", "grep"]
         if access.writes:
-            allowed += ["edit", f"factory_{BULK_TOOL}"]
+            allowed.append("edit")
+        if access.tool:
+            allowed.append(f"factory_{access.tool}")
         # Everything is denied, then the few tools a role needs are allowed:
         # new releases bring new tools, and a list of denies would hand each of
         # them to the agents until someone noticed. The last match wins.
@@ -93,10 +94,9 @@ class OpenCode:
                 for action, resource, effect in rules
             ],
         }
-        if access.writes:
-            config["mcp"] = {
-                "servers": {"factory": {"type": "local", "command": list(BULK_COMMAND)}}
-            }
+        if access.tool:
+            command = list(TOOL_COMMANDS[access.tool])
+            config["mcp"] = {"servers": {"factory": {"type": "local", "command": command}}}
         return {CONFIG: json.dumps(config, indent=2)}
 
     def command(

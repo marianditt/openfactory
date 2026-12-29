@@ -12,10 +12,10 @@
 # backend builds it on the user's machine, on top of this one's files (see
 # openfactory/harnesses/claude_code.py).
 
-FROM golang:1.25-bookworm AS bulkfiles
+FROM golang:1.25-bookworm AS tools
 WORKDIR /src
-COPY bulkfiles/ ./
-RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /bulkfiles .
+COPY tools/ ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /factory-tools .
 
 # Build stage pulls the pinned CLI through npm (the postinstall selects the
 # native binary) and asserts it really is the ELF, not a wrapper.
@@ -59,7 +59,7 @@ COPY passwd /etc/passwd
 COPY group /etc/group
 COPY --from=fetch /opencode /usr/local/bin/opencode
 COPY --from=fetch /rg /usr/local/bin/rg
-COPY --from=bulkfiles /bulkfiles /usr/local/bin/bulkfiles
+COPY --from=tools /factory-tools /usr/local/bin/factory-tools
 # An account's storage mounts here; a new volume takes over this owner.
 COPY --from=fetch --chown=1000:1000 /account /account
 

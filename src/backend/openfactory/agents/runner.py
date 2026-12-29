@@ -21,7 +21,15 @@ from pathlib import Path
 from ..accounts import Accounts, Reading, gather, storage, write_config
 from ..config import Settings
 from ..harnesses import HARNESSES
-from ..harnesses.base import ACCOUNT, FACTORY, SCOPE_FILE, Access, Limit
+from ..harnesses.base import (
+    ACCOUNT,
+    BULK_TOOL,
+    FACTORY,
+    LAYOUT_TOOL,
+    SCOPE_FILE,
+    Access,
+    Limit,
+)
 from ..layout import Layout, LayoutError, parse_layout
 from ..models import ModelChoice, UsageWindow
 from ..sandbox import SandboxError
@@ -45,6 +53,13 @@ logger = logging.getLogger(__name__)
 
 # A limit that ends within this time is waited out; a longer one switches.
 _SHORT_WAIT = timedelta(minutes=5)
+
+# The one factory tool each role has; the others have none.
+_TOOLS = {
+    AgentRole.IMPLEMENTER: BULK_TOOL,
+    AgentRole.TESTER: BULK_TOOL,
+    AgentRole.ORCHESTRATOR: LAYOUT_TOOL,
+}
 
 
 @dataclass
@@ -202,6 +217,7 @@ class SandboxedAgent:
                 writes=writes,
                 hidden=role_view(self.agent, layout).deny,
                 memory=dossier.memory_relpath(role),
+                tool=_TOOLS.get(self.agent),
             ),
             scope,
         )

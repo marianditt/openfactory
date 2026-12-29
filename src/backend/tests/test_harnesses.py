@@ -5,14 +5,28 @@ steer it, and a used-up allowance or an ended sign-in is recognized.
 """
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from openfactory.harnesses import HARNESSES, REPO_FILES
-from openfactory.harnesses.base import ACCOUNT, SCOPE_FILE, Access, Harness, expand_braces
+from openfactory.harnesses.base import (
+    ACCOUNT,
+    BULK_TOOL,
+    LAYOUT_TOOL,
+    SCOPE_FILE,
+    Access,
+    Harness,
+    expand_braces,
+)
 
-WRITER = Access(writes=True, hidden=("tests/**", "**/*.test.{ts,tsx}"), memory="run/memory.md")
+WRITER = Access(
+    writes=True,
+    hidden=("tests/**", "**/*.test.{ts,tsx}"),
+    memory="run/memory.md",
+    tool=BULK_TOOL,
+)
 READER = Access(writes=False, hidden=(), memory="run/memory.md")
 
 SIGNED_OUT = {
@@ -76,12 +90,19 @@ def test_an_answer_that_mentions_a_limit_is_not_one(harness: Harness) -> None:
     assert not event.signed_out
 
 
-def test_only_a_writing_role_gets_the_bulk_tool(harness: Harness) -> None:
+def test_a_role_gets_its_own_factory_tool_and_no_other(harness: Harness) -> None:
     writer = json.dumps(harness.files(WRITER))
     reader = json.dumps(harness.files(READER))
-    assert "bulkfiles" in writer
+    layout = json.dumps(harness.files(replace(READER, tool=LAYOUT_TOOL)))
+    assert "factory-tools" in writer
     assert SCOPE_FILE in writer
-    assert "bulkfiles" not in reader
+    assert LAYOUT_TOOL not in writer
+    assert "factory-tools" not in reader
+    # Allowed and started, and it opens no other file for editing.
+    assert f"factory_{LAYOUT_TOOL}" in layout.replace("__", "_")
+    assert "factory-tools" in layout
+    assert BULK_TOOL not in layout
+    assert "/workspace/**" not in layout.replace("Read(//workspace/**)", "")
 
 
 def test_the_account_storage_and_hidden_files_are_denied(harness: Harness) -> None:

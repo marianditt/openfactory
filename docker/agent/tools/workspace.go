@@ -14,6 +14,41 @@ import (
 
 const maxFiles = 2000
 
+const bulkName = "bulk_files"
+
+const bulkDescription = "Move, copy, or delete many workspace files at once. " +
+	"Selectors are workspace-relative globs (including **), regular expressions, or literal paths. " +
+	"A destination ending in \"/\" keeps each file's name below it; {path}, {suffix}, {name}, {stem}, and {ext} " +
+	"build a new path per file, which is also how to rename. " +
+	"The whole batch is checked first and applied completely or not at all."
+
+var bulkSchema = json.RawMessage(`{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["operation", "selectors"],
+  "properties": {
+    "operation": {"type": "string", "enum": ["move", "copy", "delete"]},
+    "selectors": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+    "selector_kind": {"type": "string", "enum": ["glob", "regex", "literal"], "default": "glob"},
+    "destination": {"type": "string", "minLength": 1}
+  }
+}`)
+
+func bulkTool(ws *workspace) tool {
+	return tool{bulkName, bulkDescription, bulkSchema, func(arguments json.RawMessage) (string, error) {
+		var b batch
+		if err := json.Unmarshal(arguments, &b); err != nil {
+			return "", fmt.Errorf("invalid arguments: %w", err)
+		}
+		changes, err := ws.apply(b)
+		if err != nil {
+			return "", err
+		}
+		body, err := json.Marshal(map[string]any{"operation": b.Operation, "changes": changes})
+		return string(body), err
+	}}
+}
+
 var errOutsideScope = errors.New("a path in this batch is outside the paths your role may change")
 
 // scope is the policy the factory generates for one role.
@@ -136,7 +171,7 @@ func (w *workspace) plan(b batch) ([]change, error) {
 	if (b.Operation == "delete") != (b.Destination == "") {
 		return nil, errors.New("move and copy need a destination, and delete takes none")
 	}
-	files, err := w.files()
+	files, err := regularFiles(w.root)
 	if err != nil {
 		return nil, err
 	}
@@ -174,10 +209,10 @@ func (w *workspace) plan(b batch) ([]change, error) {
 	return plan, nil
 }
 
-// files lists every regular file. Symlinks are never followed nor selected.
-func (w *workspace) files() ([]string, error) {
+// regularFiles lists every regular file. Symlinks are never followed nor listed.
+func regularFiles(root *os.Root) ([]string, error) {
 	var names []string
-	err := fs.WalkDir(w.root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
+	err := fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
 		if err == nil && entry.Type().IsRegular() {
 			names = append(names, name)
 		}

@@ -8,6 +8,7 @@ here.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,9 @@ from openfactory.layout import (
     ClassifiedPath,
     Layout,
     LayoutError,
+    _can_claim_under,
+    _globs_overlap,
+    glob_matches,
     load_layout,
 )
 
@@ -691,3 +695,14 @@ def test_classify_prefers_a_test_glob_over_the_app_path() -> None:
     assert _classified(layout, "src/app/code_test.go") == ClassifiedPath(
         kind="test", app="app"
     )
+
+
+def test_globs_mean_what_the_orchestrators_tool_reads() -> None:
+    """The tool that changes the globs is written in Go and runs the same table."""
+    path = REPO_ROOT / "docker" / "agent" / "tools" / "testdata" / "globs.json"
+    table = json.loads(path.read_text(encoding="utf-8"))
+    checks = {"matches": glob_matches, "overlaps": _globs_overlap, "reaches": _can_claim_under}
+    assert set(table) == set(checks)
+    for kind, check in checks.items():
+        for one, two, expected in table[kind]:
+            assert check(one, two) is expected, (kind, one, two)

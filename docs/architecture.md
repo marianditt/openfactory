@@ -530,8 +530,9 @@ The agents are untrusted. Layered controls:
     listing, and the container mounts a directory holding exactly that view, never the
     workspace itself (ADR 0034): a declared test path does not exist for the implementer,
     whatever its tools can do, and neither does the manifest that names it. Symlinks that lead
-    out of the workspace are left out. The read-only roles have no mutating tool at all: only
-    `read`, `glob`, and `grep` are allowed. After each send the round's changes are merged into
+    out of the workspace are left out. The read-only roles cannot edit files: only `read`,
+    `glob`, and `grep` are allowed, and for the orchestrator the tool that changes the manifest's
+    test globs without letting an existing file change sides (ADR 0041). After each send the round's changes are merged into
     the workspace. The barrier's backstop runs on real file changes: each delegate round's
     changed files are derived from a before/after snapshot of the workspace (factory
     furniture and git metadata excluded), and the derived set is
@@ -544,7 +545,8 @@ The agents are untrusted. Layered controls:
     sessions are per (run, agent), a delegate's report-back reaches only the orchestrator, and
     implementation reviewer feedback reaches the relay as one actionable section per role.
 7. **Tool rules** — an allow-list: everything is denied, then reading, listing, and searching
-   files are allowed, plus editing and the bulk file tool for the implementer and the tester.
+   files are allowed, plus editing and the bulk file tool for the implementer and the tester, and the test glob
+   tool for the orchestrator.
    There is no shell, no network tool, and no tool that a later version of a program adds. The
    container, the role's view, and the git-dir split are the real boundaries.
 8. **Git credential isolation** — the backend keeps a token-bearing mirror. Jobs get a

@@ -197,6 +197,31 @@ async def test_the_bulk_tool_gets_the_same_bounds_as_the_view(factory: Fixture) 
     assert {".git/**", ".openfactory/**", "openfactory.yaml", "**/CLAUDE.md"} <= set(scope["deny"])
 
 
+async def test_the_testers_view_follows_the_orchestrators_layout_change(factory: Fixture) -> None:
+    decision = 'OPENFACTORY_RESULT: {"status":"done","delegate":{"role":"tester","brief":"Go."}}'
+
+    def widen(view: Path) -> tuple[int, list[str]]:
+        manifest = view / "openfactory.yaml"
+        body = manifest.read_text(encoding="utf-8")
+        manifest.write_text(body + "      - e2e/demo/**\n", encoding="utf-8")
+        return answer(GO, decision)
+
+    await factory.start(GO, script=[widen], role=AgentRole.ORCHESTRATOR)
+    await factory.send()
+    mounts = {target: source for source, target in factory.sandbox.rounds[0]["volumes"]}
+    config = "".join(path.read_text("utf-8") for path in Path(mounts["/factory:ro"]).iterdir())
+    assert "set_test_globs" in config
+    assert "bulk_files" not in config
+
+    def write(view: Path) -> tuple[int, list[str]]:
+        (view / "e2e" / "demo" / "test_new.py").write_text("NEW = True\n", encoding="utf-8")
+        return answer(GO)
+
+    await factory.start(GO, script=[write], role=AgentRole.TESTER)
+    assert (await factory.send()).status == "done"
+    assert (factory.workspace / "e2e/demo/test_new.py").is_file()
+
+
 async def test_a_container_gets_its_accounts_storage_and_the_proxy_only(factory: Fixture) -> None:
     await factory.start(OPUS, script=[answer(OPUS)])
     await factory.send()

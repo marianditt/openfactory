@@ -66,7 +66,7 @@ src/frontend/      React + TypeScript cockpit (pnpm project)
     components/     nav, composer, phase graph, log stream, diff, interrupts, PR card
     hooks/          TanStack Query + SSE
     lib/            API client, types, pipeline specs, formatting
-docker/agent/         the minimal agent sandbox image and its bulk file tool
+docker/agent/         the minimal agent sandbox image and the factory tools in it
 docker/checks/        the checks (gate) sandbox image, without any language
 fixtures/           Fixture repo used only by the test factory
 docs/               Architecture, API, agents, AI accounts, cockpit, ADRs

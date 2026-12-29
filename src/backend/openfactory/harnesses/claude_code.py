@@ -13,9 +13,8 @@ from typing import TYPE_CHECKING, ClassVar
 
 from .base import (
     ACCOUNT,
-    BULK_COMMAND,
-    BULK_TOOL,
     FACTORY,
+    TOOL_COMMANDS,
     WORKSPACE,
     Access,
     Event,
@@ -47,7 +46,7 @@ FROM gcr.io/distroless/base-debian12
 LABEL openfactory.managed=true
 COPY --from=base /etc/passwd /etc/group /etc/
 COPY --from=base --chown=1000:1000 /account /account
-COPY --from=base /usr/local/bin/bulkfiles /usr/local/bin/bulkfiles
+COPY --from=base /usr/local/bin/factory-tools /usr/local/bin/factory-tools
 COPY --from=fetch /claude /usr/local/bin/claude
 WORKDIR /workspace
 """
@@ -94,7 +93,7 @@ class ClaudeCode:
     def files(self, access: Access) -> dict[str, str]:
         allow = [f"Read(/{WORKSPACE}/**)", f"Edit(/{WORKSPACE}/{access.memory})"]
         if access.writes:
-            allow += [f"Edit(/{WORKSPACE}/**)", f"mcp__factory__{BULK_TOOL}"]
+            allow.append(f"Edit(/{WORKSPACE}/**)")
         deny = [
             f"{tool}(/{place}/**)" for place in (ACCOUNT, "/proc") for tool in ("Read", "Edit")
         ]
@@ -104,8 +103,10 @@ class ClaudeCode:
             for glob in expand_braces(pattern)
         ]
         servers = {}
-        if access.writes:
-            servers["factory"] = {"command": BULK_COMMAND[0], "args": list(BULK_COMMAND[1:])}
+        if access.tool:
+            allow.append(f"mcp__factory__{access.tool}")
+            program, *arguments = TOOL_COMMANDS[access.tool]
+            servers["factory"] = {"command": program, "args": arguments}
         return {
             # `dontAsk` refuses whatever is not allowed here.
             SETTINGS: json.dumps(

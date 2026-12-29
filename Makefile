@@ -42,7 +42,7 @@ down: ## Stop the stack
 logs: ## Tail stack logs
 	$(COMPOSE) logs -f
 
-test: ## Run every suite: backend pytest, cockpit UI tests, the Go CLI, and the agents' file tool
+test: ## Run every suite: backend pytest, cockpit UI tests, the Go CLI, and the agents' tools
 	$(UV) run pytest src/backend/tests
 	$(MAKE) test-cockpit
 	$(MAKE) test-cli
@@ -51,8 +51,8 @@ test: ## Run every suite: backend pytest, cockpit UI tests, the Go CLI, and the 
 test-cli: ## Run the Go CLI tests
 	cd src/cli && go test ./...
 
-test-tool: ## Run the tests of the agents' bulk file tool
-	cd docker/agent/bulkfiles && go test ./...
+test-tool: ## Run the tests of the agents' factory tools
+	cd docker/agent/tools && go test ./...
 
 test-cockpit: ## Run the cockpit UI tests (vitest + jsdom)
 	cd src/frontend && pnpm test
@@ -60,7 +60,7 @@ test-cockpit: ## Run the cockpit UI tests (vitest + jsdom)
 lint: ## Strict lint for backend, Go (vet + staticcheck), and cockpit (eslint + tsc)
 	$(UV) run ruff check src/backend
 	cd src/cli && go vet ./... && go run honnef.co/go/tools/cmd/staticcheck@v0.6.1 -checks=all ./...
-	cd docker/agent/bulkfiles && go vet ./... && go run honnef.co/go/tools/cmd/staticcheck@v0.6.1 -checks=all ./...
+	cd docker/agent/tools && go vet ./... && go run honnef.co/go/tools/cmd/staticcheck@v0.6.1 -checks=all ./...
 	cd src/frontend && pnpm exec eslint . && pnpm typecheck
 
 demo: ## Fire a demo run at a locally running backend

@@ -225,7 +225,7 @@ func TestProtocol(t *testing.T) {
 		`{"jsonrpc":"2.0","id":6,"method":"ping"}`,
 	}, "\n")
 	var out bytes.Buffer
-	if err := serve(ws, strings.NewReader(in), &out); err != nil {
+	if err := serve(bulkTool(ws), strings.NewReader(in), &out); err != nil {
 		t.Fatal(err)
 	}
 	var replies []string
@@ -251,7 +251,7 @@ func TestProtocol(t *testing.T) {
 }
 
 func TestItRefusesToStartWithoutAScope(t *testing.T) {
-	if err := run(filepath.Join(t.TempDir(), "missing"), strings.NewReader(""), &bytes.Buffer{}); err == nil {
+	if err := run([]string{bulkName, filepath.Join(t.TempDir(), "missing")}, strings.NewReader(""), &bytes.Buffer{}); err == nil {
 		t.Fatal("a missing scope file must stop the tool")
 	}
 }

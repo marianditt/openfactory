@@ -342,6 +342,21 @@ def test_copy_back_never_crosses_factory_files(tmp_path: Path) -> None:
     assert not (root / "opencode.json").exists()
 
 
+def test_only_the_orchestrators_layout_change_crosses(tmp_path: Path) -> None:
+    root, layout = _workspace(tmp_path)
+    original = (root / MANIFEST_NAME).read_text(encoding="utf-8")
+    changed = original + "# changed\n"
+    for role in AgentRole:
+        projection = project(root, layout, role, tmp_path / "views" / role)
+        (projection.view / MANIFEST_NAME).write_text(changed, encoding="utf-8")
+        copy_back(projection)
+        owned = role == AgentRole.ORCHESTRATOR
+        assert (root / MANIFEST_NAME).read_text(encoding="utf-8") == (
+            changed if owned else original
+        )
+        (root / MANIFEST_NAME).write_text(original, encoding="utf-8")
+
+
 def test_workspace_scope_is_the_view_in_tool_form(tmp_path: Path) -> None:
     _root, layout = _workspace(tmp_path)
 

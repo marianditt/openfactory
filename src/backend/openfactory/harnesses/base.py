@@ -23,11 +23,16 @@ WORKSPACE = "/workspace"
 FACTORY = "/factory"
 ACCOUNT = "/account"
 
-# The factory's own tool server: every harness starts the same program, and its
-# scope file lies beside the adapter's configuration.
+# The factory's own tools: every harness starts the same program with the one
+# tool the role has. The bulk tool's scope file lies beside the adapter's
+# configuration.
 BULK_TOOL = "bulk_files"
+LAYOUT_TOOL = "set_test_globs"
 SCOPE_FILE = "scope.json"
-BULK_COMMAND = ("bulkfiles", f"{FACTORY}/{SCOPE_FILE}")
+TOOL_COMMANDS = {
+    BULK_TOOL: ("factory-tools", BULK_TOOL, f"{FACTORY}/{SCOPE_FILE}"),
+    LAYOUT_TOOL: ("factory-tools", LAYOUT_TOOL),
+}
 
 
 @dataclass(frozen=True)
@@ -40,6 +45,8 @@ class Access:
     hidden: tuple[str, ...]
     # The one dossier file every role writes, relative to the workspace.
     memory: str
+    # The factory tool it has, a key of `TOOL_COMMANDS`.
+    tool: str | None = None
 
 
 @dataclass(frozen=True)
