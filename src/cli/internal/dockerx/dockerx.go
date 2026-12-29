@@ -187,29 +187,45 @@ func lines(out string) []string {
 // have created, current names first and legacy ones after (a pre-split
 // install created `openfactory-sandbox`).
 func Cleanup(stateDir, projectDir, composeFile string, networks []string, keepData bool) []string {
+	notes := composeDown(projectDir, composeFile, keepData)
+	notes = append(notes, removeContainers()...)
+	notes = append(notes, removeNetworks(networks)...)
+	notes = append(notes, removeImages()...)
+	if !keepData {
+		notes = append(notes, removeVolumes()...)
+	}
+	return notes
+}
+
+// composeDown removes the stack, when its file is still there.
+func composeDown(projectDir, composeFile string, keepData bool) []string {
+	if _, err := os.Stat(composeFile); err != nil {
+		return nil
+	}
+	args := []string{"compose", "-f", composeFile, "--project-directory", projectDir,
+		"down", "--remove-orphans", "--rmi", "all"}
+	if !keepData {
+		args = append(args, "--volumes")
+	}
+	if _, err := run(args...); err != nil {
+		return []string{fmt.Sprintf("compose cleanup incomplete: %v", err)}
+	}
+	return []string{"removed the Compose stack (containers/networks/volumes/images)"}
+}
+
+func removeContainers() []string {
+	ids := lines(mustRun("ps", "-aq", "--filter", "label="+ManagedLabel))
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := run(append([]string{"rm", "-f"}, ids...)...); err != nil {
+		return []string{fmt.Sprintf("could not remove managed containers: %v", err)}
+	}
+	return []string{fmt.Sprintf("removed %d OpenFactory-managed container(s)", len(ids))}
+}
+
+func removeNetworks(networks []string) []string {
 	var notes []string
-
-	if _, err := os.Stat(composeFile); err == nil {
-		args := []string{"compose", "-f", composeFile, "--project-directory", projectDir,
-			"down", "--remove-orphans", "--rmi", "all"}
-		if !keepData {
-			args = append(args, "--volumes")
-		}
-		if _, err := run(args...); err == nil {
-			notes = append(notes, "removed the Compose stack (containers/networks/volumes/images)")
-		} else {
-			notes = append(notes, fmt.Sprintf("compose cleanup incomplete: %v", err))
-		}
-	}
-
-	if ids := lines(mustRun("ps", "-aq", "--filter", "label="+ManagedLabel)); len(ids) > 0 {
-		if _, err := run(append([]string{"rm", "-f"}, ids...)...); err == nil {
-			notes = append(notes, fmt.Sprintf("removed %d OpenFactory-managed container(s)", len(ids)))
-		} else {
-			notes = append(notes, fmt.Sprintf("could not remove managed containers: %v", err))
-		}
-	}
-
 	managed := map[string]bool{}
 	for _, name := range networks {
 		if name != "" {
@@ -224,7 +240,11 @@ func Cleanup(stateDir, projectDir, composeFile string, networks []string, keepDa
 			notes = append(notes, fmt.Sprintf("removed Docker network %s", name))
 		}
 	}
+	return notes
+}
 
+func removeImages() []string {
+	var notes []string
 	images := map[string]bool{
 		// Current split images.
 		"openfactory-agent:dev":   true,
@@ -244,21 +264,24 @@ func Cleanup(stateDir, projectDir, composeFile string, networks []string, keepDa
 			notes = append(notes, fmt.Sprintf("removed Docker image %s", image))
 		}
 	}
-
-	if !keepData {
-		// The stack's own volumes, and the ones holding the user's AI logins.
-		// Docker combines two label filters with "and", so each has its own query.
-		var ids []string
-		for _, label := range []string{"com.docker.compose.project=" + ProjectName, ManagedLabel} {
-			ids = append(ids, lines(mustRun("volume", "ls", "-q", "--filter", "label="+label))...)
-		}
-		if len(ids) > 0 {
-			if _, err := run(append([]string{"volume", "rm", "-f"}, ids...)...); err == nil {
-				notes = append(notes, fmt.Sprintf("removed %d Docker volume(s)", len(ids)))
-			}
-		}
-	}
 	return notes
+}
+
+// removeVolumes removes the stack's own volumes, and the ones holding the
+// user's AI logins. Docker combines two label filters with "and", so each has
+// its own query.
+func removeVolumes() []string {
+	var ids []string
+	for _, label := range []string{"com.docker.compose.project=" + ProjectName, ManagedLabel} {
+		ids = append(ids, lines(mustRun("volume", "ls", "-q", "--filter", "label="+label))...)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := run(append([]string{"volume", "rm", "-f"}, ids...)...); err != nil {
+		return nil
+	}
+	return []string{fmt.Sprintf("removed %d Docker volume(s)", len(ids))}
 }
 
 // mustRun runs docker ignoring failures, for label sweeps that are expected

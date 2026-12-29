@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ import aiosqlite
 from .db import connect, init_db
 from .models import (
     GATE_CANCEL,
+    GATE_CONTINUE,
     TERMINAL_STATUSES,
     Event,
     Interrupt,
@@ -27,6 +29,8 @@ from .models import (
     InterruptStatus,
     IssueLink,
     ModelChoice,
+    QualityException,
+    QualityExceptionCreate,
     Run,
     RunCreate,
     RunStatus,
@@ -106,6 +110,7 @@ def _run_from_row(row: aiosqlite.Row) -> Run:
         merged_sha=row["merged_sha"],
         awaiting_interrupt_id=row["awaiting_interrupt_id"],
         cancel_requested=bool(row["cancel_requested"]),
+        excepted_findings=row["excepted_findings"],
         created_at=_dt(row["created_at"]),
         updated_at=_dt(row["updated_at"]),
         started_at=_dt(row["started_at"]),
@@ -158,6 +163,63 @@ def _interrupt_from_row(row: aiosqlite.Row) -> Interrupt:
         created_at=_dt(row["created_at"]),
         answered_at=_dt(row["answered_at"]),
     )
+
+
+async def _insert_exceptions(
+    conn: aiosqlite.Connection, repo: str, items: list[QualityExceptionCreate]
+) -> list[QualityException]:
+    now = utcnow()
+    created = [
+        QualityException(**item.model_dump(), id=_new_id("qex"), created_at=now) for item in items
+    ]
+    await conn.executemany(
+        "INSERT INTO quality_exceptions (id, repo, scope, rule, file, fingerprint, path, "
+        "reason, expires_on, created_at) VALUES (:id, :repo, :scope, :rule, :file, "
+        ":fingerprint, :path, :reason, :expires_on, :created_at)",
+        [{**item.model_dump(mode="json"), "repo": repo} for item in created],
+    )
+    return created
+
+
+@dataclass
+class _RunOutcome:
+    """What `Store.finish_run` accepts beside the status."""
+
+    summary: str | None = None
+    error: str | None = None
+    branch: str | None = None
+    commit_sha: str | None = None
+    base_sha: str | None = None
+    pr_url: str | None = None
+    pr_number: int | None = None
+    pr_state: str | None = None
+    merged_sha: str | None = None
+    issue_links: list | None = None
+
+
+@dataclass
+class _EventFields:
+    """What `Store.append_event` accepts beside the run and type."""
+
+    message: str | None = None
+    level: str = "info"
+    data: dict[str, Any] | None = None
+
+
+@dataclass
+class _SystemEventFields(_EventFields):
+    """What `Store.append_system_event` accepts beside the kind."""
+
+    source: str | None = None
+    run_id: str | None = None
+
+
+@dataclass
+class _InterruptFields:
+    """What `Store.create_interrupt` accepts beside run, kind, and title."""
+
+    body: str | None = None
+    payload: dict[str, Any] | None = None
 
 
 class Store:
@@ -269,6 +331,7 @@ class Store:
             "resume",
             "resume_interrupt_id",
             "resume_verify",
+            "excepted_findings",
             "started_at",
             "finished_at",
         }
@@ -319,28 +382,15 @@ class Store:
             finished_at=None,
         )
 
-    async def finish_run(
-        self,
-        run_id: str,
-        status: RunStatus,
-        *,
-        summary: str | None = None,
-        error: str | None = None,
-        branch: str | None = None,
-        commit_sha: str | None = None,
-        base_sha: str | None = None,
-        pr_url: str | None = None,
-        pr_number: int | None = None,
-        pr_state: str | None = None,
-        merged_sha: str | None = None,
-        issue_links: list | None = None,
-    ) -> Run | None:
+    async def finish_run(self, run_id: str, status: RunStatus, **outcome: Any) -> Run | None:
+        """Move a run to a terminal status; `outcome` holds `_RunOutcome`'s fields."""
+        result = _RunOutcome(**outcome)
         fields: dict[str, Any] = {
             "status": status,
-            "summary": summary,
-            "error": error,
-            "branch": branch,
-            "commit_sha": commit_sha,
+            "summary": result.summary,
+            "error": result.error,
+            "branch": result.branch,
+            "commit_sha": result.commit_sha,
             "finished_at": utcnow(),
             "awaiting_interrupt_id": None,
             # A terminal run has nothing left to stop; a pending request
@@ -352,19 +402,12 @@ class Store:
         }
         # Preserve pull-request metadata when a run fails or is cancelled after
         # publishing; only overwrite it when the caller has a new value.
-        for key, value in (
-            ("base_sha", base_sha),
-            ("pr_url", pr_url),
-            ("pr_number", pr_number),
-            ("pr_state", pr_state),
-            ("merged_sha", merged_sha),
-        ):
+        # The same holds for the issues the plan workflow filed: persisted when
+        # the caller reports them, preserved otherwise.
+        for key in ("base_sha", "pr_url", "pr_number", "pr_state", "merged_sha", "issue_links"):
+            value = getattr(result, key)
             if value is not None:
                 fields[key] = value
-        # Issues the plan workflow filed: persisted when the caller reports
-        # them, preserved otherwise (a failure after filing keeps its links).
-        if issue_links is not None:
-            fields["issue_links"] = issue_links
         return await self.update_run(run_id, **fields)
 
     async def request_cancel(self, run_id: str) -> Run | None:
@@ -435,15 +478,9 @@ class Store:
 
     # ── events ──────────────────────────────────────────────────────────────
 
-    async def append_event(
-        self,
-        run_id: str,
-        type: str,
-        *,
-        message: str | None = None,
-        level: str = "info",
-        data: dict[str, Any] | None = None,
-    ) -> Event:
+    async def append_event(self, run_id: str, type: str, **fields: Any) -> Event:
+        """Append a run event; `fields` holds `_EventFields`'s."""
+        event = _EventFields(**fields)
         now = utcnow()
         async with self._write_lock, connect(self.db_path) as conn:
             cursor = await conn.execute(
@@ -455,7 +492,15 @@ class Store:
                 INSERT INTO events (run_id, seq, type, level, message, data, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (run_id, seq, type, level, message, json.dumps(data or {}), _iso(now)),
+                (
+                    run_id,
+                    seq,
+                    type,
+                    event.level,
+                    event.message,
+                    json.dumps(event.data or {}),
+                    _iso(now),
+                ),
             )
             await conn.commit()
             event_id = cursor.lastrowid
@@ -464,9 +509,9 @@ class Store:
             run_id=run_id,
             seq=seq,
             type=type,
-            level=level,
-            message=message,
-            data=data or {},
+            level=event.level,
+            message=event.message,
+            data=event.data or {},
             created_at=now,
         )
 
@@ -494,20 +539,70 @@ class Store:
         )
         return row["report"] if row else None
 
+    # ── quality exceptions ──────────────────────────────────────────────────
+    # Written only on a human's request: no run or agent output reaches these.
+
+    async def add_quality_exception(
+        self, repo: str, item: QualityExceptionCreate
+    ) -> QualityException:
+        async with self._write_lock, connect(self.db_path) as conn:
+            (created,) = await _insert_exceptions(conn, repo, [item])
+            await conn.commit()
+        return created
+
+    async def list_quality_exceptions(self, repo: str) -> list[QualityException]:
+        rows = await self._read_all(
+            "SELECT * FROM quality_exceptions WHERE repo = ? ORDER BY created_at, id", (repo,)
+        )
+        return [
+            QualityException.model_validate({k: row[k] for k in row.keys() if k != "repo"})
+            for row in rows
+        ]
+
+    async def delete_quality_exception(self, repo: str, exception_id: str) -> bool:
+        async with self._write_lock, connect(self.db_path) as conn:
+            cursor = await conn.execute(
+                "DELETE FROM quality_exceptions WHERE repo = ? AND id = ?", (repo, exception_id)
+            )
+            await conn.commit()
+        return cursor.rowcount > 0
+
+    async def grant_quality_exceptions(
+        self,
+        run_id: str,
+        interrupt_id: str,
+        repo: str,
+        items: list[QualityExceptionCreate],
+    ) -> Interrupt | None:
+        """Answer a pending escalation with Continue and store its grant, all or none."""
+        async with self._write_lock, connect(self.db_path) as conn:
+            cursor = await conn.execute(
+                "UPDATE interrupts SET status = ?, response = ?, answered_at = ?, "
+                "payload = json_set(payload, '$.granted', json('true')) "
+                "WHERE id = ? AND run_id = ? AND status = ?",
+                (
+                    InterruptStatus.ANSWERED.value,
+                    GATE_CONTINUE,
+                    _iso(utcnow()),
+                    interrupt_id,
+                    run_id,
+                    InterruptStatus.PENDING.value,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("interrupt is not pending")
+            await _insert_exceptions(conn, repo, items)
+            await conn.commit()
+        await self.requeue_for_resume(run_id, interrupt_id)
+        return await self.get_interrupt(interrupt_id)
+
     # ── process diagnostics ─────────────────────────────────────────────────
     # Factory-wide and best effort: callers must never let a telemetry write
     # affect startup, run claiming, or terminal status. See diagnostics.record.
 
-    async def append_system_event(
-        self,
-        kind: str,
-        *,
-        level: str = "info",
-        source: str | None = None,
-        message: str | None = None,
-        run_id: str | None = None,
-        data: dict[str, Any] | None = None,
-    ) -> SystemEvent:
+    async def append_system_event(self, kind: str, **fields: Any) -> SystemEvent:
+        """Append a factory event; `fields` holds `_SystemEventFields`'s."""
+        event = _SystemEventFields(**fields)
         now = utcnow()
         async with self._write_lock, connect(self.db_path) as conn:
             cursor = await conn.execute(
@@ -518,11 +613,11 @@ class Store:
                 (
                     _iso(now),
                     kind,
-                    level,
-                    source,
-                    message,
-                    run_id,
-                    json.dumps(data or {}),
+                    event.level,
+                    event.source,
+                    event.message,
+                    event.run_id,
+                    json.dumps(event.data or {}),
                 ),
             )
             await conn.commit()
@@ -531,11 +626,11 @@ class Store:
             id=event_id,
             created_at=now,
             kind=kind,
-            level=level,
-            source=source,
-            message=message,
-            run_id=run_id,
-            data=data or {},
+            level=event.level,
+            source=event.source,
+            message=event.message,
+            run_id=event.run_id,
+            data=event.data or {},
         )
 
     async def list_system_events(
@@ -560,22 +655,18 @@ class Store:
     # ── interrupts ──────────────────────────────────────────────────────────
 
     async def create_interrupt(
-        self,
-        run_id: str,
-        kind: InterruptKind,
-        title: str,
-        *,
-        body: str | None = None,
-        payload: dict[str, Any] | None = None,
+        self, run_id: str, kind: InterruptKind, title: str, **fields: Any
     ) -> Interrupt:
+        """Open a decision for the human; `fields` holds `_InterruptFields`'s."""
+        content = _InterruptFields(**fields)
         now = utcnow()
         interrupt = Interrupt(
             id=_new_id("int"),
             run_id=run_id,
             kind=kind,
             title=title,
-            body=body,
-            payload=payload or {},
+            body=content.body,
+            payload=content.payload or {},
             created_at=now,
         )
         async with self._write_lock, connect(self.db_path) as conn:
@@ -589,7 +680,7 @@ class Store:
                     run_id,
                     kind.value,
                     title,
-                    body,
+                    content.body,
                     json.dumps(interrupt.payload),
                     interrupt.status.value,
                     _iso(now),
@@ -626,7 +717,6 @@ class Store:
         run_id: str,
         interrupt_id: str,
         response: str,
-        *,
         prompt: str | None = None,
     ) -> Interrupt | None:
         now = utcnow()

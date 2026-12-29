@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS runs (
     resume_interrupt_id   TEXT,
     cancel_requested      INTEGER NOT NULL DEFAULT 0,
     resume_verify         INTEGER NOT NULL DEFAULT 0,
-    created_at            TEXT NOT NULL,
+    excepted_findings     INTEGER NOT NULL DEFAULT 0,
+    created_at           TEXT NOT NULL,
     updated_at            TEXT NOT NULL,
     started_at            TEXT,
     finished_at           TEXT
@@ -61,6 +62,20 @@ CREATE TABLE IF NOT EXISTS quality_reports (
     run_id     TEXT PRIMARY KEY,
     report     TEXT NOT NULL,
     created_at TEXT NOT NULL
+);
+
+-- Quality findings a human excepted, per repository ('' for runs without one).
+CREATE TABLE IF NOT EXISTS quality_exceptions (
+    id          TEXT PRIMARY KEY,
+    repo        TEXT NOT NULL,
+    scope       TEXT NOT NULL,
+    rule        TEXT,
+    file        TEXT,
+    fingerprint TEXT,
+    path        TEXT,
+    reason      TEXT NOT NULL,
+    expires_on  TEXT,
+    created_at  TEXT NOT NULL
 );
 
 -- Process-level diagnostics. Unlike `events`, these are not run-scoped: they
@@ -184,6 +199,7 @@ async def _migrate(conn: aiosqlite.Connection) -> None:
         # Worker bookkeeping for resuming a cancelled escalation as
         # verification only (rebase + gates, never another agent round).
         "resume_verify": "INTEGER NOT NULL DEFAULT 0",
+        "excepted_findings": "INTEGER NOT NULL DEFAULT 0",
     }
     for column, sql_type in additions.items():
         if column not in existing:

@@ -289,59 +289,66 @@ def _conflict_section(report) -> str:
     )
 
 
+_QUALITY_FRAMING = (
+    "From: the quality gate. It found the problems below in the rebased "
+    "commit. Every quality finding is in scope for this run, even in "
+    f"code the run did not touch. Brief the tester from the section "
+    f"'{QUALITY_SECTION} tester' alone and the implementer from the "
+    f"section '{QUALITY_SECTION} implementer' alone: no path or content "
+    "of one section goes into the other role's brief. Give every file "
+    "by its full path from the workspace root, exactly as the report "
+    "does, never by its name alone. The gate scanned the test files and "
+    "the source files in two separate runs, so every duplicate lies "
+    "within one section: never propose code shared between tests and "
+    "source. When both sections exist, delegate to both in sequence."
+)
+_CONFLICT_FRAMING = (
+    "From: the rebase. The rebase onto the latest base stopped with "
+    "conflicts. Decide which delegate — the tester, the implementer, "
+    "or both — resolves them, and write the brief for the delegate "
+    "you choose now. Ask the human only when the delegation is "
+    "unclear. Committing is not available until the conflicts are "
+    "resolved and the rebase has continued."
+)
+_CHECKS_FRAMING = (
+    "From: the checks gate. The static checks failed on the rebased "
+    "commit. Decide which delegate should fix the failure and write "
+    "its brief. Relay only what the chosen delegate needs. Never paste "
+    "source content into a tester brief, and describe a failing test "
+    "to the implementer only as behavior: expected and actual."
+)
+_REJECTION_FRAMING = (
+    "From: the implementation reviewer's verdict: the change was rejected. "
+    "Decide which delegate — the tester, the implementer, or both in "
+    "sequence — should address it, and write the brief for the "
+    "delegate you choose now. Relay only what the chosen delegate "
+    "needs, and tell the implementer nothing about the tests."
+)
+_START_FRAMING = (
+    "From: the run's start. Route the engineering task below: "
+    "delegate to the tester or the implementer with a brief, or — "
+    "once their work is complete — commit it. This continues your "
+    "session: earlier questions and answers are already in it, and "
+    "your view reflects every change made so far."
+)
+
+
 def _orchestrator_frame(request: AgentSend) -> tuple[str, list[str]]:
     """The orchestrator's framing line and payload sections, by round type."""
     if request.check_report and request.check_stage == "quality":
-        framing = (
-            "From: the quality gate. It found the problems below in the rebased "
-            "commit. Every quality finding is in scope for this run, even in "
-            f"code the run did not touch. Brief the tester from the section "
-            f"'{QUALITY_SECTION} tester' alone and the implementer from the "
-            f"section '{QUALITY_SECTION} implementer' alone: no path or content "
-            "of one section goes into the other role's brief. Give every file "
-            "by its full path from the workspace root, exactly as the report "
-            "does, never by its name alone. The gate scanned the test files and "
-            "the source files in two separate runs, so every duplicate lies "
-            "within one section: never propose code shared between tests and "
-            "source. When both sections exist, delegate to both in sequence."
-        )
+        framing = _QUALITY_FRAMING
         sections = [_section("Quality report", request.check_report)]
     elif request.conflict_report:
-        framing = (
-            "From: the rebase. The rebase onto the latest base stopped with "
-            "conflicts. Decide which delegate — the tester, the implementer, "
-            "or both — resolves them, and write the brief for the delegate "
-            "you choose now. Ask the human only when the delegation is "
-            "unclear. Committing is not available until the conflicts are "
-            "resolved and the rebase has continued."
-        )
+        framing = _CONFLICT_FRAMING
         sections = [_conflict_section(request.conflict_report)]
     elif request.check_report:
-        framing = (
-            "From: the checks gate. The static checks failed on the rebased "
-            "commit. Decide which delegate should fix the failure and write "
-            "its brief. Relay only what the chosen delegate needs. Never paste "
-            "source content into a tester brief, and describe a failing test "
-            "to the implementer only as behavior: expected and actual."
-        )
+        framing = _CHECKS_FRAMING
         sections = [_section("Check report", request.check_report)]
     elif request.review_feedback:
-        framing = (
-            "From: the implementation reviewer's verdict: the change was rejected. "
-            "Decide which delegate — the tester, the implementer, or both in "
-            "sequence — should address it, and write the brief for the "
-            "delegate you choose now. Relay only what the chosen delegate "
-            "needs, and tell the implementer nothing about the tests."
-        )
+        framing = _REJECTION_FRAMING
         sections = [_section("Review feedback", request.review_feedback)]
     else:
-        framing = (
-            "From: the run's start. Route the engineering task below: "
-            "delegate to the tester or the implementer with a brief, or — "
-            "once their work is complete — commit it. This continues your "
-            "session: earlier questions and answers are already in it, and "
-            "your view reflects every change made so far."
-        )
+        framing = _START_FRAMING
         sections = [_section("Task", request.task)]
     if request.delegate_result is not None:
         sections.append(_delegate_result_section(request.delegate_result))
@@ -522,23 +529,34 @@ def _delivery_target(role: str, result: AgentResult) -> str:
     if isinstance(result, AgentQuestion):
         return "the human — the factory relays the question"
     if role == AgentRole.ORCHESTRATOR:
-        decision = result.payload.delegate
-        if decision is None:
-            return "the factory — the decision was incomplete"
-        if decision.role == "commit":
-            return "the factory — commit, rebase, gates, and review"
-        return f"the {decision.role} — the next round's inbox"
-    if role == AgentRole.IMPLEMENTATION_REVIEWER:
-        if result.payload.approved:
-            return "the factory — publication"
-        return "the orchestrator — the next round's inbox"
+        return _routed_target(result.payload.delegate)
+    if role in _VERDICT_TARGETS:
+        approved, rejected = _VERDICT_TARGETS[role]
+        return approved if result.payload.approved else rejected
     if role == AgentRole.PLANNER:
         return "the plan reviewer — the next round's inbox"
-    if role == AgentRole.PLAN_REVIEWER:
-        if result.payload.approved:
-            return "the factory — the human's confirmation"
-        return "the planner — the next round's inbox"
     return "the orchestrator — the next round's inbox"
+
+
+# Where a reviewer's verdict goes: when it approves, and when it rejects.
+_VERDICT_TARGETS = {
+    AgentRole.IMPLEMENTATION_REVIEWER: (
+        "the factory — publication",
+        "the orchestrator — the next round's inbox",
+    ),
+    AgentRole.PLAN_REVIEWER: (
+        "the factory — the human's confirmation",
+        "the planner — the next round's inbox",
+    ),
+}
+
+
+def _routed_target(decision) -> str:
+    if decision is None:
+        return "the factory — the decision was incomplete"
+    if decision.role == "commit":
+        return "the factory — commit, rebase, gates, and review"
+    return f"the {decision.role} — the next round's inbox"
 
 
 def write_outbox(

@@ -336,6 +336,20 @@ Replaces the saved checks and setup command for the repository.
 ### `POST /api/repo-checks/discover?repo=owner/name`
 Finds the `lint`, `typecheck`, and `test` commands that the repository's base branch defines itself (Makefile targets, npm scripts, mise tasks), merges them with existing manual checks, persists, and returns the result. The saved `setup_command` is preserved. `409` if the repository cannot be read.
 
+### Quality exceptions
+Findings a human excepts from the quality gate, stored per repository in the factory database.
+`Run.excepted_findings` counts those excepted in the run's latest quality round.
+
+- `GET /api/quality-exceptions?repo=owner/name`: the repository's exceptions.
+- `POST /api/quality-exceptions?repo=owner/name`: add one. `reason` is required; `expires_on`
+  (`YYYY-MM-DD`, inclusive) is optional. The target depends on `scope`: `finding` takes `rule`,
+  `file`, `fingerprint`; `rule` takes `rule`, `path` (glob); `path` takes `path`.
+- `DELETE /api/quality-exceptions/{id}?repo=owner/name`: revoke one.
+
+At a quality escalation, whose payload lists `findings`, the respond endpoint also accepts
+`{"response": "Continue", "exceptions": {"findings": [{"rule", "file", "fingerprint"}], "reason": "…", "expires_on": null}}`.
+It excepts those findings and runs the gates again without an agent round or a counted attempt.
+
 ### `POST /api/runs/{run_id}/pull-request/sync`
 Refresh `pr_state`/`merged_sha` from the repository provider (GitHub). Response: `200` + `Run`.
 `409` if the run has no PR or the provider has no pull requests; `502` if GitHub rejects the call.

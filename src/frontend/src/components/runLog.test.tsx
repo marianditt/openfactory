@@ -1,35 +1,35 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import type { ComponentType } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { ConnectionState } from "../hooks/useRunEvents";
+import { buildLogEntries } from "../lib/logEntries";
 import type { RunEvent } from "../lib/types";
+import { FormattedContent } from "./FormattedContent";
+import { LogStream } from "./LogStream";
+import {
+  current,
+  failure,
+  finished,
+  output,
+  running,
+  said,
+  started,
+  status,
+  step,
+  tool,
+} from "./logEvents.test-helper";
+import { anEvent } from "./runs.test-helper";
 
-// The two forms of Vite's glob import that this suite uses.
-declare global {
-  interface ImportMeta {
-    glob(
-      patterns: string[],
-      options: { query: string; import: string; eager: true },
-    ): Record<string, string>;
-    glob(patterns: string[]): Record<string, () => Promise<unknown>>;
-  }
+function button(name: string): HTMLElement {
+  return screen.getByRole("button", { name });
 }
 
-// The units under test are located by name, so the suite does not depend on
-// which file holds them.
-const sources = import.meta.glob(["../**/*.{ts,tsx}", "!../**/*.test.{ts,tsx}"], {
-  query: "?raw",
-  import: "default",
-  eager: true,
-});
-const modules = import.meta.glob(["../**/*.{ts,tsx}", "!../**/*.test.{ts,tsx}"]);
+function page(): string {
+  return document.body.textContent ?? "";
+}
 
-async function find<T>(name: string): Promise<T> {
-  const defines = new RegExp(`(function|const|class)\\s+${name}\\b`);
-  const path = Object.keys(sources).find((key) => defines.test(sources[key]));
-  if (!path) throw new Error(`no source file defines ${name}`);
-  const module = (await modules[path]()) as Record<string, unknown>;
-  return (module[name] ?? module.default) as T;
+function jumpToLatestOf(target: string) {
+  const select = screen.getByRole("combobox", { name: "Jump target" });
+  fireEvent.change(select, { target: { value: target } });
+  fireEvent.click(button("Latest"));
 }
 
 interface Entry {
@@ -42,49 +42,35 @@ interface Entry {
   details: { id: string; label: string | null; content: string }[];
 }
 
-let seq = 0;
+const build: (events: RunEvent[]) => Entry[] = buildLogEntries;
 
-function anEvent(
-  type: string,
-  message: string | null,
-  data: Record<string, unknown> = {},
-  level = "info",
-): RunEvent {
-  seq += 1;
-  return {
-    id: seq,
-    run_id: "run_1",
-    seq,
-    type,
-    level,
-    message,
-    data,
-    created_at: "2026-12-19T12:00:00Z",
-  } as RunEvent;
+function titleOf(entry: Entry): string {
+  return entry.title;
 }
 
-const started = (phase: string) => anEvent("phase.started", `Start ${phase}`, { phase });
-const finished = (phase: string) => anEvent("phase.finished", `End ${phase}`, { phase });
-const step = (check: string, state: string) =>
-  anEvent("log", `${check} is ${state}`, { stream: "checks", kind: "progress", check, state });
-const tool = (target: string) =>
-  anEvent("log", `Read: ${target}`, {
-    stream: "agent",
-    kind: "tool",
-    tool: "Read",
-    input: { file_path: target },
-  });
-const output = (text: string) => anEvent("log", text, { stream: "checks" });
-const said = (text: string) => anEvent("log", text, { stream: "agent" });
-const failure = (text: string) => anEvent("error", text, {}, "error");
+function textsOf(entry: Entry): string[] {
+  const texts = [entry.title];
+  for (const detail of entry.details) texts.push(detail.content);
+  return texts;
+}
 
-describe("buildLogEntries", () => {
-  let build: (events: RunEvent[]) => Entry[];
+function shown(entries: Entry[]): string {
+  return entries.flatMap(textsOf).join("\n");
+}
 
-  beforeAll(async () => {
-    build = await find("buildLogEntries");
-  });
+function titles(events: RunEvent[]): string[] {
+  return build(events).map(titleOf);
+}
 
+function show(events: RunEvent[]) {
+  return render(<LogStream events={events} connection="live" />);
+}
+
+function showContent(content: string): HTMLElement {
+  return render(<FormattedContent content={content} />).container;
+}
+
+function phaseEntryTests() {
   it("builds nothing from nothing", () => {
     expect(build([])).toEqual([]);
   });
@@ -111,6 +97,9 @@ describe("buildLogEntries", () => {
     expect(new Set(entries.map((e) => e.id)).size).toBe(2);
   });
 
+}
+
+function checkEntryTests() {
   it.each([
     ["lint", "passed", false],
     ["lint", "failed", true],
@@ -135,6 +124,9 @@ describe("buildLogEntries", () => {
     expect(entries.map((e) => e.state)).toEqual(["passed", "running"]);
   });
 
+}
+
+function agentOutputTests() {
   it("folds consecutive agent activity into one entry with every step", () => {
     const entries = build([tool("a.py"), tool("b.py")]);
     expect(entries.map((e) => e.kind)).toEqual(["activity"]);
@@ -170,9 +162,9 @@ describe("buildLogEntries", () => {
     expect(build([said('OPENFACTORY_RESULT: {"status":"done"}')])).toEqual([]);
   });
 
-  const shown = (entries: Entry[]) =>
-    entries.flatMap((e) => [e.title, ...e.details.map((d) => d.content)]).join("\n");
+}
 
+function resultPayloadTests() {
   it("drops a message that is only a valid payload", () => {
     const payload = 'OPENFACTORY_RESULT: {"status":"done","summary":"Raised x"}';
     expect(build([said(payload)])).toEqual([]);
@@ -201,6 +193,9 @@ describe("buildLogEntries", () => {
     expect(text).not.toContain('"status"');
   });
 
+}
+
+function runCreationTests() {
   it("titles the creation of a run", () => {
     expect(build([anEvent("run.created", null)])[0].title).toBe("Run created");
   });
@@ -208,10 +203,6 @@ describe("buildLogEntries", () => {
   it("marks an error entry", () => {
     expect(build([failure("boom")])[0].error).toBe(true);
   });
-
-  const status = (value: string) =>
-    anEvent("run.status", "unrelated message", { status: value });
-  const titles = (events: RunEvent[]) => build(events).map((e) => e.title);
 
   it("shows the task under the creation of a run", () => {
     const [entry] = build([anEvent("run.created", "Add a health check")]);
@@ -226,6 +217,9 @@ describe("buildLogEntries", () => {
     expect(entry.details.filter((d) => d.label === "task")).toEqual([]);
   });
 
+}
+
+function statusTitleTests() {
   it.each([
     ["running", "Run started"],
     ["succeeded", "Run succeeded"],
@@ -255,31 +249,9 @@ describe("buildLogEntries", () => {
       "Answer: Yes, add a test",
     ]);
   });
-});
+}
 
-describe("LogStream", () => {
-  type Props = { events: RunEvent[]; connection: ConnectionState };
-  let LogStream: ComponentType<Props>;
-
-  beforeAll(async () => {
-    LogStream = await find("LogStream");
-    Element.prototype.scrollIntoView = vi.fn();
-    Element.prototype.scrollTo = vi.fn();
-  });
-
-  afterEach(cleanup);
-
-  const show = (events: RunEvent[]) =>
-    render(<LogStream events={events} connection="live" />);
-  const button = (name: string | RegExp) => screen.getByRole("button", { name });
-  const running = () => screen.queryByRole("status", { name: "Running" });
-  const page = () => document.body.textContent ?? "";
-  const current = () => {
-    const marked = document.querySelectorAll('[aria-current="true"][data-entry-id]');
-    expect(marked).toHaveLength(1);
-    return marked[0];
-  };
-
+function detailTests() {
   it("shows no entries and no indicator without events", () => {
     show([]);
     expect(document.querySelector("[data-entry-id]")).toBeNull();
@@ -317,6 +289,21 @@ describe("LogStream", () => {
     expect(page()).not.toContain("steps)");
   });
 
+}
+
+function runningPhaseEvents(): RunEvent[] {
+  return [started("prepare")];
+}
+
+function runningCheckEvents(): RunEvent[] {
+  return [step("lint", "running")];
+}
+
+function runningActivityEvents(): RunEvent[] {
+  return [started("prepare"), tool("a.py")];
+}
+
+function filterAndIndicatorTests() {
   it.each([
     ["Logs", ["boom"], ["Start prepare"]],
     ["Phases", ["Start prepare"], ["boom"]],
@@ -330,9 +317,9 @@ describe("LogStream", () => {
   });
 
   it.each([
-    ["phase", () => [started("prepare")]],
-    ["check", () => [step("lint", "running")]],
-    ["activity", () => [started("prepare"), tool("a.py")]],
+    ["phase", runningPhaseEvents],
+    ["check", runningCheckEvents],
+    ["activity", runningActivityEvents],
   ])("indicates a running %s", (_, events) => {
     show(events());
     expect(running()).not.toBeNull();
@@ -348,6 +335,9 @@ describe("LogStream", () => {
     expect(running()).toBeNull();
   });
 
+}
+
+function jumpControlTests() {
   it("offers the three jump targets", () => {
     show([]);
     const select = screen.getByRole<HTMLSelectElement>("combobox", { name: "Jump target" });
@@ -364,12 +354,12 @@ describe("LogStream", () => {
     expect(current().textContent).toContain("last words");
   });
 
+}
+
+function jumpNavigationTests() {
   it("moves between entries of the chosen target", () => {
     show([failure("first boom"), said("between"), failure("second boom"), said("tail")]);
-    fireEvent.change(screen.getByRole("combobox", { name: "Jump target" }), {
-      target: { value: "error" },
-    });
-    fireEvent.click(button("Latest"));
+    jumpToLatestOf("error");
     fireEvent.click(button("Previous"));
     expect(current().textContent).toContain("second boom");
     fireEvent.click(button("Previous"));
@@ -377,30 +367,35 @@ describe("LogStream", () => {
     fireEvent.click(button("Next"));
     expect(current().textContent).toContain("second boom");
   });
+}
 
+function phaseJumpEvents(): RunEvent[] {
+  return [started("prepare"), finished("prepare"), said("a"), started("checks"), said("b")];
+}
+
+function decisionJumpEvents(): RunEvent[] {
+  return [
+    anEvent("interrupt.answered", "first"),
+    said("a"),
+    anEvent("interrupt.answered", "second"),
+    said("b"),
+  ];
+}
+
+function errorJumpEvents(): RunEvent[] {
+  return [step("lint", "failed"), said("a"), step("test", "failed"), said("b")];
+}
+
+function jumpTargetTests() {
   it.each([
-    [
-      "phase",
-      () => [started("prepare"), finished("prepare"), said("a"), started("checks"), said("b")],
-    ],
-    [
-      "decision",
-      () => [
-        anEvent("interrupt.answered", "first"),
-        said("a"),
-        anEvent("interrupt.answered", "second"),
-        said("b"),
-      ],
-    ],
-    ["error", () => [step("lint", "failed"), said("a"), step("test", "failed"), said("b")]],
+    ["phase", phaseJumpEvents],
+    ["decision", decisionJumpEvents],
+    ["error", errorJumpEvents],
   ])("jumps between %s entries only", (target, events) => {
     show(events());
-    fireEvent.change(screen.getByRole("combobox", { name: "Jump target" }), {
-      target: { value: target },
-    });
     const entries = Array.from(document.querySelectorAll("[data-entry-id]"));
     expect(entries).toHaveLength(4);
-    fireEvent.click(button("Latest"));
+    jumpToLatestOf(target);
     fireEvent.click(button("Previous"));
     expect(current()).toBe(entries[2]);
     fireEvent.click(button("Previous"));
@@ -409,6 +404,9 @@ describe("LogStream", () => {
     expect(current()).toBe(entries[2]);
   });
 
+}
+
+function entryLabelTests() {
   it("labels entries with their kind and no old badges", () => {
     show([anEvent("run.created", null), said("hello")]);
     const kinds = Array.from(document.querySelectorAll("[data-entry-id]"), (entry) =>
@@ -420,39 +418,29 @@ describe("LogStream", () => {
     expect(screen.queryByText("agent")).toBeNull();
     expect(page()).not.toContain("run.created");
   });
-});
+}
 
-describe("FormattedContent", () => {
-  let FormattedContent: ComponentType<{ content: string }>;
-
-  beforeAll(async () => {
-    FormattedContent = await find("FormattedContent");
-  });
-
-  afterEach(cleanup);
-
-  const show = (content: string) => render(<FormattedContent content={content} />).container;
-
+function formattingTests() {
   it("renders nothing readable for empty content", () => {
-    expect(show("").textContent).toBe("");
+    expect(showContent("").textContent).toBe("");
   });
 
   it("renders Markdown", () => {
-    const container = show("# Title\n\nSome **bold** text");
+    const container = showContent("# Title\n\nSome **bold** text");
     expect(screen.getByRole("heading").textContent).toBe("Title");
     expect(container.querySelector("strong")?.textContent).toBe("bold");
   });
 
   it("indents JSON", () => {
-    expect(show('{"alpha":1,"beta":[2]}').textContent).toMatch(/\n\s+"beta"/);
+    expect(showContent('{"alpha":1,"beta":[2]}').textContent).toMatch(/\n\s+"beta"/);
   });
 
   it("keeps broken JSON readable", () => {
-    expect(show('{"alpha":').textContent).toContain('{"alpha":');
+    expect(showContent('{"alpha":').textContent).toContain('{"alpha":');
   });
 
   it.each(["http://example.test/a", "https://example.test/a"])("links %s", (url) => {
-    expect(show(`[go](${url})`).querySelector("a")?.getAttribute("href")).toBe(url);
+    expect(showContent(`[go](${url})`).querySelector("a")?.getAttribute("href")).toBe(url);
   });
 
   it.each([
@@ -462,6 +450,42 @@ describe("FormattedContent", () => {
     "mailto:a@example.test",
     "ftp://example.test/a",
   ])("does not link %s", (url) => {
-    expect(show(`[go](${url})`).querySelector("a[href]")).toBeNull();
+    expect(showContent(`[go](${url})`).querySelector("a[href]")).toBeNull();
   });
-});
+}
+
+function stubScrolling() {
+  Element.prototype.scrollIntoView = vi.fn();
+  Element.prototype.scrollTo = vi.fn();
+}
+
+function logEntrySuite() {
+  phaseEntryTests();
+  checkEntryTests();
+  agentOutputTests();
+  resultPayloadTests();
+  runCreationTests();
+  statusTitleTests();
+}
+
+function logStreamSuite() {
+  beforeAll(stubScrolling);
+  afterEach(cleanup);
+
+  detailTests();
+  filterAndIndicatorTests();
+  jumpControlTests();
+  jumpNavigationTests();
+  jumpTargetTests();
+  entryLabelTests();
+}
+
+function formattedContentSuite() {
+  afterEach(cleanup);
+
+  formattingTests();
+}
+
+describe("buildLogEntries", logEntrySuite);
+describe("LogStream", logStreamSuite);
+describe("FormattedContent", formattedContentSuite);

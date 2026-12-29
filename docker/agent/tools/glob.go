@@ -18,48 +18,62 @@ func compileGlob(glob string) (*regexp.Regexp, error) {
 
 func globSource(glob string) (string, error) {
 	var out strings.Builder
-	for i := 0; i < len(glob); i++ {
-		rest := glob[i:]
-		switch {
-		case strings.HasPrefix(rest, "**/"):
-			out.WriteString("(?:[^/]+/)*")
-			i += 2
-		case strings.HasPrefix(rest, "**"):
-			out.WriteString(".*")
-			i++
-		case rest[0] == '*':
-			out.WriteString("[^/]*")
-		case rest[0] == '?':
-			out.WriteString("[^/]")
-		case rest[0] == '[':
-			end := strings.IndexByte(rest, ']')
-			if end < 0 {
-				return "", fmt.Errorf("unterminated character class in %q", glob)
-			}
-			class := strings.ReplaceAll(rest[1:end], `\`, `\\`)
-			if strings.HasPrefix(class, "!") {
-				class = "^" + class[1:]
-			}
-			out.WriteString("[" + class + "]")
-			i += end
-		case rest[0] == '{':
-			choices, length, err := alternation(rest)
-			if err != nil {
-				return "", fmt.Errorf("%w in %q", err, glob)
-			}
-			sources := make([]string, len(choices))
-			for n, choice := range choices {
-				if sources[n], err = globSource(choice); err != nil {
-					return "", err
-				}
-			}
-			out.WriteString("(?:" + strings.Join(sources, "|") + ")")
-			i += length - 1
-		default:
-			out.WriteString(regexp.QuoteMeta(rest[:1]))
+	for i := 0; i < len(glob); {
+		source, length, err := globToken(glob, glob[i:])
+		if err != nil {
+			return "", err
 		}
+		out.WriteString(source)
+		i += length
 	}
 	return out.String(), nil
+}
+
+// globToken translates the token that rest starts with, and returns how many
+// bytes it spans. glob is the whole pattern, for error messages.
+func globToken(glob, rest string) (string, int, error) {
+	switch {
+	case strings.HasPrefix(rest, "**/"):
+		return "(?:[^/]+/)*", 3, nil
+	case strings.HasPrefix(rest, "**"):
+		return ".*", 2, nil
+	case rest[0] == '*':
+		return "[^/]*", 1, nil
+	case rest[0] == '?':
+		return "[^/]", 1, nil
+	case rest[0] == '[':
+		return classToken(glob, rest)
+	case rest[0] == '{':
+		return alternationToken(glob, rest)
+	default:
+		return regexp.QuoteMeta(rest[:1]), 1, nil
+	}
+}
+
+func classToken(glob, rest string) (string, int, error) {
+	end := strings.IndexByte(rest, ']')
+	if end < 0 {
+		return "", 0, fmt.Errorf("unterminated character class in %q", glob)
+	}
+	class := strings.ReplaceAll(rest[1:end], `\`, `\\`)
+	if strings.HasPrefix(class, "!") {
+		class = "^" + class[1:]
+	}
+	return "[" + class + "]", end + 1, nil
+}
+
+func alternationToken(glob, rest string) (string, int, error) {
+	choices, length, err := alternation(rest)
+	if err != nil {
+		return "", 0, fmt.Errorf("%w in %q", err, glob)
+	}
+	sources := make([]string, len(choices))
+	for n, choice := range choices {
+		if sources[n], err = globSource(choice); err != nil {
+			return "", 0, err
+		}
+	}
+	return "(?:" + strings.Join(sources, "|") + ")", length, nil
 }
 
 // alternation splits the `{a,b}` that text starts with into its choices, and

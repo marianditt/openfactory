@@ -10,7 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 from urllib.parse import quote
 
@@ -53,17 +53,22 @@ def _error_detail(payload: Any, fallback: str) -> str:
     message = payload.get("message")
     if isinstance(message, str) and message:
         parts.append(message)
-    errors = payload.get("errors")
-    if isinstance(errors, list):
-        for error in errors:
-            if not isinstance(error, dict):
-                continue
-            field = error.get("field")
-            reason = error.get("message") or error.get("code")
-            if not reason:
-                continue
-            parts.append(f"{field}: {reason}" if field else str(reason))
+    parts += _field_errors(payload.get("errors"))
     return "; ".join(dict.fromkeys(parts)) or fallback
+
+
+def _field_errors(errors: Any) -> list[str]:
+    if not isinstance(errors, list):
+        return []
+    found: list[str] = []
+    for error in errors:
+        if not isinstance(error, dict):
+            continue
+        name = error.get("field")
+        reason = error.get("message") or error.get("code")
+        if reason:
+            found.append(f"{name}: {reason}" if name else str(reason))
+    return found
 
 
 class GitHubError(RuntimeError):
@@ -94,6 +99,14 @@ class RepoRef:
 
     def api_path(self, suffix: str = "") -> str:
         return f"/repos/{self.owner}/{self.name}{suffix}"
+
+
+@dataclass
+class _PullRequestDraft:
+    title: str
+    head: str
+    base: str
+    body: str
 
 
 @dataclass
@@ -316,19 +329,12 @@ class GitHubClient:
             except GitHubError:
                 raise create_error from None
 
-    async def create_pull_request(
-        self,
-        ref: RepoRef,
-        *,
-        title: str,
-        head: str,
-        base: str,
-        body: str,
-    ) -> PullRequest:
+    async def create_pull_request(self, ref: RepoRef, **fields: str) -> PullRequest:
+        """Open a pull request; `fields` are `_PullRequestDraft`'s."""
         payload = await self._request(
             "POST",
             ref.api_path("/pulls"),
-            json={"title": title, "head": head, "base": base, "body": body},
+            json=asdict(_PullRequestDraft(**fields)),
         )
         return _pull_request(payload)
 

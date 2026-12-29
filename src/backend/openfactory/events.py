@@ -42,17 +42,8 @@ class EventRecorder:
         self.store = store
         self.bus = bus
 
-    async def emit(
-        self,
-        run_id: str,
-        type: str,
-        *,
-        message: str | None = None,
-        level: str = "info",
-        data: dict | None = None,
-    ) -> Event:
-        event = await self.store.append_event(
-            run_id, type, message=message, level=level, data=data
-        )
+    async def emit(self, run_id: str, type: str, **fields) -> Event:
+        """``fields`` are `Store.append_event`'s: message, level, data."""
+        event = await self.store.append_event(run_id, type, **fields)
         await self.bus.publish(event)
         return event

@@ -79,6 +79,8 @@ class Finding:
     measured: int
     required: int
     fix: str
+    # Identifies the whole flagged code, wherever its lines stand.
+    fingerprint: str = ""
 
 
 def scan(root: Path) -> list[Finding]:
@@ -164,10 +166,19 @@ def _run(program: str, arguments: list[str], work: Path) -> subprocess.Completed
     return done
 
 
+def _flagged_lines(path: Path, start: int, end: int) -> list[str]:
+    return path.read_text(encoding="utf-8", errors="replace").split("\n")[start - 1 : end]
+
+
 def _snippet(path: Path, start: int, end: int) -> str:
-    lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
-    chosen = lines[start - 1 : min(end, start - 1 + _SNIPPET_LINES)]
+    chosen = _flagged_lines(path, start, end)[:_SNIPPET_LINES]
     return "\n".join(line[:_SNIPPET_LINE_LENGTH] for line in chosen)
+
+
+def _fingerprint(path: Path, start: int, end: int) -> str:
+    """A digest of all the flagged code, not only of what the snippet shows."""
+    code = "\n".join(line.rstrip("\r") for line in _flagged_lines(path, start, end))
+    return hashlib.sha256(code.strip("\n").encode()).hexdigest()
 
 
 # ── Lizard ───────────────────────────────────────────────────────────────────
@@ -229,6 +240,7 @@ def _function_findings(root: Path, copy: Path, row: list[str]) -> Iterator[Findi
                 measured=measured,
                 required=required,
                 fix=fix,
+                fingerprint=_fingerprint(root / rel, start, end),
             )
 
 
@@ -279,22 +291,30 @@ def _jscpd(root: Path, copy: Path, work: Path) -> Iterator[Finding]:
             f"{_console(done)}"
         ) from exc
     for tokens, sides in clones:
-        for (rel, start, end), (other, other_start, _) in (sides, sides[::-1]):
-            yield Finding(
-                analyzer="jscpd",
-                rule="duplication",
-                file=rel,
-                line=start,
-                code=_snippet(root / rel, start, end),
-                measured=tokens,
-                required=DUPLICATE_TOKENS,
-                # Safe to name: the gate scans each role's view on its own, so
-                # whoever sees one place sees the other.
-                fix=(
-                    f"The block also stands at {other}:{other_start}. "
-                    "Extract it into one shared definition and use it."
-                ),
-            )
+        yield from _clone_findings(root, tokens, sides)
+
+
+def _clone_findings(
+    root: Path, tokens: int, sides: list[tuple[str, int, int]]
+) -> Iterator[Finding]:
+    """One finding for each of the two places a duplicate stands."""
+    for (rel, start, end), (other, other_start, _) in (sides, sides[::-1]):
+        yield Finding(
+            analyzer="jscpd",
+            rule="duplication",
+            file=rel,
+            line=start,
+            code=_snippet(root / rel, start, end),
+            measured=tokens,
+            required=DUPLICATE_TOKENS,
+            # Safe to name: the gate scans each role's view on its own, so
+            # whoever sees one place sees the other.
+            fix=(
+                f"The block also stands at {other}:{other_start}. "
+                "Extract it into one shared definition and use it."
+            ),
+            fingerprint=_fingerprint(root / rel, start, end),
+        )
 
 
 def _clone(copy: Path, item: dict) -> tuple[int, list[tuple[str, int, int]]]:

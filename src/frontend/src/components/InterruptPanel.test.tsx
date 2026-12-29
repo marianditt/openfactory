@@ -77,6 +77,17 @@ function aPlanConfirm(issues: { title: string; body: string }[]): Interrupt {
   });
 }
 
+/** A failing gate's decision, offering the optional note. */
+function anEscalation(): Interrupt {
+  return anInterrupt({
+    id: "int_escalation",
+    kind: "escalation",
+    title: "QA gate keeps failing",
+    body: "The agent did not make the checks gate pass 2 attempt(s).",
+    payload: { origin: "checks", choices: ["Continue", "Cancel"], destructive: ["Cancel"], prompt: true },
+  });
+}
+
 /** The collapsible entries of the proposed issues, found by their numbered summary. */
 function issueSummaries(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll("summary")).filter((summary) =>
@@ -198,15 +209,7 @@ describe("InterruptPanel", () => {
 
   it("carries the escalation's optional note beside the choice", async () => {
     // given a pending escalation that advertises the note field
-    renderPanel([
-      anInterrupt({
-        id: "int_escalation",
-        kind: "escalation",
-        title: "QA gate keeps failing",
-        body: "The agent did not make the checks gate pass 2 attempt(s).",
-        payload: { origin: "checks", choices: ["Continue", "Cancel"], destructive: ["Cancel"], prompt: true },
-      }),
-    ]);
+    renderPanel([anEscalation()]);
 
     // then the choice buttons are offered beside the optional note field
     expect(screen.getByRole("button", { name: "Continue" })).toBeTruthy();
@@ -232,15 +235,7 @@ describe("InterruptPanel", () => {
 
   it("posts an escalation choice without a note as a plain choice", async () => {
     // given the same escalation, answered without writing a note
-    renderPanel([
-      anInterrupt({
-        id: "int_escalation",
-        kind: "escalation",
-        title: "QA gate keeps failing",
-        body: "The agent did not make the checks gate pass 2 attempt(s).",
-        payload: { origin: "checks", choices: ["Continue", "Cancel"], destructive: ["Cancel"], prompt: true },
-      }),
-    ]);
+    renderPanel([anEscalation()]);
 
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
 

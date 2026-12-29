@@ -28,6 +28,7 @@ register later without touching this file.
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -59,12 +60,12 @@ from ..models import (
 from ..plan_issues import has_acceptance_criteria, issue_body
 from ..store import Store
 from .graph import (
-    RunCancelled,
     failed_round,
     send_validated_round,
     validated_decision,
     wait_until_unblocked,
 )
+from .nodes import RunCancelled, finish_prepare, guarded, prepare_workspace
 from .state import RunState
 
 # Choices offered by the `confirm` decision. The human answers with one of
@@ -127,53 +128,131 @@ def _plan_question(proposal: PlanProposal, repo: str | None) -> str:
     return "\n".join(lines)
 
 
-def build_plan_graph(deps: PlanGraphDeps, checkpointer):
-    settings = deps.settings
-    store = deps.store
-    recorder = deps.recorder
-    planner = deps.planner
-    plan_reviewer = deps.plan_reviewer
+def _escalation_case(state: RunState) -> tuple[EscalationOrigin, str, str, str]:
+    """What the human decides about: origin, title, question, and, should
+    they cancel, why the run ended."""
+    breach = state.get("protocol_breach")
+    if breach is not None:
+        role = AgentRole(breach.role).label
+        detail = breach.detail[:_DETAIL_IN_QUESTION]
+        return (
+            EscalationOrigin.PROTOCOL_BREACH,
+            f"The {role} could not make a valid decision",
+            f"The {role} returned an unusable result even after one "
+            "correction round. No decision was guessed. Continue with "
+            f"the {role}, or cancel the run?\n\n{detail}",
+            f"the {role} could not satisfy the result protocol:\n{detail}",
+        )
+    rejections = state.get("plan_rejections") or 0
+    detail = (state.get("plan_feedback") or "")[:_DETAIL_IN_QUESTION]
+    return (
+        EscalationOrigin.PLAN_REVIEWER,
+        "The plan reviewer keeps rejecting",
+        f"The plan reviewer rejected the plan {rejections} time(s). "
+        f"Continue with the planner, or cancel the run?\n\n{detail}",
+        f"the plan reviewer rejected the plan {rejections} time(s):\n{detail}",
+    )
 
-    async def emit(run_id: str, type: str, message: str | None = None, data: dict | None = None):
-        return await recorder.emit(run_id, type, message=message, data=data or {})
 
-    def guarded(name: str, fn):
-        """Check cancellation on entry to every node, without a guard phase."""
-        async def node(state: RunState) -> RunState:
-            if await store.is_cancel_requested(state["run_id"]):
-                raise RunCancelled(f"cancelled by user before {name}")
-            return await fn(state)
+def _choice_and_note(answer: object) -> tuple[object, str | None]:
+    """A note beside the choice arrives as a dict; see the graph runner."""
+    if not isinstance(answer, dict):
+        return answer, None
+    return answer.get("choice"), str(answer.get("prompt") or "").strip() or None
 
-        node.__name__ = name
-        return node
 
-    async def prepare(state: RunState) -> RunState:
-        run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Preparing workspace", {"phase": "prepare"})
-        workspace = (settings.workspaces_dir / run_id).resolve()
-        provider = get_repo_provider(settings, state.get("repo"))
-        base_sha = await provider.prepare(workspace, state.get("repo"))
-        await store.update_run(run_id, base_sha=base_sha)
+class _Filing:
+    """The issues of one confirmed plan, as they get filed."""
+
+    def __init__(self, tracker, repo: str | None, proposal, label: str | None) -> None:
+        self.tracker = tracker
+        self.repo = repo
+        self.proposal = proposal
+        self.label = label
+        self.links: list[IssueLink] = []
+        self.failures: list[str] = []
+        self.rejected = 0
+        # The label warning of the issue filed last.
+        self.warning: str | None = None
+
+    async def file(self, step: int, item) -> IssueLink | None:
+        title = item.title.strip()
+        if not has_acceptance_criteria(item):
+            self.failures.append(f"{title}: not filed, it has no acceptance criteria")
+            return None
+        try:
+            created = await self.tracker.create_issue(
+                self.repo,
+                title=title,
+                body=issue_body(self.proposal, step, item),
+                label=self.label,
+            )
+        except IssueTrackerError as exc:
+            self.rejected += 1
+            self.failures.append(f"{title}: {exc}")
+            return None
+        link = IssueLink(
+            title=created.title or title,
+            url=created.url,
+            number=created.number,
+            label=created.label or self.label,
+        )
+        self.links.append(link)
+        self.warning = getattr(created, "label_warning", None)
+        return link
+
+    def check(self, total: int) -> None:
+        """A `RuntimeError` naming every issue that was not filed."""
+        if not self.failures:
+            return
+        filed = ", ".join(link.url for link in self.links) or "none"
+        lead = (
+            "the issue tracker rejected"
+            if self.rejected == len(self.failures)
+            else "could not file"
+        )
+        raise RuntimeError(
+            f"{lead} {len(self.failures)} of {total} "
+            f"issue(s) (filed: {filed}):\n" + "\n".join(self.failures)
+        )
+
+
+async def _emit_filed(emit, run_id: str, link: IssueLink, warning: str | None) -> None:
+    data = {"phase": "file", "issue": link.model_dump(mode="json")}
+    if warning:
         await emit(
             run_id,
-            "phase.finished",
-            "Workspace ready",
-            {"phase": "prepare", "base_sha": base_sha, "provider": provider.name},
+            "issue.label_warning",
+            f"{link.title}: {warning}",
+            {**data, "warning": warning},
         )
-        return {
-            "workspace": str(workspace),
-            "base_sha": base_sha,
-        }
+    await emit(run_id, "issue.created", f"Filed: {link.title}", data)
 
-    async def interview(state: RunState) -> RunState:
+
+class _PlanNodes:
+    """The plan graph's nodes and routing, over one set of dependencies."""
+
+    def __init__(self, deps: PlanGraphDeps):
+        self.deps = deps
+        self.settings = deps.settings
+        self.store = deps.store
+
+    async def emit(
+        self, run_id: str, type: str, message: str | None = None, data: dict | None = None
+    ):
+        return await self.deps.recorder.emit(run_id, type, message=message, data=data or {})
+
+    async def prepare(self, state: RunState) -> RunState:
+        provider = get_repo_provider(self.settings, state.get("repo"))
+        workspace, base_sha = await prepare_workspace(self.settings, self.emit, state, provider)
+        updates: RunState = {"workspace": str(workspace), "base_sha": base_sha}
+        return await finish_prepare(self.store, self.emit, state["run_id"], updates, provider)
+
+    async def interview(self, state: RunState) -> RunState:
         """One interview round: a question, or the plan proposal."""
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Refining idea", {"phase": "interview"})
-
-        async def agent_emit(*args, **kwargs):
-            return await emit(run_id, *args, **kwargs)
-
-        result = await planner.send(
+        await self.emit(run_id, "phase.started", "Refining idea", {"phase": "interview"})
+        result = await self.deps.planner.send(
             request=AgentSend(
                 task=state["task"],
                 answer=state.get("answer"),
@@ -181,17 +260,12 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
                 workspace=Path(state["workspace"]),
                 run_id=run_id,
             ),
-            emit=agent_emit,
+            emit=functools.partial(self.emit, run_id),
         )
         if isinstance(result, AgentFailure):
             return failed_round(result)
         if isinstance(result, AgentQuestion):
-            await emit(
-                run_id,
-                "phase.finished",
-                "Waiting for your answer",
-                {"phase": "interview", "status": "question"},
-            )
+            await self._waiting(run_id, "interview")
             return {
                 # The answer and feedback were consumed by this round; the
                 # session keeps every earlier question and answer in context.
@@ -205,8 +279,19 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
                 "blocked": None,
             }
 
+        return await self._proposed(run_id, result)
+
+    async def _waiting(self, run_id: str, phase: str) -> None:
+        await self.emit(
+            run_id,
+            "phase.finished",
+            "Waiting for your answer",
+            {"phase": phase, "status": "question"},
+        )
+
+    async def _proposed(self, run_id: str, result: AgentDone) -> RunState:
         proposal = _proposal_of(result)
-        await emit(
+        await self.emit(
             run_id,
             "phase.finished",
             f"Plan proposed ({len(proposal.items)} issue(s))",
@@ -224,17 +309,13 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
             "summary": result.payload.summary or proposal.goal_title,
         }
 
-    async def review(state: RunState) -> RunState:
+    async def review(self, state: RunState) -> RunState:
         """One plan review round: the binary verdict on the proposal."""
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Plan review", {"phase": "plan_reviewer"})
-
-        async def agent_emit(*args, **kwargs):
-            return await emit(run_id, *args, **kwargs)
-
+        await self.emit(run_id, "phase.started", "Plan review", {"phase": "plan_reviewer"})
         result, breach = await send_validated_round(
-            plan_reviewer,
-            agent_emit,
+            self.deps.plan_reviewer,
+            functools.partial(self.emit, run_id),
             phase="plan_reviewer",
             request=AgentSend(
                 task=state["task"],
@@ -261,12 +342,7 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
                 ),
             }
         if isinstance(result, AgentQuestion):
-            await emit(
-                run_id,
-                "phase.finished",
-                "Waiting for your answer",
-                {"phase": "plan_reviewer", "status": "question"},
-            )
+            await self._waiting(run_id, "plan_reviewer")
             return {
                 **cleared,
                 "question": result.question,
@@ -274,18 +350,22 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
             }
 
         assert isinstance(result, AgentDone)
+        return {**cleared, **await self._verdict(state, result)}
+
+    async def _verdict(self, state: RunState, result: AgentDone) -> RunState:
+        run_id = state["run_id"]
         done = validated_decision(result)
         if done.approved:
-            await emit(
+            await self.emit(
                 run_id,
                 "phase.finished",
                 "Plan approved",
                 {"phase": "plan_reviewer", "approved": True},
             )
-            return {**cleared, "review_approved": True}
+            return {"review_approved": True}
 
         assert isinstance(done.feedback, PlanReviewFeedback)
-        await emit(
+        await self.emit(
             run_id,
             "phase.finished",
             "Plan rejected",
@@ -296,23 +376,22 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
             },
         )
         return {
-            **cleared,
             "review_approved": False,
             "plan_feedback": done.feedback.planner,
             "plan_proposal": None,
             "plan_rejections": (state.get("plan_rejections") or 0) + 1,
         }
 
-    async def ask(state: RunState) -> RunState:
+    async def ask(self, state: RunState) -> RunState:
         """Relay one agent's question to the human."""
         question = state.get("question")
         if not question:
             return {"answer": None}
         run_id = state["run_id"]
         asker = str(state.get("question_agent") or AgentRole.PLANNER)
-        await emit(run_id, "phase.started", "Interview question", {"phase": "clarify"})
+        await self.emit(run_id, "phase.started", "Interview question", {"phase": "clarify"})
         if blocked := state.get("blocked"):
-            return await wait_until_unblocked(store, run_id, asker, question, blocked)
+            return await wait_until_unblocked(self.store, run_id, asker, question, blocked)
         answer = interrupt(
             {
                 "kind": "agent_question",
@@ -320,7 +399,7 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
                 "question": question,
             }
         )
-        await emit(run_id, "phase.finished", "Answered", {"phase": "clarify"})
+        await self.emit(run_id, "phase.finished", "Answered", {"phase": "clarify"})
         return {
             "answer": str(answer),
             "interview_log": [
@@ -329,35 +408,13 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
             ],
         }
 
-    async def escalation(state: RunState) -> RunState:
+    async def escalation(self, state: RunState) -> RunState:
         """The plan reviewer's verdict stayed unusable, or its rejections
         reached the bound: the human decides."""
         run_id = state["run_id"]
         breach = state.get("protocol_breach")
-        if breach is not None:
-            role = AgentRole(breach.role).label
-            origin = EscalationOrigin.PROTOCOL_BREACH
-            detail = breach.detail[:_DETAIL_IN_QUESTION]
-            title = f"The {role} could not make a valid decision"
-            question = (
-                f"The {role} returned an unusable result even after one "
-                "correction round. No decision was guessed. Continue with "
-                f"the {role}, or cancel the run?\n\n{detail}"
-            )
-            cancel_detail = f"the {role} could not satisfy the result protocol:\n{detail}"
-        else:
-            rejections = state.get("plan_rejections") or 0
-            origin = EscalationOrigin.PLAN_REVIEWER
-            detail = (state.get("plan_feedback") or "")[:_DETAIL_IN_QUESTION]
-            title = "The plan reviewer keeps rejecting"
-            question = (
-                f"The plan reviewer rejected the plan {rejections} time(s). "
-                f"Continue with the planner, or cancel the run?\n\n{detail}"
-            )
-            cancel_detail = (
-                f"the plan reviewer rejected the plan {rejections} time(s):\n{detail}"
-            )
-        await emit(
+        origin, title, question, cancel_detail = _escalation_case(state)
+        await self.emit(
             run_id,
             "phase.started",
             "Waiting for a decision",
@@ -374,16 +431,12 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
                 "prompt": True,
             }
         )
-        # A note beside the choice arrives as a dict; see the graph runner.
-        note = None
-        if isinstance(answer, dict):
-            note = str(answer.get("prompt") or "").strip() or None
-            answer = answer.get("choice")
+        answer, note = _choice_and_note(answer)
         if str(answer) == GATE_CANCEL:
             raise RunCancelled(
                 f"cancelled by user at the {origin} escalation: {cancel_detail}"
             )
-        await emit(
+        await self.emit(
             run_id,
             "phase.finished",
             "Continuing",
@@ -398,13 +451,13 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
         # Continue buys a full cycle; the feedback stays for the planner.
         return {"plan_rejections": 0, "escalation_return": "interview", "answer": note}
 
-    async def confirm(state: RunState) -> RunState:
+    async def confirm(self, state: RunState) -> RunState:
         """Both sides agree there is nothing more to refine — or not yet."""
         proposal = state.get("plan_proposal")
         if proposal is None:
             return {}
         run_id = state["run_id"]
-        await emit(
+        await self.emit(
             run_id,
             "phase.started",
             "Waiting for your confirmation",
@@ -426,7 +479,7 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
                 "destructive": list(PLAN_DESTRUCTIVE),
             }
         )
-        await emit(
+        await self.emit(
             run_id,
             "phase.finished",
             "Confirmed" if str(answer) == PLAN_FILE else "Refining further",
@@ -434,10 +487,10 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
         )
         return {"plan_decision": str(answer)}
 
-    async def revise(state: RunState) -> RunState:
+    async def revise(self, state: RunState) -> RunState:
         """The human wants changes: collect the feedback, re-enter the interview."""
         run_id = state["run_id"]
-        await emit(
+        await self.emit(
             run_id, "phase.started", "Waiting for revision feedback", {"phase": "clarify"}
         )
         feedback = interrupt(
@@ -451,7 +504,7 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
                 ),
             }
         )
-        await emit(run_id, "phase.finished", "Revision received", {"phase": "clarify"})
+        await self.emit(run_id, "phase.finished", "Revision received", {"phase": "clarify"})
         return {
             "answer": f"The human reviewed the proposed plan and said: {feedback}",
             "interview_log": [
@@ -460,79 +513,29 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
             ],
         }
 
-    async def file(state: RunState) -> RunState:
+    async def file(self, state: RunState) -> RunState:
         """File the confirmed plan on the work tracker, once: one issue per
         item, all carrying the goal title as their grouping label."""
         run_id = state["run_id"]
         proposal = state.get("plan_proposal")
         items = proposal.items if proposal is not None else []
         label = (proposal.goal_title.strip() if proposal is not None else "") or None
-        await emit(
+        await self.emit(
             run_id,
             "phase.started",
             f"Filing {len(items)} issue(s)",
             {"phase": "file"},
         )
-        tracker = get_issue_tracker(settings)
-        links: list[IssueLink] = []
-        failures: list[str] = []
-        rejected = 0
+        filing = _Filing(get_issue_tracker(self.settings), state.get("repo"), proposal, label)
         for step, item in enumerate(items, start=1):
-            title = item.title.strip()
-            if not has_acceptance_criteria(item):
-                failures.append(f"{title}: not filed, it has no acceptance criteria")
-                continue
-            try:
-                created = await tracker.create_issue(
-                    state.get("repo"),
-                    title=title,
-                    body=issue_body(proposal, step, item),
-                    label=label,
-                )
-            except IssueTrackerError as exc:
-                rejected += 1
-                failures.append(f"{title}: {exc}")
-                continue
-            link = IssueLink(
-                title=created.title or title,
-                url=created.url,
-                number=created.number,
-                label=created.label or label,
-            )
-            links.append(link)
-            warning = getattr(created, "label_warning", None)
-            if warning:
-                await emit(
-                    run_id,
-                    "issue.label_warning",
-                    f"{link.title}: {warning}",
-                    {
-                        "phase": "file",
-                        "issue": link.model_dump(mode="json"),
-                        "warning": warning,
-                    },
-                )
-            await emit(
-                run_id,
-                "issue.created",
-                f"Filed: {link.title}",
-                {"phase": "file", "issue": link.model_dump(mode="json")},
-            )
+            if link := await filing.file(step, item):
+                await _emit_filed(self.emit, run_id, link, filing.warning)
+        links = filing.links
         # Persist what was filed even if a later issue failed: the human must
         # be able to see exactly which issues exist now.
-        await store.update_run(run_id, issue_links=links)
-        if failures:
-            filed = ", ".join(link.url for link in links) or "none"
-            lead = (
-                "the issue tracker rejected"
-                if rejected == len(failures)
-                else "could not file"
-            )
-            raise RuntimeError(
-                f"{lead} {len(failures)} of {len(items)} "
-                f"issue(s) (filed: {filed}):\n" + "\n".join(failures)
-            )
-        await emit(
+        await self.store.update_run(run_id, issue_links=links)
+        filing.check(len(items))
+        await self.emit(
             run_id,
             "phase.finished",
             f"Filed {len(links)} issue(s)",
@@ -544,37 +547,41 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
             "summary": f"{summary} — {len(links)} issue(s) filed",
         }
 
-    async def done(state: RunState) -> RunState:
+    async def done(self, state: RunState) -> RunState:
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Finishing", {"phase": "done"})
-        await planner.close_run(run_id)
-        await plan_reviewer.close_run(run_id)
-        await emit(run_id, "phase.finished", "Done", {"phase": "done"})
+        await self.emit(run_id, "phase.started", "Finishing", {"phase": "done"})
+        await self.deps.planner.close_run(run_id)
+        await self.deps.plan_reviewer.close_run(run_id)
+        await self.emit(run_id, "phase.finished", "Done", {"phase": "done"})
         return {}
 
+    @staticmethod
     def after_interview(state: RunState) -> str:
         return "ask" if state.get("question") else "plan_reviewer"
 
-    def after_review(state: RunState) -> str:
+    def after_review(self, state: RunState) -> str:
         if state.get("question"):
             return "ask"
         if state.get("protocol_breach"):
             return "escalation"
         if state.get("review_approved"):
             return "confirm"
-        if (state.get("plan_rejections") or 0) >= settings.attempts:
+        if (state.get("plan_rejections") or 0) >= self.settings.attempts:
             return "escalation"
         return "interview"
 
+    @staticmethod
     def after_escalation(state: RunState) -> str:
         return state.get("escalation_return") or "interview"
 
+    @staticmethod
     def after_ask(state: RunState) -> str:
         """The answer returns to the asking role's session."""
         if state.get("question_agent") == AgentRole.PLAN_REVIEWER:
             return "plan_reviewer"
         return "interview"
 
+    @staticmethod
     def after_confirm(state: RunState) -> str:
         decision = str(state.get("plan_decision") or "")
         # An unrecognized value (tampered or legacy state only) falls through
@@ -582,31 +589,38 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
         # what to change instead.
         return "file" if decision == PLAN_FILE else "revise"
 
+
+def build_plan_graph(deps: PlanGraphDeps, checkpointer):
+    nodes = _PlanNodes(deps)
     graph = StateGraph(RunState)
     # Every node checks cancellation on entry; there is no guard phase.
     for name, node in (
-        ("prepare", prepare),
-        ("interview", interview),
-        ("plan_reviewer", review),
-        ("ask", ask),
-        ("escalation", escalation),
-        ("confirm", confirm),
-        ("revise", revise),
-        ("file", file),
-        ("done", done),
+        ("prepare", nodes.prepare),
+        ("interview", nodes.interview),
+        ("plan_reviewer", nodes.review),
+        ("ask", nodes.ask),
+        ("escalation", nodes.escalation),
+        ("confirm", nodes.confirm),
+        ("revise", nodes.revise),
+        ("file", nodes.file),
+        ("done", nodes.done),
     ):
-        graph.add_node(name, guarded(name, node))
+        graph.add_node(name, guarded(deps.store, name, node))
+    _add_plan_edges(graph, nodes)
+    return graph.compile(checkpointer=checkpointer)
 
+
+def _add_plan_edges(graph: StateGraph, nodes: _PlanNodes) -> None:
     graph.add_edge(START, "prepare")
     graph.add_edge("prepare", "interview")
     graph.add_conditional_edges(
         "interview",
-        after_interview,
+        nodes.after_interview,
         {"ask": "ask", "plan_reviewer": "plan_reviewer"},
     )
     graph.add_conditional_edges(
         "plan_reviewer",
-        after_review,
+        nodes.after_review,
         {
             "ask": "ask",
             "escalation": "escalation",
@@ -616,22 +630,20 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
     )
     graph.add_conditional_edges(
         "ask",
-        after_ask,
+        nodes.after_ask,
         {"interview": "interview", "plan_reviewer": "plan_reviewer"},
     )
     graph.add_conditional_edges(
         "escalation",
-        after_escalation,
+        nodes.after_escalation,
         {"interview": "interview", "plan_reviewer": "plan_reviewer"},
     )
     graph.add_conditional_edges(
         "confirm",
-        after_confirm,
+        nodes.after_confirm,
         {"revise": "revise", "file": "file"},
     )
     # The revision feedback goes back into the same planner session.
     graph.add_edge("revise", "interview")
     graph.add_edge("file", "done")
     graph.add_edge("done", END)
-
-    return graph.compile(checkpointer=checkpointer)

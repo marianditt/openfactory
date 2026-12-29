@@ -70,30 +70,42 @@ class QualityOutcome:
         findings = sorted(self.findings, key=lambda item: (item.file, item.line, item.rule))
         entries = [_entry(finding, bounded=limit is not None) for finding in findings]
         counts = sorted(Counter(finding.file for finding in findings).items())
-        listed = counts if limit is None else counts[:_LISTED_FILES]
-        head = [
-            f"Quality gate: {len(findings)} finding(s) in {len(counts)} file(s). "
-            "Every path is the full path from the workspace root."
-        ]
-        head += [f"- {file}: {count}" for file, count in listed]
-        if len(listed) < len(counts):
-            head.append(f"- and {len(counts) - len(listed)} more file(s)")
-        body: list[str] = []
+        head = _head(counts, len(findings), limit)
         size = sum(len(line) + 1 for line in head)
-        current = None
-        shown = 0
-        for finding, entry in zip(findings, entries, strict=True):
-            block = entry if finding.file == current else f"\n== {finding.file} ==\n{entry}"
-            # The first finding is always listed, so the report stays actionable.
-            if limit is not None and shown and size + len(block) > limit:
-                break
-            body.append(block)
-            size += len(block) + 1
-            current = finding.file
-            shown += 1
-        if shown < len(findings):
-            body.append(f"\n{len(findings) - shown} finding(s) omitted from this report.")
+        room = None if limit is None else limit - size
+        body = _body(list(zip(findings, entries, strict=True)), room)
         return "\n".join([*head, *body])
+
+
+def _head(counts: list[tuple[str, int]], total: int, limit: int | None) -> list[str]:
+    """The totals and the findings per file."""
+    listed = counts if limit is None else counts[:_LISTED_FILES]
+    head = [
+        f"Quality gate: {total} finding(s) in {len(counts)} file(s). "
+        "Every path is the full path from the workspace root."
+    ]
+    head += [f"- {file}: {count}" for file, count in listed]
+    if len(listed) < len(counts):
+        head.append(f"- and {len(counts) - len(listed)} more file(s)")
+    return head
+
+
+def _body(entries: list[tuple[Finding, str]], room: int | None) -> list[str]:
+    """The findings grouped by file, as many as `room` characters hold."""
+    body: list[str] = []
+    size = 0
+    current = None
+    for finding, entry in entries:
+        block = entry if finding.file == current else f"\n== {finding.file} ==\n{entry}"
+        # The first finding is always listed, so the report stays actionable.
+        if room is not None and body and size + len(block) > room:
+            break
+        size += len(block) + 1
+        current = finding.file
+        body.append(block)
+    if len(body) < len(entries):
+        body.append(f"\n{len(entries) - len(body)} finding(s) omitted from this report.")
+    return body
 
 
 def _entry(finding: Finding, *, bounded: bool) -> str:
@@ -117,17 +129,18 @@ def _parse(output: str, scanned: set[str]) -> list[Finding]:
     if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
         raise ValueError("the output carries no list of findings")
     expected = {field.name: field.type for field in fields(Finding)}
-    findings = []
-    for item in data["findings"]:
-        if not isinstance(item, dict) or set(item) != set(expected):
-            raise ValueError("a finding lacks fields or carries unknown ones")
-        for name, kind in expected.items():
-            if type(item[name]).__name__ != kind:
-                raise ValueError(f"the finding field {name!r} is not of type {kind}")
-        if item["file"] not in scanned:
-            raise ValueError(f"a finding names {item['file']!r}, which is no scanned path")
-        findings.append(Finding(**item))
-    return findings
+    return [_finding(item, expected, scanned) for item in data["findings"]]
+
+
+def _finding(item: object, expected: dict, scanned: set[str]) -> Finding:
+    if not isinstance(item, dict) or set(item) | {"fingerprint"} != set(expected):
+        raise ValueError("a finding lacks fields or carries unknown ones")
+    for name, kind in ((name, expected[name]) for name in item):
+        if type(item[name]).__name__ != kind:
+            raise ValueError(f"the finding field {name!r} is not of type {kind}")
+    if item["file"] not in scanned:
+        raise ValueError(f"a finding names {item['file']!r}, which is no scanned path")
+    return Finding(**item)
 
 
 class QualityGate:

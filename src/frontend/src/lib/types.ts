@@ -33,6 +33,38 @@ export interface ClarifyPayload {
 /** The plan workflow's interview question: everything rides the title/body. */
 export type AgentQuestionPayload = Record<string, never>;
 
+export interface FindingRef {
+  rule: string;
+  file: string;
+  fingerprint: string;
+  line?: number;
+}
+
+export interface QualityGrant {
+  findings: FindingRef[];
+  reason: string;
+  expires_on: string | null;
+}
+
+export type QualityExceptionInput = {
+  reason: string;
+  expires_on: string | null;
+} & (
+  | { scope: "rule"; rule: string; path: string }
+  | { scope: "path"; path: string }
+);
+
+export interface QualityException {
+  id: string;
+  scope: "finding" | "rule" | "path";
+  reason: string;
+  created_at: string;
+  expires_on: string | null;
+  rule: string | null;
+  file: string | null;
+  path: string | null;
+}
+
 /** The payload of the implement workflow's escalation decision. */
 export interface EscalationPayload {
   /** Which failure loop reached the bound, checks that Docker cannot run, the orchestrator's ignored
@@ -122,6 +154,8 @@ export interface Run {
   pr_state: string | null;
   merged_sha: string | null;
   awaiting_interrupt_id: string | null;
+  // Findings the human's exceptions covered in the latest quality round.
+  excepted_findings?: number;
   cancel_requested: boolean;
   created_at: string;
   updated_at: string;

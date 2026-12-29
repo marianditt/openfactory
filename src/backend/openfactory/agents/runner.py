@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -28,6 +29,8 @@ from ..harnesses.base import (
     LAYOUT_TOOL,
     SCOPE_FILE,
     Access,
+    Event,
+    Harness,
     Limit,
 )
 from ..layout import Layout, LayoutError, parse_layout
@@ -36,6 +39,7 @@ from ..sandbox import SandboxError
 from ..store import Store
 from ..views import (
     READ_ONLY_ROLES,
+    Projection,
     ViewError,
     copy_back,
     inventory,
@@ -183,15 +187,7 @@ class SandboxedAgent:
 
     async def _attempt(self, choice: ModelChoice, request: AgentSend, emit: EmitFn) -> _Round:
         harness = HARNESSES[choice.account]
-        login = (await self.store.get_logins())[choice.account]
-        run_id = request.run_id
-        session = self.sessions.load(run_id, self.agent)
-        if session is None or not session.continues(choice, login):
-            if session is not None:
-                await self.sessions.forget(self.accounts, run_id, self.agent, session)
-            session = Session(
-                id=str(uuid.uuid4()), account=choice.account, model=choice.model, login=login
-            )
+        session = await self._session(choice, request.run_id)
         try:
             layout = self._layout(request.workspace)
             image = await self.accounts.ensure_image(harness)
@@ -204,9 +200,61 @@ class SandboxedAgent:
         )
         # The container mounts the role's materialized view, never the
         # workspace: what the view hides does not exist for the agent.
-        directory = self.sessions.agent_dir(run_id, self.agent)
+        directory = self.sessions.agent_dir(request.run_id, self.agent)
         view = project(request.workspace, layout, self.agent, directory / "view")
         dossier.publish_round(request.workspace, role, view.view)
+        volumes = self._configure(harness, layout, request.run_id)
+        await self._announce(emit, choice, round_no, session.started)
+
+        reading = Reading()
+        command = harness.command(
+            model=choice.model,
+            session=session.id,
+            resume=session.started,
+            prompt=dossier.frame_prompt(role, round_no),
+        )
+        # Recorded before the start: a harness refuses to create a conversation
+        # twice, and continues one it has barely begun.
+        session.started = True
+        self.sessions.save(request.run_id, self.agent, session)
+        try:
+            outcome = await self.accounts.sandbox.run(
+                view.view,
+                command,
+                run_id=request.run_id,
+                image=image,
+                on_line=self._line_handler(choice, reading, emit),
+                labels={"openfactory.role": "agent", "openfactory.agent": role},
+                volumes=volumes,
+                extra_env=await self.accounts.environment(harness),
+            )
+        except SandboxError as exc:
+            result: AgentResult = self._failure(str(exc))
+        else:
+            await _log_stderr(emit, outcome.stderr)
+            result = await self._result(choice, outcome.returncode, outcome.stderr, reading)
+        result = self._collect(request.workspace, view, result)
+        dossier.write_outbox(request.workspace, role, round_no, result)
+        limited = reading.limit if isinstance(result, AgentFailure) else None
+        return _Round(result, limited)
+
+    async def _session(self, choice: ModelChoice, run_id: str) -> Session:
+        """The role's conversation, or a new one when it cannot be continued."""
+        login = (await self.store.get_logins())[choice.account]
+        session = self.sessions.load(run_id, self.agent)
+        if session is not None:
+            if session.continues(choice, login):
+                return session
+            await self.sessions.forget(self.accounts, run_id, self.agent, session)
+        return Session(
+            id=str(uuid.uuid4()), account=choice.account, model=choice.model, login=login
+        )
+
+    def _configure(
+        self, harness: Harness, layout: Layout, run_id: str
+    ) -> list[tuple[object, str]]:
+        """Write the round's configuration; the volumes its container mounts."""
+        directory = self.sessions.agent_dir(run_id, self.agent)
         writes = self.agent not in READ_ONLY_ROLES
         # Only the bulk file tool reads the scope, and only writing roles have it.
         scope = {SCOPE_FILE: json.dumps(workspace_scope(self.agent, layout))} if writes else {}
@@ -216,7 +264,7 @@ class SandboxedAgent:
             Access(
                 writes=writes,
                 hidden=role_view(self.agent, layout).deny,
-                memory=dossier.memory_relpath(role),
+                memory=dossier.memory_relpath(str(self.agent)),
                 tool=_TOOLS.get(self.agent),
             ),
             scope,
@@ -232,6 +280,12 @@ class SandboxedAgent:
                     f"{ACCOUNT}/{harness.session_dir}",
                 )
             )
+        return volumes
+
+    async def _announce(
+        self, emit: EmitFn, choice: ModelChoice, round_no: int, continues: bool
+    ) -> None:
+        role = str(self.agent)
         await emit(
             "log",
             f"Round {round_no} on {_label(choice)}",
@@ -242,75 +296,39 @@ class SandboxedAgent:
                 "model": choice.model,
                 "round": round_no,
                 "inbox": dossier.inbox_relpath(role, round_no),
-                "continues": session.started,
+                "continues": continues,
             },
         )
 
-        reading = Reading()
-        prompt = dossier.frame_prompt(role, round_no)
+    def _line_handler(
+        self, choice: ModelChoice, reading: Reading, emit: EmitFn
+    ) -> Callable[[str], Awaitable[None]]:
+        """What happens to each line of the harness's output."""
+        harness = HARNESSES[choice.account]
 
         async def on_line(line: str) -> None:
             event = harness.read(line)
             gather(reading, event)
             if event.usage:
-                await self.store.set_usage(
-                    choice.account,
-                    [
-                        UsageWindow(name=w.window, used=w.used, resets_at=w.resets_at)
-                        for w in event.usage
-                    ],
-                )
-            if event.thinking.strip():
-                await emit("log", event.thinking.strip(), {"stream": "agent", "kind": "thinking"})
-            text = _without_result_line(event.text)
-            if text:
-                await emit("log", text, {"stream": "agent"})
-            for tool in event.tools:
-                arguments = _clipped(tool.input)
-                await emit(
-                    "log",
-                    _tool_message(tool.name, arguments),
-                    {"stream": "agent", "kind": "tool", "tool": tool.name, "input": arguments},
-                )
-            if event.error:
-                await emit("error", event.error, {"stream": "agent"})
+                await self._record_usage(choice.account, event.usage)
+            await _log_event(emit, event)
 
-        command = harness.command(
-            model=choice.model, session=session.id, resume=session.started, prompt=prompt
-        )
-        # Recorded before the start: a harness refuses to create a conversation
-        # twice, and continues one it has barely begun.
-        session.started = True
-        self.sessions.save(run_id, self.agent, session)
-        try:
-            outcome = await self.accounts.sandbox.run(
-                view.view,
-                command,
-                run_id=run_id,
-                image=image,
-                on_line=on_line,
-                labels={"openfactory.role": "agent", "openfactory.agent": role},
-                volumes=volumes,
-                extra_env=await self.accounts.environment(harness),
-            )
-        except SandboxError as exc:
-            result: AgentResult = self._failure(str(exc))
-        else:
-            if outcome.stderr.strip():
-                await emit(
-                    "log", outcome.stderr.strip()[-4000:], {"stream": "stderr", "kind": "output"}
-                )
-            result = await self._result(choice, outcome.returncode, outcome.stderr, reading)
+        return on_line
+
+    async def _record_usage(self, account: str, usage) -> None:
+        windows = [UsageWindow(name=w.window, used=w.used, resets_at=w.resets_at) for w in usage]
+        await self.store.set_usage(account, windows)
+
+    def _collect(self, workspace: Path, view: Projection, result: AgentResult) -> AgentResult:
+        """Bring the round's work back; the result, or why that failed."""
         # Whatever the round wrote returns even when it failed: the next
         # attempt builds its view from the workspace and must find the work.
-        dossier.collect_memory(request.workspace, role, view.view)
+        dossier.collect_memory(workspace, str(self.agent), view.view)
         try:
             copy_back(view)
         except (ViewError, OSError) as exc:
-            result = self._failure(str(exc))
-        dossier.write_outbox(request.workspace, role, round_no, result)
-        limited = reading.limit if isinstance(result, AgentFailure) else None
-        return _Round(result, limited)
+            return self._failure(str(exc))
+        return result
 
     async def _result(
         self, choice: ModelChoice, returncode: int, stderr: str, reading: Reading
@@ -338,6 +356,29 @@ class SandboxedAgent:
 
     def _blocked(self, error: str, retry_at: datetime | None = None) -> AgentFailure:
         return AgentFailure(status="blocked", agent=self.agent, error=error, retry_at=retry_at)
+
+
+async def _log_stderr(emit: EmitFn, stderr: str) -> None:
+    if stderr.strip():
+        await emit("log", stderr.strip()[-4000:], {"stream": "stderr", "kind": "output"})
+
+
+async def _log_event(emit: EmitFn, event: Event) -> None:
+    """Put what one line of output says into the run log."""
+    if event.thinking.strip():
+        await emit("log", event.thinking.strip(), {"stream": "agent", "kind": "thinking"})
+    text = _without_result_line(event.text)
+    if text:
+        await emit("log", text, {"stream": "agent"})
+    for tool in event.tools:
+        arguments = _clipped(tool.input)
+        await emit(
+            "log",
+            _tool_message(tool.name, arguments),
+            {"stream": "agent", "kind": "tool", "tool": tool.name, "input": arguments},
+        )
+    if event.error:
+        await emit("error", event.error, {"stream": "agent"})
 
 
 def _without_result_line(text: str) -> str:
@@ -407,17 +448,30 @@ def _payload_spans(text: str, index: int, start: int, end: int) -> list[tuple[in
     if not re.fullmatch(r"[\s`]*(?:```json\s*)?", gap):
         # Words between the prefix and the object are prose and stay.
         return [(index, index + len(SENTINEL)), (start, end)]
-    opening = re.search(r"```(?:json)?[ \t]*\n\s*\Z", before)
+    opening, closing = (
+        _fence_marks(before, gap, after) or _tick_marks(before, gap, after) or (index, 0)
+    )
+    return [(opening, end + closing)]
+
+
+def _fence_marks(before: str, gap: str, after: str) -> tuple[int, int] | None:
+    """Where a code fence around the payload starts, and how far past it ends."""
     closing = re.match(r"\s*```", after)
-    if closing and opening and before.count("```") % 2:
-        return [(opening.start(), end + closing.end())]
-    if closing and "```" in gap:
-        return [(index, end + closing.end())]
+    if not closing:
+        return None
+    opening = re.search(r"```(?:json)?[ \t]*\n\s*\Z", before)
+    if opening and before.count("```") % 2:
+        return opening.start(), closing.end()
+    return (len(before), closing.end()) if "```" in gap else None
+
+
+def _tick_marks(before: str, gap: str, after: str) -> tuple[int, int] | None:
+    """The same for inline backticks."""
     tick = re.search(r"`+[ \t]*\Z", before)
     closing = re.match(r"[ \t]*`+", after)
     if closing and (tick or "`" in gap):
-        return [(tick.start() if tick else index, end + closing.end())]
-    return [(index, end)]
+        return (tick.start() if tick else len(before)), closing.end()
+    return None
 
 
 def _clipped(arguments: object) -> dict:

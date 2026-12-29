@@ -35,6 +35,9 @@ function renderPicker(
   return render(<IssuePicker issues={issues} pending={pending} onPick={onPick} />);
 }
 
+/** The issue number a listed row shows. */
+const issueNumber = (row: HTMLElement) => row.textContent?.match(/#(\d+)/)?.[1];
+
 describe("IssuePicker", () => {
   it("shows every open issue with its number and labels", () => {
     renderPicker(
@@ -68,7 +71,7 @@ describe("IssuePicker", () => {
 
     const rows = screen.getAllByRole("button", { name: /Backlog item/ });
 
-    expect(rows.map((row) => row.textContent?.match(/#(\d+)/)?.[1])).toEqual(["101", "12", "3"]);
+    expect(rows.map(issueNumber)).toEqual(["101", "12", "3"]);
   });
 
   it("asks before an issue starts a run", () => {

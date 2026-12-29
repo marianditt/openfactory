@@ -32,33 +32,7 @@ func Status(flags Flags) error {
 		return fmt.Errorf("could not inspect the stack: %v", err)
 	}
 
-	writer := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-	fmt.Fprintln(writer, "SERVICE\tSTATE\tPORTS")
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		if line == "" {
-			continue
-		}
-		var row struct {
-			Service string `json:"Service"`
-			Name    string `json:"Name"`
-			State   string `json:"State"`
-			Status  string `json:"Status"`
-			Ports   string `json:"Ports"`
-		}
-		if err := json.Unmarshal([]byte(line), &row); err != nil {
-			continue
-		}
-		name := row.Service
-		if name == "" {
-			name = row.Name
-		}
-		state := row.State
-		if state == "" {
-			state = row.Status
-		}
-		fmt.Fprintf(writer, "%s\t%s\t%s\n", name, state, row.Ports)
-	}
-	writer.Flush()
+	printServices(out)
 
 	base := fmt.Sprintf("http://127.0.0.1:%d", APIPort(resolved.EnvFile()))
 	if current := getHealth(base); current != nil {
@@ -67,6 +41,45 @@ func Status(flags Flags) error {
 		ui.Warn("backend not reachable at %s (is the factory up? run openfactory up)", base)
 		return nil
 	}
+	printPending(base)
+	return nil
+}
+
+// printServices renders the line-delimited JSON of `compose ps` as a table.
+func printServices(out string) {
+	writer := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	fmt.Fprintln(writer, "SERVICE\tSTATE\tPORTS")
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if line == "" {
+			continue
+		}
+		var row serviceRow
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			continue
+		}
+		fmt.Fprintf(writer, "%s\t%s\t%s\n",
+			firstSet(row.Service, row.Name), firstSet(row.State, row.Status), row.Ports)
+	}
+	writer.Flush()
+}
+
+// serviceRow is one service of `compose ps --format json`.
+type serviceRow struct {
+	Service string `json:"Service"`
+	Name    string `json:"Name"`
+	State   string `json:"State"`
+	Status  string `json:"Status"`
+	Ports   string `json:"Ports"`
+}
+
+func firstSet(value, fallback string) string {
+	if value != "" {
+		return value
+	}
+	return fallback
+}
+
+func printPending(base string) {
 	switch pending := getJSON(base + "/api/interrupts?status=pending"); pending {
 	case -1:
 		ui.Plain("  pending decisions unknown (the inbox is not reachable)")
@@ -75,22 +88,12 @@ func Status(flags Flags) error {
 	default:
 		ui.Plain("  %d pending decision(s) — answer them in the cockpit inbox", pending)
 	}
-	return nil
 }
 
 // getHealth fetches the backend health with a short timeout.
 func getHealth(base string) *health {
-	client := &http.Client{Timeout: 3 * time.Second}
-	response, err := client.Get(base + "/api/health")
-	if err != nil {
-		return nil
-	}
-	defer response.Body.Close()
-	if response.StatusCode != 200 {
-		return nil
-	}
-	body, err := io.ReadAll(response.Body)
-	if err != nil {
+	body, ok := getBody(base + "/api/health")
+	if !ok {
 		return nil
 	}
 	var payload health
@@ -100,19 +103,25 @@ func getHealth(base string) *health {
 	return &payload
 }
 
-// getJSON counts a JSON array response; -1 means unreachable.
-func getJSON(url string) int {
+// getBody fetches a successful response's body with a short timeout.
+func getBody(url string) ([]byte, bool) {
 	client := &http.Client{Timeout: 3 * time.Second}
 	response, err := client.Get(url)
 	if err != nil {
-		return -1
+		return nil, false
 	}
 	defer response.Body.Close()
 	if response.StatusCode != 200 {
-		return -1
+		return nil, false
 	}
 	body, err := io.ReadAll(response.Body)
-	if err != nil {
+	return body, err == nil
+}
+
+// getJSON counts a JSON array response; -1 means unreachable.
+func getJSON(url string) int {
+	body, ok := getBody(url)
+	if !ok {
 		return -1
 	}
 	var items []map[string]any

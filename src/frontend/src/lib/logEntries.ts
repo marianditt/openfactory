@@ -70,9 +70,11 @@ const FENCED_JSON = /```(?:json)?\s*(\{[\s\S]*?\})\s*```/g;
 
 type Span = [number, number];
 
-/** The index after the object that opens `body`, if its brackets close. */
-function objectEnd(body: string): number | null {
-  let depth = 0;
+/**
+ * Visits each character of `body` outside its strings until `visit` returns
+ * true. Returns whether the scan stopped inside a string.
+ */
+function scanStructure(body: string, visit: (char: string, index: number) => boolean): boolean {
   let inString = false;
   for (let index = 0; index < body.length; index += 1) {
     const char = body[index];
@@ -80,31 +82,36 @@ function objectEnd(body: string): number | null {
       if (char === "\\") index += 1;
       else if (char === '"') inString = false;
     } else if (char === '"') inString = true;
-    else if (char === "{" || char === "[") depth += 1;
+    else if (visit(char, index)) break;
+  }
+  return inString;
+}
+
+/** The index after the object that opens `body`, if its brackets close. */
+function objectEnd(body: string): number | null {
+  let depth = 0;
+  let end: number | null = null;
+  scanStructure(body, (char, index) => {
+    if (char === "{" || char === "[") depth += 1;
     else if (char === "}" || char === "]") {
       depth -= 1;
-      if (depth === 0) return index + 1;
+      if (depth === 0) end = index + 1;
     }
-  }
-  return null;
+    return end !== null;
+  });
+  return end;
 }
 
 /** The closing brackets an incomplete object is missing, else "". */
 function missingClosers(body: string): string {
   const stack: string[] = [];
-  let inString = false;
-  for (let index = 0; index < body.length; index += 1) {
-    const char = body[index];
-    if (inString) {
-      if (char === "\\") index += 1;
-      else if (char === '"') inString = false;
-    } else if (char === '"') inString = true;
-    else if (char === "{" || char === "[") stack.push(char === "{" ? "}" : "]");
-    else if (char === "}" || char === "]") {
-      if (stack.pop() !== char) return "";
-    }
-  }
-  return inString ? "" : stack.reverse().join("");
+  let mismatched = false;
+  const inString = scanStructure(body, (char) => {
+    if (char === "{" || char === "[") stack.push(char === "{" ? "}" : "]");
+    else if (char === "}" || char === "]") mismatched = stack.pop() !== char;
+    return mismatched;
+  });
+  return mismatched || inString ? "" : stack.reverse().join("");
 }
 
 /** How much of `body` is an object with a status, or null if it is none. */
@@ -136,21 +143,45 @@ function payloadLength(body: string, repair: boolean): number | null {
   return statusLength(body, true);
 }
 
+/** The prefix through its object with the code fence around them, if fenced. */
+function fencedSpan(message: string, index: number, gap: string, end: number): Span | null {
+  const before = message.slice(0, index);
+  const fence = /^\s*```/.exec(message.slice(end));
+  if (!fence) return null;
+  const opening = /```(?:json)?[ \t]*\n\s*$/.exec(before);
+  if (opening && (before.split("```").length - 1) % 2) return [opening.index, end + fence[0].length];
+  return gap.includes("```") ? [index, end + fence[0].length] : null;
+}
+
+/** The prefix through its object with the backticks around them, if ticked. */
+function tickedSpan(message: string, index: number, gap: string, end: number): Span | null {
+  const tick = /`+[ \t]*$/.exec(message.slice(0, index));
+  const closing = /^[ \t]*`+/.exec(message.slice(end));
+  if (!closing || !(tick || gap.includes("`"))) return null;
+  return [tick?.index ?? index, end + closing[0].length];
+}
+
 /** The prefix at `index` and its object, with the code marks around them. */
 function payloadSpans(message: string, index: number, start: number, end: number): Span[] {
-  const before = message.slice(0, index);
-  const after = message.slice(end);
   const gap = message.slice(index + SENTINEL.length, start);
   // Words between the prefix and the object are prose and stay.
   if (!/^[\s`]*(?:```json\s*)?$/.test(gap)) return [[index, index + SENTINEL.length], [start, end]];
-  const opening = /```(?:json)?[ \t]*\n\s*$/.exec(before);
-  const fence = /^\s*```/.exec(after);
-  if (fence && opening && (before.split("```").length - 1) % 2) return [[opening.index, end + fence[0].length]];
-  if (fence && gap.includes("```")) return [[index, end + fence[0].length]];
-  const tick = /`+[ \t]*$/.exec(before);
-  const closing = /^[ \t]*`+/.exec(after);
-  if (closing && (tick || gap.includes("`"))) return [[tick?.index ?? index, end + closing[0].length]];
-  return [[index, end]];
+  return [
+    fencedSpan(message, index, gap, end) ?? tickedSpan(message, index, gap, end) ?? [index, end],
+  ];
+}
+
+/** Where the object of the prefix at `index` lies, if the parser would read it. */
+function prefixedObject(message: string, index: number, last: number): Span | null {
+  const after = index + SENTINEL.length;
+  const start = message.indexOf("{", after);
+  const next = message.indexOf(SENTINEL, after);
+  if (start === -1 || (next !== -1 && next < start)) return null;
+  // Only the last prefix may introduce a truncated object, as in the parser.
+  const length = payloadLength(message.slice(start).trimEnd(), index === last);
+  // A later prefix inside the object is the one the parser would read.
+  if (length === null || (index < last && last < start + length)) return null;
+  return [start, start + length];
 }
 
 function resultSpans(message: string): Span[] {
@@ -160,16 +191,12 @@ function resultSpans(message: string): Span[] {
   const last = message.lastIndexOf(SENTINEL);
   let done = 0;
   for (let index = message.indexOf(SENTINEL); index !== -1; index = message.indexOf(SENTINEL, index + 1)) {
-    const after = index + SENTINEL.length;
-    const start = message.indexOf("{", after);
-    const next = message.indexOf(SENTINEL, after);
-    if (index < done || start === -1 || (next !== -1 && next < start)) continue;
-    // Only the last prefix may introduce a truncated object, as in the parser.
-    const length = payloadLength(message.slice(start).trimEnd(), index === last);
-    // A later prefix inside the object is the one the parser would read.
-    if (length === null || (index < last && last < start + length)) continue;
-    done = start + length;
-    spans.push(...payloadSpans(message, index, start, done));
+    if (index < done) continue;
+    const found = prefixedObject(message, index, last);
+    if (!found) continue;
+    const [start, end] = found;
+    done = end;
+    spans.push(...payloadSpans(message, index, start, end));
   }
   return spans.sort((a, b) => a[0] - b[0]);
 }
@@ -198,17 +225,78 @@ function record(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-export function buildLogEntries(events: RunEvent[]): LogEntry[] {
-  const entries: LogEntry[] = [];
-  const phases = new Map<string, LogEntry>();
-  const checks = new Map<string, LogEntry>();
-  // Facts already listed, so a later event does not list them again.
-  const shown = new Set<string>();
-  const errors: string[] = [];
-  const has = (type: string) => events.some((event) => event.type === type);
-  const failureReported = has("error");
+type EventData = Record<string, unknown>;
+type Handler = (event: RunEvent, message: string) => void;
 
-  const add = (event: RunEvent, entry: Partial<LogEntry> & { title: string }): LogEntry => {
+function addDetail(entry: LogEntry, label: string | null, content: string) {
+  entry.details.push({ id: `${entry.id}-${entry.details.length}`, label, content });
+}
+
+function isBlank(value: unknown): boolean {
+  if (value === null || value === undefined || value === "") return true;
+  return typeof value === "boolean" || (Array.isArray(value) && value.length === 0);
+}
+
+function factContent(value: unknown): string {
+  return Array.isArray(value) && value.every((item) => typeof item === "string")
+    ? value.map((item) => `- ${item}`).join("\n")
+    : text(value);
+}
+
+function phaseOf(event: RunEvent): string {
+  return typeof event.data.phase === "string" ? event.data.phase : "";
+}
+
+/** The agent's own words: tool calls and command output are not. */
+function isProse({ type, data }: RunEvent): boolean {
+  return type === "log" && !data.kind && data.stream !== "checks" && data.stream !== "stderr";
+}
+
+function isOutput(data: EventData): boolean {
+  if (data.kind === "output" || data.stream === "stderr") return true;
+  return data.stream === "checks" && !data.command;
+}
+
+class LogBuilder {
+  readonly entries: LogEntry[] = [];
+  private readonly events: RunEvent[];
+  private readonly phases = new Map<string, LogEntry>();
+  private readonly checks = new Map<string, LogEntry>();
+  // Facts already listed, so a later event does not list them again.
+  private readonly shown = new Set<string>();
+  private readonly errors: string[] = [];
+  private readonly handlers = new Map<string, Handler>([
+    ["phase.started", (event, message) => this.phaseStarted(event, message)],
+    ["phase.finished", (event, message) => this.phaseFinished(event, message)],
+    ["log", (event, message) => this.log(event, message)],
+    ["error", (event, message) => this.failure(event, message)],
+    ["run.status", (event) => this.runStatus(event)],
+    ["run.created", (event, message) => this.runCreated(event, message)],
+    ["run.issues", (event, message) => this.runIssues(event, message)],
+    ["run.pr", (event, message) => this.pullRequest(event, message)],
+    ["issue.created", (event, message) => this.issueCreated(event, message)],
+    ["interrupt.created", (event, message) => this.interrupted(event, message)],
+    ["interrupt.answered", (event, message) => void this.add(event, { title: `Answer: ${message}` })],
+  ]);
+
+  constructor(events: RunEvent[]) {
+    this.events = events;
+  }
+
+  read(event: RunEvent) {
+    const raw = event.message ?? "";
+    const message = isProse(event) ? withoutResultPayload(raw) : raw;
+    if (raw && !message) return;
+    const handler = this.handlers.get(event.type);
+    if (handler) handler(event, message);
+    else this.add(event, { title: message || event.type });
+  }
+
+  private has(type: string): boolean {
+    return this.events.some((event) => event.type === type);
+  }
+
+  private add(event: RunEvent, entry: Partial<LogEntry> & { title: string }): LogEntry {
     const created: LogEntry = {
       id: event.id,
       kind: "message",
@@ -220,154 +308,176 @@ export function buildLogEntries(events: RunEvent[]): LogEntry[] {
       details: [],
       ...entry,
     };
-    entries.push(created);
+    this.entries.push(created);
     return created;
-  };
+  }
 
-  const detail = (entry: LogEntry, label: string | null, content: string) => {
-    entry.details.push({ id: `${entry.id}-${entry.details.length}`, label, content });
-  };
-
-  const fields = (entry: LogEntry, data: Record<string, unknown>, prefix = "") => {
+  private fields(entry: LogEntry, data: EventData, prefix = "") {
     for (const [key, value] of Object.entries(data)) {
-      if (!prefix && HIDDEN_FIELDS.has(key)) continue;
-      if (value === null || value === undefined || value === "" || typeof value === "boolean") continue;
-      if (Array.isArray(value) && value.length === 0) continue;
+      if ((!prefix && HIDDEN_FIELDS.has(key)) || isBlank(value)) continue;
       const nested = record(value);
-      if (nested && !prefix) {
-        fields(entry, nested, `${key} `);
-        continue;
-      }
-      const content =
-        Array.isArray(value) && value.every((item) => typeof item === "string")
-          ? value.map((item) => `- ${item}`).join("\n")
-          : text(value);
-      const fact = `${key}=${content}`;
-      if (shown.has(fact) || content === entry.title) continue;
-      shown.add(fact);
-      detail(entry, `${prefix}${key}`.replace(/_/g, " "), content);
-    }
-  };
-
-  // Stops every indicator once the run pauses or ends.
-  const settle = () => {
-    for (const entry of [...phases.values(), ...checks.values()]) {
-      if (entry.state === "running") entry.state = null;
-    }
-  };
-
-  for (const event of events) {
-    const { data, type } = event;
-    const raw = event.message ?? "";
-    const phase = typeof data.phase === "string" ? data.phase : "";
-    // Tool calls and command output are not the agent's prose.
-    const prose = type === "log" && !data.kind && data.stream !== "checks" && data.stream !== "stderr";
-    const message = prose ? withoutResultPayload(raw) : raw;
-
-    if (raw && !message) continue;
-
-    if (type === "phase.started") {
-      // A resumed pause starts its phase again; it is still the same visit.
-      let entry = phases.get(phase);
-      if (!entry) {
-        for (const open of phases.values()) if (open.state === "running") open.state = null;
-        entry = add(event, { kind: "phase", category: "phase", title: message });
-        phases.set(phase, entry);
-        fields(entry, data);
-      }
-      entry.state = "running";
-    } else if (type === "phase.finished") {
-      const entry = phases.get(phase) ?? add(event, { kind: "phase", category: "phase", title: message });
-      phases.delete(phase);
-      entry.title = message || entry.title;
-      entry.error = data.passed === false;
-      entry.state = entry.error ? "failed" : "passed";
-      fields(entry, data);
-    } else if (type === "log" && (data.kind === "thinking" || data.kind === "tool")) {
-      let entry = entries[entries.length - 1];
-      if (entry?.kind !== "activity") entry = add(event, { kind: "activity", title: "" });
-      const thinking = data.kind === "thinking";
-      entry.title = thinking ? "Thinking" : message;
-      const input = record(data.input);
-      detail(
-        entry,
-        thinking ? "Thinking" : message,
-        thinking ? message : input ? JSON.stringify(input) : "",
-      );
-    } else if (type === "log" && data.stream === "checks" && data.state) {
-      const name = String(data.check);
-      let entry = checks.get(name);
-      if (data.state === "running" || !entry) {
-        entry = add(event, { kind: "check", title: message });
-        checks.set(name, entry);
-        if (typeof data.command === "string") detail(entry, "command", data.command);
-      }
-      entry.title = message;
-      entry.state = data.state as LogEntryState;
-      entry.error = data.state === "failed";
-    } else if (
-      type === "log" &&
-      (data.kind === "output" || data.stream === "stderr" || (data.stream === "checks" && !data.command))
-    ) {
-      let entry = typeof data.check === "string" ? checks.get(data.check) : undefined;
-      if (!entry) {
-        entry = entries[entries.length - 1];
-        if (entry?.kind !== "output") entry = add(event, { kind: "output", title: "Technical output" });
-      }
-      const last = entry.details[entry.details.length - 1];
-      if (last?.label === "output") last.content += `\n${message}`;
-      else detail(entry, "output", message);
-    } else if (type === "error") {
-      if (errors.some((seen) => seen.includes(message))) continue;
-      errors.push(message);
-      settle();
-      add(event, { title: message });
-    } else if (type === "run.status") {
-      const status = String(data.status);
-      if (["succeeded", "failed", "cancelled", "needs_input"].includes(status)) settle();
-      if (status === "failed" || status === "cancelled") {
-        phases.clear();
-        checks.clear();
-      }
-      const title = STATUS_TITLES[status];
-      const repeated =
-        !title ||
-        (data.cancel_requested === true && status !== "cancelled") ||
-        (status === "failed" && failureReported) ||
-        (status === "succeeded" && entries.some((entry) => entry.kind === "phase" && entry.title === "Done")) ||
-        entries[entries.length - 1]?.title === title;
-      if (!repeated) add(event, { category: "phase", title, error: status === "failed" });
-    } else if (type === "run.created") {
-      const entry = add(event, { title: "Run created" });
-      if (message) detail(entry, "task", message);
-    } else if (type === "run.issues") {
-      if (!has("issue.created")) add(event, { title: message });
-    } else if (type === "run.pr") {
-      const merged = events.some((other) => other.data.phase === "merge" && other.data.closed === true);
-      if (!(merged && data.pr_state === "closed")) add(event, { title: message });
-    } else if (type === "issue.created") {
-      const issue = record(data.issue);
-      const entry = add(event, { title: message });
-      if (typeof issue?.url === "string") detail(entry, "url", issue.url);
-    } else if (type === "interrupt.created") {
-      const interrupt = record(data.interrupt);
-      // An escalation quotes the failing report, which the log already holds.
-      if (interrupt?.kind === "escalation") {
-        detail(add(event, { title: text(interrupt.title ?? "Decision required") }), "question", message);
-      } else {
-        add(event, { title: message });
-      }
-    } else if (type === "interrupt.answered") {
-      add(event, { title: `Answer: ${message}` });
-    } else if (type === "log") {
-      fields(add(event, { title: message }), data);
-    } else {
-      add(event, { title: message || type });
+      if (nested && !prefix) this.fields(entry, nested, `${key} `);
+      else this.fact(entry, key, `${prefix}${key}`, factContent(value));
     }
   }
 
+  private fact(entry: LogEntry, key: string, label: string, content: string) {
+    const fact = `${key}=${content}`;
+    if (this.shown.has(fact) || content === entry.title) return;
+    this.shown.add(fact);
+    addDetail(entry, label.replace(/_/g, " "), content);
+  }
+
+  /** Stops every indicator once the run pauses or ends. */
+  private settle() {
+    for (const entry of [...this.phases.values(), ...this.checks.values()]) {
+      if (entry.state === "running") entry.state = null;
+    }
+  }
+
+  private phaseStarted(event: RunEvent, message: string) {
+    const phase = phaseOf(event);
+    // A resumed pause starts its phase again; it is still the same visit.
+    let entry = this.phases.get(phase);
+    if (!entry) {
+      for (const open of this.phases.values()) if (open.state === "running") open.state = null;
+      entry = this.add(event, { kind: "phase", category: "phase", title: message });
+      this.phases.set(phase, entry);
+      this.fields(entry, event.data);
+    }
+    entry.state = "running";
+  }
+
+  private phaseFinished(event: RunEvent, message: string) {
+    const phase = phaseOf(event);
+    const entry =
+      this.phases.get(phase) ?? this.add(event, { kind: "phase", category: "phase", title: message });
+    this.phases.delete(phase);
+    entry.title = message || entry.title;
+    entry.error = event.data.passed === false;
+    entry.state = entry.error ? "failed" : "passed";
+    this.fields(entry, event.data);
+  }
+
+  private log(event: RunEvent, message: string) {
+    const { data } = event;
+    if (data.kind === "thinking" || data.kind === "tool") this.activity(event, message);
+    else if (data.stream === "checks" && data.state) this.check(event, message);
+    else if (isOutput(data)) this.output(event, message);
+    else this.fields(this.add(event, { title: message }), data);
+  }
+
+  private activity(event: RunEvent, message: string) {
+    let entry = this.entries[this.entries.length - 1];
+    if (entry?.kind !== "activity") entry = this.add(event, { kind: "activity", title: "" });
+    if (event.data.kind === "thinking") {
+      entry.title = "Thinking";
+      addDetail(entry, "Thinking", message);
+      return;
+    }
+    entry.title = message;
+    const input = record(event.data.input);
+    addDetail(entry, message, input ? JSON.stringify(input) : "");
+  }
+
+  private check(event: RunEvent, message: string) {
+    const { data } = event;
+    const name = String(data.check);
+    let entry = this.checks.get(name);
+    if (data.state === "running" || !entry) {
+      entry = this.add(event, { kind: "check", title: message });
+      this.checks.set(name, entry);
+      if (typeof data.command === "string") addDetail(entry, "command", data.command);
+    }
+    entry.title = message;
+    entry.state = data.state as LogEntryState;
+    entry.error = data.state === "failed";
+  }
+
+  private output(event: RunEvent, message: string) {
+    const { check } = event.data;
+    let entry = typeof check === "string" ? this.checks.get(check) : undefined;
+    if (!entry) {
+      entry = this.entries[this.entries.length - 1];
+      if (entry?.kind !== "output") {
+        entry = this.add(event, { kind: "output", title: "Technical output" });
+      }
+    }
+    const last = entry.details[entry.details.length - 1];
+    if (last?.label === "output") last.content += `\n${message}`;
+    else addDetail(entry, "output", message);
+  }
+
+  private failure(event: RunEvent, message: string) {
+    if (this.errors.some((seen) => seen.includes(message))) return;
+    this.errors.push(message);
+    this.settle();
+    this.add(event, { title: message });
+  }
+
+  private runStatus(event: RunEvent) {
+    const status = String(event.data.status);
+    if (["succeeded", "failed", "cancelled", "needs_input"].includes(status)) this.settle();
+    if (status === "failed" || status === "cancelled") {
+      this.phases.clear();
+      this.checks.clear();
+    }
+    const title = STATUS_TITLES[status];
+    if (title && !this.repeats(event.data, status, title)) {
+      this.add(event, { category: "phase", title, error: status === "failed" });
+    }
+  }
+
+  /** Whether the log already says what a status line would. */
+  private repeats(data: EventData, status: string, title: string): boolean {
+    return (
+      (data.cancel_requested === true && status !== "cancelled") ||
+      (status === "failed" && this.has("error")) ||
+      (status === "succeeded" &&
+        this.entries.some((entry) => entry.kind === "phase" && entry.title === "Done")) ||
+      this.entries[this.entries.length - 1]?.title === title
+    );
+  }
+
+  private runCreated(event: RunEvent, message: string) {
+    const entry = this.add(event, { title: "Run created" });
+    if (message) addDetail(entry, "task", message);
+  }
+
+  private runIssues(event: RunEvent, message: string) {
+    if (!this.has("issue.created")) this.add(event, { title: message });
+  }
+
+  private pullRequest(event: RunEvent, message: string) {
+    const merged = this.events.some(
+      (other) => other.data.phase === "merge" && other.data.closed === true,
+    );
+    if (!(merged && event.data.pr_state === "closed")) this.add(event, { title: message });
+  }
+
+  private issueCreated(event: RunEvent, message: string) {
+    const issue = record(event.data.issue);
+    const entry = this.add(event, { title: message });
+    if (typeof issue?.url === "string") addDetail(entry, "url", issue.url);
+  }
+
+  private interrupted(event: RunEvent, message: string) {
+    const interrupt = record(event.data.interrupt);
+    // An escalation quotes the failing report, which the log already holds.
+    if (interrupt?.kind === "escalation") {
+      const title = text(interrupt.title ?? "Decision required");
+      addDetail(this.add(event, { title }), "question", message);
+    } else {
+      this.add(event, { title: message });
+    }
+  }
+}
+
+export function buildLogEntries(events: RunEvent[]): LogEntry[] {
+  const builder = new LogBuilder(events);
+  for (const event of events) builder.read(event);
   // Activity carries no state of its own; see `runningEntryIds`.
-  return entries;
+  return builder.entries;
 }
 
 /**

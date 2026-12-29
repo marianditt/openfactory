@@ -645,30 +645,25 @@ function isPipelineEvent(event: RunEvent): boolean {
   );
 }
 
+// Both question kinds park on the one Clarify card: the role-tagged
+// `clarify` (the implement workflow) and the planner's `agent_question`.
+// Whichever role asked, the answer returns there.
+const WAITING_TARGETS = new Map<string, { id: string; meta: string }>([
+  ["clarify", { id: "clarify", meta: "waiting for your answer" }],
+  ["agent_question", { id: "clarify", meta: "waiting for your answer" }],
+  ["blocked", { id: "clarify", meta: "waiting for an AI account" }],
+  ["pr_review", { id: "pr_review", meta: "approve · reject · leave open" }],
+  ["escalation", { id: "escalation", meta: "waiting for your decision" }],
+  ["plan_confirm", { id: "confirm", meta: "file the issues or refine" }],
+]);
+
 /** The node a pending interrupt parks the run on, with its status line. */
 function waitingTarget(
   note: InterruptNote,
   known: Record<string, PhaseRuntime>,
 ): { id: string; meta: string } | null {
-  // Both question kinds park on the one Clarify card: the role-tagged
-  // `clarify` (the implement workflow) and the planner's
-  // `agent_question`. Whichever role asked, the answer returns there.
-  if ((note.kind === "clarify" || note.kind === "agent_question") && "clarify" in known) {
-    return { id: "clarify", meta: "waiting for your answer" };
-  }
-  if (note.kind === "blocked" && "clarify" in known) {
-    return { id: "clarify", meta: "waiting for an AI account" };
-  }
-  if (note.kind === "pr_review" && "pr_review" in known) {
-    return { id: "pr_review", meta: "approve · reject · leave open" };
-  }
-  if (note.kind === "escalation" && "escalation" in known) {
-    return { id: "escalation", meta: "waiting for your decision" };
-  }
-  if (note.kind === "plan_confirm" && "confirm" in known) {
-    return { id: "confirm", meta: "file the issues or refine" };
-  }
-  return null;
+  const target = WAITING_TARGETS.get(note.kind);
+  return target && target.id in known ? target : null;
 }
 
 function skippedMeta(id: string, run: Run | undefined): string {
@@ -680,6 +675,193 @@ function skippedMeta(id: string, run: Run | undefined): string {
   return "not reached";
 }
 
+/** What the event stream recorded, before it is read as node states. */
+interface EventFold {
+  visits: { phase: string; at: number }[];
+  started: Record<string, PhaseEventRecord>;
+  /** Any finish per phase. */
+  finished: Record<string, PhaseEventRecord>;
+  counts: Record<string, number>;
+  interrupts: InterruptNote[];
+  latest: number;
+}
+
+function recordPhaseEvent(
+  fold: EventFold,
+  event: RunEvent,
+  known: Record<string, PhaseRuntime>,
+): void {
+  const phase = stringOf(event.data, "phase");
+  if (!phase || !(phase in known)) return;
+  const record: PhaseEventRecord = {
+    at: event.id,
+    message: event.message ?? "",
+    data: event.data,
+  };
+  if (event.type !== "phase.started") {
+    fold.finished[phase] = record;
+    return;
+  }
+  fold.counts[phase] = (fold.counts[phase] ?? 0) + 1;
+  fold.started[phase] = record;
+  fold.visits.push({ phase, at: event.id });
+}
+
+function objectOf(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
+}
+
+function noteId(value: unknown, eventId: number): string {
+  return typeof value === "string" || typeof value === "number" ? String(value) : String(eventId);
+}
+
+function recordInterrupt(fold: EventFold, event: RunEvent): void {
+  const note = objectOf(event.data.interrupt);
+  if (!note) return;
+  const kind = stringOf(note, "kind") ?? "agent_question";
+  fold.interrupts.push({
+    id: noteId(note.id, event.id),
+    kind,
+    payload: objectOf(note.payload) ?? {},
+    at: event.id,
+    answeredAt: 0,
+    response: null,
+    // The interrupt kinds are closed: the escalation and the plan confirm
+    // are their own kinds, never sniffed out of a payload.
+    escalation: kind === "escalation",
+  });
+}
+
+function recordAnswer(fold: EventFold, event: RunEvent): void {
+  const id = stringOf(event.data, "interrupt_id");
+  if (!id) return;
+  const note = [...fold.interrupts].reverse().find((item) => item.id === id);
+  if (!note) return;
+  note.answeredAt = event.id;
+  note.response = stringOf(event.data, "response");
+}
+
+function foldEvents(events: RunEvent[], known: Record<string, PhaseRuntime>): EventFold {
+  const fold: EventFold = {
+    visits: [],
+    started: {},
+    finished: {},
+    counts: {},
+    interrupts: [],
+    latest: 0,
+  };
+  for (const event of events.filter(isPipelineEvent)) {
+    fold.latest = Math.max(fold.latest, event.id);
+    if (event.type === "interrupt.created") recordInterrupt(fold, event);
+    else if (event.type === "interrupt.answered") recordAnswer(fold, event);
+    else recordPhaseEvent(fold, event, known);
+  }
+  return fold;
+}
+
+/** A node's state from its last phase event, if it has one. */
+function nodeRuntime(fold: EventFold, id: string): PhaseRuntime | null {
+  const start = fold.started[id];
+  const lastFinish = fold.finished[id];
+  if (start && (!lastFinish || lastFinish.at < start.at)) {
+    const round = (fold.counts[id] ?? 1) > 1 ? `round ${fold.counts[id]} · ` : "";
+    return { state: "active", at: start.at, meta: truncate(round + start.message, 34) };
+  }
+  if (!lastFinish) return null;
+  return {
+    state: classifyFinish(lastFinish),
+    at: lastFinish.at,
+    meta: truncate(lastFinish.message, 34),
+  };
+}
+
+// Each node entry emits a phase.started, so consecutive visits are exactly
+// the edges the run actually took.
+function traversedEdges(spec: PipelineSpec, visits: EventFold["visits"]): Record<string, number> {
+  const edges: Record<string, number> = {};
+  for (const edge of spec.edges) edges[edge.id] = 0;
+  for (let index = 1; index < visits.length; index++) {
+    const key = `${visits[index - 1].phase}-${visits[index].phase}`;
+    if (key in edges) edges[key] = visits[index].at;
+  }
+  return edges;
+}
+
+/** Parks the run on a pending interrupt's node; returns its clarify return target. */
+function parkOnInterrupt(
+  phases: Record<string, PhaseRuntime>,
+  interrupts: InterruptNote[],
+): string | null {
+  const note = [...interrupts].reverse().find((item) => !item.answeredAt);
+  if (!note) return null;
+  const target = waitingTarget(note, phases);
+  if (target) {
+    phases[target.id] = { state: "waiting", at: note.at, meta: target.meta };
+  }
+  // The role-tagged clarify carries its own routing: whoever asked gets
+  // the answer, so the card's return edge follows `return_to`.
+  return note.kind === "clarify" ? stringOf(note.payload, "return_to") : null;
+}
+
+function succeededRuntime(id: string, runtime: PhaseRuntime, run: Run | undefined): PhaseRuntime {
+  if (runtime.state === "active" || runtime.state === "waiting") {
+    return { ...runtime, state: "done" };
+  }
+  if (runtime.state !== "pending") return runtime;
+  return { state: "skipped", at: 0, meta: skippedMeta(id, run) };
+}
+
+function stoppedRuntime(runtime: PhaseRuntime, failed: boolean): PhaseRuntime {
+  if (runtime.state === "waiting") return { state: "cancelled", at: runtime.at, meta: "cancelled" };
+  if (runtime.state !== "active") return runtime;
+  return {
+    state: failed ? "error" : "cancelled",
+    at: runtime.at,
+    meta: failed ? "failed here" : "cancelled here",
+  };
+}
+
+function statusRuntime(id: string, runtime: PhaseRuntime, run: Run | undefined): PhaseRuntime {
+  switch (run?.status) {
+    case "queued":
+      return { state: "pending", at: 0, meta: "" };
+    case "succeeded":
+      return succeededRuntime(id, runtime, run);
+    case "failed":
+    case "cancelled":
+      return stoppedRuntime(runtime, run.status === "failed");
+    default:
+      return runtime;
+  }
+}
+
+// The store's status is the source of truth for how the run as a whole ended,
+// and it can land a moment before the last phase event streams in.
+function applyRunStatus(
+  phases: Record<string, PhaseRuntime>,
+  run: Run | undefined,
+  visited: boolean,
+): void {
+  for (const id of Object.keys(phases)) phases[id] = statusRuntime(id, phases[id], run);
+  // Claimed but nothing streamed yet — show where every run begins instead
+  // of a blank pipeline.
+  if (run?.status === "running" && !visited && "prepare" in phases) {
+    phases.prepare = { state: "active", at: 0, meta: "starting" };
+  }
+}
+
+/** Where the run's attention is right now. */
+function focusOf(
+  spec: PipelineSpec,
+  phases: Record<string, PhaseRuntime>,
+  run: Run | undefined,
+): string | null {
+  const nodes = [...spec.nodes].reverse();
+  const lastIn = (state: PhaseState) => nodes.find((node) => phases[node.id].state === state)?.id;
+  const failed = run?.status === "failed" ? lastIn("error") : undefined;
+  return lastIn("waiting") ?? lastIn("active") ?? failed ?? null;
+}
+
 export function derivePipeline(
   spec: PipelineSpec,
   events: RunEvent[],
@@ -687,166 +869,13 @@ export function derivePipeline(
 ): PipelineRuntime {
   const phases: Record<string, PhaseRuntime> = {};
   for (const node of spec.nodes) phases[node.id] = { state: "pending", at: 0, meta: "" };
-  const edges: Record<string, number> = {};
-  for (const edge of spec.edges) edges[edge.id] = 0;
-
-  const visits: { phase: string; at: number }[] = [];
-  const started: Record<string, PhaseEventRecord> = {};
-  // Any finish per phase.
-  const finished: Record<string, PhaseEventRecord> = {};
-  const counts: Record<string, number> = {};
-  const interrupts: InterruptNote[] = [];
-  let latest = 0;
-
-  for (const event of events) {
-    if (!isPipelineEvent(event)) continue;
-    latest = Math.max(latest, event.id);
-
-    if (event.type === "phase.started" || event.type === "phase.finished") {
-      const phase = stringOf(event.data, "phase");
-      if (!phase || !(phase in phases)) continue;
-      const record: PhaseEventRecord = {
-        at: event.id,
-        message: event.message ?? "",
-        data: event.data,
-      };
-      if (event.type === "phase.started") {
-        counts[phase] = (counts[phase] ?? 0) + 1;
-        started[phase] = record;
-        visits.push({ phase, at: event.id });
-      } else {
-        finished[phase] = record;
-      }
-      continue;
-    }
-
-    if (event.type === "interrupt.created") {
-      const raw = event.data.interrupt;
-      if (!raw || typeof raw !== "object") continue;
-      const note = raw as Record<string, unknown>;
-      const id =
-        typeof note.id === "string" || typeof note.id === "number"
-          ? String(note.id)
-          : String(event.id);
-      const kind = typeof note.kind === "string" ? note.kind : "agent_question";
-      const payload =
-        note.payload && typeof note.payload === "object"
-          ? (note.payload as Record<string, unknown>)
-          : {};
-      // The interrupt kinds are closed: the escalation and the plan confirm
-      // are their own kinds, never sniffed out of a payload.
-      const escalation = kind === "escalation";
-      interrupts.push({ id, kind, payload, at: event.id, answeredAt: 0, response: null, escalation });
-      continue;
-    }
-
-    // interrupt.answered
-    const id = stringOf(event.data, "interrupt_id");
-    if (!id) continue;
-    const response = stringOf(event.data, "response");
-    for (let index = interrupts.length - 1; index >= 0; index--) {
-      if (interrupts[index].id === id) {
-        interrupts[index].answeredAt = event.id;
-        interrupts[index].response = response;
-        break;
-      }
-    }
-  }
-
-  // Node states from the last phase event per node.
-  for (const node of spec.nodes) {
-    const id = node.id;
-    const start = started[id];
-    const lastFinish = finished[id];
-    if (start && (!lastFinish || lastFinish.at < start.at)) {
-      const round = (counts[id] ?? 1) > 1 ? `round ${counts[id]} · ` : "";
-      phases[id] = {
-        state: "active",
-        at: start.at,
-        meta: truncate(round + start.message, 34),
-      };
-    } else if (lastFinish) {
-      phases[id] = {
-        state: classifyFinish(lastFinish),
-        at: lastFinish.at,
-        meta: truncate(lastFinish.message, 34),
-      };
-    }
-  }
-
-  // Edge traversals: each node entry emits a phase.started, so consecutive
-  // visits are exactly the edges the run actually took.
-  for (let index = 1; index < visits.length; index++) {
-    const key = `${visits[index - 1].phase}-${visits[index].phase}`;
-    if (key in edges) edges[key] = visits[index].at;
-  }
-
-  // A pending interrupt parks the run on its node.
-  const pendingNote = [...interrupts].reverse().find((note) => !note.answeredAt);
-  let clarifyReturnTo: string | null = null;
-  if (pendingNote) {
-    const target = waitingTarget(pendingNote, phases);
-    if (target) {
-      phases[target.id] = { state: "waiting", at: pendingNote.at, meta: target.meta };
-    }
-    // The role-tagged clarify carries its own routing: whoever asked gets
-    // the answer, so the card's return edge follows `return_to`.
-    if (pendingNote.kind === "clarify" && typeof pendingNote.payload.return_to === "string") {
-      clarifyReturnTo = pendingNote.payload.return_to;
-    }
-  }
-
-  // Run-level overrides — the store's status is the source of truth for how
-  // the run as a whole ended, and it can land a moment before the last
-  // phase event streams in.
-  const status = run?.status;
-  if (status === "queued") {
-    for (const node of spec.nodes) phases[node.id] = { state: "pending", at: 0, meta: "" };
-  } else if (status === "succeeded") {
-    for (const node of spec.nodes) {
-      const runtime = phases[node.id];
-      if (runtime.state === "active" || runtime.state === "waiting") {
-        phases[node.id] = { ...runtime, state: "done" };
-      } else if (runtime.state === "pending") {
-        phases[node.id] = { state: "skipped", at: 0, meta: skippedMeta(node.id, run) };
-      }
-    }
-  } else if (status === "failed" || status === "cancelled") {
-    for (const node of spec.nodes) {
-      const runtime = phases[node.id];
-      if (runtime.state === "active") {
-        phases[node.id] = {
-          state: status === "failed" ? "error" : "cancelled",
-          at: runtime.at,
-          meta: status === "failed" ? "failed here" : "cancelled here",
-        };
-      } else if (runtime.state === "waiting") {
-        phases[node.id] = { state: "cancelled", at: runtime.at, meta: "cancelled" };
-      }
-    }
-  } else if (status === "running" && visits.length === 0 && "prepare" in phases) {
-    // Claimed but nothing streamed yet — show where every run begins instead
-    // of a blank pipeline.
-    phases.prepare = { state: "active", at: 0, meta: "starting" };
-  }
-
-  // Where the run's attention is right now.
-  let focus: string | null = null;
-  for (const node of spec.nodes) {
-    if (phases[node.id].state === "waiting") focus = node.id;
-  }
-  if (!focus) {
-    for (const node of spec.nodes) {
-      if (phases[node.id].state === "active") focus = node.id;
-    }
-  }
-  if (!focus && status === "failed") {
-    for (const node of spec.nodes) {
-      if (phases[node.id].state === "error") focus = node.id;
-    }
-  }
-
-  return { phases, edges, focus, latest, clarifyReturnTo };
+  const fold = foldEvents(events, phases);
+  for (const node of spec.nodes) phases[node.id] = nodeRuntime(fold, node.id) ?? phases[node.id];
+  const edges = traversedEdges(spec, fold.visits);
+  const clarifyReturnTo = parkOnInterrupt(phases, fold.interrupts);
+  applyRunStatus(phases, run, fold.visits.length > 0);
+  const focus = focusOf(spec, phases, run);
+  return { phases, edges, focus, latest: fold.latest, clarifyReturnTo };
 }
 
 /** The events the pipeline state depends on, oldest first. */

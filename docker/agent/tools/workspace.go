@@ -114,45 +114,11 @@ func (w *workspace) apply(b batch) ([]change, error) {
 	if err != nil {
 		return nil, err
 	}
-	var undo []func() error
-	fail := func(cause error) ([]change, error) {
-		for _, step := range slices.Backward(undo) {
-			if err := step(); err != nil {
-				cause = fmt.Errorf("%w; undoing the batch also failed: %w", cause, err)
-			}
-		}
-		return nil, fmt.Errorf("nothing was changed: %w", cause)
-	}
+	var undo undoLog
 	for _, c := range plan {
-		if b.Operation != "delete" {
-			created, err := w.makeParents(c.To)
-			undo = append(undo, func() error { return w.removeDirs(created) })
-			if err != nil {
-				return fail(err)
-			}
+		if err := w.perform(b.Operation, c, &undo); err != nil {
+			return nil, undo.rollBack(err)
 		}
-		if b.Operation == "move" {
-			if err := w.root.Rename(c.From, c.To); err != nil {
-				return fail(err)
-			}
-			undo = append(undo, func() error { return w.root.Rename(c.To, c.From) })
-			continue
-		}
-		body, mode, err := w.read(c.From)
-		if err != nil {
-			return fail(err)
-		}
-		if b.Operation == "copy" {
-			if err := w.write(c.To, body, mode); err != nil {
-				return fail(err)
-			}
-			undo = append(undo, func() error { return w.root.Remove(c.To) })
-			continue
-		}
-		if err := w.root.Remove(c.From); err != nil {
-			return fail(err)
-		}
-		undo = append(undo, func() error { return w.write(c.From, body, mode) })
 	}
 	if b.Operation != "copy" {
 		w.pruneEmptied(plan)
@@ -160,16 +126,56 @@ func (w *workspace) apply(b batch) ([]change, error) {
 	return plan, nil
 }
 
+// undoLog holds the steps that revert what a batch has done so far.
+type undoLog []func() error
+
+func (u undoLog) rollBack(cause error) error {
+	for _, step := range slices.Backward(u) {
+		if err := step(); err != nil {
+			cause = fmt.Errorf("%w; undoing the batch also failed: %w", cause, err)
+		}
+	}
+	return fmt.Errorf("nothing was changed: %w", cause)
+}
+
+// perform applies one change and records how to revert it.
+func (w *workspace) perform(operation string, c change, undo *undoLog) error {
+	if operation != "delete" {
+		created, err := w.makeParents(c.To)
+		*undo = append(*undo, func() error { return w.removeDirs(created) })
+		if err != nil {
+			return err
+		}
+	}
+	if operation == "move" {
+		if err := w.root.Rename(c.From, c.To); err != nil {
+			return err
+		}
+		*undo = append(*undo, func() error { return w.root.Rename(c.To, c.From) })
+		return nil
+	}
+	body, mode, err := w.read(c.From)
+	if err != nil {
+		return err
+	}
+	if operation == "copy" {
+		if err := w.write(c.To, body, mode); err != nil {
+			return err
+		}
+		*undo = append(*undo, func() error { return w.root.Remove(c.To) })
+		return nil
+	}
+	if err := w.root.Remove(c.From); err != nil {
+		return err
+	}
+	*undo = append(*undo, func() error { return w.write(c.From, body, mode) })
+	return nil
+}
+
 // plan resolves every selector to files and every file to its destination.
 func (w *workspace) plan(b batch) ([]change, error) {
-	if !slices.Contains([]string{"move", "copy", "delete"}, b.Operation) {
-		return nil, fmt.Errorf("unknown operation %q", b.Operation)
-	}
-	if len(b.Selectors) == 0 {
-		return nil, errors.New("at least one selector is required")
-	}
-	if (b.Operation == "delete") != (b.Destination == "") {
-		return nil, errors.New("move and copy need a destination, and delete takes none")
+	if err := b.validate(); err != nil {
+		return nil, err
 	}
 	files, err := regularFiles(w.root)
 	if err != nil {
@@ -190,15 +196,9 @@ func (w *workspace) plan(b batch) ([]change, error) {
 				continue // two selectors may overlap
 			}
 			sources[name] = true
-			c := change{From: name}
-			if b.Destination != "" {
-				if c.To, err = w.target(b.Destination, name, prefix); err != nil {
-					return nil, err
-				}
-				if targets[c.To] {
-					return nil, fmt.Errorf("two files map to %s", c.To)
-				}
-				targets[c.To] = true
+			c, err := w.change(b.Destination, name, prefix, targets)
+			if err != nil {
+				return nil, err
 			}
 			plan = append(plan, c)
 		}
@@ -207,6 +207,39 @@ func (w *workspace) plan(b batch) ([]change, error) {
 		return nil, fmt.Errorf("the batch has %d files; the limit is %d", len(plan), maxFiles)
 	}
 	return plan, nil
+}
+
+// validate checks what a batch asks for, before any file is looked at.
+func (b batch) validate() error {
+	if !slices.Contains([]string{"move", "copy", "delete"}, b.Operation) {
+		return fmt.Errorf("unknown operation %q", b.Operation)
+	}
+	if len(b.Selectors) == 0 {
+		return errors.New("at least one selector is required")
+	}
+	if (b.Operation == "delete") != (b.Destination == "") {
+		return errors.New("move and copy need a destination, and delete takes none")
+	}
+	return nil
+}
+
+// change is what happens to one file. targets holds the destinations already
+// taken by the batch, and gains this one.
+func (w *workspace) change(destination, name, prefix string, targets map[string]bool) (change, error) {
+	c := change{From: name}
+	if destination == "" {
+		return c, nil
+	}
+	to, err := w.target(destination, name, prefix)
+	if err != nil {
+		return change{}, err
+	}
+	if targets[to] {
+		return change{}, fmt.Errorf("two files map to %s", to)
+	}
+	targets[to] = true
+	c.To = to
+	return c, nil
 }
 
 // regularFiles lists every regular file. Symlinks are never followed nor listed.

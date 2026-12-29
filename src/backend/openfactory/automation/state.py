@@ -101,6 +101,12 @@ class RunState(TypedDict, total=False):
     # Docker could not run the checks: the report goes to the human instead
     # of the orchestrator.
     checks_unavailable: bool
+    # The unexcepted findings of the last failed quality gate, offered to the
+    # human at its escalation.
+    quality_findings: list[dict]
+    # The gates run again after a grant of exceptions: a failure counts no
+    # attempt and goes back to the human. The next agent round ends this.
+    gate_rerun: bool
     # A stopped rebase's conflict report, waiting for the orchestrator to
     # decide which delegate resolves it.
     conflict_report: ConflictReport | None

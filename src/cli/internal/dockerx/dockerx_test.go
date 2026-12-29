@@ -42,17 +42,23 @@ func TestImageRefsFromComposeMissingFile(t *testing.T) {
 	}
 }
 
-// TestRemoveTreeRemovesRootOwnedLeftovers proves the no-sudo guarantee on the
-// exact failure mode it exists for: Docker created bind-mount hosts as root,
-// so the invoking user cannot delete them. The root-owned fixture is created
-// through Docker itself — the only way a non-root test can produce it.
-func TestRemoveTreeRemovesRootOwnedLeftovers(t *testing.T) {
+// requireDocker skips the test when no Docker daemon can be reached.
+func requireDocker(t *testing.T) {
+	t.Helper()
 	if _, err := exec.LookPath("docker"); err != nil {
 		t.Skip("docker is not available")
 	}
 	if err := Available(); err != nil {
 		t.Skipf("docker daemon is unreachable: %v", err)
 	}
+}
+
+// TestRemoveTreeRemovesRootOwnedLeftovers proves the no-sudo guarantee on the
+// exact failure mode it exists for: Docker created bind-mount hosts as root,
+// so the invoking user cannot delete them. The root-owned fixture is created
+// through Docker itself — the only way a non-root test can produce it.
+func TestRemoveTreeRemovesRootOwnedLeftovers(t *testing.T) {
+	requireDocker(t)
 	if os.Geteuid() == 0 {
 		t.Skip("running as root; ownership cannot differ")
 	}
@@ -92,12 +98,7 @@ func TestRemoveTreeRemovesRootOwnedLeftovers(t *testing.T) {
 // references it), so the CLI must — exactly once, and labeled for the
 // reset sweeps.
 func TestEnsureManagedNetworkCreatesAndIsIdempotent(t *testing.T) {
-	if _, err := exec.LookPath("docker"); err != nil {
-		t.Skip("docker is not available")
-	}
-	if err := Available(); err != nil {
-		t.Skipf("docker daemon is unreachable: %v", err)
-	}
+	requireDocker(t)
 
 	name := "openfactory-test-gate-network"
 	t.Cleanup(func() { _ = RemoveNetwork(name) })
@@ -142,17 +143,23 @@ esac
 	}
 }
 
-func TestCleanupDeletesTheAILogins(t *testing.T) {
+// cleanupCalls runs Cleanup against the fake docker and returns its calls.
+func cleanupCalls(t *testing.T, keepData bool) func() string {
+	t.Helper()
 	calls := fakeDocker(t)
-	Cleanup(t.TempDir(), t.TempDir(), "missing.yaml", nil, false)
+	Cleanup(t.TempDir(), t.TempDir(), "missing.yaml", nil, keepData)
+	return calls
+}
+
+func TestCleanupDeletesTheAILogins(t *testing.T) {
+	calls := cleanupCalls(t, false)
 	if !strings.Contains(calls(), "volume rm -f stack-volume login-volume") {
 		t.Fatalf("the login volume was not removed:\n%s", calls())
 	}
 }
 
 func TestCleanupCanKeepTheData(t *testing.T) {
-	calls := fakeDocker(t)
-	Cleanup(t.TempDir(), t.TempDir(), "missing.yaml", nil, true)
+	calls := cleanupCalls(t, true)
 	if strings.Contains(calls(), "volume") {
 		t.Fatalf("volumes were touched:\n%s", calls())
 	}

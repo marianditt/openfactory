@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 
 	"github.com/marianditt/openfactory/cli/internal/bootstrap"
+	"github.com/marianditt/openfactory/cli/internal/compose"
 	"github.com/marianditt/openfactory/cli/internal/dockerx"
 	"github.com/marianditt/openfactory/cli/internal/envfile"
 	"github.com/marianditt/openfactory/cli/internal/product"
@@ -36,56 +37,80 @@ func Up(flags Flags, foreground bool) error {
 
 	stack := runStack(resolved)
 	envValues := envfile.Read(resolved.EnvFile())
+	if err := ensureSandboxImages(resolved, configuredImages(resolved, envValues)); err != nil {
+		return err
+	}
+	reconcileNetworks(
+		envfile.Get(envValues, "OPENFACTORY_AGENT_NETWORK", "openfactory-agent"),
+		envfile.Get(envValues, "OPENFACTORY_CHECKS_NETWORK", "openfactory-gate"),
+	)
+
+	if err := pullRelease(resolved, stack); err != nil {
+		return err
+	}
+	if err := stack.Run(upArgs(resolved.Dev, foreground)...); err != nil {
+		return err
+	}
+	if !foreground {
+		announce(resolved, seeded.CreatedManifest || seeded.CreatedEnv)
+	}
+	return nil
+}
+
+// sandboxImages names the images the sandboxes run in.
+type sandboxImages struct {
+	agent, gate, quality string
+}
+
+func configuredImages(resolved statedir.Resolved, envValues map[string]string) sandboxImages {
 	agentImage, gateImage := bootstrap.SandboxImages(resolved.Dev, version.Version)
-	agentImage = envfile.Get(envValues, "OPENFACTORY_AGENT_IMAGE", agentImage)
-	gateImage = envfile.Get(envValues, "OPENFACTORY_CHECKS_IMAGE", gateImage)
 	qualityImage := product.QualityImage(version.Version)
 	if resolved.Dev {
 		qualityImage = product.DevQualityImage
 	}
-	qualityImage = envfile.Get(envValues, "OPENFACTORY_QUALITY_IMAGE", qualityImage)
-	agentNetwork := envfile.Get(envValues, "OPENFACTORY_AGENT_NETWORK", "openfactory-agent")
-	checksNetwork := envfile.Get(envValues, "OPENFACTORY_CHECKS_NETWORK", "openfactory-gate")
+	return sandboxImages{
+		agent:   envfile.Get(envValues, "OPENFACTORY_AGENT_IMAGE", agentImage),
+		gate:    envfile.Get(envValues, "OPENFACTORY_CHECKS_IMAGE", gateImage),
+		quality: envfile.Get(envValues, "OPENFACTORY_QUALITY_IMAGE", qualityImage),
+	}
+}
 
-	if resolved.Dev {
-		if err := ensureDevSandboxImage(resolved, "agent", agentImage); err != nil {
-			return err
-		}
-		if err := ensureDevSandboxImage(resolved, "checks", gateImage); err != nil {
-			return err
-		}
-		if err := ensureDevQualityImage(resolved, qualityImage); err != nil {
-			return err
-		}
-	} else {
-		for _, image := range []string{agentImage, gateImage, qualityImage} {
-			if !dockerx.ImageExists(image) {
-				ui.Step("pulling sandbox image %s", image)
-				if _, err := dockerx.Run("pull", image); err != nil {
-					// Not fatal: the stack still comes up, and a run pulls it again.
-					ui.Warn("could not pull %s: %v", image, err)
-				}
+// ensureSandboxImages builds the images in a checkout and pulls them otherwise.
+func ensureSandboxImages(resolved statedir.Resolved, images sandboxImages) error {
+	if !resolved.Dev {
+		pullMissing(images.agent, images.gate, images.quality)
+		return nil
+	}
+	if err := ensureDevSandboxImage(resolved, "agent", images.agent); err != nil {
+		return err
+	}
+	if err := ensureDevSandboxImage(resolved, "checks", images.gate); err != nil {
+		return err
+	}
+	return ensureDevQualityImage(resolved, images.quality)
+}
+
+func pullMissing(images ...string) {
+	for _, image := range images {
+		if !dockerx.ImageExists(image) {
+			ui.Step("pulling sandbox image %s", image)
+			if _, err := dockerx.Run("pull", image); err != nil {
+				// Not fatal: the stack still comes up, and a run pulls it again.
+				ui.Warn("could not pull %s: %v", image, err)
 			}
 		}
 	}
+}
 
+// reconcileNetworks brings the sandbox networks to their declared stances.
+func reconcileNetworks(agentNetwork, checksNetwork string) {
 	// Networks: the agent network must be internal (no egress — the
 	// backend's host filter is its only way out), the checks network must have
 	// egress (dependency installs, docker-in-docker pulls). Compose cannot
 	// flip the flag in place, so a wrong-stance network is removed and the
 	// stack recreates it with the declared stance.
-	if agentNetwork != "" && dockerx.NetworkNeedsRecreate(agentNetwork, dockerx.WantInternal) {
-		ui.Step("recreating agent network %s (internal)", agentNetwork)
-		if err := dockerx.RemoveNetwork(agentNetwork); err != nil {
-			ui.Warn("could not remove the stale agent network: %v", err)
-		}
-	}
-	if checksNetwork != "" && dockerx.NetworkNeedsRecreate(checksNetwork, dockerx.WantEgress) {
-		ui.Step("recreating checks network %s (egress enabled)", checksNetwork)
-		if err := dockerx.RemoveNetwork(checksNetwork); err != nil {
-			ui.Warn("could not remove the stale checks network: %v", err)
-		}
-	}
+	removeStaleNetwork("agent", "internal", agentNetwork, dockerx.WantInternal)
+	removeStaleNetwork("checks", "egress enabled", checksNetwork, dockerx.WantEgress)
 	// A pre-split install left its egress-enabled `openfactory-sandbox`
 	// network behind; the new stack declares its own networks and nothing
 	// references that name anymore.
@@ -105,42 +130,51 @@ func Up(flags Flags, foreground bool) error {
 			ui.Step("created checks network %s (egress enabled)", checksNetwork)
 		}
 	}
+}
 
+func removeStaleNetwork(role, stance, network string, wantInternal bool) {
+	if network == "" || !dockerx.NetworkNeedsRecreate(network, wantInternal) {
+		return
+	}
+	ui.Step("recreating %s network %s (%s)", role, network, stance)
+	if err := dockerx.RemoveNetwork(network); err != nil {
+		ui.Warn("could not remove the stale %s network: %v", role, err)
+	}
+}
+
+// pullRelease checks the registry answers, then pulls a release's images.
+func pullRelease(resolved statedir.Resolved, stack compose.Stack) error {
 	if err := dockerx.PreflightRegistry(dockerx.ImageRefsFromCompose(resolved.ComposeFile())); err != nil {
 		return err
 	}
-
-	if !resolved.Dev {
-		ui.Step("pulling release images")
-		if err := stack.Run("pull"); err != nil {
-			return err
-		}
+	if resolved.Dev {
+		return nil
 	}
+	ui.Step("pulling release images")
+	return stack.Run("pull")
+}
 
+func upArgs(dev, foreground bool) []string {
 	// --remove-orphans: a version bump can drop services (v0.3.0 removed the
 	// LiteLLM sidecar); without this their containers keep running alongside
 	// the new stack, silently holding memory the release no longer uses.
 	args := []string{"up", "--remove-orphans"}
-	if resolved.Dev {
+	if dev {
 		args = append(args, "--build")
 	}
-	if !foreground {
-		args = append(args, "-d")
-	} else {
-		args = append(args, "--abort-on-container-exit")
+	if foreground {
+		return append(args, "--abort-on-container-exit")
 	}
-	if err := stack.Run(args...); err != nil {
-		return err
-	}
-	if !foreground {
-		api := APIPort(resolved.EnvFile())
-		cockpit := CockpitPort(resolved.EnvFile())
-		ui.OK("OpenFactory %s is up", version.Version)
-		ui.Plain("  cockpit  http://127.0.0.1:%d", cockpit)
-		ui.Plain("  api      http://127.0.0.1:%d", api)
-		ui.Plain(activationHint(seeded.CreatedManifest || seeded.CreatedEnv))
-	}
-	return nil
+	return append(args, "-d")
+}
+
+func announce(resolved statedir.Resolved, firstBoot bool) {
+	api := APIPort(resolved.EnvFile())
+	cockpit := CockpitPort(resolved.EnvFile())
+	ui.OK("OpenFactory %s is up", version.Version)
+	ui.Plain("  cockpit  http://127.0.0.1:%d", cockpit)
+	ui.Plain("  api      http://127.0.0.1:%d", api)
+	ui.Plain(activationHint(firstBoot))
 }
 
 // activationHint is only shown on a first boot: upgrades and re-applies must

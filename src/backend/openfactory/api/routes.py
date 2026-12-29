@@ -24,6 +24,7 @@ from ..diagnostics import record
 from ..harnesses import HARNESSES
 from ..models import (
     GATE_CHOICES,
+    GATE_CONTINUE,
     TERMINAL_STATUSES,
     AccountModel,
     AccountPublic,
@@ -40,6 +41,8 @@ from ..models import (
     IssuePublic,
     LimitedModel,
     PublicConfig,
+    QualityException,
+    QualityExceptionCreate,
     QualityUpdate,
     RepoCheck,
     RepoChecksConfig,
@@ -54,6 +57,7 @@ from ..models import (
     SystemUpgradeRequest,
     SystemVersion,
 )
+from ..quality_exceptions import check_glob
 from ..setup import (
     SetupError,
     connect_repository,
@@ -585,6 +589,74 @@ def _allowed_choices(interrupt: Interrupt) -> list[str]:
     return PLAN_CHOICES
 
 
+def _check_choice(interrupt: Interrupt, response: str) -> None:
+    """Refuse free text where a pending decision takes only its choices."""
+    if interrupt.status is not InterruptStatus.PENDING or interrupt.kind not in _DECISION_KINDS:
+        return
+    allowed = _allowed_choices(interrupt)
+    if response in allowed:
+        return
+    choices = ", ".join(f"'{choice}'" for choice in allowed)
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=(
+            "This decision accepts only its defined choices "
+            f"({choices}). Free text answers are only for agent questions."
+        ),
+    )
+
+
+def _escalation_note(interrupt: Interrupt, payload: InterruptResponse) -> str | None:
+    """The optional note, which is the escalation's alone.
+
+    It is delivered to the orchestrator's next round when the choice is
+    Continue. No other decision kind accepts one — its answer must stay a pure
+    action.
+    """
+    prompt = (payload.prompt or "").strip() or None
+    if prompt is not None and interrupt.kind is not InterruptKind.ESCALATION:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only an escalation decision carries an optional note for the orchestrator.",
+        )
+    return prompt
+
+
+def _check_grant(interrupt: Interrupt, payload: InterruptResponse) -> None:
+    """A `ValueError` unless this answer may grant exactly these exceptions."""
+    if interrupt.kind is not InterruptKind.ESCALATION or payload.response != GATE_CONTINUE:
+        raise ValueError("exceptions are granted by continuing a quality escalation")
+    if (payload.prompt or "").strip():
+        raise ValueError("a grant takes no note: no agent round follows it")
+    offered = {
+        (item["rule"], item["file"], item["fingerprint"])
+        for item in interrupt.payload.get("findings") or []
+    }
+    selected = payload.exceptions.findings
+    if any((item.rule, item.file, item.fingerprint) not in offered for item in selected):
+        raise ValueError("only findings of this escalation can be excepted")
+
+
+async def _grant_exceptions(
+    store, interrupt: Interrupt, payload: InterruptResponse
+) -> Interrupt | None:
+    _check_grant(interrupt, payload)
+    grant = payload.exceptions
+    run = await store.get_run(interrupt.run_id)
+    items = [
+        QualityExceptionCreate(
+            scope="finding",
+            reason=grant.reason,
+            expires_on=grant.expires_on,
+            **finding.model_dump(),
+        )
+        for finding in grant.findings
+    ]
+    return await store.grant_quality_exceptions(
+        interrupt.run_id, interrupt.id, run.repo or "", items
+    )
+
+
 @router.post(
     "/runs/{run_id}/interrupts/{interrupt_id}/respond", response_model=Interrupt
 )
@@ -595,35 +667,15 @@ async def respond(
     interrupt = await state.store.get_interrupt(interrupt_id)
     if interrupt is None or interrupt.run_id != run_id:
         raise HTTPException(status_code=404, detail="interrupt not found")
-    if (
-        interrupt.status is InterruptStatus.PENDING
-        and interrupt.kind in _DECISION_KINDS
-        and payload.response not in _allowed_choices(interrupt)
-    ):
-        choices = ", ".join(f"'{choice}'" for choice in _allowed_choices(interrupt))
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "This decision accepts only its defined choices "
-                f"({choices}). Free text answers are only for agent questions."
-            ),
-        )
-    # The optional note is the escalation's alone: it is delivered to the
-    # orchestrator's next round when the choice is Continue. No other
-    # decision kind accepts one — its answer must stay a pure action.
-    prompt = (payload.prompt or "").strip() or None
-    if prompt is not None and interrupt.kind is not InterruptKind.ESCALATION:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "Only an escalation decision carries an optional note for "
-                "the orchestrator."
-            ),
-        )
+    _check_choice(interrupt, payload.response)
+    prompt = _escalation_note(interrupt, payload)
     try:
-        answered = await state.store.answer_interrupt(
-            run_id, interrupt_id, payload.response, prompt=prompt
-        )
+        if payload.exceptions is None:
+            answered = await state.store.answer_interrupt(
+                run_id, interrupt_id, payload.response, prompt=prompt
+            )
+        else:
+            answered = await _grant_exceptions(state.store, interrupt, payload)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if answered is None:
@@ -671,14 +723,8 @@ async def get_quality_report(run_id: str, request: Request) -> PlainTextResponse
 async def sync_pull_request(run_id: str, request: Request) -> Run:
     """Refresh the stored PR state from the repository provider."""
     state = _state(request)
-    run = await state.store.get_run(run_id)
-    if run is None:
-        raise HTTPException(status_code=404, detail="run not found")
-    if not run.pr_number:
-        raise HTTPException(status_code=409, detail="this run has no pull request")
-    provider = get_repo_provider(await settings_for(request), run.repo)
-    if not provider.supports_pull_requests:
-        raise HTTPException(status_code=409, detail="the repository provider has no pull requests")
+    run = await _run_with_pull_request(run_id, request)
+    provider = await _pull_request_provider(request, run)
     try:
         pr = await provider.sync_pull_request(run.repo, run.pr_number)
     except GitError as exc:
@@ -707,46 +753,68 @@ async def close_pull_request(run_id: str, request: Request) -> Run:
     ended with the PR left open.
     """
     state = _state(request)
-    run = await state.store.get_run(run_id)
-    if run is None:
-        raise HTTPException(status_code=404, detail="run not found")
-    if not run.pr_number:
-        raise HTTPException(status_code=409, detail="this run has no pull request")
+    run = await _run_with_pull_request(run_id, request)
     if run.pr_state == "merged":
         raise HTTPException(
             status_code=409, detail=f"PR #{run.pr_number} is already merged"
         )
+    review = await _pending_pr_review(state.store, run)
+    if review is not None:
+        return await _reject_review(state, run, review)
+    return await _close_directly(request, run)
 
-    if run.awaiting_interrupt_id:
-        interrupt = await state.store.get_interrupt(run.awaiting_interrupt_id)
-        if (
-            interrupt is not None
-            and interrupt.status is InterruptStatus.PENDING
-            and interrupt.kind is InterruptKind.PR_REVIEW
-        ):
-            try:
-                await state.store.answer_interrupt(run_id, interrupt.id, PR_REVIEW_REJECT)
-            except ValueError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
-            await state.recorder.emit(
-                run_id,
-                "interrupt.answered",
-                message=PR_REVIEW_REJECT,
-                data={"interrupt_id": interrupt.id, "response": PR_REVIEW_REJECT},
-            )
-            state.worker.wake()
-            return await state.store.get_run(run_id) or run
 
+async def _run_with_pull_request(run_id: str, request: Request) -> Run:
+    run = await _state(request).store.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    if not run.pr_number:
+        raise HTTPException(status_code=409, detail="this run has no pull request")
+    return run
+
+
+async def _pull_request_provider(request: Request, run: Run):
     provider = get_repo_provider(await settings_for(request), run.repo)
     if not provider.supports_pull_requests:
         raise HTTPException(status_code=409, detail="the repository provider has no pull requests")
+    return provider
+
+
+async def _pending_pr_review(store, run: Run) -> Interrupt | None:
+    if not run.awaiting_interrupt_id:
+        return None
+    interrupt = await store.get_interrupt(run.awaiting_interrupt_id)
+    if interrupt is None or interrupt.status is not InterruptStatus.PENDING:
+        return None
+    return interrupt if interrupt.kind is InterruptKind.PR_REVIEW else None
+
+
+async def _reject_review(state, run: Run, review: Interrupt) -> Run:
+    """Answer the pending review, so the graph closes the PR on resume."""
+    try:
+        await state.store.answer_interrupt(run.id, review.id, PR_REVIEW_REJECT)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await state.recorder.emit(
+        run.id,
+        "interrupt.answered",
+        message=PR_REVIEW_REJECT,
+        data={"interrupt_id": review.id, "response": PR_REVIEW_REJECT},
+    )
+    state.worker.wake()
+    return await state.store.get_run(run.id) or run
+
+
+async def _close_directly(request: Request, run: Run) -> Run:
+    state = _state(request)
+    provider = await _pull_request_provider(request, run)
     try:
         pr = await provider.close_pull_request(run.repo, run.pr_number)
     except GitError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    updated = await state.store.update_run(run_id, pr_state=pr.state or "closed")
+    updated = await state.store.update_run(run.id, pr_state=pr.state or "closed")
     await state.recorder.emit(
-        run_id,
+        run.id,
         "run.pr",
         message=f"PR #{run.pr_number} rejected and closed",
         data={
@@ -784,6 +852,41 @@ async def cancel(run_id: str, request: Request) -> Run:
     )
     state.worker.wake()
     return updated
+
+
+# ── quality exceptions ─────────────────────────────────────────────────────
+
+
+@router.get("/quality-exceptions", response_model=list[QualityException])
+async def list_quality_exceptions(
+    request: Request, repo: str | None = None
+) -> list[QualityException]:
+    repo_ref = await _repo_ref(request, repo)
+    return await _state(request).store.list_quality_exceptions(repo_ref)
+
+
+@router.post(
+    "/quality-exceptions", response_model=QualityException, status_code=status.HTTP_201_CREATED
+)
+async def add_quality_exception(
+    payload: QualityExceptionCreate, request: Request, repo: str | None = None
+) -> QualityException:
+    repo_ref = await _repo_ref(request, repo)
+    if payload.path is not None:
+        try:
+            check_glob(payload.path)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return await _state(request).store.add_quality_exception(repo_ref, payload)
+
+
+@router.delete("/quality-exceptions/{exception_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def revoke_quality_exception(
+    exception_id: str, request: Request, repo: str | None = None
+) -> None:
+    repo_ref = await _repo_ref(request, repo)
+    if not await _state(request).store.delete_quality_exception(repo_ref, exception_id):
+        raise HTTPException(status_code=404, detail="quality exception not found")
 
 
 # ── repository static checks ───────────────────────────────────────────────

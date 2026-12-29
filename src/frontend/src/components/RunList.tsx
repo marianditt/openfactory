@@ -74,77 +74,97 @@ export function RunList({
           </div>
         )}
 
-        {filtered.map((run) => {
-          const selected = run.id === selectedId;
-          return (
-            <button
-              key={run.id}
-              type="button"
-              onClick={() => onSelect(run.id)}
-              className={cn(
-                "group relative w-full rounded-xl border px-3 py-2.5 text-left transition-all duration-150",
-                selected
-                  ? "border-glow/40 bg-midnight-800/90 shadow-glow"
-                  : "border-midnight-700/50 bg-midnight-900/40 hover:border-midnight-600/80 hover:bg-midnight-850/70",
-              )}
-            >
-              {selected && (
-                <span className="absolute left-0 top-3 h-8 w-px rounded-full bg-glow shadow-[0_0_10px_2px_rgba(111,140,255,0.6)]" />
-              )}
-              <div className="flex items-start gap-2">
-                <span className="mt-1.5">
-                  <StatusDot status={run.status} />
-                </span>
-                <div className="min-w-0 flex-1">
-                  <p
-                    className={cn(
-                      "text-[12.5px] leading-snug",
-                      selected ? "text-ink" : "text-ink-muted group-hover:text-ink",
-                    )}
-                  >
-                    {truncate(run.task, 96)}
-                  </p>
-                  <div className="mt-1.5 flex items-center gap-2 text-xs text-ink-faint">
-                    <span className="font-mono">{shortId(run.id)}</span>
-                    <span className="h-2.5 w-px bg-midnight-600/70" />
-                    <span>{relativeTime(run.updated_at)}</span>
-                    {run.status === "needs_input" && (
-                      <span className="rounded-full border border-amber-400/40 bg-amber-400/15 px-1.5 py-px text-xs font-semibold uppercase tracking-wider text-amber-300">
-                        needs you
-                      </span>
-                    )}
-                    {run.cancel_requested && (
-                      <span className="rounded-full border border-rose-400/40 bg-rose-400/15 px-1.5 py-px text-xs font-semibold uppercase tracking-wider text-rose-300">
-                        cancelling
-                      </span>
-                    )}
-                    {run.workflow === "plan" && (
-                      <span className="rounded-full border border-violet-400/40 bg-violet-400/15 px-1.5 py-px text-xs font-semibold uppercase tracking-wider text-violet-300">
-                        plan
-                      </span>
-                    )}
-                    {run.pr_number && (
-                      <span
-                        className={cn(
-                          "rounded-full border px-1.5 py-px text-xs font-semibold uppercase tracking-wider",
-                          run.pr_state === "merged"
-                            ? "border-emerald-400/40 bg-emerald-400/15 text-emerald-300"
-                            : "border-sky-400/40 bg-sky-400/15 text-sky-300",
-                        )}
-                      >
-                        {run.pr_state === "merged" ? "merged" : `pr #${run.pr_number}`}
-                      </span>
-                    )}
-                    <span className="ml-auto truncate font-mono text-xs uppercase tracking-wider">
-                      {run.repo || "no repo"}
-                    </span>
-                  </div>
-                </div>
-              </div>
-            </button>
-          );
-        })}
+        {filtered.map((run) => (
+          <RunItem key={run.id} run={run} selected={run.id === selectedId} onSelect={onSelect} />
+        ))}
       </div>
     </section>
+  );
+}
+
+function RunItem({
+  run,
+  selected,
+  onSelect,
+}: {
+  run: Run;
+  selected: boolean;
+  onSelect: (id: string) => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(run.id)}
+      className={cn(
+        "group relative w-full rounded-xl border px-3 py-2.5 text-left transition-all duration-150",
+        selected
+          ? "border-glow/40 bg-midnight-800/90 shadow-glow"
+          : "border-midnight-700/50 bg-midnight-900/40 hover:border-midnight-600/80 hover:bg-midnight-850/70",
+      )}
+    >
+      {selected && (
+        <span className="absolute left-0 top-3 h-8 w-px rounded-full bg-glow shadow-[0_0_10px_2px_rgba(111,140,255,0.6)]" />
+      )}
+      <div className="flex items-start gap-2">
+        <span className="mt-1.5">
+          <StatusDot status={run.status} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <p
+            className={cn(
+              "text-[12.5px] leading-snug",
+              selected ? "text-ink" : "text-ink-muted group-hover:text-ink",
+            )}
+          >
+            {truncate(run.task, 96)}
+          </p>
+          <RunDetails run={run} />
+        </div>
+      </div>
+    </button>
+  );
+}
+
+function RunDetails({ run }: { run: Run }) {
+  return (
+    <div className="mt-1.5 flex items-center gap-2 text-xs text-ink-faint">
+      <span className="font-mono">{shortId(run.id)}</span>
+      <span className="h-2.5 w-px bg-midnight-600/70" />
+      <span>{relativeTime(run.updated_at)}</span>
+      {run.status === "needs_input" && (
+        <span className="rounded-full border border-amber-400/40 bg-amber-400/15 px-1.5 py-px text-xs font-semibold uppercase tracking-wider text-amber-300">
+          needs you
+        </span>
+      )}
+      {run.cancel_requested && (
+        <span className="rounded-full border border-rose-400/40 bg-rose-400/15 px-1.5 py-px text-xs font-semibold uppercase tracking-wider text-rose-300">
+          cancelling
+        </span>
+      )}
+      {run.workflow === "plan" && (
+        <span className="rounded-full border border-violet-400/40 bg-violet-400/15 px-1.5 py-px text-xs font-semibold uppercase tracking-wider text-violet-300">
+          plan
+        </span>
+      )}
+      {run.pr_number && <PrBadge number={run.pr_number} merged={run.pr_state === "merged"} />}
+      <span className="ml-auto truncate font-mono text-xs uppercase tracking-wider">
+        {run.repo || "no repo"}
+      </span>
+    </div>
+  );
+}
+
+function PrBadge({ number, merged }: { number: NonNullable<Run["pr_number"]>; merged: boolean }) {
+  return (
+    <span
+      className={cn(
+        "rounded-full border px-1.5 py-px text-xs font-semibold uppercase tracking-wider",
+        merged
+          ? "border-emerald-400/40 bg-emerald-400/15 text-emerald-300"
+          : "border-sky-400/40 bg-sky-400/15 text-sky-300",
+      )}
+    >
+      {merged ? "merged" : `pr #${number}`}
+    </span>
   );
 }

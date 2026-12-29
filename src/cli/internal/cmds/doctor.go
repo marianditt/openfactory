@@ -26,26 +26,38 @@ func Doctor(flags Flags) error {
 	if err != nil {
 		return err
 	}
-	var rows []doctorRow
-	add := func(level, name, detail string) {
-		rows = append(rows, doctorRow{level, name, detail})
-	}
+	var rows doctorRows
+	rows.checkDocker()
+	rows.checkState(resolved)
+	rows.checkServices(resolved.EnvFile())
+	return rows.report()
+}
 
+// doctorRows collects the check results in the order they ran.
+type doctorRows []doctorRow
+
+func (rows *doctorRows) add(level, name, detail string) {
+	*rows = append(*rows, doctorRow{level, name, detail})
+}
+
+func (rows *doctorRows) checkDocker() {
 	if err := dockerx.Available(); err != nil {
-		add("fail", "docker", err.Error())
+		rows.add("fail", "docker", err.Error())
 	} else {
-		add("ok", "docker", "reachable")
+		rows.add("ok", "docker", "reachable")
 	}
 	if compose, err := dockerx.ComposeAvailable(); err == nil {
-		add("ok", "docker compose", compose)
+		rows.add("ok", "docker compose", compose)
 	} else {
-		add("fail", "docker compose", err.Error())
+		rows.add("fail", "docker compose", err.Error())
 	}
+}
 
+func (rows *doctorRows) checkState(resolved statedir.Resolved) {
 	if writable(resolved.Dir) {
-		add("ok", "state dir", resolved.Dir)
+		rows.add("ok", "state dir", resolved.Dir)
 	} else {
-		add("fail", "state dir", resolved.Dir+" is not writable by the current user (root-owned?)")
+		rows.add("fail", "state dir", resolved.Dir+" is not writable by the current user (root-owned?)")
 	}
 
 	required := []struct {
@@ -58,27 +70,32 @@ func Doctor(flags Flags) error {
 	}
 	for _, item := range required {
 		if _, err := os.Stat(item.path); err == nil {
-			add("ok", item.name, item.path)
+			rows.add("ok", item.name, item.path)
 		} else {
-			add("fail", item.name, "missing (run openfactory up)")
+			rows.add("fail", item.name, "missing (run openfactory up)")
 		}
 	}
+}
 
-	base := fmt.Sprintf("http://127.0.0.1:%d", APIPort(resolved.EnvFile()))
+func (rows *doctorRows) checkServices(envFile string) {
+	base := fmt.Sprintf("http://127.0.0.1:%d", APIPort(envFile))
 	if current := getHealth(base); current != nil {
-		add("ok", "backend", fmt.Sprintf("%s — v%s", base, version.StripV(current.Version)))
+		rows.add("ok", "backend", fmt.Sprintf("%s — v%s", base, version.StripV(current.Version)))
 	} else {
-		add("warn", "backend", base+" is not reachable (is the factory up?)")
+		rows.add("warn", "backend", base+" is not reachable (is the factory up?)")
 	}
 	switch pending := getJSON(base + "/api/interrupts?status=pending"); pending {
 	case -1:
-		add("warn", "inbox", "unknown (the backend is not reachable)")
+		rows.add("warn", "inbox", "unknown (the backend is not reachable)")
 	case 0:
-		add("ok", "inbox", "no pending decisions")
+		rows.add("ok", "inbox", "no pending decisions")
 	default:
-		add("warn", "inbox", fmt.Sprintf("%d pending decision(s)", pending))
+		rows.add("warn", "inbox", fmt.Sprintf("%d pending decision(s)", pending))
 	}
+}
 
+// report prints the table and fails when any check did.
+func (rows doctorRows) report() error {
 	writer := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
 	fmt.Fprintln(writer, "CHECK\tSTATUS\tDETAIL")
 	failed := false

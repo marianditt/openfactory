@@ -31,6 +31,13 @@ class Contribution:
     dependencies: list[str]
 
 
+def _continues_criteria(line: str, criteria: list[str]) -> bool:
+    """A bullet, a blank line, or an indented continuation of a bullet."""
+    if _BULLET.match(line) or not line.strip():
+        return True
+    return bool(criteria) and line[0].isspace()
+
+
 def parse_contribution(text: str) -> Contribution:
     """Split a contribution into scope, acceptance criteria, and dependencies."""
     scope: list[str] = []
@@ -42,12 +49,9 @@ def parse_contribution(text: str) -> Contribution:
             dependencies.append(dependency.group(1))
         elif _CRITERIA_HEADER.match(line):
             in_criteria = True
-        elif in_criteria and _BULLET.match(line):
-            criteria.append(line.rstrip())
-        elif in_criteria and not line.strip():
-            continue
-        elif in_criteria and criteria and line[0].isspace():
-            criteria.append(line.rstrip())
+        elif in_criteria and _continues_criteria(line, criteria):
+            if line.strip():
+                criteria.append(line.rstrip())
         else:
             in_criteria = False
             scope.append(line)
@@ -62,6 +66,20 @@ def has_acceptance_criteria(item: PlanItem) -> bool:
     return bool(parse_contribution(item.contribution).criteria)
 
 
+def _closes_fence(line: str, fence: str) -> bool:
+    marker = _FENCE.match(line)
+    return bool(
+        marker and marker.group(1).startswith(fence) and line.strip() == marker.group(1)
+    )
+
+
+def _underlines_paragraph(line: str, above: list[str]) -> bool:
+    """Whether `line` is a setext rule turning the line above into a heading."""
+    if not _SETEXT_RULE.match(line) or not above or not above[-1].strip():
+        return False
+    return not _NOT_PARAGRAPH.match(above[-1]) and not _FENCE.match(above[-1])
+
+
 def _nested(markdown: str) -> str:
     """Planner markdown that cannot break out of its section.
 
@@ -71,26 +89,17 @@ def _nested(markdown: str) -> str:
     lines: list[str] = []
     fence: str | None = None
     for line in markdown.strip().splitlines():
-        marker = _FENCE.match(line)
         if fence is not None:
             lines.append(line)
-            if marker and marker.group(1).startswith(fence) and line.strip() == marker.group(1):
+            if _closes_fence(line, fence):
                 fence = None
-            continue
-        if marker:
+        elif marker := _FENCE.match(line):
             fence = marker.group(1)
-        elif (
-            _SETEXT_RULE.match(line)
-            and lines
-            and lines[-1].strip()
-            and not _NOT_PARAGRAPH.match(lines[-1])
-            and not _FENCE.match(lines[-1])
-        ):
+            lines.append(line)
+        elif _underlines_paragraph(line, lines):
             lines[-1] = f"### {lines[-1].strip()}"
-            continue
         else:
-            line = _TOP_HEADING.sub("###", line)
-        lines.append(line)
+            lines.append(_TOP_HEADING.sub("###", line))
     if fence is not None:
         lines.append(fence)
     return "\n".join(lines)

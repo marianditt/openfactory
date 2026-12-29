@@ -4,6 +4,7 @@ an approval merges, a rejection closes, and prose leaves it open.
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
@@ -23,8 +24,6 @@ from openfactory.models import (
 )
 from openfactory.store import Store
 from openfactory.testing import FakeAgent, FixtureRepoProvider
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 class FakePRProvider(FixtureRepoProvider):
@@ -73,18 +72,9 @@ register_repo_provider("fakepr", FakePRProvider)
 
 
 @pytest.fixture
-def pr_review_settings(tmp_path: Path) -> Settings:
+def pr_review_settings(demo_settings) -> Settings:
     """A test-factory process whose repository can publish pull requests."""
-    settings = Settings(
-        _env_file=None,
-        db_path=tmp_path / "openfactory.db",
-        checkpoints_path=tmp_path / "checkpoints.db",
-        workspaces_dir=tmp_path / "workspaces",
-        mirrors_dir=tmp_path / "mirrors",
-        fixture_repo=REPO_ROOT / "fixtures" / "demo-repo",
-        testing=True,
-        repo_connector="fakepr",
-    )
+    settings = demo_settings(repo_connector="fakepr")
     settings.ensure_dirs()
     return settings
 
@@ -141,17 +131,19 @@ async def when_the_review_is_answered(
     return finished
 
 
+@asynccontextmanager
+async def a_review(settings: Settings, *, issue: str | None = None):
+    """A new store and checkpointer holding a run that awaits its PR review."""
+    store = Store(settings.db_path)
+    await store.init()
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        review = await given_a_run_awaiting_pr_review(settings, store, checkpointer, issue=issue)
+        yield store, checkpointer, review
+
+
 async def test_an_approval_merges_the_pull_request(pr_review_settings: Settings) -> None:
     # given a run holding PR #9 up for review
-    store = Store(pr_review_settings.db_path)
-    await store.init()
-    async with AsyncSqliteSaver.from_conn_string(
-        str(pr_review_settings.checkpoints_db)
-    ) as checkpointer:
-        review = await given_a_run_awaiting_pr_review(
-            pr_review_settings, store, checkpointer, issue="3"
-        )
-
+    async with a_review(pr_review_settings, issue="3") as (store, checkpointer, review):
         # when the implementation reviewer approves and asks for a merge
         finished = await when_the_review_is_answered(
             pr_review_settings, store, checkpointer, review, "Approve and merge"
@@ -174,15 +166,7 @@ async def test_a_selected_issue_is_the_prompt_and_closes_on_merge(
     PR body statically carries the closing reference, so the merge is what
     closes the issue. Both are workflow behavior; the agent decides neither.
     """
-    store = Store(pr_review_settings.db_path)
-    await store.init()
-    async with AsyncSqliteSaver.from_conn_string(
-        str(pr_review_settings.checkpoints_db)
-    ) as checkpointer:
-        review = await given_a_run_awaiting_pr_review(
-            pr_review_settings, store, checkpointer, issue="3"
-        )
-
+    async with a_review(pr_review_settings, issue="3") as (store, checkpointer, review):
         # the workflow pulled the selected issue…
         assert FakePRProvider.last_issue_content == "3"
 
@@ -224,12 +208,7 @@ async def test_a_selected_issue_is_the_prompt_and_closes_on_merge(
 async def test_a_rejection_closes_the_pull_request(pr_review_settings: Settings) -> None:
     # given a run holding PR #9 up for review, with the destructive choice
     # among the offered ones
-    store = Store(pr_review_settings.db_path)
-    await store.init()
-    async with AsyncSqliteSaver.from_conn_string(
-        str(pr_review_settings.checkpoints_db)
-    ) as checkpointer:
-        review = await given_a_run_awaiting_pr_review(pr_review_settings, store, checkpointer)
+    async with a_review(pr_review_settings) as (store, checkpointer, review):
         assert "Reject and close" in review.payload["choices"]
 
         # when the implementation reviewer rejects the change
@@ -265,12 +244,7 @@ async def test_free_text_leaves_the_pull_request_open(
     # given a run holding PR #9 up for review, whose destructive choice is
     # marked in the payload (the cockpit styles exactly these as danger
     # buttons instead of guessing from the label)
-    store = Store(pr_review_settings.db_path)
-    await store.init()
-    async with AsyncSqliteSaver.from_conn_string(
-        str(pr_review_settings.checkpoints_db)
-    ) as checkpointer:
-        review = await given_a_run_awaiting_pr_review(pr_review_settings, store, checkpointer)
+    async with a_review(pr_review_settings) as (store, checkpointer, review):
         assert review.payload["destructive"] == ["Reject and close"]
 
         # when the implementation reviewer answers with prose that used to read as

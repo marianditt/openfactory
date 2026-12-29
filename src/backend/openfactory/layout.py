@@ -220,25 +220,76 @@ def _brace_error(pattern: str) -> str | None:
     return None
 
 
+def _reversed_range(body: str) -> str | None:
+    """The first range in a class body that runs backwards, if any."""
+    if body.startswith(("!", "^")):
+        body = body[1:]
+    index = 0
+    while index + 2 < len(body):
+        if body[index + 1] != "-":
+            index += 1
+            continue
+        low, high = body[index], body[index + 2]
+        if low > high:
+            return f"a reversed character range '{low}-{high}'"
+        index += 3
+    return None
+
+
+def _range_error(variant: str) -> str | None:
+    """Why a character class in the brace-free glob is malformed, if one is."""
+    start = variant.find("[")
+    while start >= 0:
+        end = _class_end(variant, start)
+        if end is not None:
+            error = _reversed_range(variant[start + 1 : end])
+            if error:
+                return error
+            start = end
+        start = variant.find("[", start + 1)
+    return None
+
+
+def glob_error(pattern: str) -> str | None:
+    """Why ``pattern`` is not a well-formed glob, if it is not."""
+    brace = _brace_error(pattern)
+    if brace:
+        return brace
+    errors = (_range_error(variant) for variant in _expand_braces(pattern))
+    return next((error for error in errors if error), None)
+
+
 def _expand_braces(pattern: str) -> list[str]:
     """Expand ``{a,b}`` alternatives; nested braces expand recursively."""
     start = pattern.find("{")
     if start == -1:
         return [pattern]
+    end = _closing_brace(pattern, start)
+    expanded: list[str] = []
+    for part in _alternatives(pattern[start + 1 : end]):
+        expanded.extend(_expand_braces(pattern[:start] + part + pattern[end + 1 :]))
+    return expanded
+
+
+def _closing_brace(pattern: str, start: int) -> int:
+    """The index of the `}` closing the `{` at ``start``, or -1."""
     depth = 0
-    end = -1
     for index in range(start, len(pattern)):
         if pattern[index] == "{":
             depth += 1
         elif pattern[index] == "}":
             depth -= 1
             if depth == 0:
-                end = index
-                break
+                return index
+    return -1
+
+
+def _alternatives(body: str) -> list[str]:
+    """Split a brace body at its own commas, not those of nested braces."""
     parts: list[str] = []
     level = 0
     current: list[str] = []
-    for char in pattern[start + 1 : end]:
+    for char in body:
         if char == "{":
             level += 1
         elif char == "}":
@@ -249,10 +300,7 @@ def _expand_braces(pattern: str) -> list[str]:
         else:
             current.append(char)
     parts.append("".join(current))
-    expanded: list[str] = []
-    for part in parts:
-        expanded.extend(_expand_braces(pattern[:start] + part + pattern[end + 1 :]))
-    return expanded
+    return parts
 
 
 @cache
@@ -340,18 +388,19 @@ def _segments_overlap(
     if not one and not two:
         return True
     if one and one[0] == "**":
-        return _segments_overlap(one[1:], two) or (
-            bool(two) and _segments_overlap(one, two[1:])
-        )
+        return _absorbs(one, two)
     if two and two[0] == "**":
-        return _segments_overlap(one, two[1:]) or (
-            bool(one) and _segments_overlap(one[1:], two)
-        )
-    if not one or not two:
-        return False
-    if not _segments_compatible(one[0], two[0]):
+        return _absorbs(two, one)
+    if not one or not two or not _segments_compatible(one[0], two[0]):
         return False
     return _segments_overlap(one[1:], two[1:])
+
+
+def _absorbs(deep: tuple[str, ...], other: tuple[str, ...]) -> bool:
+    """The overlap when ``deep`` starts with `**`."""
+    return _segments_overlap(deep[1:], other) or (
+        bool(other) and _segments_overlap(deep, other[1:])
+    )
 
 
 def _globs_overlap(one: str, two: str) -> bool:
@@ -411,6 +460,18 @@ def _app_entry(name: object, entry: object) -> AppLayout:
     return AppLayout(name=label, path=path, tests=tests)
 
 
+def _check_literal_parts(app: str, value: str, parts: list[str]) -> None:
+    if any(part == ".." for part in parts):
+        raise LayoutError(
+            f"app {app!r} declares the path {value!r}, which escapes the repository"
+        )
+    if any(any(char in part for char in _WILDCARDS) for part in parts):
+        raise LayoutError(
+            f"app {app!r} declares the path {value!r}; an app path is a literal "
+            "directory"
+        )
+
+
 def _declared_path(app: str, value: object) -> str:
     if not isinstance(value, str):
         raise LayoutError(f"app {app!r} declares a non-string path {value!r}")
@@ -423,15 +484,7 @@ def _declared_path(app: str, value: object) -> str:
             f"app {app!r} declares the absolute path {value!r}; paths are repo-relative"
         )
     parts = [part for part in pure.parts if part != "."]
-    if any(part == ".." for part in parts):
-        raise LayoutError(
-            f"app {app!r} declares the path {value!r}, which escapes the repository"
-        )
-    if any(any(char in part for char in _WILDCARDS) for part in parts):
-        raise LayoutError(
-            f"app {app!r} declares the path {value!r}; an app path is a literal "
-            "directory"
-        )
+    _check_literal_parts(app, value, parts)
     rel = "/".join(parts)
     if not parts:
         raise LayoutError(f"app {app!r} declares the repository root as its path")
@@ -515,38 +568,37 @@ def _check_globs_declared_once(apps: tuple[AppLayout, ...]) -> None:
     statically, even before any such file exists.
     """
     for index, app_a in enumerate(apps):
-        variants_a = [
-            (glob, variant) for glob in app_a.tests for variant in _expand_braces(glob)
-        ]
         for app_b in apps[index + 1 :]:
-            variants_b = [
-                (glob, variant) for glob in app_b.tests for variant in _expand_braces(glob)
-            ]
-            for glob, variant in variants_a:
-                if _can_claim_under(variant, app_b.path):
-                    raise LayoutError(
-                        f"app {app_a.name!r} ({app_a.path}) declares the test glob "
-                        f"'{glob}', which claims paths under the source path of app "
-                        f"{app_b.name!r} ({app_b.path}); a test glob may point into "
-                        "its own app's path or outside every app path"
-                    )
-            for glob, variant in variants_b:
-                if _can_claim_under(variant, app_a.path):
-                    raise LayoutError(
-                        f"app {app_b.name!r} ({app_b.path}) declares the test glob "
-                        f"'{glob}', which claims paths under the source path of app "
-                        f"{app_a.name!r} ({app_a.path}); a test glob may point into "
-                        "its own app's path or outside every app path"
-                    )
-            for glob_a, variant_a in variants_a:
-                for glob_b, variant_b in variants_b:
-                    if not _globs_overlap(variant_a, variant_b):
-                        continue
-                    raise LayoutError(
-                        f"apps {app_a.name!r} ({app_a.path}) and {app_b.name!r} "
-                        f"({app_b.path}) declare overlapping test globs '{glob_a}' "
-                        f"and '{glob_b}'; every test file belongs to exactly one app"
-                    )
+            _check_claims(app_a, app_b)
+            _check_claims(app_b, app_a)
+            _check_no_shared_file(app_a, app_b)
+
+
+def _variants(app: AppLayout) -> list[tuple[str, str]]:
+    """Each declared test glob beside each of its brace-free forms."""
+    return [(glob, variant) for glob in app.tests for variant in _expand_braces(glob)]
+
+
+def _check_claims(claimant: AppLayout, other: AppLayout) -> None:
+    for glob, variant in _variants(claimant):
+        if _can_claim_under(variant, other.path):
+            raise LayoutError(
+                f"app {claimant.name!r} ({claimant.path}) declares the test glob "
+                f"'{glob}', which claims paths under the source path of app "
+                f"{other.name!r} ({other.path}); a test glob may point into "
+                "its own app's path or outside every app path"
+            )
+
+
+def _check_no_shared_file(app_a: AppLayout, app_b: AppLayout) -> None:
+    for glob_a, variant_a in _variants(app_a):
+        for glob_b, variant_b in _variants(app_b):
+            if _globs_overlap(variant_a, variant_b):
+                raise LayoutError(
+                    f"apps {app_a.name!r} ({app_a.path}) and {app_b.name!r} "
+                    f"({app_b.path}) declare overlapping test globs '{glob_a}' "
+                    f"and '{glob_b}'; every test file belongs to exactly one app"
+                )
 
 
 def _workspace_files(root: Path) -> list[str]:
@@ -575,31 +627,46 @@ def _check_workspace(root: Path, layout: Layout) -> None:
         claims = [(app, app.test_glob(rel)) for app in layout.apps]
         claims = [(app, glob) for app, glob in claims if glob is not None]
         if len(claims) > 1:
-            (first, glob_a), (second, glob_b) = claims[0], claims[1]
-            claimed_twice.append(
-                f"{rel}: a test of app {first.name!r} ({first.path}, glob "
-                f"'{glob_a}') and of app {second.name!r} ({second.path}, glob "
-                f"'{glob_b}')"
-            )
-            continue
-        if claims:
-            app = claims[0][0]
-            owner = next(
-                (other for other in layout.apps if other.owns_source(rel)), None
-            )
-            if owner is not None and owner.name != app.name:
-                cross_claimed.append(
-                    f"{rel}: claimed as a test of app {app.name!r} ({app.path}) but "
-                    f"lying under the source path of app {owner.name!r} "
-                    f"({owner.path})"
-                )
-            continue
-        # No test glob claims it. Under the source root it must still be some
-        # app's source; outside it, or owned, it is fine where it is.
-        if rel.startswith(SOURCE_ROOT + "/") and not any(
-            app.owns_source(rel) for app in layout.apps
-        ):
+            claimed_twice.append(_double_claim(rel, claims))
+        elif claims:
+            if crossing := _cross_claim(rel, claims[0][0], layout):
+                cross_claimed.append(crossing)
+        elif _is_unmapped(rel, layout):
             unmapped.append(rel)
+    _raise_misplaced(claimed_twice, cross_claimed)
+    if unmapped:
+        _raise_unmapped(unmapped, layout)
+
+
+def _double_claim(rel: str, claims: list[tuple[AppLayout, str]]) -> str:
+    (first, glob_a), (second, glob_b) = claims[0], claims[1]
+    return (
+        f"{rel}: a test of app {first.name!r} ({first.path}, glob "
+        f"'{glob_a}') and of app {second.name!r} ({second.path}, glob "
+        f"'{glob_b}')"
+    )
+
+
+def _cross_claim(rel: str, app: AppLayout, layout: Layout) -> str | None:
+    owner = next((other for other in layout.apps if other.owns_source(rel)), None)
+    if owner is None or owner.name == app.name:
+        return None
+    return (
+        f"{rel}: claimed as a test of app {app.name!r} ({app.path}) but "
+        f"lying under the source path of app {owner.name!r} "
+        f"({owner.path})"
+    )
+
+
+def _is_unmapped(rel: str, layout: Layout) -> bool:
+    """For a file no test glob claims: under the source root it must still be
+    some app's source."""
+    return rel.startswith(SOURCE_ROOT + "/") and not any(
+        app.owns_source(rel) for app in layout.apps
+    )
+
+
+def _raise_misplaced(claimed_twice: list[str], cross_claimed: list[str]) -> None:
     if claimed_twice:
         raise LayoutError(
             "the apps registry declares overlapping test globs; every test file "
@@ -610,15 +677,17 @@ def _check_workspace(root: Path, layout: Layout) -> None:
             "test globs claim other apps' source files; a test glob may point into "
             "its own app's path or outside every app path:\n" + _listing(cross_claimed)
         )
-    if unmapped:
-        declared = ", ".join(app.path for app in layout.apps) or "none"
-        raise LayoutError(
-            f"no app maps the paths below under the source root '{SOURCE_ROOT}/'; "
-            "every path under it must classify as the source or a test of exactly "
-            "one app — declare the app that owns each path, or, if it is a test "
-            f"file, the glob that names it (declared app paths: {declared}):\n"
-            + _listing(unmapped)
-        )
+
+
+def _raise_unmapped(unmapped: list[str], layout: Layout) -> None:
+    declared = ", ".join(app.path for app in layout.apps) or "none"
+    raise LayoutError(
+        f"no app maps the paths below under the source root '{SOURCE_ROOT}/'; "
+        "every path under it must classify as the source or a test of exactly "
+        "one app — declare the app that owns each path, or, if it is a test "
+        f"file, the glob that names it (declared app paths: {declared}):\n"
+        + _listing(unmapped)
+    )
 
 
 def _adopts_the_contract(raw: dict) -> bool:
@@ -661,8 +730,7 @@ def parse_layout(root: Path | str) -> Layout:
     version marker, the known keys, well-formed entries — and skips only
     the checks that compare the registry with the tree.
     """
-    root_path = Path(root)
-    manifest = root_path / MANIFEST_NAME
+    manifest = Path(root) / MANIFEST_NAME
     if not manifest.is_file():
         return Layout(apps=())
     try:
@@ -671,6 +739,12 @@ def parse_layout(root: Path | str) -> Layout:
         raise LayoutError(f"could not read {MANIFEST_NAME}: {exc}") from exc
     if not isinstance(raw, dict) or not _adopts_the_contract(raw):
         return Layout(apps=())
+    apps_raw = _apps_mapping(raw)
+    return Layout(apps=tuple(_app_entry(name, entry) for name, entry in apps_raw.items()))
+
+
+def _apps_mapping(raw: dict) -> dict:
+    """The manifest's ``apps:`` mapping, once its own shape is checked."""
     version = raw.get("apiVersion")
     if version is not None and version != MANIFEST_VERSION:
         raise LayoutError(
@@ -689,7 +763,7 @@ def parse_layout(root: Path | str) -> Layout:
         raise LayoutError(
             "the apps registry must be a mapping of app name to its 'path' and 'tests'"
         )
-    return Layout(apps=tuple(_app_entry(name, entry) for name, entry in apps_raw.items()))
+    return apps_raw
 
 
 def load_layout(root: Path | str) -> Layout:

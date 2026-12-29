@@ -23,6 +23,7 @@ from .base import (
     ToolUse,
     Usage,
     expand_braces,
+    json_object,
 )
 
 if TYPE_CHECKING:
@@ -60,6 +61,15 @@ def _time(value: object) -> datetime | None:
 def _window_name(name: str) -> str:
     """The allowance window in the user's words."""
     return _WINDOWS.get(name) or name.replace("_", " ").capitalize()
+
+
+def _of_type(blocks: list[dict], kind: str) -> list[dict]:
+    return [block for block in blocks if block.get("type") == kind]
+
+
+def _joined(blocks: list[dict], key: str) -> str:
+    """The text every block carries under `key`, one per line."""
+    return "\n".join(block[key] for block in blocks if isinstance(block.get(key), str))
 
 
 class ClaudeCode:
@@ -135,36 +145,28 @@ class ClaudeCode:
         return None  # conversations live with their run, see `session_dir`
 
     def read(self, line: str) -> Event:
-        try:
-            payload = json.loads(line)
-        except ValueError:
-            return Event()
-        if not isinstance(payload, dict):
-            return Event()
+        payload = json_object(line)
         kind = payload.get("type")
         if kind == "rate_limit_event":
             return self._allowance(payload.get("rate_limit_info") or {})
         if kind != "assistant":
             return Event()
         content = (payload.get("message") or {}).get("content") or []
-        text = "\n".join(
-            block["text"]
-            for block in content
-            if isinstance(block, dict) and isinstance(block.get("text"), str)
+        blocks = [block for block in content if isinstance(block, dict)]
+        text = _joined(blocks, "text")
+        if payload.get("error"):
+            return self._failure(payload, text)
+        return self._message(blocks, text)
+
+    def _message(self, blocks: list[dict], text: str) -> Event:
+        thinking = _joined(_of_type(blocks, "thinking"), "thinking")
+        tools = tuple(
+            ToolUse(str(block.get("name") or "tool"), block.get("input") or {})
+            for block in _of_type(blocks, "tool_use")
         )
-        if not payload.get("error"):
-            blocks = [block for block in content if isinstance(block, dict)]
-            thinking = "\n".join(
-                block["thinking"]
-                for block in blocks
-                if block.get("type") == "thinking" and isinstance(block.get("thinking"), str)
-            )
-            tools = tuple(
-                ToolUse(str(block.get("name") or "tool"), block.get("input") or {})
-                for block in blocks
-                if block.get("type") == "tool_use"
-            )
-            return Event(text=text, thinking=thinking, tools=tools)
+        return Event(text=text, thinking=thinking, tools=tools)
+
+    def _failure(self, payload: dict, text: str) -> Event:
         return Event(
             error=text or str(payload["error"]),
             limit=Limit() if payload.get("api_error_status") in _LIMIT_STATUSES else None,

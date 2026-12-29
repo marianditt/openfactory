@@ -46,15 +46,20 @@ async def test_events_are_sequenced(store: Store) -> None:
     assert [event.message for event in tail] == ["two"]
 
 
-async def test_interrupt_answer_requeues(store: Store) -> None:
+async def _paused_on_a_question(store: Store, body: str):
+    """A claimed run waiting on an agent question; return run and interrupt."""
     run = await store.create_run(RunCreate(task="task"))
     claimed = await store.claim_next()
     assert claimed is not None
     await store.update_run(run.id, status=RunStatus.NEEDS_INPUT)
-
     interrupt = await store.create_interrupt(
-        run.id, InterruptKind.AGENT_QUESTION, "Question?", body="Should I add tests?"
+        run.id, InterruptKind.AGENT_QUESTION, "Question?", body=body
     )
+    return run, interrupt
+
+
+async def test_interrupt_answer_requeues(store: Store) -> None:
+    run, interrupt = await _paused_on_a_question(store, "Should I add tests?")
     answered = await store.answer_interrupt(run.id, interrupt.id, "Yes, add tests")
     assert answered is not None
     assert answered.status is InterruptStatus.ANSWERED
@@ -78,13 +83,7 @@ async def test_cancel_queued_run(store: Store) -> None:
 
 
 async def test_cancel_paused_run_closes_its_interrupt(store: Store) -> None:
-    run = await store.create_run(RunCreate(task="task"))
-    claimed = await store.claim_next()
-    assert claimed is not None
-    await store.update_run(run.id, status=RunStatus.NEEDS_INPUT)
-    interrupt = await store.create_interrupt(
-        run.id, InterruptKind.AGENT_QUESTION, "Question?", body="Keep going?"
-    )
+    run, interrupt = await _paused_on_a_question(store, "Keep going?")
 
     cancelled = await store.request_cancel(run.id)
 

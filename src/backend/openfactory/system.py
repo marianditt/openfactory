@@ -229,6 +229,26 @@ async def start_upgrade(settings: Settings, *, force: bool = False) -> SystemUpg
     recreate the stack. Because it is detached, it survives the backend
     container being replaced underneath it.
     """
+    docker, image, compose_file = _installation()
+    target, asset = await _upgrade_target(force)
+
+    # The new stack definition goes in place first; the helper pulls and
+    # recreates against it. It is written through this container's own mount
+    # of the state directory; at the host path the directory is read-only.
+    content = await _download_compose(asset)
+    try:
+        _stage_compose(settings.state_dir / COMPOSE_NAME, content)
+    except OSError as exc:
+        raise UpgradeError(f"could not write the release Compose file: {exc}") from exc
+
+    state = str(Path(compose_file).parent)
+    helper = await _helper_script(compose_file, state)
+    await _launch_helper(_upgrade_helper_command(docker, image, state, helper), target)
+    return SystemUpgrade(status="upgrading", target=target)
+
+
+def _installation() -> tuple[str, str, str]:
+    """The docker binary, backend image, and Compose file of this install."""
     image = os.environ.get("OPENFACTORY_SELF_IMAGE")
     # The Compose file's place on the host, set by that file itself. The state
     # directory is where it lies: nothing else is trusted to know it.
@@ -241,7 +261,11 @@ async def start_upgrade(settings: Settings, *, force: bool = False) -> SystemUpg
     docker = shutil.which("docker")
     if docker is None:
         raise UpgradeError("docker was not found on PATH.")
+    return docker, image, compose_file
 
+
+async def _upgrade_target(force: bool) -> tuple[str, str]:
+    """The release to move to and the URL of its Compose file."""
     release = await latest_release()
     if not release or not release.get("tag_name"):
         raise UpgradeError(
@@ -254,18 +278,12 @@ async def start_upgrade(settings: Settings, *, force: bool = False) -> SystemUpg
     asset = _asset_url(release, ASSET_COMPOSE)
     if not asset:
         raise UpgradeError(f"release {target} has no {ASSET_COMPOSE} asset.")
+    return target, asset
 
-    # The new stack definition goes in place first; the helper pulls and
-    # recreates against it. It is written through this container's own mount
-    # of the state directory; at the host path the directory is read-only.
-    content = await _download_compose(asset)
-    try:
-        _stage_compose(settings.state_dir / COMPOSE_NAME, content)
-    except OSError as exc:
-        raise UpgradeError(f"could not write the release Compose file: {exc}") from exc
 
+async def _helper_script(compose_file: str, state: str) -> str:
+    """The shell line the helper container runs."""
     compose = compose_command() or ["docker", "compose"]
-    state = str(Path(compose_file).parent)
     env_file = str(Path(state) / ENV_NAME)
     base = shlex.join(
         [*compose, "-f", compose_file, "--project-directory", state, "--env-file", env_file]
@@ -274,8 +292,10 @@ async def start_upgrade(settings: Settings, *, force: bool = False) -> SystemUpg
     # so the upgrade would count as done while the services are still starting.
     # Compose v2 can wait for health; v1 falls back to the old behaviour.
     wait = " --wait" if await _compose_supports_wait(compose) else ""
-    helper = f"{base} pull && {base} up -d --remove-orphans{wait}"
-    command = _upgrade_helper_command(docker, image, state, helper)
+    return f"{base} pull && {base} up -d --remove-orphans{wait}"
+
+
+async def _launch_helper(command: list[str], target: str) -> None:
     process = await asyncio.create_subprocess_exec(
         *command,
         stdout=asyncio.subprocess.PIPE,
@@ -287,4 +307,3 @@ async def start_upgrade(settings: Settings, *, force: bool = False) -> SystemUpg
         raise UpgradeError(f"could not start the upgrade helper: {detail[-400:]}")
     container = (output or b"").decode("utf-8", "replace").strip()[:12]
     logger.info("stack upgrade to %s started (helper %s)", target, container)
-    return SystemUpgrade(status="upgrading", target=target)

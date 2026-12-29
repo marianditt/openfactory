@@ -1,14 +1,15 @@
 import asyncio
 import re
 import subprocess
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
 import pytest
-from fastapi import FastAPI
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from support import client_for, new_store, status_of, wire_app
 
-from openfactory.accounts import Accounts
 from openfactory.agents.base import (
     AgentDone,
     AgentFailure,
@@ -16,7 +17,6 @@ from openfactory.agents.base import (
     AgentResultDone,
     AgentRole,
 )
-from openfactory.api.routes import router
 from openfactory.automation.runner import GraphRunner
 from openfactory.checks import CheckResult, GateOutcome
 from openfactory.config import Settings
@@ -48,24 +48,15 @@ from openfactory.testing import (
 )
 from openfactory.testing.agents import DEFAULT_FAKE_BRIEF, malformed_result
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+_TASK = "Add a health check endpoint"
 
 
 register_repo_provider("fixture", FixtureRepoProvider)
 
 
 @pytest.fixture
-def settings(tmp_path: Path) -> Settings:
-    return Settings(
-        _env_file=None,
-        db_path=tmp_path / "openfactory.db",
-        checkpoints_path=tmp_path / "checkpoints.db",
-        workspaces_dir=tmp_path / "workspaces",
-        mirrors_dir=tmp_path / "mirrors",
-        fixture_repo=REPO_ROOT / "fixtures" / "demo-repo",
-        repo_connector="fixture",
-        testing=True,
-    )
+def settings(demo_settings) -> Settings:
+    return demo_settings(repo_connector="fixture")
 
 
 def _gate_events(events, phase: str) -> list:
@@ -110,7 +101,6 @@ class ScriptedRebaseProvider(FixtureRepoProvider):
         self.rebases: list = []
         self.continues: list = []
         self.order: list[str] = []
-        self.saw: dict[str, str] = {}
 
     async def rebase(self, workspace: Path, repo_ref: str | None) -> RebaseResult:
         self.order.append("rebase")
@@ -199,20 +189,14 @@ class RecordingGate(FakeGate):
         self.order = order
         self.fail_stages = fail_stages or {}
 
-    async def run(self, workspace: Path, checks, *, run_id: str, emit, setup_command: str = ""):
+    async def run(self, workspace: Path, checks, **options):
         stage = checks[0].stage if checks else "precommit"
         self.order.append(f"gate:{stage}")
         saved, self.fail_times = self.fail_times, self.fail_stages.get(
             stage, self.fail_times
         )
         try:
-            return await super().run(
-                workspace,
-                checks,
-                run_id=run_id,
-                emit=emit,
-                setup_command=setup_command,
-            )
+            return await super().run(workspace, checks, **options)
         finally:
             self.fail_times = saved
 
@@ -225,20 +209,161 @@ def _scripted(settings: Settings) -> ScriptedRebaseProvider:
     return provider
 
 
+@asynccontextmanager
+async def _graph(settings: Settings, store: Store, agent, **roles):
+    """A runner over the settings' checkpoint database."""
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        recorder = EventRecorder(store, EventBus())
+        yield GraphRunner(settings, store, recorder, agent, checkpointer, **roles)
+
+
+async def _execute_next(store: Store, runner: GraphRunner):
+    """Claim the queued run and execute it; return the claim."""
+    claimed = await store.claim_next()
+    assert claimed is not None
+    await runner.execute(claimed)
+    return claimed
+
+
+async def _start(store: Store, runner: GraphRunner, task: str = _TASK):
+    run = await store.create_run(RunCreate(task=task))
+    await _execute_next(store, runner)
+    return run
+
+
+@asynccontextmanager
+async def _started(settings: Settings, agent, task: str = _TASK, **roles):
+    """A new store and runner with one run already executed once."""
+    store = await new_store(settings)
+    async with _graph(settings, store, agent, **roles) as runner:
+        yield store, runner, await _start(store, runner, task)
+
+
+@asynccontextmanager
+async def _paused(settings: Settings, agent, task: str = _TASK, **roles):
+    """`_started`, with the run waiting for the human."""
+    async with _started(settings, agent, task, **roles) as (store, runner, run):
+        await status_of(store, run.id, RunStatus.NEEDS_INPUT)
+        yield store, runner, run
+
+
+def _relay_roles(settings: Settings):
+    """The default orchestrator, tester, and implementer, none of them asking."""
+    orchestrator = FakeOrchestratorAgent(settings)
+    tester = FakeTesterAgent(settings)
+    return orchestrator, tester, FakeAgent(settings, ask=False)
+
+
+@asynccontextmanager
+async def _rejected_once(settings: Settings, feedback: dict):
+    """A run through a reviewer that rejects with `feedback`, then approves."""
+    orchestrator, tester, agent = _relay_roles(settings)
+    reviewer = FakeImplementationReviewerAgent(
+        settings, script=[{"approved": False, "feedback": feedback}]
+    )
+    async with _started(
+        settings,
+        agent,
+        orchestrator=orchestrator,
+        tester=tester,
+        implementation_reviewer=reviewer,
+    ) as (store, runner, run):
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
+        yield store, runner, run, (orchestrator, tester, agent)
+
+
+@asynccontextmanager
+async def _unfixable(settings: Settings):
+    """A run paused on a lint gate that never passes, after one failed round."""
+    settings.checks = [CheckSpec(name="static", command="make lint")]
+    settings.attempts = 1
+    agent = FakeAgent(settings, ask=False)
+    gate = FakeGate(settings, fail_times=99)
+    async with _paused(
+        settings, agent, "Add something unfixable", gate=gate
+    ) as (store, runner, run):
+        yield store, runner, run, agent
+
+
+async def _execute_until_sending(store: Store, runner: GraphRunner, agent, task: str):
+    """Start executing a new run; return it once the agent is mid-send."""
+    run = await store.create_run(RunCreate(task=task))
+    claimed = await store.claim_next()
+    assert claimed is not None
+    executing = asyncio.create_task(runner.execute(claimed))
+    await asyncio.wait_for(agent.in_send.wait(), timeout=15)
+    return run, executing
+
+
+async def _single_commit_run(settings: Settings, agent, task: str, **roles):
+    """A succeeded run whose work is exactly one commit on its base."""
+    async with _started(settings, agent, task, **roles) as (store, _runner, run):
+        pass
+    finished = await status_of(store, run.id, RunStatus.SUCCEEDED)
+    workspace = settings.workspaces_dir / run.id
+    assert _git("rev-list", "--count", f"{finished.base_sha}..HEAD", cwd=workspace) == "1"
+    return store, run.id, workspace
+
+
+class _QuestioningOrchestrator(FakeOrchestratorAgent):
+    """Asks `question` once, on the first request that `wants` accepts."""
+
+    def __init__(self, settings: Settings, wants, question: str) -> None:
+        super().__init__(settings)
+        self.wants = wants
+        self.question = question
+        self.asked = False
+
+    async def send(self, **kwargs):
+        if not self.asked and self.wants(kwargs["request"]):
+            self.asked = True
+            return AgentQuestion(agent=AgentRole.ORCHESTRATOR, question=self.question)
+        return await super().send(**kwargs)
+
+
+async def _pending(store: Store, run_id: str) -> list:
+    return await store.list_interrupts(run_id, InterruptStatus.PENDING)
+
+
+async def _escalation(store: Store, run_id: str, origin: str | None = None):
+    """The one pending escalation, optionally of a given origin."""
+    pending = await _pending(store, run_id)
+    assert [item.kind.value for item in pending] == ["escalation"]
+    if origin is not None:
+        assert pending[0].payload["origin"] == origin
+    return pending[0]
+
+
+async def _clarify(store: Store, run_id: str, asker: str):
+    """The one pending question, routed from and back to `asker`."""
+    pending = await _pending(store, run_id)
+    assert len(pending) == 1
+    assert pending[0].kind.value == "clarify"
+    assert pending[0].payload["agent"] == asker
+    assert pending[0].payload["return_to"] == asker
+    return pending[0]
+
+
+async def _cancel(store: Store, runner: GraphRunner, run_id: str):
+    """Answer the pending decision with Cancel and check the run ended so."""
+    await _answer(store, runner, run_id, "Cancel")
+    return await status_of(store, run_id, RunStatus.CANCELLED)
+
+
+async def _resume_verification(store: Store, runner: GraphRunner, run_id: str) -> None:
+    await store.requeue_for_verification(run_id)
+    assert (await _execute_next(store, runner)).resume_verify is True
+
+
+async def _state(runner: GraphRunner, run_id: str) -> dict:
+    snapshot = await runner.graph.aget_state({"configurable": {"thread_id": run_id}})
+    return snapshot.values or {}
+
+
 async def _drive(settings: Settings, store: Store, agent, gate, **roles) -> str:
     """Run one task through the graph to a terminal state; return the run id."""
-    recorder = EventRecorder(store, EventBus())
-    async with AsyncSqliteSaver.from_conn_string(
-        str(settings.checkpoints_db)
-    ) as checkpointer:
-        runner = GraphRunner(
-            settings, store, recorder, agent, checkpointer, gate=gate, **roles
-        )
-        run = await store.create_run(RunCreate(task="Add a scripted helper"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-        return run.id
+    async with _graph(settings, store, agent, gate=gate, **roles) as runner:
+        return (await _start(store, runner, "Add a scripted helper")).id
 
 
 def _conflict_step(workspace: Path) -> RebaseResult:
@@ -268,53 +393,48 @@ _UNRESOLVED = RebaseResult(
 )
 
 
+def _assert_falsifying_test_beside_fixture(workspace: Path) -> None:
+    assert (workspace / "tests" / "test_greeting.py").read_text(
+        encoding="utf-8"
+    ) == (
+        "from demo.greeting import greet\n"
+        "\n"
+        "\n"
+        "def test_greet() -> None:\n"
+        '    assert greet("factory") == "Hello, factory!"\n'
+    )
+
+
+async def _assert_relay_events(store: Store, run_id: str) -> None:
+    events = await store.list_events(run_id)
+    types = [event.type for event in events]
+    assert "phase.started" in types
+    assert "interrupt.created" in types
+    assert "artifact.updated" in types
+    phases = {event.data.get("phase") for event in events if event.type == "phase.started"}
+    assert {
+        "prepare", "orchestrator", "tester", "clarify", "implementer", "commit", "rebase",
+        "checks", "tests", "done",
+    } <= phases
+
+
 async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    bus = EventBus()
-    recorder = EventRecorder(store, bus)
     agent = FakeAgent(settings)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(settings, store, recorder, agent, checkpointer)
-
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert len(pending) == 1
-        assert pending[0].body
-        assert pending[0].kind.value == "clarify"
-        # The clarify payload routes the answer: who asked, and which node
-        # the answer returns to.
-        assert pending[0].payload["agent"] == "implementer"
-        assert pending[0].payload["return_to"] == "implementer"
+    async with _paused(settings, agent) as (store, runner, run):
+        pending = await _clarify(store, run.id, "implementer")
+        assert pending.body
 
         # The checkpoint carries the routing across the pause: which role
         # asked.
-        values = (
-            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
-        ).values
+        values = await _state(runner, run.id)
         assert values["question"] == "Should I add a unit test for the new module?"
         assert values["question_agent"] == "implementer"
 
-        await store.answer_interrupt(run.id, pending[0].id, "Yes, add a test")
+        await store.answer_interrupt(run.id, pending.id, "Yes, add a test")
+        assert (await _execute_next(store, runner)).resume is True
 
-        resumed = await store.claim_next()
-        assert resumed is not None
-        assert resumed.resume is True
-        await runner.execute(resumed)
-
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+        finished = await status_of(store, run.id, RunStatus.SUCCEEDED)
         assert finished.commit_sha
         assert finished.summary
 
@@ -324,10 +444,7 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         assert agent.sent_runs == [run.id, run.id]
         assert agent.sent_answers == [None, "Yes, add a test"]
         assert agent.closed_runs == [run.id]
-        values = (
-            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
-        ).values
-        assert values["question_agent"] is None
+        assert (await _state(runner, run.id))["question_agent"] is None
 
         workspace = settings.workspaces_dir / run.id
         diff, files = await FixtureRepoProvider(settings).diff(workspace)
@@ -336,29 +453,12 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         # implementer's source: it was written before any implementation
         # existed, and the fixture's own test sits untouched beside it.
         assert "tests/test_factory_report.py" in files
-        assert (workspace / "tests" / "test_greeting.py").read_text(
-            encoding="utf-8"
-        ) == (
-            "from demo.greeting import greet\n"
-            "\n"
-            "\n"
-            "def test_greet() -> None:\n"
-            '    assert greet("factory") == "Hello, factory!"\n'
-        )
+        _assert_falsifying_test_beside_fixture(workspace)
         assert "OpenFactory" in (
             workspace / "tests" / "test_factory_report.py"
         ).read_text(encoding="utf-8")
 
-        events = await store.list_events(run.id)
-        types = [event.type for event in events]
-        assert "phase.started" in types
-        assert "interrupt.created" in types
-        assert "artifact.updated" in types
-        phases = {event.data.get("phase") for event in events if event.type == "phase.started"}
-        assert {
-            "prepare", "orchestrator", "tester", "clarify", "implementer", "commit", "rebase",
-            "checks", "tests", "done",
-        } <= phases
+        await _assert_relay_events(store, run.id)
 
 
 @pytest.mark.parametrize(
@@ -372,9 +472,7 @@ async def test_phases_are_announced_in_consistent_wording(
         CheckSpec(name="static", command="make lint"),
         CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush"),
     ]
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
+    store = await new_store(settings)
 
     run_id = await _drive(
         settings,
@@ -399,81 +497,18 @@ async def test_the_orchestrator_brief_reaches_each_delegate(settings: Settings) 
     The tester gets the first brief, the implementer the second, and the
     third round commits both delegates' work.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
-    orchestrator = FakeOrchestratorAgent(settings)
-    tester = FakeTesterAgent(settings)
-    agent = FakeAgent(settings, ask=False)
+    orchestrator, tester, agent = _relay_roles(settings)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-            tester=tester,
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
+    async with _started(
+        settings, agent, orchestrator=orchestrator, tester=tester
+    ) as (store, runner, run):
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
 
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
-
-        # Every orchestrator round saw the authoritative task; the decisions
-        # followed TDD: the tester first, then the implementer, then the
-        # commit that finishes the relay.
-        assert orchestrator.sent_tasks == [
-            "Add a health check endpoint",
-            "Add a health check endpoint",
-            "Add a health check endpoint",
-        ]
-        assert [decision["role"] for decision in orchestrator.decisions] == [
-            "tester",
-            "implementer",
-            "commit",
-        ]
-        # The commit decision carries its structured instruction — message,
-        # version impact, and the merge request's title and description —
-        # and no brief.
-        commit_decision = orchestrator.decisions[2]
-        assert commit_decision["brief"] is None
-        assert commit_decision["commit"]["message"]
-        assert commit_decision["commit"]["version"] in ("patch", "minor", "major")
-        assert commit_decision["commit"]["mr_title"]
-        assert commit_decision["commit"]["mr_description"]
-        assert tester.sent_briefs == [DEFAULT_FAKE_BRIEF]
-        assert agent.sent_tasks == ["Add a health check endpoint"]
-        assert agent.sent_briefs == [orchestrator.decisions[1]["brief"]]
-        assert agent.sent_answers == [None]
-
-        # Each delegate reported back: the orchestrator's second and third
-        # rounds carried the previous delegate's result — and only the
-        # orchestrator ever sees it. The changed paths were derived from the
-        # workspace's before/after diff, never reported by the agents.
-        assert [
-            (result.role, result.changed_files) if result else (None, None)
-            for result in orchestrator.sent_delegate_results
-        ] == [
-            (None, None),
-            ("tester", ["tests/test_factory_report.py"]),
-            ("implementer", ["src/demo/factory_report.py"]),
-        ]
+        _assert_briefs_reached_the_delegates(orchestrator, tester, agent)
 
         # The run walked the relay in order: prepare, orchestrator, tester,
         # orchestrator, implementer, orchestrator, commit.
-        events = await store.list_events(run.id)
-        order = [
-            event.data.get("phase")
-            for event in events
-            if event.type == "phase.started"
-        ]
+        order = _phase_order(await store.list_events(run.id))
         assert order[:7] == [
             "prepare",
             "orchestrator",
@@ -491,16 +526,61 @@ async def test_the_orchestrator_brief_reaches_each_delegate(settings: Settings) 
             _git("log", "-1", "--format=%s", cwd=workspace)
             == "Add the report module for: Add a health check endpoint"
         )
-        values = (
-            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
-        ).values
-        assert values["commit_decision"] is not None
-        assert values["commit_decision"].version == "minor"
-        assert values["commit_decision"].mr_title.startswith("Add the report module")
-        # The commit decision spent the per-role delegate counters: the
-        # relay's rounds reset the moment the orchestrator chose commit.
-        assert values["tester_rounds"] == 0
-        assert values["implementer_rounds"] == 0
+        await _assert_commit_checkpoint(runner, run.id)
+
+
+def _assert_briefs_reached_the_delegates(orchestrator, tester, agent) -> None:
+    # Every orchestrator round saw the authoritative task; the decisions
+    # followed TDD: the tester first, then the implementer, then the
+    # commit that finishes the relay.
+    assert orchestrator.sent_tasks == [
+        "Add a health check endpoint",
+        "Add a health check endpoint",
+        "Add a health check endpoint",
+    ]
+    assert [decision["role"] for decision in orchestrator.decisions] == [
+        "tester",
+        "implementer",
+        "commit",
+    ]
+    _assert_structured_commit(orchestrator.decisions[2])
+    assert tester.sent_briefs == [DEFAULT_FAKE_BRIEF]
+    assert agent.sent_tasks == ["Add a health check endpoint"]
+    assert agent.sent_briefs == [orchestrator.decisions[1]["brief"]]
+    assert agent.sent_answers == [None]
+
+    # Each delegate reported back: the orchestrator's second and third
+    # rounds carried the previous delegate's result — and only the
+    # orchestrator ever sees it. The changed paths were derived from the
+    # workspace's before/after diff, never reported by the agents.
+    assert [
+        (result.role, result.changed_files) if result else (None, None)
+        for result in orchestrator.sent_delegate_results
+    ] == [
+        (None, None),
+        ("tester", ["tests/test_factory_report.py"]),
+        ("implementer", ["src/demo/factory_report.py"]),
+    ]
+
+
+def _assert_structured_commit(commit_decision: dict) -> None:
+    """A commit decision: message, version, merge request texts, no brief."""
+    assert commit_decision["brief"] is None
+    assert commit_decision["commit"]["message"]
+    assert commit_decision["commit"]["version"] in ("patch", "minor", "major")
+    assert commit_decision["commit"]["mr_title"]
+    assert commit_decision["commit"]["mr_description"]
+
+
+async def _assert_commit_checkpoint(runner: GraphRunner, run_id: str) -> None:
+    values = await _state(runner, run_id)
+    assert values["commit_decision"] is not None
+    assert values["commit_decision"].version == "minor"
+    assert values["commit_decision"].mr_title.startswith("Add the report module")
+    # The commit decision spent the per-role delegate counters: the
+    # relay's rounds reset the moment the orchestrator chose commit.
+    assert values["tester_rounds"] == 0
+    assert values["implementer_rounds"] == 0
 
 
 async def test_the_implementer_never_sees_a_test_path(settings: Settings) -> None:
@@ -515,32 +595,14 @@ async def test_the_implementer_never_sees_a_test_path(settings: Settings) -> Non
     workspace, exactly as their authors left them.
     """
     settings.checks = [CheckSpec(name="static", command="make lint")]  # the gates really run
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     orchestrator = FakeOrchestratorAgent(settings)
     agent = FakeAgent(settings, ask=False)
     gate = FakeGate(settings)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-            gate=gate,
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+    async with _started(
+        settings, agent, orchestrator=orchestrator, gate=gate
+    ) as (store, _runner, run):
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
 
         # The orchestrator read the full repository — and read it fresh
         # every round: its first listing names the fixture's test file, and
@@ -553,42 +615,38 @@ async def test_the_implementer_never_sees_a_test_path(settings: Settings) -> Non
         assert "tests/test_factory_report.py" in orchestrator.sent_views[2]
         assert "src/demo/factory_report.py" in orchestrator.sent_views[2]
 
-        # No round of the implementer's ever names a test path — not the
-        # fixture's, not the run's own tester's, nor the relayed brief.
-        # (The README is an ordinary file in its view and may mention the
-        # tests directory in prose — the barrier hides test paths, not
-        # the repo's own documentation.)
-        assert agent.sent_views
-        for context in agent.sent_views:
-            assert "tests/test_greeting.py" not in context
-            assert "test_greeting" not in context
-            assert "test_factory_report" not in context
-        for brief in agent.sent_briefs:
-            assert brief is not None
-            assert "tests/" not in brief
-            assert "test_greeting" not in brief
-            assert "test_factory_report" not in brief
-        # The source it works on is all there.
-        assert "src/demo/greeting.py" in agent.sent_views[0]
-        assert "README.md" in agent.sent_views[0]
+        _assert_implementer_stayed_blind(agent)
 
         # The gates ran and passed, with both authors' tests intact: the
         # fixture's file untouched, the run's tester's file beside it.
         assert gate.calls.get("precommit") == 1
         workspace = settings.workspaces_dir / run.id
-        assert (workspace / "tests" / "test_greeting.py").read_text(
-            encoding="utf-8"
-        ) == (
-            "from demo.greeting import greet\n"
-            "\n"
-            "\n"
-            "def test_greet() -> None:\n"
-            '    assert greet("factory") == "Hello, factory!"\n'
-        )
+        _assert_falsifying_test_beside_fixture(workspace)
         assert sorted(path.name for path in (workspace / "tests").iterdir()) == [
             "test_factory_report.py",
             "test_greeting.py",
         ]
+
+
+def _assert_implementer_stayed_blind(agent: FakeAgent) -> None:
+    # No round of the implementer's ever names a test path — not the
+    # fixture's, not the run's own tester's, nor the relayed brief.
+    # (The README is an ordinary file in its view and may mention the
+    # tests directory in prose — the barrier hides test paths, not
+    # the repo's own documentation.)
+    assert agent.sent_views
+    for context in agent.sent_views:
+        assert "tests/test_greeting.py" not in context
+        assert "test_greeting" not in context
+        assert "test_factory_report" not in context
+    for brief in agent.sent_briefs:
+        assert brief is not None
+        assert "tests/" not in brief
+        assert "test_greeting" not in brief
+        assert "test_factory_report" not in brief
+    # The source it works on is all there.
+    assert "src/demo/greeting.py" in agent.sent_views[0]
+    assert "README.md" in agent.sent_views[0]
 
 
 async def test_the_tester_writes_tests_before_any_implementation(
@@ -603,42 +661,17 @@ async def test_the_tester_writes_tests_before_any_implementation(
     it asserts the brief's acceptance behavior, so code that does not meet
     the brief fails against it.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
-    orchestrator = FakeOrchestratorAgent(settings)
-    tester = FakeTesterAgent(settings)
-    agent = FakeAgent(settings, ask=False)
+    orchestrator, tester, agent = _relay_roles(settings)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-            tester=tester,
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+    async with _started(
+        settings, agent, orchestrator=orchestrator, tester=tester
+    ) as (store, _runner, run):
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
 
         # The relay in order: the orchestrator delegates to the tester, the
         # tests are written from its brief, the orchestrator delegates to
         # the implementer, and only then does the implementer code.
-        events = await store.list_events(run.id)
-        order = [
-            event.data.get("phase")
-            for event in events
-            if event.type == "phase.started"
-        ]
+        order = _phase_order(await store.list_events(run.id))
         assert order[:5] == [
             "prepare",
             "orchestrator",
@@ -667,25 +700,11 @@ async def test_the_tester_never_sees_a_source_path(settings: Settings) -> None:
     README, and not the manifest that names the bounds ever crosses
     into the tester's session.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
     tester = FakeTesterAgent(settings)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings, store, recorder, agent, checkpointer, tester=tester
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+    async with _started(settings, agent, tester=tester) as (store, _runner, run):
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
 
         assert len(tester.sent_views) == 1
         context = tester.sent_views[0]
@@ -705,24 +724,10 @@ async def test_the_tester_changes_ride_the_single_commit(settings: Settings) -> 
     implementation exists, committed with it, and never split off into a
     commit of their own.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(settings, store, recorder, agent, checkpointer)
-        run = await store.create_run(RunCreate(task="One commit for both"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
+    _store, _run_id, workspace = await _single_commit_run(settings, agent, "One commit for both")
 
-    finished = await store.get_run(run.id)
-    assert finished is not None
-    assert finished.status is RunStatus.SUCCEEDED
-    workspace = settings.workspaces_dir / run.id
-    assert _git("rev-list", "--count", f"{finished.base_sha}..HEAD", cwd=workspace) == "1"
     _, files = await FixtureRepoProvider(settings).diff(workspace)
     assert "tests/test_factory_report.py" in files
     assert "src/demo/factory_report.py" in files
@@ -737,52 +742,23 @@ async def test_tester_question_round_returns_to_the_tester(settings: Settings) -
     other agent receives the question or its answer, and the tests are
     written only once the tester is satisfied.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     tester = FakeTesterAgent(settings, ask=True)
     agent = FakeAgent(settings, ask=False)
     answer = "Import it through the public package path"
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings, store, recorder, agent, checkpointer, tester=tester
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert len(pending) == 1
-        assert pending[0].kind.value == "clarify"
-        assert pending[0].payload["agent"] == "tester"
-        assert pending[0].payload["return_to"] == "tester"
+    async with _paused(settings, agent, tester=tester) as (store, runner, run):
+        pending = await _clarify(store, run.id, "tester")
 
         # The checkpoint carries the routing across the pause: the tester
         # asked, and no tests exist yet.
-        values = (
-            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
-        ).values
-        assert values["question_agent"] == "tester"
+        assert (await _state(runner, run.id))["question_agent"] == "tester"
         workspace = settings.workspaces_dir / run.id
         assert not (workspace / "tests" / "test_factory_report.py").exists()
 
-        await store.answer_interrupt(run.id, pending[0].id, answer)
+        await store.answer_interrupt(run.id, pending.id, answer)
+        assert (await _execute_next(store, runner)).resume is True
 
-        resumed = await store.claim_next()
-        assert resumed is not None
-        assert resumed.resume is True
-        await runner.execute(resumed)
-
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
 
         # The answer returned to the asking role's session: the same fake
         # tester session asked, then took the answer and wrote the tests.
@@ -805,58 +781,37 @@ async def test_tester_changes_outside_the_declared_globs_escalate(
     first violation escalates to the human, uncounted, before any code round
     runs.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     rogue = FakeTesterAgent(settings, rogue_files=["src/demo/rogue.py"])
     agent = FakeAgent(settings, ask=False)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings, store, recorder, agent, checkpointer, tester=rogue
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
+    async with _paused(settings, agent, tester=rogue) as (store, runner, run):
+        pending = await _escalation(store, run.id, "view_violation")
+        assert "src/demo/rogue.py" in (pending.body or "")
+        assert "tests/**" in (pending.body or "")
 
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload["origin"] == "view_violation"
-        assert "src/demo/rogue.py" in (pending[0].body or "")
-        assert "tests/**" in (pending[0].body or "")
-
-        snapshot = await runner.graph.aget_state(
-            {"configurable": {"thread_id": run.id}}
-        )
-        assert (snapshot.values or {}).get("attempts", 0) == 0
-        assert (snapshot.values or {}).get("tester_rounds", 0) == 0
-        violation = (snapshot.values or {}).get("view_violation")
-        assert violation is not None
-        assert violation.role == "tester"
-        assert violation.offenders == ["src/demo/rogue.py"]
+        await _assert_uncounted_violation(runner, run.id, "tester", "src/demo/rogue.py")
 
         # The violation belongs to the testing phase: no code round ran.
-        events = await store.list_events(run.id)
-        phases = {
-            event.data.get("phase") for event in events if event.type == "phase.started"
-        }
+        phases = await _phases(store, run.id)
         assert phases == {"prepare", "orchestrator", "tester", "escalation"}
         assert agent.sent_runs == []
 
         # Cancel ends the run as cancelled, not failed.
-        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
-        cancelled = await store.get_run(run.id)
-        assert cancelled is not None
-        assert cancelled.status is RunStatus.CANCELLED
-        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
+        await _cancel(store, runner, run.id)
+        assert await _pending(store, run.id) == []
+
+
+async def _assert_uncounted_violation(
+    runner: GraphRunner, run_id: str, role: str, offender: str
+) -> None:
+    """Nothing was counted, and the checkpoint names who wrote what."""
+    values = await _state(runner, run_id)
+    assert values.get("attempts", 0) == 0
+    assert values.get(f"{role}_rounds", 0) == 0
+    violation = values.get("view_violation")
+    assert violation is not None
+    assert violation.role == role
+    assert violation.offenders == [offender]
 
 
 async def test_an_implementer_change_at_a_test_path_escalates(
@@ -869,52 +824,23 @@ async def test_an_implementer_change_at_a_test_path_escalates(
     accepted: the first violation escalates to the human at once, with
     nothing counted, even when the tool denies were bypassed.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     orchestrator = FakeOrchestratorAgent(settings)
     tester = FakeTesterAgent(settings)
     agent = FakeAgent(settings, ask=False, rogue_files=["tests/test_greeting.py"])
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-            tester=tester,
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
+    async with _paused(
+        settings, agent, orchestrator=orchestrator, tester=tester
+    ) as (store, runner, run):
+        pending = await _escalation(store, run.id, "view_violation")
+        assert "tests/test_greeting.py" in (pending.body or "")
+        assert "tests/**" in (pending.body or "")
 
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload["origin"] == "view_violation"
-        assert "tests/test_greeting.py" in (pending[0].body or "")
-        assert "tests/**" in (pending[0].body or "")
-
-        snapshot = await runner.graph.aget_state(
-            {"configurable": {"thread_id": run.id}}
+        await _assert_uncounted_violation(
+            runner, run.id, "implementer", "tests/test_greeting.py"
         )
-        assert (snapshot.values or {}).get("attempts", 0) == 0
-        assert (snapshot.values or {}).get("implementer_rounds", 0) == 0
-        violation = (snapshot.values or {}).get("view_violation")
-        assert violation is not None
-        assert violation.role == "implementer"
-        assert violation.offenders == ["tests/test_greeting.py"]
 
         events = await store.list_events(run.id)
-        phases = {
-            event.data.get("phase") for event in events if event.type == "phase.started"
-        }
+        phases = set(_phase_order(events))
         assert phases == {"prepare", "orchestrator", "tester", "implementer", "escalation"}
         assert "commit" not in phases
         assert "Changes refused: outside implementer view" in [e.message for e in events]
@@ -930,11 +856,6 @@ async def test_a_rogue_write_before_a_question_escalates_too(
     guard fires on the real file change, exactly as on a done round, and
     escalates to the human instead of failing the run.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
-
     class RogueBeforeQuestion(FakeTesterAgent):
         async def send(self, *, request, emit):
             inp = request.for_role(self.agent)
@@ -952,27 +873,9 @@ async def test_a_rogue_write_before_a_question_escalates_too(
     rogue = RogueBeforeQuestion(settings)
     agent = FakeAgent(settings, ask=False)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            tester=rogue,
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload["origin"] == "view_violation"
-        assert "src/demo/rogue.py" in (pending[0].body or "")
+    async with _paused(settings, agent, tester=rogue) as (store, _runner, run):
+        pending = await _escalation(store, run.id, "view_violation")
+        assert "src/demo/rogue.py" in (pending.body or "")
         # The question never paused the run; the violation did.
         assert agent.sent_runs == []
 
@@ -986,11 +889,6 @@ async def test_a_view_violation_escalation_continue_is_surgical(
     offending files stay in place, and the orchestrator gets another round
     to direct them away. Cancel ends the run as cancelled, not failed.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
-
     class RepeatRogue(FakeAgent):
         writes = 0
 
@@ -1014,54 +912,28 @@ async def test_a_view_violation_escalation_continue_is_surgical(
     )
     agent = RepeatRogue(settings, ask=False)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload["origin"] == "view_violation"
-        snapshot = await runner.graph.aget_state(
-            {"configurable": {"thread_id": run.id}}
-        )
-        assert (snapshot.values or {}).get("attempts", 0) == 0
-        assert (snapshot.values or {}).get("implementer_rounds", 0) == 0
-        assert (snapshot.values or {}).get("view_violation") is not None
+    async with _started(
+        settings, agent, orchestrator=orchestrator
+    ) as (store, runner, run):
+        await _assert_flagged_uncounted(store, runner, run.id)
 
         # Continue re-enters the orchestrator; the still-roguish implementer
         # violates again, so the human is asked again with nothing counted.
-        await store.answer_interrupt(run.id, pending[0].id, "Continue")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload["origin"] == "view_violation"
-        snapshot = await runner.graph.aget_state(
-            {"configurable": {"thread_id": run.id}}
-        )
-        assert (snapshot.values or {}).get("attempts", 0) == 0
-        assert (snapshot.values or {}).get("implementer_rounds", 0) == 0
-        assert (snapshot.values or {}).get("view_violation") is not None
+        await _answer(store, runner, run.id, "Continue")
+        await _assert_flagged_uncounted(store, runner, run.id)
 
-        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
-        cancelled = await store.get_run(run.id)
-        assert cancelled is not None
-        assert cancelled.status is RunStatus.CANCELLED
-        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
+        await _cancel(store, runner, run.id)
+        assert await _pending(store, run.id) == []
+
+
+async def _assert_flagged_uncounted(
+    store: Store, runner: GraphRunner, run_id: str
+) -> None:
+    await _escalation(store, run_id, "view_violation")
+    values = await _state(runner, run_id)
+    assert values.get("attempts", 0) == 0
+    assert values.get("implementer_rounds", 0) == 0
+    assert values.get("view_violation") is not None
 
 
 async def test_orchestrator_question_round_returns_to_orchestrator(
@@ -1075,59 +947,27 @@ async def test_orchestrator_question_round_returns_to_orchestrator(
     no delegate receives the question or its answer, and no delegation
     happens until the orchestrator is satisfied.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     orchestrator = FakeOrchestratorAgent(settings, ask=True)
     tester = FakeTesterAgent(settings)
     agent = FakeAgent(settings, ask=False)
     answer = "Cover it; the fixture's demo module is the target"
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-            tester=tester,
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert len(pending) == 1
-        assert pending[0].kind.value == "clarify"
-        assert pending[0].payload["agent"] == "orchestrator"
-        assert pending[0].payload["return_to"] == "orchestrator"
+    async with _paused(
+        settings, agent, orchestrator=orchestrator, tester=tester
+    ) as (store, runner, run):
+        pending = await _clarify(store, run.id, "orchestrator")
 
         # The checkpoint carries the routing across the pause: the
         # orchestrator asked, and no decision exists yet.
-        values = (
-            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
-        ).values
+        values = await _state(runner, run.id)
         assert values["question_agent"] == "orchestrator"
         assert values["delegate"] is None
         assert values["brief"] is None
 
-        await store.answer_interrupt(run.id, pending[0].id, answer)
+        await store.answer_interrupt(run.id, pending.id, answer)
+        assert (await _execute_next(store, runner)).resume is True
 
-        resumed = await store.claim_next()
-        assert resumed is not None
-        assert resumed.resume is True
-        await runner.execute(resumed)
-
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
 
         # The answer returned to the asking role's own session: the same
         # fake orchestrator session asked, took the answer, and delegated —
@@ -1142,9 +982,7 @@ async def test_orchestrator_question_round_returns_to_orchestrator(
 
         # The routing is spent once the resumed orchestration round delegates
         # and its brief is consumed by the implementer.
-        values = (
-            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
-        ).values
+        values = await _state(runner, run.id)
         assert values["question_agent"] is None
         assert values["delegate"] is None
         # The relay completed: the last decision committed the work, and the
@@ -1160,49 +998,37 @@ async def test_unshaped_delegate_decisions_escalate_instead_of_failing(
     an unknown role, or a missing or empty brief — is never guessed into a
     routing. After one in-session correction it escalates to the human,
     uncounted, rather than failing the run."""
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
+    store = await new_store(settings)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        for decision in ({"role": "planner", "brief": "Do something"}, {"role": "implementer"}, {"role": "tester", "brief": "  "}):
-            orchestrator = FakeOrchestratorAgent(settings, delegate=decision)
-            runner = GraphRunner(
-                settings, store, recorder, FakeAgent(settings, ask=False),
-                checkpointer, orchestrator=orchestrator,
-            )
-            run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-            claimed = await store.claim_next()
-            assert claimed is not None
-            await runner.execute(claimed)
-
-            parked = await store.get_run(run.id)
-            assert parked is not None
-            assert parked.status is RunStatus.NEEDS_INPUT
-            pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-            assert [item.kind.value for item in pending] == ["escalation"]
-            assert pending[0].payload["origin"] == "protocol_breach"
-            assert "no usable delegate decision" in (pending[0].body or "")
-            assert len(orchestrator.sent_answers) == 2
-            # The correction rides its own inbox section, never the human's
-            # answer channel: two sends, two corrections, the breach text in
-            # the second.
-            assert len(orchestrator.sent_corrections) == 2
-            assert "no usable delegate decision" in (orchestrator.sent_corrections[1] or "")
-            assert orchestrator.sent_corrections[0] is None
-            events = await store.list_events(run.id)
-            phases = {
-                event.data.get("phase")
-                for event in events
-                if event.type == "phase.started"
-            }
+    for decision in ({"role": "planner", "brief": "Do something"}, {"role": "implementer"}, {"role": "tester", "brief": "  "}):
+        orchestrator = FakeOrchestratorAgent(settings, delegate=decision)
+        agent = FakeAgent(settings, ask=False)
+        async with _graph(settings, store, agent, orchestrator=orchestrator) as runner:
+            run = await _start(store, runner)
+            await status_of(store, run.id, RunStatus.NEEDS_INPUT)
+            pending = await _escalation(store, run.id, "protocol_breach")
+            assert "no usable delegate decision" in (pending.body or "")
+            _assert_corrected_once(orchestrator, "no usable delegate decision")
+            phases = await _phases(store, run.id)
             assert phases == {"prepare", "orchestrator", "escalation"}
-            snapshot = await runner.graph.aget_state(
-                {"configurable": {"thread_id": run.id}}
-            )
-            assert (snapshot.values or {}).get("attempts", 0) == 0
-            assert (snapshot.values or {}).get("protocol_breach") is not None
+            values = await _state(runner, run.id)
+            assert values.get("attempts", 0) == 0
+            assert values.get("protocol_breach") is not None
+
+
+def _assert_corrected_once(role, breach: str) -> None:
+    """Two sends, two corrections, the breach text riding the second.
+
+    The correction has its own inbox section, never the human's answer channel.
+    """
+    assert len(role.sent_answers) == 2
+    assert len(role.sent_corrections) == 2
+    assert breach in (role.sent_corrections[1] or "")
+    assert role.sent_corrections[0] is None
+
+
+async def _phases(store: Store, run_id: str) -> set:
+    return set(_phase_order(await store.list_events(run_id)))
 
 
 async def test_an_implementer_brief_naming_a_test_path_is_relayed(
@@ -1215,10 +1041,6 @@ async def test_an_implementer_brief_naming_a_test_path_is_relayed(
     file *content* is gated by the role views, so mentioning a test path does
     not fail the run or park it on the human.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     brief = "Update tests/test_greeting.py to cover the new behavior."
 
     class OnceThenCommit(FakeOrchestratorAgent):
@@ -1229,48 +1051,40 @@ async def test_an_implementer_brief_naming_a_test_path_is_relayed(
             if self.calls == 1:
                 return await super().send(request=request, emit=emit)
             await self._log(emit, "The work is done; committing it.")
-            return AgentDone(
-                agent=AgentRole.ORCHESTRATOR,
-                text="Committing the relay's work.",
-                payload=AgentResultDone(
-                    agent=AgentRole.ORCHESTRATOR,
-                    summary="Committed the relay's work",
-                    delegate=DelegateDecision(
-                        role="commit",
-                        commit=CommitDecision(
-                            message="Add the report module",
-                            version="patch",
-                            mr_title="Add the report module",
-                            mr_description="The relay's completed work.",
-                        ),
-                    ),
-                ),
-            )
+            return _commit_reply()
 
     orchestrator = OnceThenCommit(
         settings, delegate={"role": "implementer", "brief": brief}
     )
     agent = FakeAgent(settings, ask=False)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+    async with _started(
+        settings, agent, orchestrator=orchestrator
+    ) as (store, _runner, run):
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
         assert agent.sent_briefs == [brief]
-        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
+        assert await _pending(store, run.id) == []
+
+
+def _commit_reply() -> AgentDone:
+    """An orchestrator round that chooses to commit."""
+    return AgentDone(
+        agent=AgentRole.ORCHESTRATOR,
+        text="Committing the relay's work.",
+        payload=AgentResultDone(
+            agent=AgentRole.ORCHESTRATOR,
+            summary="Committed the relay's work",
+            delegate=DelegateDecision(
+                role="commit",
+                commit=CommitDecision(
+                    message="Add the report module",
+                    version="patch",
+                    mr_title="Add the report module",
+                    mr_description="The relay's completed work.",
+                ),
+            ),
+        ),
+    )
 
 
 async def test_a_commit_decision_during_an_unresolved_conflict_escalates(
@@ -1288,9 +1102,6 @@ async def test_a_commit_decision_during_an_unresolved_conflict_escalates(
     """
     settings.checks = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 3  # the conflict itself stays below the gate bound
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
     provider = _scripted(settings)
     provider.rebases = [_conflict_step]
     agent = FakeAgent(settings, ask=False)
@@ -1304,60 +1115,25 @@ async def test_a_commit_decision_during_an_unresolved_conflict_escalates(
                 await self._log(
                     kwargs["emit"], "The work is done; committing it."
                 )
-                return AgentDone(
-                    agent=AgentRole.ORCHESTRATOR,
-                    text="Committing the relay's work.",
-                    payload=AgentResultDone(
-                        agent=AgentRole.ORCHESTRATOR,
-                        summary="Committed the relay's work",
-                        delegate=DelegateDecision(
-                            role="commit",
-                            commit=CommitDecision(
-                                message="Add the report module",
-                                version="patch",
-                                mr_title="Add the report module",
-                                mr_description="The relay's completed work.",
-                            ),
-                        ),
-                    ),
-                )
+                return _commit_reply()
             return await super().send(**kwargs)
 
     orchestrator = CommittingThroughConflict(settings)
     gate = RecordingGate(settings, provider.order)
-    recorder = EventRecorder(store, EventBus())
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-            gate=gate,
-        )
-        run = await store.create_run(RunCreate(task="Add a scripted helper"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
+    async with _paused(
+        settings, agent, "Add a scripted helper", orchestrator=orchestrator, gate=gate
+    ) as (store, runner, run):
         run_id = run.id
 
         # The first violation is the human's to judge — immediately, uncounted.
-        paused = await store.get_run(run_id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run_id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload["origin"] == "conflict_ignored"
-        assert "unresolved conflicts" in (pending[0].body or "")
+        pending = await _escalation(store, run_id, "conflict_ignored")
+        assert "unresolved conflicts" in (pending.body or "")
         # The violation counted nothing: the stopped rebase's single attempt
         # is all that exists.
-        snapshot = await runner.graph.aget_state(
-            {"configurable": {"thread_id": run_id}}
-        )
-        assert (snapshot.values or {}).get("attempts", 0) == 1
-        assert (snapshot.values or {}).get("conflict_ignored") is True
+        values = await _state(runner, run_id)
+        assert values.get("attempts", 0) == 1
+        assert values.get("conflict_ignored") is True
         # The conflict was never continued, and no gate ever judged the
         # half-moved workspace.
         assert provider.order == ["rebase"]
@@ -1366,28 +1142,14 @@ async def test_a_commit_decision_during_an_unresolved_conflict_escalates(
         # conflict stays, the counters keep their counts — and the
         # orchestrator, still pressed by the same fake, violates again at
         # once. Every violation is a first violation.
-        await store.answer_interrupt(run_id, pending[0].id, "Continue")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
-        pending = await store.list_interrupts(run_id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload["origin"] == "conflict_ignored"
-        snapshot = await runner.graph.aget_state(
-            {"configurable": {"thread_id": run_id}}
-        )
-        assert (snapshot.values or {}).get("attempts", 0) == 1
+        await _answer(store, runner, run_id, "Continue")
+        await _escalation(store, run_id, "conflict_ignored")
+        assert (await _state(runner, run_id)).get("attempts", 0) == 1
         assert provider.order == ["rebase"]
 
         # The run can leave the loop the way it always could.
-        await store.answer_interrupt(run_id, pending[0].id, "Cancel")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
-        cancelled = await store.get_run(run_id)
-        assert cancelled is not None
-        assert cancelled.status is RunStatus.CANCELLED
-        assert await store.list_interrupts(run_id, InterruptStatus.PENDING) == []
+        await _cancel(store, runner, run_id)
+        assert await _pending(store, run_id) == []
 
 
 async def test_prepare_enforces_the_layout_contract(settings: Settings) -> None:
@@ -1398,54 +1160,30 @@ async def test_prepare_enforces_the_layout_contract(settings: Settings) -> None:
     any agent sees the tree — while the stock fixture, which declares its
     own layout and conforms, proceeds past the gate into the agent phase.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
+    store = await new_store(settings)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        # The broken workspace: its manifest names an app that is not there.
-        settings.repo_connector = "ghost-layout"
-        broken_runner = GraphRunner(
-            settings, store, recorder, FakeAgent(settings), checkpointer
-        )
-        broken = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await broken_runner.execute(claimed)
+    # The broken workspace: its manifest names an app that is not there.
+    settings.repo_connector = "ghost-layout"
+    async with _graph(settings, store, FakeAgent(settings)) as broken_runner:
+        broken = await _start(store, broken_runner)
 
-        failed = await store.get_run(broken.id)
-        assert failed is not None
-        assert failed.status is RunStatus.FAILED
+        failed = await status_of(store, broken.id, RunStatus.FAILED)
         assert "'ghost'" in (failed.error or "")
         assert "src/ghost" in (failed.error or "")
         assert "'tests/**'" in (failed.error or "")
-        events = await store.list_events(broken.id)
-        phases = {
-            event.data.get("phase") for event in events if event.type == "phase.started"
-        }
-        assert phases == {"prepare"}
-        assert await store.list_interrupts(broken.id, InterruptStatus.PENDING) == []
+        assert await _phases(store, broken.id) == {"prepare"}
+        assert await _pending(store, broken.id) == []
 
-        # The stock fixture declares its layout and conforms: the same task,
-        # through the same gate, proceeds to the agent's question.
-        settings.repo_connector = "fixture"
-        conforming_runner = GraphRunner(
-            settings, store, recorder, FakeAgent(settings), checkpointer
-        )
-        conforming = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        assert claimed.id == conforming.id
-        await conforming_runner.execute(claimed)
+    # The stock fixture declares its layout and conforms: the same task,
+    # through the same gate, proceeds to the agent's question.
+    settings.repo_connector = "fixture"
+    async with _graph(settings, store, FakeAgent(settings)) as conforming_runner:
+        conforming = await store.create_run(RunCreate(task=_TASK))
+        assert (await _execute_next(store, conforming_runner)).id == conforming.id
 
-        paused = await store.get_run(conforming.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
+        await status_of(store, conforming.id, RunStatus.NEEDS_INPUT)
         events = await store.list_events(conforming.id)
-        phases = {
-            event.data.get("phase") for event in events if event.type == "phase.started"
-        }
+        phases = set(_phase_order(events))
         assert {"prepare", "orchestrator", "tester", "implementer"} <= phases
         resolved = [
             event
@@ -1463,34 +1201,20 @@ async def test_checks_failure_feeds_report_back_to_the_orchestrator(
 ) -> None:
     settings.checks = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 2  # authorize one relay round before escalating
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
     orchestrator = FakeOrchestratorAgent(settings)
     tester = FakeTesterAgent(settings)
     gate = FakeGate(settings, fail_times=1)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-            tester=tester,
-            gate=gate,
-        )
-        run = await store.create_run(RunCreate(task="Add a lint-clean helper"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+    async with _started(
+        settings,
+        agent,
+        "Add a lint-clean helper",
+        orchestrator=orchestrator,
+        tester=tester,
+        gate=gate,
+    ) as (store, _runner, run):
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
 
         # The raw failing report went only to the orchestrator's session and
         # the human-facing event stream; the implementer got the
@@ -1509,13 +1233,7 @@ async def test_checks_failure_feeds_report_back_to_the_orchestrator(
         assert orchestrator.decisions[3]["role"] == "implementer"
         assert orchestrator.decisions[4]["role"] == "commit"
         events = await store.list_events(run.id)
-        published = [
-            event
-            for event in events
-            if event.type == "phase.finished"
-            and event.data.get("phase") == "checks"
-            and event.data.get("passed") is False
-        ]
+        published = _failed_checks(events)
         assert published
         assert "fake failure #1" in published[0].data["report"]
         # The failed gate looped back through orchestrator → implementer →
@@ -1525,11 +1243,7 @@ async def test_checks_failure_feeds_report_back_to_the_orchestrator(
         assert tester.sent_runs == [run.id]
         assert agent.sent_runs == [run.id, run.id]
         assert agent.closed_runs == [run.id]
-        order = [
-            event.data["phase"]
-            for event in events
-            if event.type == "phase.started"
-        ]
+        order = _phase_order(events)
         assert order[:9] == [
             "prepare", "orchestrator", "tester", "orchestrator", "implementer",
             "orchestrator", "commit", "rebase", "checks",
@@ -1537,43 +1251,33 @@ async def test_checks_failure_feeds_report_back_to_the_orchestrator(
         assert order[9:14] == ["orchestrator", "implementer", "orchestrator", "commit", "rebase"]
 
         assert len(_gate_events(events, "checks")) == 2
-        failed = [
-            event
-            for event in events
-            if event.type == "phase.finished"
-            and event.data.get("phase") == "checks"
-            and event.data.get("passed") is False
-        ]
-        assert failed
-        assert failed[0].data["failed"] == ["static"]
+        assert published[0].data["failed"] == ["static"]
+
+
+def _failed_checks(events) -> list:
+    return [
+        event
+        for event in events
+        if event.type == "phase.finished"
+        and event.data.get("phase") == "checks"
+        and event.data.get("passed") is False
+    ]
 
 
 async def test_fix_rounds_amend_the_single_run_commit(settings: Settings) -> None:
     """A fix round amends the run commit instead of stacking another one."""
     settings.checks = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 2
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
     gate = FakeGate(settings, fail_times=1)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(settings, store, recorder, agent, checkpointer, gate=gate)
-        run = await store.create_run(RunCreate(task="Amend, don't stack"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
+    store, run_id, _workspace = await _single_commit_run(
+        settings, agent, "Amend, don't stack", gate=gate
+    )
 
-    finished = await store.get_run(run.id)
-    assert finished is not None
-    assert finished.status is RunStatus.SUCCEEDED
-    workspace = settings.workspaces_dir / run.id
-    assert _git("rev-list", "--count", f"{finished.base_sha}..HEAD", cwd=workspace) == "1"
     commits = [
         event
-        for event in await store.list_events(run.id)
+        for event in await store.list_events(run_id)
         if event.type == "phase.finished" and event.data.get("phase") == "commit"
     ]
     assert [event.data["amend"] for event in commits] == [False, True]
@@ -1582,32 +1286,14 @@ async def test_fix_rounds_amend_the_single_run_commit(settings: Settings) -> Non
 async def test_checks_test_stage_relays_before_publish(settings: Settings) -> None:
     settings.checks = [CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")]
     settings.attempts = 2  # authorize one relay round before escalating
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
     orchestrator = FakeOrchestratorAgent(settings)
     gate = FakeGate(settings, fail_times=1)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-            gate=gate,
-        )
-        run = await store.create_run(RunCreate(task="Add a tested helper"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+    async with _started(
+        settings, agent, "Add a tested helper", orchestrator=orchestrator, gate=gate
+    ) as (store, _runner, run):
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
 
         # One failed test round, one orchestrator-led delegation, then a
         # passing test. The raw report reached only the orchestrator; the
@@ -1624,58 +1310,26 @@ async def test_checks_test_stage_relays_before_publish(settings: Settings) -> No
 
 
 async def test_checks_exhaustion_escalates_then_cancel_cancels(settings: Settings) -> None:
-    settings.checks = [CheckSpec(name="static", command="make lint")]
-    settings.attempts = 1
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
-    agent = FakeAgent(settings, ask=False)
-    gate = FakeGate(settings, fail_times=99)
-
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings, store, recorder, agent, checkpointer, gate=gate
-        )
-        run = await store.create_run(RunCreate(task="Add something unfixable"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-
-        # One failed gate round (threshold 1) pauses for a decision.
-        await runner.execute(claimed)
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload["choices"] == ["Continue", "Cancel"]
+    # One failed gate round (threshold 1) pauses for a decision.
+    async with _unfixable(settings) as (store, runner, run, agent):
+        pending = await _escalation(store, run.id)
+        assert pending.payload["choices"] == ["Continue", "Cancel"]
         # The destructive choice is marked in the payload; the cockpit styles
         # exactly these as danger buttons instead of guessing from the label.
-        assert pending[0].payload["destructive"] == ["Cancel"]
-        assert "fake failure" in (pending[0].body or "")
-        assert "checks" in (pending[0].body or "")
+        assert pending.payload["destructive"] == ["Cancel"]
+        assert "fake failure" in (pending.body or "")
+        assert "checks" in (pending.body or "")
 
         # Continue gives the same agent another authorized round.
-        await store.answer_interrupt(run.id, pending[0].id, "Continue")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
+        await _answer(store, runner, run.id, "Continue")
 
         # Still failing after the fresh round: ask again, then cancel.
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
-
-        cancelled_run = await store.get_run(run.id)
-        assert cancelled_run is not None
-        assert cancelled_run.status is RunStatus.CANCELLED
+        await _escalation(store, run.id)
+        cancelled_run = await _cancel(store, runner, run.id)
         assert cancelled_run.error == "cancelled by user"
         # The cancel path closes the session and leaves no pending decision.
         assert agent.closed_runs == [run.id]
-        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
+        assert await _pending(store, run.id) == []
 
 
 async def test_five_unresolved_gate_failures_reach_the_default_bound(
@@ -1690,37 +1344,16 @@ async def test_five_unresolved_gate_failures_reach_the_default_bound(
     settings.checks = [CheckSpec(name="static", command="make lint")]
     # attempts stays unset — the default is the value under test.
     assert settings.attempts == 5
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
     orchestrator = FakeOrchestratorAgent(settings)
     gate = FakeGate(settings, fail_times=99)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-            gate=gate,
-        )
-        run = await store.create_run(RunCreate(task="Outlast the relay rounds"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-
-        await runner.execute(claimed)
-
-        # The fifth unresolved failure is what pauses the run for a decision.
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert "5 attempt(s)" in (pending[0].body or "")
+    # The fifth unresolved failure is what pauses the run for a decision.
+    async with _paused(
+        settings, agent, "Outlast the relay rounds", orchestrator=orchestrator, gate=gate
+    ) as (store, _runner, run):
+        pending = await _escalation(store, run.id)
+        assert "5 attempt(s)" in (pending.body or "")
         # The gate ran five failing rounds; only the first four reports went
         # back to the orchestrator as authorized delegation rounds.
         assert gate.calls["precommit"] == 5
@@ -1747,43 +1380,21 @@ async def test_the_relay_that_never_commits_escalates_at_the_delegate_bound(
     attempts, and the loop escalates again on the next past-bound call.
     """
     settings.attempts = 2  # two implementer rounds allowed; the third asks
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
     # Always the implementer, never the tester, never commit.
     orchestrator = FakeOrchestratorAgent(settings, role="implementer")
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-        )
-        run = await store.create_run(RunCreate(task="Loop the relay forever"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        # The third implementer call — past the bound of two — is what asks.
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload["origin"] == "delegates"
-        assert "called the tester 0 time(s)" in (pending[0].body or "")
-        assert "and the implementer 3 time(s)" in (pending[0].body or "")
-        assert "past the 2-round bound" in (pending[0].body or "")
+    # The third implementer call — past the bound of two — is what asks.
+    async with _paused(
+        settings, agent, "Loop the relay forever", orchestrator=orchestrator
+    ) as (store, runner, run):
+        pending = await _escalation(store, run.id, "delegates")
+        assert "called the tester 0 time(s)" in (pending.body or "")
+        assert "and the implementer 3 time(s)" in (pending.body or "")
+        assert "past the 2-round bound" in (pending.body or "")
         # The delegate bound is its own counter: no gate ran and no attempt
         # was spent — the run never reached a commit to gate.
-        values = (
-            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
-        ).values
+        values = await _state(runner, run.id)
         assert values["implementer_rounds"] == 3
         # The tester was never called and no gate ever failed: neither
         # counter was ever written.
@@ -1798,24 +1409,13 @@ async def test_the_relay_that_never_commits_escalates_at_the_delegate_bound(
 
         # Continue resets the delegate counters: a full fresh batch of
         # rounds before the human is asked again.
-        await store.answer_interrupt(run.id, pending[0].id, "Continue")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
+        await _answer(store, runner, run.id, "Continue")
 
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload["origin"] == "delegates"
-        assert "and the implementer 3 time(s)" in (pending[0].body or "")
+        pending = await _escalation(store, run.id, "delegates")
+        assert "and the implementer 3 time(s)" in (pending.body or "")
 
         # The run can leave the loop the way it always could.
-        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
-        cancelled = await store.get_run(run.id)
-        assert cancelled is not None
-        assert cancelled.status is RunStatus.CANCELLED
+        await _cancel(store, runner, run.id)
         assert agent.closed_runs == [run.id]
 
 
@@ -1823,37 +1423,18 @@ async def test_continue_resets_the_attempt_count(settings: Settings) -> None:
     """Continue grants a fresh batch of attempts before asking again."""
     settings.checks = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 2
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
     gate = FakeGate(settings, fail_times=3)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(settings, store, recorder, agent, checkpointer, gate=gate)
-        run = await store.create_run(RunCreate(task="Retry after a decision"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-
-        # Two failures reach the threshold and pause for the human.
-        await runner.execute(claimed)
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-
-        await store.answer_interrupt(run.id, pending[0].id, "Continue")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
+    # Two failures reach the threshold and pause for the human.
+    async with _paused(
+        settings, agent, "Retry after a decision", gate=gate
+    ) as (store, runner, run):
+        await _escalation(store, run.id)
 
         # The third failure is the first of a fresh batch: no second pause.
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
-        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
+        assert await _answer(store, runner, run.id, "Continue") is RunStatus.SUCCEEDED
+        assert await _pending(store, run.id) == []
 
 
 async def test_cancelled_escalation_can_resume_verification(settings: Settings) -> None:
@@ -1865,50 +1446,26 @@ async def test_cancelled_escalation_can_resume_verification(settings: Settings) 
     """
     settings.checks = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 1
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
     gate = FakeGate(settings, fail_times=1)  # fail once -> escalate
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(settings, store, recorder, agent, checkpointer, gate=gate)
-        run = await store.create_run(RunCreate(task="Add cancel then resume"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+    async with _paused(
+        settings, agent, "Add cancel then resume", gate=gate
+    ) as (store, runner, run):
+        pending = await _pending(store, run.id)
         assert len(pending) == 1
         assert pending[0].kind is InterruptKind.ESCALATION
 
         # User chooses Cancel at escalation.
-        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
-
-        cancelled = await store.get_run(run.id)
-        assert cancelled is not None
-        assert cancelled.status is RunStatus.CANCELLED
+        await _cancel(store, runner, run.id)
         assert await store.escalation_cancel_eligible(run.id) is True
 
         # Manual resume verification: no code round, just rebase/checks/tests.
         gate.fail_times = 0
         opens_before = len(agent.sent_runs)
-        await store.requeue_for_verification(run.id)
-        queued = await store.claim_next()
-        assert queued is not None
-        assert queued.resume_verify is True
-        await runner.execute(queued)
+        await _resume_verification(store, runner, run.id)
 
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
         # No new code/fix round was sent (no agent session opened for code).
         assert len(agent.sent_runs) == opens_before
         events = await store.list_events(run.id)
@@ -1923,40 +1480,25 @@ async def test_resume_verification_failure_escalates_immediately(settings: Setti
     """A gate failure after verification resume escalates directly (no count reset)."""
     settings.checks = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 1
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
     gate = FakeGate(settings, fail_times=99)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(settings, store, recorder, agent, checkpointer, gate=gate)
-        run = await store.create_run(RunCreate(task="resume then fail"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
-        assert (await store.get_run(run.id)).status is RunStatus.CANCELLED
+    async with _started(
+        settings, agent, "resume then fail", gate=gate
+    ) as (store, runner, run):
+        await _cancel(store, runner, run.id)
 
         opens_before = len(agent.sent_runs)
         await store.requeue_for_verification(run.id)
-        queued = await store.claim_next()
-        assert queued is not None
-        await runner.execute(queued)
+        await _execute_next(store, runner)
 
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
+        await status_of(store, run.id, RunStatus.NEEDS_INPUT)
         # No code prompt; escalated directly.
         assert len(agent.sent_runs) == opens_before
-        pending2 = await store.list_interrupts(run.id, InterruptStatus.PENDING)
+        pending2 = await _pending(store, run.id)
         assert len(pending2) == 1
         assert pending2[0].kind is InterruptKind.ESCALATION
+
 
 async def test_escalation_free_text_is_not_an_action(settings: Settings) -> None:
     """Only the defined 'Cancel' choice cancels a run — never prose.
@@ -1964,51 +1506,16 @@ async def test_escalation_free_text_is_not_an_action(settings: Settings) -> None
     Free text is reserved for agents, so an unrecognized answer takes the
     non-destructive branch (continue) and the human is asked again.
     """
-    settings.checks = [CheckSpec(name="static", command="make lint")]
-    settings.attempts = 1
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
-    agent = FakeAgent(settings, ask=False)
-    gate = FakeGate(settings, fail_times=99)
-
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings, store, recorder, agent, checkpointer, gate=gate
-        )
-        run = await store.create_run(RunCreate(task="Add something unfixable"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
+    async with _unfixable(settings) as (store, runner, run, _agent):
+        await _escalation(store, run.id)
 
         # Prose that used to read as "give up" must keep the run alive.
-        await store.answer_interrupt(run.id, pending[0].id, "abort, this is hopeless")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
-
-        still_paused = await store.get_run(run.id)
-        assert still_paused is not None
-        assert still_paused.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
+        status = await _answer(store, runner, run.id, "abort, this is hopeless")
+        assert status is RunStatus.NEEDS_INPUT
+        await _escalation(store, run.id)
 
         # The exact choice is the only way to cancel the run.
-        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
-
-        cancelled_run = await store.get_run(run.id)
-        assert cancelled_run is not None
-        assert cancelled_run.status is RunStatus.CANCELLED
+        await _cancel(store, runner, run.id)
 
 
 async def test_gate_escalation_continue_re_enters_the_orchestrator(
@@ -2023,43 +1530,19 @@ async def test_gate_escalation_continue_re_enters_the_orchestrator(
     """
     settings.checks = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 2
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
     orchestrator = FakeOrchestratorAgent(settings)
     gate = FakeGate(settings, fail_times=99)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-            gate=gate,
-        )
-        run = await store.create_run(RunCreate(task="Outlast one decision"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-
-        # Two failures reach the threshold and pause for the human.
-        await runner.execute(claimed)
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
+    # Two failures reach the threshold and pause for the human.
+    async with _paused(
+        settings, agent, "Outlast one decision", orchestrator=orchestrator, gate=gate
+    ) as (store, runner, run):
         # The decision names its origin — the failing gate's stage label.
-        assert pending[0].payload["origin"] == "checks"
-        assert "fake failure" in (pending[0].body or "")
+        pending = await _escalation(store, run.id, "checks")
+        assert "fake failure" in (pending.body or "")
 
-        await store.answer_interrupt(run.id, pending[0].id, "Continue")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
+        await _answer(store, runner, run.id, "Continue")
 
         # Every gate failure — including the Continue round — reached the
         # orchestrator raw; no gate report ever reached the implementer.
@@ -2090,19 +1573,11 @@ async def test_gate_escalation_continue_re_enters_the_orchestrator(
         # The count restarted: the second pause arrived only after a full
         # fresh batch of failures, not on the very next one.
         assert gate.calls["precommit"] == 4
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload["origin"] == "checks"
-        assert "fake failure" in (pending[0].body or "")
+        pending = await _escalation(store, run.id, "checks")
+        assert "fake failure" in (pending.body or "")
 
         # The run can leave the loop the same way it always could.
-        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
-        cancelled = await store.get_run(run.id)
-        assert cancelled is not None
-        assert cancelled.status is RunStatus.CANCELLED
+        await _cancel(store, runner, run.id)
         assert await store.escalation_cancel_eligible(run.id) is True
 
 
@@ -2119,76 +1594,56 @@ async def test_an_escalation_note_reaches_the_orchestrator(
     """
     settings.checks = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 2
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
     orchestrator = FakeOrchestratorAgent(settings)
     gate = FakeGate(settings, fail_times=99)
     note = "Delegate this fix to the tester; the source is already right."
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-            gate=gate,
-        )
-        run = await store.create_run(RunCreate(task="Carry a note"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        # Two failures reach the bound; the decision offers the note field.
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload.get("prompt") is True
+    # Two failures reach the bound; the decision offers the note field.
+    async with _paused(
+        settings, agent, "Carry a note", orchestrator=orchestrator, gate=gate
+    ) as (store, runner, run):
+        pending = await _escalation(store, run.id)
+        assert pending.payload.get("prompt") is True
 
         # The human continues, with a note.
         answered = await store.answer_interrupt(
-            run.id, pending[0].id, "Continue", prompt=note
+            run.id, pending.id, "Continue", prompt=note
         )
         assert answered is not None
         assert answered.prompt == note
         assert answered.response == "Continue"
 
         rounds_before = len(orchestrator.sent_answers)
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
+        await _execute_next(store, runner)
 
         # The run escalated again (the gate keeps failing), and the note
         # reached exactly one orchestrator round — the one right after the
         # Continue — and no delegate ever saw it.
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
+        await status_of(store, run.id, RunStatus.NEEDS_INPUT)
         assert orchestrator.sent_answers.count(note) == 1
         assert orchestrator.sent_answers[rounds_before] == note
         assert all(answer is None for answer in agent.sent_answers)
         # The note is spent: the orchestrator round consumed it, and the
         # checkpoint carries no lingering answer.
-        snapshot = await runner.graph.aget_state(
-            {"configurable": {"thread_id": run.id}}
-        )
-        assert (snapshot.values or {}).get("answer") is None
+        assert (await _state(runner, run.id)).get("answer") is None
 
         # The run can leave the loop the way it always could.
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
-        cancelled = await store.get_run(run.id)
-        assert cancelled is not None
-        assert cancelled.status is RunStatus.CANCELLED
+        await _cancel(store, runner, run.id)
+
+
+def _twice_rejecting_relay(settings: Settings):
+    """A two-attempt relay whose reviewer rejects twice, then approves."""
+    settings.attempts = 2
+    reviewer = FakeImplementationReviewerAgent(
+        settings,
+        script=[
+            {"approved": False},  # below the threshold: the relay re-runs
+            {"approved": False},  # at the threshold: the human decides
+            {"approved": True},  # the Continue round passes the judgment
+        ],
+    )
+    return FakeAgent(settings, ask=False), FakeOrchestratorAgent(settings), reviewer
 
 
 async def test_implementation_reviewer_escalation_continue_reuses_the_rejection_relay(
@@ -2202,58 +1657,23 @@ async def test_implementation_reviewer_escalation_continue_reuses_the_rejection_
     rejections came from, and the feedback is spent once by the orchestrator
     before the implementation reviewer judges again.
     """
-    settings.attempts = 2
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
-    agent = FakeAgent(settings, ask=False)
-    orchestrator = FakeOrchestratorAgent(settings)
-    implementation_reviewer = FakeImplementationReviewerAgent(
+    agent, orchestrator, implementation_reviewer = _twice_rejecting_relay(settings)
+
+    async with _paused(
         settings,
-        script=[
-            {"approved": False},  # below the threshold: the relay re-runs
-            {"approved": False},  # at the threshold: the human decides
-            {"approved": True},  # the Continue round passes the judgment
-        ],
-    )
-
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-            implementation_reviewer=implementation_reviewer,
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
+        agent,
+        orchestrator=orchestrator,
+        implementation_reviewer=implementation_reviewer,
+    ) as (store, runner, run):
         # The origin is the implementation reviewer, and no gate stage rides along — the
         # cockpit maps a stage to a gate, and this decision is not one.
-        assert pending[0].payload["origin"] == "implementation_reviewer"
-        assert "stage" not in pending[0].payload
+        pending = await _escalation(store, run.id, "implementation_reviewer")
+        assert "stage" not in pending.payload
         # The question carries the rejections' own feedback sections.
-        assert "rejected the change 2 time(s)" in (pending[0].body or "")
-        assert "Cover the report module's error behavior" in (pending[0].body or "")
+        assert "rejected the change 2 time(s)" in (pending.body or "")
+        assert "Cover the report module's error behavior" in (pending.body or "")
 
-        await store.answer_interrupt(run.id, pending[0].id, "Continue")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
-
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+        assert await _answer(store, runner, run.id, "Continue") is RunStatus.SUCCEEDED
         # Two orchestration rounds saw the rejection feedback — one below
         # the threshold, one after Continue — and chose the implementer each
         # time. Delegates only saw the relayed briefs.
@@ -2280,25 +1700,24 @@ async def test_implementation_reviewer_escalation_continue_reuses_the_rejection_
             orchestrator.decisions[3]["brief"],
             orchestrator.decisions[5]["brief"],
         ]
-        # The decision is its own phase — never the agent review's, never a
-        # gate's — and its events name the origin.
-        events = await store.list_events(run.id)
-        decisions = [
-            event for event in events if event.message == "Waiting for a decision"
-        ]
-        assert decisions
-        assert all(
-            event.data.get("phase") == "escalation"
-            and event.data.get("origin") == "implementation_reviewer"
-            for event in decisions
-        )
-        continued = [
-            event
-            for event in events
-            if event.message == "Continuing"
-        ]
-        assert continued
-        assert all(event.data.get("decision") == "Continue" for event in continued)
+        _assert_reviewer_decision_events(await store.list_events(run.id))
+
+
+def _assert_reviewer_decision_events(events) -> None:
+    # The decision is its own phase — never the agent review's, never a
+    # gate's — and its events name the origin.
+    decisions = [
+        event for event in events if event.message == "Waiting for a decision"
+    ]
+    assert decisions
+    assert all(
+        event.data.get("phase") == "escalation"
+        and event.data.get("origin") == "implementation_reviewer"
+        for event in decisions
+    )
+    continued = [event for event in events if event.message == "Continuing"]
+    assert continued
+    assert all(event.data.get("decision") == "Continue" for event in continued)
 
 
 async def test_implementation_reviewer_escalation_cancel_cancels_the_run(settings: Settings) -> None:
@@ -2309,40 +1728,18 @@ async def test_implementation_reviewer_escalation_cancel_cancels_the_run(setting
     threshold, the run keeps its Resume-verifications option.
     """
     settings.attempts = 1
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
     implementation_reviewer = FakeImplementationReviewerAgent(settings, script=[{"approved": False}])
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings, store, recorder, agent, checkpointer, implementation_reviewer=implementation_reviewer
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
+    async with _paused(
+        settings, agent, implementation_reviewer=implementation_reviewer
+    ) as (store, runner, run):
+        await _escalation(store, run.id, "implementation_reviewer")
 
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload["origin"] == "implementation_reviewer"
-
-        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
-
-        cancelled = await store.get_run(run.id)
-        assert cancelled is not None
-        assert cancelled.status is RunStatus.CANCELLED
+        cancelled = await _cancel(store, runner, run.id)
         assert cancelled.error == "cancelled by user"
         assert agent.closed_runs == [run.id]
-        assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
+        assert await _pending(store, run.id) == []
         # The Resume-verifications option survives an implementation reviewer origin too.
         assert await store.escalation_cancel_eligible(run.id) is True
 
@@ -2359,53 +1756,33 @@ async def test_verification_resume_implementation_reviewer_rejection_escalates_i
     """
     settings.checks = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 1
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
     gate = FakeGate(settings, fail_times=1)  # fail once -> escalate
     implementation_reviewer = FakeImplementationReviewerAgent(settings, script=[{"approved": False}])
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings, store, recorder, agent, checkpointer, gate=gate, implementation_reviewer=implementation_reviewer
-        )
-        run = await store.create_run(RunCreate(task="Resume past a rejection"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
+    async with _started(
+        settings,
+        agent,
+        "Resume past a rejection",
+        gate=gate,
+        implementation_reviewer=implementation_reviewer,
+    ) as (store, runner, run):
         # The gate failed once (threshold 1): pause, then cancel.
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload["origin"] == "checks"
-        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
-        assert (await store.get_run(run.id)).status is RunStatus.CANCELLED
+        await _escalation(store, run.id, "checks")
+        await _cancel(store, runner, run.id)
 
         # The base may have been fixed since: the gates pass now, but the
         # kept count means the implementation reviewer's rejection is past the threshold
         # — and no agent round runs before the decision.
         gate.fail_times = 0
         opens_before = len(agent.sent_runs)
-        await store.requeue_for_verification(run.id)
-        queued = await store.claim_next()
-        assert queued is not None
-        assert queued.resume_verify is True
-        await runner.execute(queued)
+        await _resume_verification(store, runner, run.id)
 
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
+        await status_of(store, run.id, RunStatus.NEEDS_INPUT)
         assert len(agent.sent_runs) == opens_before
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert len(pending) == 1
         # The new decision names the loop that failed this time.
-        assert pending[0].payload["origin"] == "implementation_reviewer"
-        assert "stage" not in pending[0].payload
+        pending = await _escalation(store, run.id, "implementation_reviewer")
+        assert "stage" not in pending.payload
 
 
 async def test_one_rejection_below_the_threshold_never_asks(settings: Settings) -> None:
@@ -2415,25 +1792,15 @@ async def test_one_rejection_below_the_threshold_never_asks(settings: Settings) 
     is what bounds the loop: below it the relay re-runs at once and no
     decision interrupt is ever created.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
     implementation_reviewer = FakeImplementationReviewerAgent(settings, script=[{"approved": False}])
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings, store, recorder, agent, checkpointer, implementation_reviewer=implementation_reviewer
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
+    async with _started(
+        settings, agent, implementation_reviewer=implementation_reviewer
+    ) as (store, _runner, run):
+        pass
 
-    finished = await store.get_run(run.id)
-    assert finished is not None
-    assert finished.status is RunStatus.SUCCEEDED
+    await status_of(store, run.id, RunStatus.SUCCEEDED)
     assert all(
         item.kind is not InterruptKind.ESCALATION
         for item in await store.list_interrupts(run.id)
@@ -2441,27 +1808,16 @@ async def test_one_rejection_below_the_threshold_never_asks(settings: Settings) 
 
 
 async def test_failed_run_closes_the_session(settings: Settings) -> None:
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
-
     class ExplodingAgent(FakeAgent):
         async def send(self, *args, **kwargs):  # noqa: ARG002
             return AgentFailure(status="error", agent=AgentRole.IMPLEMENTER, error="the model exploded")
 
     agent = ExplodingAgent(settings)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(settings, store, recorder, agent, checkpointer)
-        run = await store.create_run(RunCreate(task="Do something impossible"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        failed_run = await store.get_run(run.id)
-        assert failed_run is not None
-        assert failed_run.status is RunStatus.FAILED
+    async with _started(
+        settings, agent, "Do something impossible"
+    ) as (store, _runner, run):
+        await status_of(store, run.id, RunStatus.FAILED)
         # The runner closes the session when the graph raises.
         assert agent.closed_runs == [run.id]
 
@@ -2470,14 +1826,10 @@ async def test_cancel_requested_before_execution_stops_before_prepare(
     settings: Settings,
 ) -> None:
     """A run claimed with a pending cancel never reaches the agent."""
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
+    store = await new_store(settings)
     agent = FakeAgent(settings, ask=False)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(settings, store, recorder, agent, checkpointer)
+    async with _graph(settings, store, agent) as runner:
         run = await store.create_run(RunCreate(task="Never start coding"))
         claimed = await store.claim_next()
         assert claimed is not None
@@ -2488,9 +1840,7 @@ async def test_cancel_requested_before_execution_stops_before_prepare(
 
         await runner.execute(claimed)
 
-        cancelled = await store.get_run(run.id)
-        assert cancelled is not None
-        assert cancelled.status is RunStatus.CANCELLED
+        cancelled = await status_of(store, run.id, RunStatus.CANCELLED)
         assert cancelled.error == "cancelled by user"
         assert cancelled.cancel_requested is False
         # The entry check stopped the run before any send, and the session was
@@ -2506,10 +1856,7 @@ async def test_cancel_interrupts_a_run_stuck_inside_a_node(settings: Settings) -
     against a cancellation watcher and interrupts it mid-node.
     """
     settings.cancel_poll_seconds = 0.05
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
+    store = await new_store(settings)
 
     class StuckAgent(FakeAgent):
         def __init__(self, settings: Settings) -> None:
@@ -2522,23 +1869,15 @@ async def test_cancel_interrupts_a_run_stuck_inside_a_node(settings: Settings) -
 
     agent = StuckAgent(settings)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(settings, store, recorder, agent, checkpointer)
-        run = await store.create_run(RunCreate(task="Loop forever"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-
-        executing = asyncio.create_task(runner.execute(claimed))
-        await asyncio.wait_for(agent.in_send.wait(), timeout=15)
+    async with _graph(settings, store, agent) as runner:
+        run, executing = await _execute_until_sending(store, runner, agent, "Loop forever")
         requested = await store.request_cancel(run.id)
         assert requested is not None
         assert requested.status is RunStatus.RUNNING
 
         await asyncio.wait_for(executing, timeout=15)
 
-        cancelled = await store.get_run(run.id)
-        assert cancelled is not None
-        assert cancelled.status is RunStatus.CANCELLED
+        cancelled = await status_of(store, run.id, RunStatus.CANCELLED)
         assert cancelled.error == "cancelled by user"
         # The stuck send never finished, but the session was still closed.
         assert agent.closed_runs == [run.id]
@@ -2551,10 +1890,7 @@ async def test_cancel_interrupts_a_run_stuck_inside_a_node(settings: Settings) -
 
 async def test_cancel_wins_over_a_pending_question(settings: Settings) -> None:
     """A cancel asked while the agent was mid-node must not leave a question open."""
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
+    store = await new_store(settings)
 
     class SlowQuestionAgent(FakeAgent):
         def __init__(self, settings: Settings) -> None:
@@ -2568,21 +1904,15 @@ async def test_cancel_wins_over_a_pending_question(settings: Settings) -> None:
 
     agent = SlowQuestionAgent(settings)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(settings, store, recorder, agent, checkpointer)
-        run = await store.create_run(RunCreate(task="Ask me something first"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-
-        executing = asyncio.create_task(runner.execute(claimed))
-        await asyncio.wait_for(agent.in_send.wait(), timeout=15)
+    async with _graph(settings, store, agent) as runner:
+        run, executing = await _execute_until_sending(
+            store, runner, agent, "Ask me something first"
+        )
         await store.request_cancel(run.id)
 
         await asyncio.wait_for(executing, timeout=15)
 
-        cancelled = await store.get_run(run.id)
-        assert cancelled is not None
-        assert cancelled.status is RunStatus.CANCELLED
+        await status_of(store, run.id, RunStatus.CANCELLED)
         # The graph reached its question, but the run is cancelled instead of
         # parked in needs_input with a pending interrupt.
         assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
@@ -2590,6 +1920,33 @@ async def test_cancel_wins_over_a_pending_question(settings: Settings) -> None:
 
 
 # ── the gate's rebase onto the latest selected base ─────────────────────────
+
+
+@dataclass
+class _ScriptedRun:
+    """A run driven through scripted rebases, with the parts tests inspect."""
+
+    run_id: str
+    store: Store
+    provider: ScriptedRebaseProvider
+    agent: FakeAgent
+    orchestrator: FakeOrchestratorAgent
+    gate: FakeGate
+
+
+async def _drive_scripted(
+    settings: Settings, rebases=(), continues=(), gate=None, fail_stages=None
+) -> _ScriptedRun:
+    """`_drive` over a scripted provider; the gate records unless one is given."""
+    store = await new_store(settings)
+    provider = _scripted(settings)
+    provider.rebases = list(rebases)
+    provider.continues = list(continues)
+    agent = FakeAgent(settings, ask=False)
+    orchestrator = FakeOrchestratorAgent(settings)
+    gate = gate or RecordingGate(settings, provider.order, fail_stages=fail_stages)
+    run_id = await _drive(settings, store, agent, gate, orchestrator=orchestrator)
+    return _ScriptedRun(run_id, store, provider, agent, orchestrator, gate)
 
 
 class _QualityGate:
@@ -2622,9 +1979,7 @@ async def test_quality_runs_after_the_rebase_and_before_tests(
     settings: Settings, checks: list, expected: list
 ) -> None:
     settings.checks = checks
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
+    store = await new_store(settings)
     provider = _scripted(settings)
     gate = RecordingGate(settings, provider.order)
 
@@ -2636,9 +1991,7 @@ async def test_quality_runs_after_the_rebase_and_before_tests(
         quality_gate=_QualityGate(provider.order),
     )
 
-    finished = await store.get_run(run_id)
-    assert finished is not None
-    assert finished.status is RunStatus.SUCCEEDED
+    await status_of(store, run_id, RunStatus.SUCCEEDED)
     assert provider.order == expected
     assert _gate_events(await store.list_events(run_id), "quality")
 
@@ -2657,14 +2010,7 @@ def _quality_finding(file: str, marker: str, line: int = 1) -> Finding:
 
 
 async def _quality_report(settings: Settings, store: Store, run_id: str) -> httpx.Response:
-    app = FastAPI()
-    app.include_router(router)
-    app.state.settings = settings
-    app.state.store = store
-    app.state.recorder = EventRecorder(store, EventBus())
-    app.state.accounts = Accounts(settings, store)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with client_for(wire_app(settings, store)) as client:
         return await client.get(f"/api/runs/{run_id}/quality-report")
 
 
@@ -2676,9 +2022,7 @@ async def test_quality_findings_are_relayed_in_sections_by_role(settings: Settin
         _quality_finding("src/demo/other.py", "in_second_source"),
     ]
     settings.attempts = 2
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
+    store = await new_store(settings)
     agent = FakeAgent(settings, ask=False)
     orchestrator = FakeOrchestratorAgent(settings)
 
@@ -2717,9 +2061,7 @@ async def test_a_failed_quality_gate_is_counted_and_escalates_at_the_limit(
     order: list[str] = []
     orchestrator = FakeOrchestratorAgent(settings)
     settings.attempts = 2
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
+    store = await new_store(settings)
 
     run_id = await _drive(
         settings,
@@ -2746,9 +2088,7 @@ async def test_quality_and_checks_share_the_attempt_counter(settings: Settings) 
     order: list[str] = []
     settings.checks = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 2
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
+    store = await new_store(settings)
 
     run_id = await _drive(
         settings,
@@ -2772,9 +2112,7 @@ async def test_a_passing_quality_gate_reaches_tests_and_counts_nothing(
         CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")
     ]
     settings.attempts = 2
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
+    store = await new_store(settings)
 
     # The one failed test round stays below the limit only if passes are free.
     run_id = await _drive(
@@ -2786,9 +2124,7 @@ async def test_a_passing_quality_gate_reaches_tests_and_counts_nothing(
     )
 
     assert order == ["quality", "gate:prepush", "quality", "gate:prepush"]
-    finished = await store.get_run(run_id)
-    assert finished is not None
-    assert finished.status is RunStatus.SUCCEEDED
+    await status_of(store, run_id, RunStatus.SUCCEEDED)
     assert await store.list_interrupts(run_id, InterruptStatus.PENDING) == []
 
 
@@ -2800,42 +2136,23 @@ async def test_verification_resume_runs_quality_before_tests(settings: Settings)
         CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")
     ]
     settings.attempts = 1
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
+    gate = RecordingGate(settings, order)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            EventRecorder(store, EventBus()),
-            agent,
-            checkpointer,
-            gate=RecordingGate(settings, order),
-            quality_gate=quality,
-        )
-        run = await store.create_run(RunCreate(task="Resume the quality gate"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-        assert await _answer(store, runner, run.id, "Cancel") is RunStatus.CANCELLED
+    async with _started(
+        settings, agent, "Resume the quality gate", gate=gate, quality_gate=quality
+    ) as (store, runner, run):
+        await _cancel(store, runner, run.id)
 
         order.clear()
         rounds_before = len(agent.sent_runs)
         events_before = len(await store.list_events(run.id))
-        await store.requeue_for_verification(run.id)
-        queued = await store.claim_next()
-        assert queued is not None
-        assert queued.resume_verify is True
-        await runner.execute(queued)
+        await _resume_verification(store, runner, run.id)
 
     assert order == ["quality", "gate:prepush"]
     assert len(agent.sent_runs) == rounds_before
     resumed_events = (await store.list_events(run.id))[events_before:]
     assert _gate_events(resumed_events, "quality")
-    finished = await store.get_run(run.id)
-    assert finished is not None
-    assert finished.status is RunStatus.SUCCEEDED
+    await status_of(store, run.id, RunStatus.SUCCEEDED)
 
 
 async def test_the_complete_quality_report_is_kept_and_downloadable(
@@ -2847,24 +2164,12 @@ async def test_the_complete_quality_report_is_kept_and_downloadable(
     # The fixture is only meaningful if the bounded report really omits some.
     assert not all(f"marker_{i}_" in failed.report for i in range(2000))
     settings.attempts = 1
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
+    agent = FakeAgent(settings, ask=False)
+    quality = _QualityGate([], [failed])
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            EventRecorder(store, EventBus()),
-            FakeAgent(settings, ask=False),
-            checkpointer,
-            quality_gate=_QualityGate([], [failed]),
-        )
-        run = await store.create_run(RunCreate(task="Keep the report"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
+    async with _started(
+        settings, agent, "Keep the report", quality_gate=quality
+    ) as (store, runner, run):
         after_failure = await _quality_report(settings, store, run.id)
         assert await _answer(store, runner, run.id, "Continue") is RunStatus.SUCCEEDED
 
@@ -2875,9 +2180,7 @@ async def test_the_complete_quality_report_is_kept_and_downloadable(
 
 
 async def test_a_run_without_a_quality_report_answers_404(settings: Settings) -> None:
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
+    store = await new_store(settings)
     run = await store.create_run(RunCreate(task="Never gated"))
 
     response = await _quality_report(settings, store, run.id)
@@ -2891,35 +2194,17 @@ async def test_a_quality_gate_that_cannot_run_asks_the_user_uncounted(
     broken = QualityOutcome([], unavailable=True, error="analyzer crashed")
     gate = _QualityGate([], [broken, broken])
     orchestrator = FakeOrchestratorAgent(settings)
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            EventRecorder(store, EventBus()),
-            FakeAgent(settings, ask=False),
-            checkpointer,
-            orchestrator=orchestrator,
-            quality_gate=gate,
-        )
-        run = await store.create_run(RunCreate(task="Add a helper"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        (pending,) = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert pending.kind.value == "escalation"
-        assert pending.payload["origin"] == "unavailable"
+    agent = FakeAgent(settings, ask=False)
+    async with _started(
+        settings, agent, "Add a helper", orchestrator=orchestrator, quality_gate=gate
+    ) as (store, runner, run):
+        pending = await _escalation(store, run.id, "unavailable")
         assert "analyzer crashed" in (pending.body or "")
-        state = await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
-        assert not state.values.get("attempts")
+        assert not (await _state(runner, run.id)).get("attempts")
 
         assert await _answer(store, runner, run.id, "Try again") is RunStatus.NEEDS_INPUT
         assert await _answer(store, runner, run.id, "Try again") is RunStatus.SUCCEEDED
-        state = await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
-        assert not state.values.get("attempts")
+        assert not (await _state(runner, run.id)).get("attempts")
         assert not any(orchestrator.sent_reports)
 
 
@@ -2937,20 +2222,10 @@ async def test_rebase_runs_before_both_gates_on_every_round(
         CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush"),
     ]
     settings.attempts = 3  # authorize both failed gate rounds
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    provider = _scripted(settings)
-    agent = FakeAgent(settings, ask=False)
-    gate = RecordingGate(
-        settings, provider.order, fail_stages={"precommit": 1, "prepush": 1}
-    )
+    ran = await _drive_scripted(settings, fail_stages={"precommit": 1, "prepush": 1})
+    store, run_id, provider, agent = ran.store, ran.run_id, ran.provider, ran.agent
 
-    run_id = await _drive(settings, store, agent, gate)
-
-    finished = await store.get_run(run_id)
-    assert finished is not None
-    assert finished.status is RunStatus.SUCCEEDED
+    await status_of(store, run_id, RunStatus.SUCCEEDED)
     # The fixture provider has no upstream, so every move is a no-op — but the
     # ordering is the contract: one rebase per round precedes both gates, fix
     # rounds included.
@@ -2984,27 +2259,18 @@ async def test_rebase_conflict_in_a_fix_round_resolves_before_checks(
         CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush"),
     ]
     settings.attempts = 3  # one gate failure + one conflict round must stay below the bound
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    provider = _scripted(settings)
     # Round 1 moves cleanly and the checks fail; the fix round's move stops
     # with a conflict; the push round moves cleanly again.
-    provider.rebases = [
-        RebaseResult(status="noop"),
-        _conflict_step,
-        RebaseResult(status="noop"),
-    ]
-    provider.continues = [RebaseResult(status="complete", base_branch="main")]
-    agent = FakeAgent(settings, ask=False)
-    orchestrator = FakeOrchestratorAgent(settings)
-    gate = RecordingGate(settings, provider.order, fail_stages={"precommit": 1})
+    ran = await _drive_scripted(
+        settings,
+        rebases=[RebaseResult(status="noop"), _conflict_step, RebaseResult(status="noop")],
+        continues=[RebaseResult(status="complete", base_branch="main")],
+        fail_stages={"precommit": 1},
+    )
+    store, run_id, provider = ran.store, ran.run_id, ran.provider
+    agent, orchestrator = ran.agent, ran.orchestrator
 
-    run_id = await _drive(settings, store, agent, gate, orchestrator=orchestrator)
-
-    finished = await store.get_run(run_id)
-    assert finished is not None
-    assert finished.status is RunStatus.SUCCEEDED
+    await status_of(store, run_id, RunStatus.SUCCEEDED)
     assert provider.order == [
         "rebase",
         "gate:precommit",
@@ -3024,14 +2290,22 @@ async def test_rebase_conflict_in_a_fix_round_resolves_before_checks(
     # The session was reattached for the conflict round, on top of the two
     # code rounds (initial + fix).
     assert agent.sent_runs == [run_id, run_id, run_id]
+    _assert_both_sides_kept(settings.workspaces_dir / run_id)
+    # Conflicts produce no human interrupt — the run simply finished.
+    assert await store.list_interrupts(run_id, InterruptStatus.PENDING) == []
+    _assert_conflict_messages(await store.list_events(run_id))
+
+
+def _assert_both_sides_kept(workspace: Path) -> None:
     # The marked file was resolved in place: markers gone, both sides kept.
-    readme = (settings.workspaces_dir / run_id / "README.md").read_text(encoding="utf-8")
+    readme = (workspace / "README.md").read_text(encoding="utf-8")
     assert "<<<<<<<" not in readme
     assert "The agent's line." in readme
     assert "The upstream line." in readme
-    # Conflicts produce no human interrupt — the run simply finished.
-    assert await store.list_interrupts(run_id, InterruptStatus.PENDING) == []
-    messages = [event.message or "" for event in await store.list_events(run_id)]
+
+
+def _assert_conflict_messages(events) -> None:
+    messages = [event.message or "" for event in events]
     stopped = re.compile(
         r"Rebase onto \S+ stopped with 1 conflict\(s\); "
         r"delegating resolution \(attempt \d of 3\)"
@@ -3047,22 +2321,16 @@ async def test_test_stage_rebase_conflict_resolves_before_push(
 ) -> None:
     """A conflict at the single post-commit move resolves before the tests."""
     settings.checks = [CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")]
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    provider = _scripted(settings)
     # Only the test stage has checks, so it is the gate that actually runs.
-    provider.rebases = [_conflict_step]
-    provider.continues = [RebaseResult(status="complete", base_branch="main")]
-    agent = FakeAgent(settings, ask=False)
-    orchestrator = FakeOrchestratorAgent(settings)
-    gate = RecordingGate(settings, provider.order)
+    ran = await _drive_scripted(
+        settings,
+        rebases=[_conflict_step],
+        continues=[RebaseResult(status="complete", base_branch="main")],
+    )
+    store, run_id, provider = ran.store, ran.run_id, ran.provider
+    agent, orchestrator = ran.agent, ran.orchestrator
 
-    run_id = await _drive(settings, store, agent, gate, orchestrator=orchestrator)
-
-    finished = await store.get_run(run_id)
-    assert finished is not None
-    assert finished.status is RunStatus.SUCCEEDED
+    await status_of(store, run_id, RunStatus.SUCCEEDED)
     assert provider.order == ["rebase", "continue", "gate:prepush"]
     conflicts = [report for report in orchestrator.sent_conflicts if report]
     assert len(conflicts) == 1
@@ -3077,21 +2345,15 @@ async def test_a_resolved_conflict_uses_one_attempt_on_the_shared_counter(
     """A conflict spends one attempt; one gate failure plus one conflict stays below 3."""
     settings.checks = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 3
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    provider = _scripted(settings)
-    provider.rebases = [_conflict_step]
-    provider.continues = [RebaseResult(status="complete", base_branch="main")]
-    agent = FakeAgent(settings, ask=False)
-    orchestrator = FakeOrchestratorAgent(settings)
-    gate = FakeGate(settings, fail_times=1)
+    ran = await _drive_scripted(
+        settings,
+        rebases=[_conflict_step],
+        continues=[RebaseResult(status="complete", base_branch="main")],
+        gate=FakeGate(settings, fail_times=1),
+    )
+    store, run_id, agent, orchestrator = ran.store, ran.run_id, ran.agent, ran.orchestrator
 
-    run_id = await _drive(settings, store, agent, gate, orchestrator=orchestrator)
-
-    finished = await store.get_run(run_id)
-    assert finished is not None
-    assert finished.status is RunStatus.SUCCEEDED
+    await status_of(store, run_id, RunStatus.SUCCEEDED)
     assert [report for report in orchestrator.sent_conflicts if report] != []
     assert [report for report in agent.sent_conflicts if report] == []
     assert await store.list_interrupts(run_id, InterruptStatus.PENDING) == []
@@ -3110,49 +2372,24 @@ async def test_unresolved_rebase_conflicts_escalate(
     """
     settings.checks = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 2
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    provider = _scripted(settings)
-    provider.rebases = [_conflict_step]
-    provider.continues = [_UNRESOLVED]
-    agent = FakeAgent(settings, ask=False)
-    orchestrator = FakeOrchestratorAgent(settings)
-    gate = RecordingGate(settings, provider.order)
+    ran = await _drive_scripted(settings, rebases=[_conflict_step], continues=[_UNRESOLVED])
+    store, run_id, provider, gate = ran.store, ran.run_id, ran.provider, ran.gate
+    agent, orchestrator = ran.agent, ran.orchestrator
 
-    run_id = await _drive(settings, store, agent, gate, orchestrator=orchestrator)
-
-    paused = await store.get_run(run_id)
-    assert paused is not None
-    assert paused.status is RunStatus.NEEDS_INPUT
-    pending = await store.list_interrupts(run_id, InterruptStatus.PENDING)
-    assert len(pending) == 1
-    assert pending[0].kind.value == "escalation"
-    assert pending[0].payload["origin"] == "conflicts"
-    assert "Rebase conflicts keep recurring" in (pending[0].title or "")
-    assert "2 attempt(s)" in (pending[0].body or "")
-    assert "README.md" in (pending[0].body or "")
-    assert "whole conflict hunk" in (pending[0].body or "")
+    await status_of(store, run_id, RunStatus.NEEDS_INPUT)
+    pending = await _escalation(store, run_id, "conflicts")
+    assert "Rebase conflicts keep recurring" in (pending.title or "")
+    assert "2 attempt(s)" in (pending.body or "")
+    assert "README.md" in (pending.body or "")
+    assert "whole conflict hunk" in (pending.body or "")
     conflicts = [report for report in orchestrator.sent_conflicts if report]
     assert len(conflicts) == 1
     assert [report for report in agent.sent_conflicts if report] == []
     assert provider.order == ["rebase", "continue"]
     assert "gate:precommit" not in provider.order
 
-    await store.answer_interrupt(run_id, pending[0].id, "Cancel")
-    resumed = await store.claim_next()
-    assert resumed is not None
-    async with AsyncSqliteSaver.from_conn_string(
-        str(settings.checkpoints_db)
-    ) as checkpointer:
-        runner = GraphRunner(
-            settings, store, EventRecorder(store, EventBus()),
-            agent, checkpointer, gate=gate, orchestrator=orchestrator,
-        )
-        await runner.execute(resumed)
-    ended = await store.get_run(run_id)
-    assert ended is not None
-    assert ended.status is RunStatus.CANCELLED
+    async with _graph(settings, store, agent, gate=gate, orchestrator=orchestrator) as runner:
+        await _cancel(store, runner, run_id)
     assert agent.closed_runs == [run_id]
 
 
@@ -3167,72 +2404,54 @@ async def test_rebase_conflict_orchestrator_question_returns_to_orchestrator(
     answer, or the raw conflict report.
     """
     settings.checks = [CheckSpec(name="static", command="make lint")]
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
     provider = _scripted(settings)
     provider.rebases = [_conflict_step]
     provider.continues = [RebaseResult(status="complete", base_branch="main")]
 
-    class QuestioningOrchestrator(FakeOrchestratorAgent):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.asked = False
-
-        async def send(self, **kwargs):
-            request = kwargs["request"]
-            if request.conflict_report and not self.asked:
-                self.asked = True
-                return AgentQuestion(
-                    agent=AgentRole.ORCHESTRATOR,
-                    question="Which agent should resolve the rebase conflict?",
-                )
-            return await super().send(**kwargs)
-
-    orchestrator = QuestioningOrchestrator(settings)
+    orchestrator = _QuestioningOrchestrator(
+        settings,
+        lambda request: request.conflict_report,
+        "Which agent should resolve the rebase conflict?",
+    )
     agent = FakeAgent(settings, ask=False)
     gate = RecordingGate(settings, provider.order)
     answer = "The implementer resolves the source conflict"
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            EventRecorder(store, EventBus()),
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-            gate=gate,
-        )
-        run = await store.create_run(RunCreate(task="Add a scripted helper"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
+    async with _paused(
+        settings, agent, "Add a scripted helper", orchestrator=orchestrator, gate=gate
+    ) as (store, runner, run):
+        pending = await _clarify(store, run.id, "orchestrator")
+        assert "Which agent should resolve" in (pending.body or "")
 
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert len(pending) == 1
-        assert pending[0].kind.value == "clarify"
-        assert pending[0].payload["agent"] == "orchestrator"
-        assert pending[0].payload["return_to"] == "orchestrator"
-        assert "Which agent should resolve" in (pending[0].body or "")
+        await store.answer_interrupt(run.id, pending.id, answer)
+        assert (await _execute_next(store, runner)).resume is True
 
-        await store.answer_interrupt(run.id, pending[0].id, answer)
-        resumed = await store.claim_next()
-        assert resumed is not None
-        assert resumed.resume is True
-        await runner.execute(resumed)
-
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
         assert provider.order == ["rebase", "continue", "gate:precommit"]
         assert [report for report in agent.sent_conflicts if report] == []
         assert [report for report in orchestrator.sent_conflicts if report]
         assert agent.sent_answers == [None, None]
         assert orchestrator.sent_answers.count(answer) == 1
+
+
+def _mixed_conflict(workspace: Path) -> RebaseResult:
+    _conflict_step(workspace)  # the same conflicted README
+    test = workspace / "tests" / "test_greeting.py"
+    test.write_text(
+        "from demo.greeting import greet\n"
+        "<<<<<<< HEAD\n"
+        'assert greet("factory") == "Hello, factory!"\n'
+        "=======\n"
+        'assert greet("factory") == "Hello, upstream!"\n'
+        ">>>>>>> origin/main\n",
+        encoding="utf-8",
+    )
+    return RebaseResult(
+        status="conflict",
+        base_branch="main",
+        conflicts=["README.md", "tests/test_greeting.py"],
+        output="both source and test paths conflict",
+    )
 
 
 async def test_mixed_rebase_conflicts_go_to_both_delegates_in_sequence(
@@ -3241,41 +2460,12 @@ async def test_mixed_rebase_conflicts_go_to_both_delegates_in_sequence(
     """A conflict spanning both views is delegated to the tester, then the
     implementer, before the rebase continues and the gates run."""
 
-    def _mixed_conflict(workspace: Path) -> RebaseResult:
-        (workspace / "README.md").write_text(
-            "The demo repository.\n"
-            "<<<<<<< HEAD\n"
-            "The agent's line.\n"
-            "=======\n"
-            "The upstream line.\n"
-            ">>>>>>> origin/main\n",
-            encoding="utf-8",
-        )
-        test = workspace / "tests" / "test_greeting.py"
-        test.write_text(
-            "from demo.greeting import greet\n"
-            "<<<<<<< HEAD\n"
-            'assert greet("factory") == "Hello, factory!"\n'
-            "=======\n"
-            'assert greet("factory") == "Hello, upstream!"\n'
-            ">>>>>>> origin/main\n",
-            encoding="utf-8",
-        )
-        return RebaseResult(
-            status="conflict",
-            base_branch="main",
-            conflicts=["README.md", "tests/test_greeting.py"],
-            output="both source and test paths conflict",
-        )
-
     def _source_conflict(workspace: Path) -> RebaseResult:  # noqa: ARG001
         return _UNRESOLVED
 
     settings.checks = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 3  # two sequential conflict delegations
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
+    store = await new_store(settings)
     provider = _scripted(settings)
     provider.rebases = [_mixed_conflict]
     provider.continues = [_source_conflict, RebaseResult(status="complete", base_branch="main")]
@@ -3289,9 +2479,7 @@ async def test_mixed_rebase_conflicts_go_to_both_delegates_in_sequence(
         orchestrator=orchestrator, tester=tester,
     )
 
-    finished = await store.get_run(run_id)
-    assert finished is not None
-    assert finished.status is RunStatus.SUCCEEDED
+    await status_of(store, run_id, RunStatus.SUCCEEDED)
     assert provider.order == ["rebase", "continue", "continue", "gate:precommit"]
     conflict_decisions = [
         decision for decision, conflict in zip(orchestrator.decisions, orchestrator.sent_conflicts, strict=False)
@@ -3317,23 +2505,28 @@ async def test_rebase_failure_fails_the_run(settings: Settings) -> None:
         raise GitError("the base branch 'gone' does not exist on the upstream mirror")
 
     settings.checks = [CheckSpec(name="static", command="make lint")]
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    provider = _scripted(settings)
-    provider.rebases = [_failing]
-    agent = FakeAgent(settings, ask=False)
-    gate = RecordingGate(settings, provider.order)
+    ran = await _drive_scripted(settings, rebases=[_failing])
+    store, run_id, provider, agent = ran.store, ran.run_id, ran.provider, ran.agent
 
-    run_id = await _drive(settings, store, agent, gate)
-
-    failed = await store.get_run(run_id)
-    assert failed is not None
-    assert failed.status is RunStatus.FAILED
+    failed = await status_of(store, run_id, RunStatus.FAILED)
     assert "the base branch 'gone' does not exist" in (failed.error or "")
     assert provider.order == ["rebase"]
     assert await store.list_interrupts(run_id, InterruptStatus.PENDING) == []
     assert agent.closed_runs == [run_id]
+
+
+def _upstream_lands(workspace: Path) -> RebaseResult:
+    """Land an upstream commit and replay the run commit onto it, in real git."""
+    base = _git("rev-parse", "HEAD~1", cwd=workspace)
+    _git("checkout", "--quiet", "-b", "of-upstream", base, cwd=workspace)
+    (workspace / "upstream.txt").write_text("upstream change\n", encoding="utf-8")
+    _git("add", "upstream.txt", cwd=workspace)
+    _git("commit", "--quiet", "-m", "Upstream change", cwd=workspace)
+    tip = _git("rev-parse", "HEAD", cwd=workspace)
+    _git("checkout", "--quiet", "main", cwd=workspace)
+    _git("rebase", "--quiet", "--onto", "of-upstream", base, cwd=workspace)
+    head = _git("rev-parse", "HEAD", cwd=workspace)
+    return RebaseResult(status="complete", base_branch="main", base_sha=tip, head_sha=head)
 
 
 async def test_checks_stage_rebase_move_is_reflected_in_the_diff(
@@ -3346,34 +2539,11 @@ async def test_checks_stage_rebase_move_is_reflected_in_the_diff(
     not part of the run's change.
     """
 
-    def _upstream_lands(workspace: Path) -> RebaseResult:
-        base = _git("rev-parse", "HEAD~1", cwd=workspace)
-        _git("checkout", "--quiet", "-b", "of-upstream", base, cwd=workspace)
-        (workspace / "upstream.txt").write_text("upstream change\n", encoding="utf-8")
-        _git("add", "upstream.txt", cwd=workspace)
-        _git("commit", "--quiet", "-m", "Upstream change", cwd=workspace)
-        tip = _git("rev-parse", "HEAD", cwd=workspace)
-        _git("checkout", "--quiet", "main", cwd=workspace)
-        _git("rebase", "--quiet", "--onto", "of-upstream", base, cwd=workspace)
-        head = _git("rev-parse", "HEAD", cwd=workspace)
-        return RebaseResult(
-            status="complete", base_branch="main", base_sha=tip, head_sha=head
-        )
-
     settings.checks = [CheckSpec(name="static", command="make lint")]
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    provider = _scripted(settings)
-    provider.rebases = [_upstream_lands]
-    agent = FakeAgent(settings, ask=False)
-    gate = RecordingGate(settings, provider.order)
+    ran = await _drive_scripted(settings, rebases=[_upstream_lands])
+    store, run_id = ran.store, ran.run_id
 
-    run_id = await _drive(settings, store, agent, gate)
-
-    finished = await store.get_run(run_id)
-    assert finished is not None
-    assert finished.status is RunStatus.SUCCEEDED
+    finished = await status_of(store, run_id, RunStatus.SUCCEEDED)
     assert finished.base_sha is not None
 
     events = await store.list_events(run_id)
@@ -3416,35 +2586,18 @@ async def test_test_rebase_rewrite_refreshes_the_commit(
     diff metadata against the moved base before the run finishes.
     """
 
+    saw: dict[str, str] = {}
+
     def _upstream_replay(workspace: Path) -> RebaseResult:
-        base = _git("rev-parse", "HEAD~1", cwd=workspace)
-        _git("checkout", "--quiet", "-b", "of-upstream", base, cwd=workspace)
-        (workspace / "upstream.txt").write_text("upstream change\n", encoding="utf-8")
-        _git("add", "upstream.txt", cwd=workspace)
-        _git("commit", "--quiet", "-m", "Upstream change", cwd=workspace)
-        tip = _git("rev-parse", "HEAD", cwd=workspace)
-        _git("checkout", "--quiet", "main", cwd=workspace)
-        _git("rebase", "--quiet", "--onto", "of-upstream", base, cwd=workspace)
-        head = _git("rev-parse", "HEAD", cwd=workspace)
-        provider.saw = {"base": tip, "head": head}
-        return RebaseResult(
-            status="complete", base_branch="main", base_sha=tip, head_sha=head
-        )
+        moved = _upstream_lands(workspace)
+        saw.update(base=moved.base_sha, head=moved.head_sha)
+        return moved
 
     settings.checks = [CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")]
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    provider = _scripted(settings)
-    provider.rebases = [_upstream_replay]
-    agent = FakeAgent(settings, ask=False)
-    gate = RecordingGate(settings, provider.order)
+    ran = await _drive_scripted(settings, rebases=[_upstream_replay])
+    store, run_id = ran.store, ran.run_id
 
-    run_id = await _drive(settings, store, agent, gate)
-
-    finished = await store.get_run(run_id)
-    assert finished is not None
-    assert finished.status is RunStatus.SUCCEEDED
+    finished = await status_of(store, run_id, RunStatus.SUCCEEDED)
     events = await store.list_events(run_id)
     committed = next(
         event
@@ -3455,9 +2608,9 @@ async def test_test_rebase_rewrite_refreshes_the_commit(
 
     # The recorded commit follows the rewritten head, and the base follows
     # the upstream tip the run was moved onto.
-    assert finished.commit_sha == provider.saw["head"]
+    assert finished.commit_sha == saw["head"]
     assert finished.commit_sha != stale
-    assert finished.base_sha == provider.saw["base"]
+    assert finished.base_sha == saw["base"]
     messages = [event.message or "" for event in events]
     assert not any("rewrote the run commit" in message for message in messages)
 
@@ -3471,34 +2624,26 @@ async def test_test_rebase_rewrite_refreshes_the_commit(
     assert "upstream.txt" not in files
     artifacts = [event for event in events if event.type == "artifact.updated"]
     assert artifacts
-    assert artifacts[0].data["commit_sha"] == provider.saw["head"]
+    assert artifacts[0].data["commit_sha"] == saw["head"]
     assert "upstream.txt" not in artifacts[0].data["files"]
     assert "src/demo/factory_report.py" in artifacts[0].data["files"]
 
 
 async def test_repo_checks_setup_command_reaches_the_gate(settings: Settings) -> None:
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
+    store = await new_store(settings)
     await store.replace_repo_checks(
         "owner/repo",
         [CheckSpec(name="lint", command="echo check").model_dump()],
         setup_command="echo install",
     )
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
     gate = FakeGate(settings)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(settings, store, recorder, agent, checkpointer, gate=gate)
+    async with _graph(settings, store, agent, gate=gate) as runner:
         run = await store.create_run(RunCreate(task="Add a helper", repo="owner/repo"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
+        await _execute_next(store, runner)
 
-    finished = await store.get_run(run.id)
-    assert finished is not None
-    assert finished.status is RunStatus.SUCCEEDED
+    await status_of(store, run.id, RunStatus.SUCCEEDED)
     assert gate.calls
     assert gate.last_setup_command == "echo install"
 
@@ -3508,7 +2653,8 @@ class _DockerDownGate:
 
     repaired = False
 
-    async def run(self, workspace, checks, *, run_id, emit, setup_command="") -> GateOutcome:  # noqa: ARG002
+    async def run(self, workspace, checks, **options) -> GateOutcome:  # noqa: ARG002
+        assert {"run_id", "emit"} <= options.keys()
         if not self.repaired:
             failure = CheckResult("docker", "docker", passed=False, output="no daemon")
             return GateOutcome([failure], unavailable=True)
@@ -3517,9 +2663,7 @@ class _DockerDownGate:
 
 async def _until_paused(settings: Settings, gate, orchestrator, checkpointer):
     settings.checks = [CheckSpec(name="static", command="make lint")]
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
+    store = await new_store(settings)
     runner = GraphRunner(
         settings,
         store,
@@ -3529,19 +2673,14 @@ async def _until_paused(settings: Settings, gate, orchestrator, checkpointer):
         orchestrator=orchestrator,
         gate=gate,
     )
-    run = await store.create_run(RunCreate(task="Add a helper"))
-    claimed = await store.claim_next()
-    assert claimed is not None
-    await runner.execute(claimed)
+    run = await _start(store, runner, "Add a helper")
     return store, runner, run.id
 
 
 async def _answer(store: Store, runner: GraphRunner, run_id: str, choice: str) -> RunStatus:
-    pending = await store.list_interrupts(run_id, InterruptStatus.PENDING)
+    pending = await _pending(store, run_id)
     await store.answer_interrupt(run_id, pending[0].id, choice)
-    resumed = await store.claim_next()
-    assert resumed is not None
-    await runner.execute(resumed)
+    await _execute_next(store, runner)
     run = await store.get_run(run_id)
     assert run is not None
     return run.status
@@ -3553,13 +2692,10 @@ async def test_checks_docker_cannot_run_ask_the_user_not_the_agents(settings: Se
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
         store, runner, run_id = await _until_paused(settings, gate, orchestrator, checkpointer)
 
-        (pending,) = await store.list_interrupts(run_id, InterruptStatus.PENDING)
-        assert pending.kind.value == "escalation"
-        assert pending.payload["origin"] == "unavailable"
+        pending = await _escalation(store, run_id, "unavailable")
         assert pending.payload["choices"] == ["Try again", "Cancel"]
         assert "no daemon" in (pending.body or "")
-        state = await runner.graph.aget_state({"configurable": {"thread_id": run_id}})
-        assert not state.values.get("attempts")
+        assert not (await _state(runner, run_id)).get("attempts")
 
         assert await _answer(store, runner, run_id, "Try again") is RunStatus.NEEDS_INPUT
         gate.repaired = True
@@ -3589,27 +2725,17 @@ async def test_implementation_reviewer_approval_gates_publication(settings: Sett
     """
     settings.repo_connector = "pr-fixture"
     settings.pr_review = False  # the merge leg runs without the human pause
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
+    store = await new_store(settings)
     agent = FakeAgent(settings, ask=False)
     implementation_reviewer = FakeImplementationReviewerAgent(settings)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings, store, recorder, agent, checkpointer, implementation_reviewer=implementation_reviewer
-        )
-        run = await store.create_run(
-            RunCreate(task="Add a health check endpoint", repo="owner/name")
-        )
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
+    async with _graph(
+        settings, store, agent, implementation_reviewer=implementation_reviewer
+    ) as runner:
+        run = await store.create_run(RunCreate(task=_TASK, repo="owner/name"))
+        await _execute_next(store, runner)
 
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+        finished = await status_of(store, run.id, RunStatus.SUCCEEDED)
         assert finished.pr_number == 4
         assert finished.merged_sha == "merged-sha"
 
@@ -3643,89 +2769,19 @@ async def test_an_implementer_rejection_routes_through_the_orchestrator(
     implementation reviewer judges again and approves. The rejection counted as one failed
     round on the gates' own counter.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
-    orchestrator = FakeOrchestratorAgent(settings)
-    tester = FakeTesterAgent(settings)
-    agent = FakeAgent(settings, ask=False)
-    implementation_reviewer = FakeImplementationReviewerAgent(
-        settings,
-        script=[
-            {
-                "approved": False,
-                "feedback": {
-                    "tester": "none",
-                    "implementer": (
-                        "Cover the report module's error behavior in the change."
-                    ),
-                },
-            }
-        ],
-    )
+    feedback = {
+        "tester": "none",
+        "implementer": "Cover the report module's error behavior in the change.",
+    }
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-            tester=tester,
-            implementation_reviewer=implementation_reviewer,
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
-
+    async with _rejected_once(settings, feedback) as (store, runner, run, roles):
+        orchestrator, tester, agent = roles
         events = await store.list_events(run.id)
-        order = _phase_order(events)
-        first = order.index("implementation_reviewer")
-        assert order[: first + 1] == [
-            "prepare",
-            "orchestrator",
-            "tester",
-            "orchestrator",
-            "implementer",
-            "orchestrator",
-            "commit",
-            "rebase",
-            "checks",
-            "quality",
-            "tests",
-            "implementation_reviewer",
-        ]
-        # The relay went through the orchestrator to the implementer's node,
-        # and the amended commit moved through rebase and both gates before
-        # the second judgment.
-        assert order[first + 1 : first + 9] == [
-            "orchestrator",
-            "implementer",
-            "orchestrator",
-            "commit",
-            "rebase",
-            "checks",
-            "quality",
-            "tests",
-        ]
-        assert order.count("implementation_reviewer") == 2
+        _assert_rejection_relayed_through_the_gates(_phase_order(events))
 
         # The rejection event names the sections; the orchestrator alone
         # received them, and chose the implementer with its own brief.
-        rejected = [
-            event
-            for event in events
-            if event.type == "phase.finished"
-            and event.data.get("phase") == "implementation_reviewer"
-            and event.data.get("approved") is False
-        ]
+        rejected = _rejections(events)
         assert rejected[0].data["feedback"]["implementer"] == (
             "Cover the report module's error behavior in the change."
         )
@@ -3736,21 +2792,65 @@ async def test_an_implementer_rejection_routes_through_the_orchestrator(
         assert agent.sent_feedback == [None, None]
         assert agent.sent_briefs[-1] == orchestrator.decisions[-2]["brief"]
 
-        # The rejection counted as one failed round; the approval spent the
-        # feedback and brief, and nothing after it failed a gate.
-        values = (
-            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
-        ).values
-        assert values["attempts"] == 1
-        assert values["review_approved"] is True
-        assert values["review_feedback"] is None
-        assert values["brief"] is None
-        assert values["delegate"] is None
-        # The fix cycle's commit decision reset the delegate counters even
-        # though the round counter kept its rejection: two implementer
-        # rounds ran, but the counter reads zero since the commit.
-        assert values["tester_rounds"] == 0
-        assert values["implementer_rounds"] == 0
+        await _assert_approved_after_one_rejection(runner, run.id)
+
+
+def _assert_rejection_relayed_through_the_gates(order: list[str]) -> None:
+    first = order.index("implementation_reviewer")
+    assert order[: first + 1] == [
+        "prepare",
+        "orchestrator",
+        "tester",
+        "orchestrator",
+        "implementer",
+        "orchestrator",
+        "commit",
+        "rebase",
+        "checks",
+        "quality",
+        "tests",
+        "implementation_reviewer",
+    ]
+    # The relay went through the orchestrator to the implementer's node,
+    # and the amended commit moved through rebase and both gates before
+    # the second judgment.
+    assert order[first + 1 : first + 9] == [
+        "orchestrator",
+        "implementer",
+        "orchestrator",
+        "commit",
+        "rebase",
+        "checks",
+        "quality",
+        "tests",
+    ]
+    assert order.count("implementation_reviewer") == 2
+
+
+def _rejections(events) -> list:
+    return [
+        event
+        for event in events
+        if event.type == "phase.finished"
+        and event.data.get("phase") == "implementation_reviewer"
+        and event.data.get("approved") is False
+    ]
+
+
+async def _assert_approved_after_one_rejection(runner: GraphRunner, run_id: str) -> None:
+    # The rejection counted as one failed round; the approval spent the
+    # feedback and brief, and nothing after it failed a gate.
+    values = await _state(runner, run_id)
+    assert values["attempts"] == 1
+    assert values["review_approved"] is True
+    assert values["review_feedback"] is None
+    assert values["brief"] is None
+    assert values["delegate"] is None
+    # The fix cycle's commit decision reset the delegate counters even
+    # though the round counter kept its rejection: two implementer
+    # rounds ran, but the counter reads zero since the commit.
+    assert values["tester_rounds"] == 0
+    assert values["implementer_rounds"] == 0
 
 
 async def test_a_tester_rejection_routes_through_the_orchestrator(
@@ -3763,46 +2863,13 @@ async def test_a_tester_rejection_routes_through_the_orchestrator(
     delegates to the implementer with a fresh brief once the tests change.
     The implementation reviewer's feedback never crosses into a delegate's session.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
-    orchestrator = FakeOrchestratorAgent(settings)
-    tester = FakeTesterAgent(settings)
-    agent = FakeAgent(settings, ask=False)
-    implementation_reviewer = FakeImplementationReviewerAgent(
-        settings,
-        script=[
-            {
-                "approved": False,
-                "feedback": {
-                    "tester": "The tests must pin the summary's exact wording.",
-                    "implementer": "none",
-                },
-            }
-        ],
-    )
+    feedback = {
+        "tester": "The tests must pin the summary's exact wording.",
+        "implementer": "none",
+    }
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-            tester=tester,
-            implementation_reviewer=implementation_reviewer,
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
-
+    async with _rejected_once(settings, feedback) as (store, _runner, run, roles):
+        orchestrator, tester, agent = roles
         order = _phase_order(await store.list_events(run.id))
         first = order.index("implementation_reviewer")
         assert order[first + 1 : first + 5] == [
@@ -3831,64 +2898,28 @@ async def test_an_unclear_rejection_asks_the_human_then_delegates(
     rejection; the answer returns to `orchestrator`, and the human's answer
     never reaches the delegate — only the orchestrator's brief does.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
 
-    class QuestioningOnRejection(FakeOrchestratorAgent):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.asked = False
-
-        async def send(self, **kwargs):
-            request = kwargs["request"]
-            if request.review_feedback and not request.answer and not self.asked:
-                self.asked = True
-                return AgentQuestion(
-                    agent=AgentRole.ORCHESTRATOR,
-                    question="Which agent should answer the rejection?",
-                )
-            return await super().send(**kwargs)
-
-    orchestrator = QuestioningOnRejection(settings)
+    orchestrator = _QuestioningOrchestrator(
+        settings,
+        lambda request: request.review_feedback and not request.answer,
+        "Which agent should answer the rejection?",
+    )
     implementation_reviewer = FakeImplementationReviewerAgent(settings, script=[{"approved": False}])
     answer = "Have the implementer address it"
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            agent,
-            checkpointer,
-            orchestrator=orchestrator,
-            implementation_reviewer=implementation_reviewer,
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
+    async with _paused(
+        settings,
+        agent,
+        orchestrator=orchestrator,
+        implementation_reviewer=implementation_reviewer,
+    ) as (store, runner, run):
+        pending = await _clarify(store, run.id, "orchestrator")
 
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert len(pending) == 1
-        assert pending[0].kind.value == "clarify"
-        assert pending[0].payload["agent"] == "orchestrator"
-        assert pending[0].payload["return_to"] == "orchestrator"
+        await store.answer_interrupt(run.id, pending.id, answer)
+        assert (await _execute_next(store, runner)).resume is True
 
-        await store.answer_interrupt(run.id, pending[0].id, answer)
-        resumed = await store.claim_next()
-        assert resumed is not None
-        assert resumed.resume is True
-        await runner.execute(resumed)
-
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
         assert orchestrator.decisions[-2]["role"] == "implementer"
         assert orchestrator.decisions[-1]["role"] == "commit"
         assert agent.sent_answers == [None, None]
@@ -3915,90 +2946,59 @@ async def test_a_rejection_without_content_escalates_instead_of_failing(
     round in the implementation reviewer's session, then escalate to the human rather than
     failing the run or looping without content.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
+    store = await new_store(settings)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        # The all-`none` rejection: no agent is owed a round, so there is
-        # nothing to amend and nothing to re-run.
-        blank = FakeImplementationReviewerAgent(
-            settings,
-            script=[
-                {
-                    "approved": False,
-                    "feedback": {
-                        "tester": "none",
-                        "implementer": "none",
-                    },
-                }
-            ]
-            * 2,
-        )
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            FakeAgent(settings, ask=False),
-            checkpointer,
-            implementation_reviewer=blank,
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
+    # The all-`none` rejection: no agent is owed a round, so there is
+    # nothing to amend and nothing to re-run.
+    blank = _rejecting_reviewer(settings, {"tester": "none", "implementer": "none"})
+    async with _graph(
+        settings, store, FakeAgent(settings, ask=False), implementation_reviewer=blank
+    ) as runner:
+        run = await _start(store, runner)
 
-        parked = await store.get_run(run.id)
-        assert parked is not None
-        assert parked.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload["origin"] == "protocol_breach"
-        assert "at least one feedback section must be actionable" in (pending[0].body or "")
-        assert len(blank.sent_answers) == 2
+        await status_of(store, run.id, RunStatus.NEEDS_INPUT)
+        pending = await _escalation(store, run.id, "protocol_breach")
+        assert "at least one feedback section must be actionable" in (pending.body or "")
         # The correction rides its own inbox section (ADR 0033), never the
         # human's answer channel.
-        assert len(blank.sent_corrections) == 2
-        assert "at least one feedback section must be actionable" in (blank.sent_corrections[1] or "")
-        assert blank.sent_corrections[0] is None
+        _assert_corrected_once(blank, "at least one feedback section must be actionable")
         order = _phase_order(await store.list_events(run.id))
         assert order[-1] == "escalation"
 
-        # The missing-section rejection: the feedback shape the relay
-        # cannot route escalates the same way, naming the section.
-        lopsided = FakeImplementationReviewerAgent(
-            settings,
-            script=[
-                {
-                    "approved": False,
-                    "feedback": {"implementer": "Fix the summary's wording."},
-                }
-            ]
-            * 2,
-        )
-        second_runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            FakeAgent(settings, ask=False),
-            checkpointer,
-            implementation_reviewer=lopsided,
-        )
+    # The missing-section rejection: the feedback shape the relay
+    # cannot route escalates the same way, naming the section.
+    lopsided = _rejecting_reviewer(settings, {"implementer": "Fix the summary's wording."})
+    async with _graph(
+        settings, store, FakeAgent(settings, ask=False), implementation_reviewer=lopsided
+    ) as second_runner:
         second = await store.create_run(RunCreate(task="Add a report"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        assert claimed.id == second.id
-        await second_runner.execute(claimed)
+        assert (await _execute_next(store, second_runner)).id == second.id
 
-        parked_again = await store.get_run(second.id)
-        assert parked_again is not None
-        assert parked_again.status is RunStatus.NEEDS_INPUT
-        pending_again = await store.list_interrupts(second.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending_again] == ["escalation"]
-        assert pending_again[0].payload["origin"] == "protocol_breach"
-        assert "'tester' and an 'implementer' section" in (pending_again[0].body or "")
-        assert "none" in (pending_again[0].body or "")
+        await status_of(store, second.id, RunStatus.NEEDS_INPUT)
+        pending_again = await _escalation(store, second.id, "protocol_breach")
+        assert "'tester' and an 'implementer' section" in (pending_again.body or "")
+        assert "none" in (pending_again.body or "")
+
+
+def _rejecting_reviewer(settings: Settings, feedback: dict):
+    """A reviewer whose two rounds (first and correction) reject identically."""
+    return FakeImplementationReviewerAgent(
+        settings, script=[{"approved": False, "feedback": feedback}] * 2
+    )
+
+
+class _VerdictlessReviewer(FakeImplementationReviewerAgent):
+    """An implementation reviewer whose round ends without the protocol's verdict."""
+
+    async def send(self, *, request, emit):  # noqa: ARG002
+        inp = request.for_role(self.agent)
+        self.sent_answers.append(inp.answer)
+        self.sent_corrections.append(inp.correction)
+        return malformed_result(
+            {"agent": "implementation_reviewer"},
+            agent=AgentRole.IMPLEMENTATION_REVIEWER,
+            summary="I read the change.",
+        )
 
 
 async def test_a_verdict_without_its_shape_escalates_instead_of_failing(
@@ -4011,50 +3011,16 @@ async def test_a_verdict_without_its_shape_escalates_instead_of_failing(
     the implementation reviewer's session and then handed to the human rather than
     guessing what the implementation reviewer meant.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
+    implementation_reviewer = _VerdictlessReviewer(settings)
+    agent = FakeAgent(settings, ask=False)
 
-    class VerdictlessReviewer(FakeImplementationReviewerAgent):
-        """An implementation reviewer whose round ends without the protocol's verdict."""
-
-        async def send(self, *, request, emit):  # noqa: ARG002
-            inp = request.for_role(self.agent)
-            self.sent_answers.append(inp.answer)
-            self.sent_corrections.append(inp.correction)
-            return malformed_result(
-                {"agent": "implementation_reviewer"}, agent=AgentRole.IMPLEMENTATION_REVIEWER, summary="I read the change."
-            )
-
-    implementation_reviewer = VerdictlessReviewer(settings)
-
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            FakeAgent(settings, ask=False),
-            checkpointer,
-            implementation_reviewer=implementation_reviewer,
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        parked = await store.get_run(run.id)
-        assert parked is not None
-        assert parked.status is RunStatus.NEEDS_INPUT
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload["origin"] == "protocol_breach"
-        assert "no usable verdict" in (pending[0].body or "")
-        assert len(implementation_reviewer.sent_answers) == 2
+    async with _paused(
+        settings, agent, implementation_reviewer=implementation_reviewer
+    ) as (store, _runner, run):
+        pending = await _escalation(store, run.id, "protocol_breach")
+        assert "no usable verdict" in (pending.body or "")
         # The correction rides its own inbox section, never the answer.
-        assert len(implementation_reviewer.sent_corrections) == 2
-        assert "no usable verdict" in (implementation_reviewer.sent_corrections[1] or "")
-        assert implementation_reviewer.sent_corrections[0] is None
+        _assert_corrected_once(implementation_reviewer, "no usable verdict")
 
 
 async def test_a_correction_round_repairs_a_breach_in_session(
@@ -4068,11 +3034,6 @@ async def test_a_correction_round_repairs_a_breach_in_session(
     second send routes the run exactly as if the first line had been
     well-formed. No escalation, nothing counted.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
-
     class FlakyOrchestrator(FakeOrchestratorAgent):
         """A relay whose first line is unshaped and whose second is valid."""
 
@@ -4088,20 +3049,11 @@ async def test_a_correction_round_repairs_a_breach_in_session(
 
     orchestrator = FlakyOrchestrator(settings)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            FakeAgent(settings, ask=False),
-            checkpointer,
-            orchestrator=orchestrator,
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
+    agent = FakeAgent(settings, ask=False)
 
+    async with _started(
+        settings, agent, orchestrator=orchestrator
+    ) as (store, runner, run):
         # The correction answered the breach: no interrupt exists, the run
         # ran on through the whole relay chain, and the first round's task
         # context reached the correction round.
@@ -4110,10 +3062,7 @@ async def test_a_correction_round_repairs_a_breach_in_session(
         assert "no usable delegate decision" in (orchestrator.sent_corrections[1] or "")
         assert orchestrator.sent_corrections[0] is None
         assert orchestrator.sent_tasks[0] == orchestrator.sent_tasks[1]
-        snapshot = await runner.graph.aget_state(
-            {"configurable": {"thread_id": run.id}}
-        )
-        assert (snapshot.values or {}).get("protocol_breach") is None
+        assert (await _state(runner, run.id)).get("protocol_breach") is None
         order = _phase_order(await store.list_events(run.id))
         assert "escalation" not in order
         assert order[0] == "prepare"
@@ -4129,47 +3078,17 @@ async def test_a_protocol_breach_escalation_continue_is_surgical(
     a role that breaches again re-escalates with nothing counted. Cancel
     ends the run as cancelled, never failed.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
+    implementation_reviewer = _VerdictlessReviewer(settings)
+    agent = FakeAgent(settings, ask=False)
 
-    class VerdictlessReviewer(FakeImplementationReviewerAgent):
-        """An implementation reviewer that never produces the protocol's verdict."""
-
-        async def send(self, *, request, emit):  # noqa: ARG002
-            inp = request.for_role(self.agent)
-            self.sent_answers.append(inp.answer)
-            self.sent_corrections.append(inp.correction)
-            return malformed_result(
-                {"agent": "implementation_reviewer"}, agent=AgentRole.IMPLEMENTATION_REVIEWER, summary="I read the change."
-            )
-
-    implementation_reviewer = VerdictlessReviewer(settings)
-
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            FakeAgent(settings, ask=False),
-            checkpointer,
-            implementation_reviewer=implementation_reviewer,
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload["origin"] == "protocol_breach"
-        assert pending[0].payload.get("prompt") is True
-        snapshot = await runner.graph.aget_state(
-            {"configurable": {"thread_id": run.id}}
-        )
-        assert (snapshot.values or {}).get("protocol_breach") is not None
-        assert (snapshot.values or {}).get("attempts", 0) == 0
+    async with _started(
+        settings, agent, implementation_reviewer=implementation_reviewer
+    ) as (store, runner, run):
+        pending = await _escalation(store, run.id, "protocol_breach")
+        assert pending.payload.get("prompt") is True
+        values = await _state(runner, run.id)
+        assert values.get("protocol_breach") is not None
+        assert values.get("attempts", 0) == 0
 
         # Continue with a note: only the flag clears, the note reaches the
         # implementation reviewer's next round — and rides along inside the correction
@@ -4177,42 +3096,33 @@ async def test_a_protocol_breach_escalation_continue_is_surgical(
         # the implementation reviewer breaches again, right back to the human, still with
         # nothing counted.
         note = "Approve only if the diff matches the task; otherwise reject."
-        await store.answer_interrupt(run.id, pending[0].id, "Continue", prompt=note)
+        await store.answer_interrupt(run.id, pending.id, "Continue", prompt=note)
         rounds_before = len(implementation_reviewer.sent_answers)
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
+        await _execute_next(store, runner)
 
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert [item.kind.value for item in pending] == ["escalation"]
-        assert pending[0].payload["origin"] == "protocol_breach"
-        resumed_answers = implementation_reviewer.sent_answers[rounds_before:]
-        assert len(resumed_answers) == 2
-        assert note in (resumed_answers[0] or "")
-        assert note in (resumed_answers[1] or "")
-        resumed_corrections = implementation_reviewer.sent_corrections[rounds_before:]
-        # The note keeps riding the answer while the breach text rides the
-        # correction section of the same inbox — the human's guidance is
-        # never replaced by the factory's.
-        assert len(resumed_corrections) == 2
-        assert "no usable verdict" in (resumed_corrections[1] or "")
-        assert resumed_corrections[0] is None
-        assert all(note not in (answer or "") for answer in implementation_reviewer.sent_answers[:rounds_before])
-        snapshot = await runner.graph.aget_state(
-            {"configurable": {"thread_id": run.id}}
-        )
-        assert (snapshot.values or {}).get("attempts", 0) == 0
+        await _escalation(store, run.id, "protocol_breach")
+        _assert_note_survived_correction(implementation_reviewer, note, rounds_before)
+        assert (await _state(runner, run.id)).get("attempts", 0) == 0
         order = _phase_order(await store.list_events(run.id))
         assert order[-1] == "escalation"
         assert order[-2] == "implementation_reviewer"
 
-        await store.answer_interrupt(run.id, pending[0].id, "Cancel")
-        resumed = await store.claim_next()
-        assert resumed is not None
-        await runner.execute(resumed)
-        cancelled = await store.get_run(run.id)
-        assert cancelled is not None
-        assert cancelled.status is RunStatus.CANCELLED
+        await _cancel(store, runner, run.id)
+
+
+def _assert_note_survived_correction(reviewer, note: str, rounds_before: int) -> None:
+    resumed_answers = reviewer.sent_answers[rounds_before:]
+    assert len(resumed_answers) == 2
+    assert note in (resumed_answers[0] or "")
+    assert note in (resumed_answers[1] or "")
+    resumed_corrections = reviewer.sent_corrections[rounds_before:]
+    # The note keeps riding the answer while the breach text rides the
+    # correction section of the same inbox — the human's guidance is
+    # never replaced by the factory's.
+    assert len(resumed_corrections) == 2
+    assert "no usable verdict" in (resumed_corrections[1] or "")
+    assert resumed_corrections[0] is None
+    assert all(note not in (answer or "") for answer in reviewer.sent_answers[:rounds_before])
 
 
 async def test_an_implementation_reviewer_question_returns_to_its_asker(settings: Settings) -> None:
@@ -4224,10 +3134,6 @@ async def test_an_implementation_reviewer_question_returns_to_its_asker(settings
     section exists, the failure count stands still, and the second round
     judges with the answer in context before approving.
     """
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     agent = FakeAgent(settings, ask=False)
     implementation_reviewer = FakeImplementationReviewerAgent(settings, ask=True)
     answer = (
@@ -4235,48 +3141,26 @@ async def test_an_implementation_reviewer_question_returns_to_its_asker(settings
         "the run's diff alone."
     )
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings, store, recorder, agent, checkpointer, implementation_reviewer=implementation_reviewer
-        )
-        run = await store.create_run(RunCreate(task="Add a health check endpoint"))
-        claimed = await store.claim_next()
-        assert claimed is not None
-        await runner.execute(claimed)
-
-        paused = await store.get_run(run.id)
-        assert paused is not None
-        assert paused.status is RunStatus.NEEDS_INPUT
-
-        pending = await store.list_interrupts(run.id, InterruptStatus.PENDING)
-        assert len(pending) == 1
-        assert pending[0].kind.value == "clarify"
+    async with _paused(
+        settings, agent, implementation_reviewer=implementation_reviewer
+    ) as (store, runner, run):
         # The clarify payload routes the answer: who asked, and which node
         # the answer returns to.
-        assert pending[0].payload["agent"] == "implementation_reviewer"
-        assert pending[0].payload["return_to"] == "implementation_reviewer"
+        pending = await _clarify(store, run.id, "implementation_reviewer")
 
         # Asking counted as nothing: no verdict, no feedback, no failed
         # round — the keys the rejection would have written were never
         # written at all.
-        values = (
-            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
-        ).values
+        values = await _state(runner, run.id)
         assert values["question_agent"] == "implementation_reviewer"
         assert values.get("attempts", 0) == 0
         assert values.get("review_feedback") is None
         assert values.get("delegate") is None
 
-        await store.answer_interrupt(run.id, pending[0].id, answer)
+        await store.answer_interrupt(run.id, pending.id, answer)
+        assert (await _execute_next(store, runner)).resume is True
 
-        resumed = await store.claim_next()
-        assert resumed is not None
-        assert resumed.resume is True
-        await runner.execute(resumed)
-
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
 
         # The answer returned to the implementation reviewer's own session: the same fake
         # session judged twice, the second round with the answer in it,
@@ -4288,9 +3172,7 @@ async def test_an_implementation_reviewer_question_returns_to_its_asker(settings
         order = _phase_order(await store.list_events(run.id))
         assert order.count("implementation_reviewer") == 2
         assert order[-1] == "done"
-        values = (
-            await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
-        ).values
+        values = await _state(runner, run.id)
         assert values["review_approved"] is True
         assert values.get("attempts", 0) == 0
 
@@ -4300,10 +3182,6 @@ async def test_the_implementation_reviewer_sees_what_the_human_answered_every_ag
 ) -> None:
     """Every answer reaches the implementation reviewer: each agent's, and escalation notes."""
     settings = settings.model_copy(update={"attempts": 1})
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     implementation_reviewer = FakeImplementationReviewerAgent(
         settings,
         script=[
@@ -4312,17 +3190,15 @@ async def test_the_implementation_reviewer_sees_what_the_human_answered_every_ag
         ],
     )
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            FakeAgent(settings, ask=True),
-            checkpointer,
-            orchestrator=FakeOrchestratorAgent(settings, ask=True),
-            tester=FakeTesterAgent(settings, ask=True),
-            implementation_reviewer=implementation_reviewer,
-        )
+    store = await new_store(settings)
+    async with _graph(
+        settings,
+        store,
+        FakeAgent(settings, ask=True),
+        orchestrator=FakeOrchestratorAgent(settings, ask=True),
+        tester=FakeTesterAgent(settings, ask=True),
+        implementation_reviewer=implementation_reviewer,
+    ) as runner:
         run = await store.create_run(RunCreate(task="Add a health check endpoint"))
         expected = []
         while claimed := await store.claim_next():
@@ -4337,9 +3213,7 @@ async def test_the_implementation_reviewer_sees_what_the_human_answered_every_ag
                     await store.answer_interrupt(run.id, item.id, answer)
                 expected.append((asker, item.body, answer))
 
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
 
     seen = [
         [(item.asker, item.question, item.answer) for item in answers]

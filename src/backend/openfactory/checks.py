@@ -47,7 +47,8 @@ import re
 import shutil
 import tomllib
 import uuid
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
@@ -114,18 +115,22 @@ class GateOutcome:
         return report
 
 
+@dataclass
+class GateOptions:
+    """The keyword options of `GateRunner.run`."""
+
+    run_id: str
+    emit: Callable
+    setup_command: str = ""
+
+
 class GateRunner(Protocol):
     async def run(
-        self,
-        workspace: Path,
-        checks: list[CheckSpec],
-        *,
-        run_id: str,
-        emit,
-        setup_command: str = "",
+        self, workspace: Path, checks: list[CheckSpec], **options
     ) -> GateOutcome:
         """Run every check; collect per-check results without early exit.
 
+        Keyword options: `run_id`, `emit`, and `setup_command` (default "").
         The project's tools are installed first, then `setup_command` (when
         set) runs once. When either fails, no check runs.
         """
@@ -199,6 +204,18 @@ def resolve_checks(
 # 125 is how Docker says that it could not start a container. A check can end
 # with it too, when it uses Docker itself, and must not be mistaken for that.
 _RUN_CHECK = 'mise exec -- bash -c "$1"; code=$?; exit $((code == 125 ? 1 : code))'
+
+
+@dataclass
+class _Round(GateOptions):
+    """One gate round: its options, and what running it has established."""
+
+    directory: Path = Path()
+    image: str = ""
+    env: dict[str, str] = field(default_factory=dict)
+    # The step whose indicator is still spinning.
+    running: str | None = "tools"
+    results: list[CheckResult] = field(default_factory=list)
 
 
 class DockerGate:
@@ -276,66 +293,63 @@ class DockerGate:
             pass
 
     async def run(
-        self,
-        workspace: Path,
-        checks: list[CheckSpec],
-        *,
-        run_id: str,
-        emit,
-        setup_command: str = "",
+        self, workspace: Path, checks: list[CheckSpec], **options
     ) -> GateOutcome:
-        results: list[CheckResult] = []
-        round_dir = await self._stage_round(workspace, run_id)
+        round_ = _Round(**options)
+        round_.directory = await self._stage_round(workspace, round_.run_id)
         dind = None
-        docker_env: dict[str, str] = {}
-        # The step whose indicator is still spinning.
-        running: str | None = "tools"
         try:
-            image = await self._install_tools(round_dir, run_id, emit)
-            running = None
+            round_.image = await self._install_tools(
+                round_.directory, round_.run_id, round_.emit
+            )
+            round_.running = None
             if self.settings.checks_dind:
                 # One nested daemon per round: e2e suites get a real Docker
                 # without the gate ever touching the host daemon.
-                dind = self._dind_factory(self.settings, run_id, data_dir=round_dir / "docker")
-                docker_env["DOCKER_HOST"] = await dind.start()
-            if setup_command:
-                # Once per round, apart from the checks, so that setup noise
-                # never mixes into their output.
-                running = "setup"
-                await self._emit_state(emit, "setup", "running", command=setup_command)
-                setup = CheckSpec(name="setup", command=setup_command)
-                result = await self._run_one(round_dir, setup, run_id, image, docker_env)
-                await self._emit_output(emit, result, 20)
-                await self._emit_state(emit, "setup", "passed" if result.passed else "failed")
-                running = None
-                if not result.passed:
-                    return GateOutcome(results=[result])
-
-            for check in checks:
-                running = check.name
-                await self._emit_state(emit, check.name, "running", command=check.command)
-                result = await self._run_one(round_dir, check, run_id, image, docker_env)
-                await self._emit_output(emit, result, 40)
-                await self._emit_state(emit, check.name, "passed" if result.passed else "failed")
-                running = None
-                results.append(result)
-            return GateOutcome(results=results)
+                dind = self._dind_factory(
+                    self.settings, round_.run_id, data_dir=round_.directory / "docker"
+                )
+                round_.env["DOCKER_HOST"] = await dind.start()
+            return await self._run_steps(round_, checks)
         except ToolsError as exc:
             failure = CheckResult("tools", "install-tools", passed=False, output=str(exc))
-            await self._emit_output(emit, failure, 40)
-            await self._emit_state(emit, "tools", "failed")
+            await self._emit_failure(round_, failure, "tools")
             return GateOutcome(results=[failure])
         except SandboxError as exc:
             failure = CheckResult("docker", "docker", passed=False, output=str(exc))
-            await self._emit_output(emit, failure, 40)
-            await self._emit_state(emit, running or "docker", "failed")
-            return GateOutcome(results=[*results, failure], unavailable=True)
+            await self._emit_failure(round_, failure, round_.running or "docker")
+            return GateOutcome(results=[*round_.results, failure], unavailable=True)
         finally:
             # Every path — passed, failed, sandbox error, container timeout —
             # ends here; a crashed backend is covered by the boot sweep.
             if dind is not None:
                 await dind.stop()
-            await self._remove_round(round_dir)
+            await self._remove_round(round_.directory)
+
+    async def _run_steps(self, round_: _Round, checks: list[CheckSpec]) -> GateOutcome:
+        if round_.setup_command:
+            # Once per round, apart from the checks, so that setup noise
+            # never mixes into their output.
+            setup = CheckSpec(name="setup", command=round_.setup_command)
+            result = await self._run_step(round_, setup, 20)
+            if not result.passed:
+                return GateOutcome(results=[result])
+        for check in checks:
+            round_.results.append(await self._run_step(round_, check, 40))
+        return GateOutcome(results=round_.results)
+
+    async def _run_step(self, round_: _Round, check: CheckSpec, lines: int) -> CheckResult:
+        round_.running = check.name
+        await self._emit_state(round_.emit, check.name, "running", command=check.command)
+        result = await self._run_one(round_, check)
+        await self._emit_output(round_.emit, result, lines)
+        await self._emit_state(round_.emit, check.name, "passed" if result.passed else "failed")
+        round_.running = None
+        return result
+
+    async def _emit_failure(self, round_: _Round, failure: CheckResult, step: str) -> None:
+        await self._emit_output(round_.emit, failure, 40)
+        await self._emit_state(round_.emit, step, "failed")
 
     async def _install_tools(self, round_dir: Path, run_id: str, emit) -> str:
         """The image this round runs in, with the project's tools."""
@@ -369,14 +383,8 @@ class DockerGate:
         for line in result.output.splitlines()[-lines:]:
             await emit("log", line, {"stream": "checks", "kind": "output", "check": result.name})
 
-    async def _run_one(
-        self,
-        round_dir: Path,
-        check: CheckSpec,
-        run_id: str,
-        image: str,
-        extra_env: dict[str, str],
-    ) -> CheckResult:
+    async def _run_one(self, round_: _Round, check: CheckSpec) -> CheckResult:
+        round_dir, run_id = round_.directory, round_.run_id
         command = ["bash", "-c", _RUN_CHECK, "check", check.command]
         name = re.sub(r"[^a-zA-Z0-9_.-]", "-", f"openfactory-gate-{run_id}-{check.name}")
         name = f"{name[:52]}-{uuid.uuid4().hex[:8]}"
@@ -386,11 +394,11 @@ class DockerGate:
                 command,
                 run_id=run_id,
                 role="checks",
-                image=image,
+                image=round_.image,
                 labels={"openfactory.role": "gate"},
                 name=name,
                 volumes=[(str(self.settings.host_path_for(round_dir / "home")), "/home/agent")],
-                extra_env=extra_env,
+                extra_env=round_.env,
             )
         except SandboxTimeout as exc:
             return CheckResult(check.name, check.command, passed=False, output=str(exc))

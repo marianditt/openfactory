@@ -2,39 +2,21 @@
 
 import json
 import re
-from pathlib import Path
 
 import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from support import graph_runner, new_plan_run, pending_interrupts, register_fakes
 
 from openfactory.agents.base import AgentRole
 from openfactory.agents.protocol import parse_result
 from openfactory.automation.plan import PLAN_FILE, PLAN_REVISE
 from openfactory.automation.runner import GraphRunner
 from openfactory.config import Settings
-from openfactory.connectors.issues import register_issue_tracker
-from openfactory.connectors.repos import register_repo_provider
-from openfactory.events import EventBus, EventRecorder
-from openfactory.models import (
-    InterruptKind,
-    InterruptStatus,
-    RunCreate,
-    RunStatus,
-    RunWorkflow,
-)
+from openfactory.models import InterruptKind, RunStatus
 from openfactory.store import Store
-from openfactory.testing import (
-    FakeAgent,
-    FakeIssueTracker,
-    FakePlannerAgent,
-    FakePlanReviewerAgent,
-    FixtureRepoProvider,
-)
+from openfactory.testing import FakeIssueTracker, FakePlannerAgent, FakePlanReviewerAgent
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-
-register_repo_provider("fixture", FixtureRepoProvider)
-register_issue_tracker("fake", FakeIssueTracker)
+register_fakes()
 
 APPROVE = {"approved": True}
 FEEDBACK = "Name the error behaviour of describe() before this plan is ready."
@@ -66,18 +48,8 @@ THREE = (_item(0), _item(1), _item(2))
 
 
 @pytest.fixture
-def settings(tmp_path: Path) -> Settings:
-    settings = Settings(
-        _env_file=None,
-        db_path=tmp_path / "openfactory.db",
-        checkpoints_path=tmp_path / "checkpoints.db",
-        workspaces_dir=tmp_path / "workspaces",
-        mirrors_dir=tmp_path / "mirrors",
-        fixture_repo=REPO_ROOT / "fixtures" / "demo-repo",
-        repo_connector="fixture",
-        issue_tracker="fake",
-        testing=True,
-    )
+def settings(demo_settings) -> Settings:
+    settings = demo_settings(repo_connector="fixture", issue_tracker="fake")
     settings.ensure_dirs()
     return settings
 
@@ -150,20 +122,12 @@ def _proposal(*items: dict[str, str], plan: str = PLAN) -> dict:
 
 
 def _runner(settings, store, checkpointer, planner, implementation_reviewer) -> GraphRunner:
-    return GraphRunner(
+    return graph_runner(
         settings,
         store,
-        EventRecorder(store, EventBus()),
-        FakeAgent(settings),
         checkpointer,
         planner=planner,
         plan_reviewer=implementation_reviewer,
-    )
-
-
-async def _new_run(store: Store):
-    return await store.create_run(
-        RunCreate(task="A reporting feature", workflow=RunWorkflow.PLAN)
     )
 
 
@@ -172,7 +136,7 @@ async def _proceed(store: Store, runner: GraphRunner, run_id: str):
     claimed = await store.claim_next()
     assert claimed is not None, "the run is not queued to continue"
     await runner.execute(claimed)
-    pending = await store.list_interrupts(run_id, InterruptStatus.PENDING)
+    pending = await pending_interrupts(store, run_id)
     assert len(pending) <= 1
     return pending[0] if pending else None
 
@@ -180,6 +144,13 @@ async def _proceed(store: Store, runner: GraphRunner, run_id: str):
 async def _answer(store, runner, run_id: str, interrupt, response: str):
     await store.answer_interrupt(run_id, interrupt.id, response)
     return await _proceed(store, runner, run_id)
+
+
+async def _first_pause(settings, store, checkpointer, planner, reviewer):
+    """Start a plan run and execute it up to its first pause."""
+    runner = _runner(settings, store, checkpointer, planner, reviewer)
+    run = await new_plan_run(store)
+    return await _proceed(store, runner, run.id)
 
 
 def _section(body: str, heading: str) -> str:
@@ -203,7 +174,7 @@ async def _file(settings, store, checkpointer, proposal: dict):
         RecordingPlanner(settings, proposal),
         PlanReviewer(settings),
     )
-    run = await _new_run(store)
+    run = await new_plan_run(store)
     confirm = await _proceed(store, runner, run.id)
     assert confirm is not None and confirm.kind is InterruptKind.PLAN_CONFIRM
     assert await _answer(store, runner, run.id, confirm, PLAN_FILE) is None
@@ -222,7 +193,7 @@ async def test_a_rejected_proposal_never_reaches_the_human(
     runner = _runner(
         settings, store, checkpointer, RecordingPlanner(settings), implementation_reviewer
     )
-    run = await _new_run(store)
+    run = await new_plan_run(store)
 
     pause = await _proceed(store, runner, run.id)
 
@@ -236,10 +207,8 @@ async def test_an_approved_proposal_reaches_the_human(
 ) -> None:
     planner = RecordingPlanner(settings)
     implementation_reviewer = PlanReviewer(settings, APPROVE)
-    runner = _runner(settings, store, checkpointer, planner, implementation_reviewer)
-    run = await _new_run(store)
 
-    pause = await _proceed(store, runner, run.id)
+    pause = await _first_pause(settings, store, checkpointer, planner, implementation_reviewer)
 
     assert len(implementation_reviewer.corrections) == 1
     assert len(planner.answers) == 1
@@ -251,10 +220,8 @@ async def test_a_rejection_returns_to_the_planner_with_the_feedback(
 ) -> None:
     planner = RecordingPlanner(settings)
     implementation_reviewer = PlanReviewer(settings, REJECT, APPROVE)
-    runner = _runner(settings, store, checkpointer, planner, implementation_reviewer)
-    run = await _new_run(store)
 
-    pause = await _proceed(store, runner, run.id)
+    pause = await _first_pause(settings, store, checkpointer, planner, implementation_reviewer)
 
     assert len(implementation_reviewer.corrections) == 2
     assert len(planner.feedback) == 2
@@ -274,10 +241,8 @@ async def test_a_rejection_without_feedback_is_a_protocol_breach(
 ) -> None:
     planner = RecordingPlanner(settings)
     implementation_reviewer = PlanReviewer(settings, verdict)
-    runner = _runner(settings, store, checkpointer, planner, implementation_reviewer)
-    run = await _new_run(store)
 
-    pause = await _proceed(store, runner, run.id)
+    pause = await _first_pause(settings, store, checkpointer, planner, implementation_reviewer)
 
     assert pause is not None and pause.kind.value == "escalation"
     assert pause.payload["origin"] == "protocol_breach"
@@ -315,7 +280,7 @@ async def test_the_rejection_limit_escalates_to_the_human(
         ],
     )
     runner = _runner(settings, store, checkpointer, planner, implementation_reviewer)
-    run = await _new_run(store)
+    run = await new_plan_run(store)
 
     def assert_escalation(pause) -> None:
         assert pause is not None and pause.kind is InterruptKind.ESCALATION
@@ -357,7 +322,7 @@ async def test_only_the_file_choice_files_and_refining_returns_to_the_planner(
     planner = RecordingPlanner(settings)
     implementation_reviewer = PlanReviewer(settings)
     runner = _runner(settings, store, checkpointer, planner, implementation_reviewer)
-    run = await _new_run(store)
+    run = await new_plan_run(store)
 
     confirm = await _proceed(store, runner, run.id)
     assert confirm.kind is InterruptKind.PLAN_CONFIRM
@@ -478,7 +443,7 @@ async def test_an_item_without_acceptance_criteria_is_not_filed(
         RecordingPlanner(settings, _proposal(_item(0), bare)),
         PlanReviewer(settings),
     )
-    run = await _new_run(store)
+    run = await new_plan_run(store)
 
     pause = await _proceed(store, runner, run.id)
     if contribution:
@@ -505,7 +470,7 @@ async def test_filing_runs_once_across_a_restart_and_a_redelivery(
     planner = RecordingPlanner(settings)
     implementation_reviewer = PlanReviewer(settings)
     first = _runner(settings, store, checkpointer, planner, implementation_reviewer)
-    run = await _new_run(store)
+    run = await new_plan_run(store)
     confirm = await _proceed(store, first, run.id)
     await store.answer_interrupt(run.id, confirm.id, PLAN_FILE)
 
@@ -537,7 +502,7 @@ async def test_one_question_per_interview_round_answered_to_the_planner(
     )
     implementation_reviewer = PlanReviewer(settings)
     runner = _runner(settings, store, checkpointer, planner, implementation_reviewer)
-    run = await _new_run(store)
+    run = await new_plan_run(store)
 
     first = await _proceed(store, runner, run.id)
     assert first.kind is InterruptKind.AGENT_QUESTION

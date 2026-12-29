@@ -9,6 +9,7 @@ format, so it holds no rule of its own.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, ClassVar, Protocol
@@ -149,8 +150,16 @@ def expand_braces(pattern: str) -> list[str]:
     globs do not, and a pattern a matcher misreads would silently deny nothing.
     """
     start = pattern.find("{")
-    if start == -1:
+    group = _brace_group(pattern, start) if start != -1 else None
+    if group is None:
         return [pattern]
+    choices, end = group
+    head, tail = pattern[:start], pattern[end + 1 :]
+    return [variant for choice in choices for variant in expand_braces(f"{head}{choice}{tail}")]
+
+
+def _brace_group(pattern: str, start: int) -> tuple[list[str], int] | None:
+    """The choices of the group opening at ``start`` and where it closes."""
     depth, begin, choices = 0, start + 1, []
     for index in range(start, len(pattern)):
         char = pattern[index]
@@ -163,10 +172,14 @@ def expand_braces(pattern: str) -> list[str]:
             depth -= 1
             if depth == 0:
                 choices.append(pattern[begin:index])
-                head, tail = pattern[:start], pattern[index + 1 :]
-                return [
-                    variant
-                    for choice in choices
-                    for variant in expand_braces(f"{head}{choice}{tail}")
-                ]
-    return [pattern]
+                return choices, index
+    return None
+
+
+def json_object(line: str) -> dict:
+    """The JSON object on a line of output; empty when there is none."""
+    try:
+        payload = json.loads(line)
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
