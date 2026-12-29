@@ -85,6 +85,38 @@ def test_parameter_limit(tmp_path: Path, count: int, measured: list) -> None:
     assert [(f.measured, f.required) for f in scan(tmp_path)] == measured
 
 
+def _statements(count: int) -> str:
+    return "".join(f"  use({1000 + i});\n" for i in range(count))
+
+
+@pytest.mark.parametrize("suffix", ["ts", "tsx"])
+@pytest.mark.parametrize(
+    "opening",
+    [
+        "function lengthy(raw: string): { rows: string }[] {\n",
+        "function lengthy() {\n  const kinds = entries.map((entry) => entry.kind);\n",
+    ],
+    ids=["object-return-type", "arrow-callback"],
+)
+def test_a_long_typescript_function_is_found_where_it_stands(
+    tmp_path: Path, suffix: str, opening: str
+) -> None:
+    _write(tmp_path, f"app.{suffix}", f"start();\n\n{opening}{_statements(60)}}}\n")
+
+    (finding,) = scan(tmp_path)
+
+    assert (finding.rule, finding.line) == ("function-length", 3)
+    assert finding.code.startswith("function lengthy(")
+
+
+@pytest.mark.parametrize("suffix", ["ts", "tsx"])
+def test_typescript_code_outside_functions_is_no_function(tmp_path: Path, suffix: str) -> None:
+    short = "function kinds() {\n  const all = entries.map((entry) => entry.kind);\n  use(all);\n}\n"
+    _write(tmp_path, f"app.{suffix}", short + _statements(60))
+
+    assert scan(tmp_path) == []
+
+
 def test_duplicated_block_of_49_tokens_passes(tmp_path: Path) -> None:
     _duplicate(tmp_path, _block(24))
 

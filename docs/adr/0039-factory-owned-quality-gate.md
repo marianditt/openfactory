@@ -31,7 +31,7 @@ loosen them.
   the gate refuses a scanner's answer that does not. The orchestrator passes the paths on unchanged.
 - **An image of its own.** `openfactory-quality` is built with the release and pinned to it. It
   uses nothing of the project's tools, setup, or checks.
-- **Pinned by checksum.** Lizard 1.17.31, jscpd 4.0.5, and every package they need are locked in
+- **Pinned by checksum.** Lizard 1.26.2, jscpd 4.0.5, and every package they need are locked in
   `src/backend/analyzers`: `requirements.txt` (SHA-256, `pip --require-hashes`) and
   `package-lock.json` (npm's SHA-512 integrity, `npm ci`). A file that does not
   match fails the image build. No package's install script runs.
@@ -57,3 +57,6 @@ loosen them.
 - An analyzer update needs new checksums, and with them network access that the agents do not have:
   `npm install --package-lock-only --ignore-scripts` in `src/backend/analyzers` writes the lock file, and
   PyPI lists the SHA-256 of each wheel. The versions in `mise.toml` follow.
+- Lizard's parsers decide what the gate can see. Version 1.17.31 lost track of functions in
+  TypeScript: it skipped some, and reported code outside functions as one at line 0. An update
+  therefore has to pass the scanner's tests, which run the real analyzers.

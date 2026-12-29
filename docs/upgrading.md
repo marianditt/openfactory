@@ -27,6 +27,20 @@ reviewer**. It sees everything you answered in the run and follows your decision
 
 - Your model choices and the history of earlier runs are kept.
 
+## To the release with Lizard 1.26.2
+
+The quality gate now reads TypeScript correctly.
+
+**What you do**
+
+- Nothing to set up. `openfactory up` pulls the new `openfactory-quality` image.
+
+**What changes**
+
+- Findings at line 0, which named no function and could not be fixed, are gone.
+- The next run on a TypeScript project may report long or complex functions that the gate missed
+  before, also in code the run did not touch.
+
 ## To the release with the quality gate
 
 Every run now checks the whole project for complexity and duplication, between the checks and the
@@ -45,7 +59,7 @@ tests. See [ADR 0039](adr/0039-factory-owned-quality-gate.md).
 - The limits cannot be configured, and analyzer files or comments in the project have no effect.
 - Projects without checks are now rebased before review too.
 - The cockpit offers the full quality report as a download.
-- Analyzer versions (Lizard 1.17.31, jscpd 4.0.5) change only through a release.
+- Analyzer versions change only through a release.
 
 ## To the release with project tools
 

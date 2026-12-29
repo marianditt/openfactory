@@ -7,5 +7,5 @@ pnpm = "12.8.2"
 python = "3.13"
 uv = "0.14"
 # The quality gate's analyzers, at the versions of src/backend/analyzers.
-"pipx:lizard" = "1.17.31"
+"pipx:lizard" = "1.26.2"
 "npm:jscpd" = "4.0.5"
