@@ -15,16 +15,6 @@ from openfactory.harnesses.base import ACCOUNT, SCOPE_FILE, Access, Harness, exp
 WRITER = Access(writes=True, hidden=("tests/**", "**/*.test.{ts,tsx}"), memory="run/memory.md")
 READER = Access(writes=False, hidden=(), memory="run/memory.md")
 
-LIMITS = {
-    "opencode": (
-        '{"type":"error","error":{"type":"provider.free-limit","message":"Free usage exceeded",'
-        '"status":429,"retryAfterMs":3600000}}'
-    ),
-    "claude-code": (
-        '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":'
-        f"{(datetime.now(UTC) + timedelta(hours=1)).timestamp()}}}}}"
-    ),
-}
 SIGNED_OUT = {
     "opencode": '{"type":"error","error":{"type":"provider.auth","message":"no","status":401}}',
     "claude-code": '{"type":"assistant","error":"authentication_failed","message":{"content":[]}}',
@@ -33,6 +23,20 @@ ANSWERS = {
     "opencode": '{"type":"text","part":{"type":"text","text":"Hello"}}',
     "claude-code": '{"type":"assistant","message":{"content":[{"type":"text","text":"Hello"}]}}',
 }
+
+
+def _used_up(name: str) -> str:
+    """What the program prints when its allowance is used up for one more hour."""
+    if name == "opencode":
+        return (
+            '{"type":"error","error":{"type":"provider.free-limit","message":"Free usage exceeded",'
+            '"status":429,"retryAfterMs":3600000}}'
+        )
+    resets_at = (datetime.now(UTC) + timedelta(hours=1)).timestamp()
+    return (
+        '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected",'
+        f'"resetsAt":{resets_at}}}}}'
+    )
 
 
 @pytest.fixture(params=sorted(HARNESSES))
@@ -46,7 +50,7 @@ def test_an_answer_is_read_as_text(harness: Harness) -> None:
 
 
 def test_a_used_up_allowance_is_a_limit_with_its_end(harness: Harness) -> None:
-    limit = harness.read(LIMITS[harness.name]).limit
+    limit = harness.read(_used_up(harness.name)).limit
     assert limit is not None
     assert limit.resets_at is not None
     assert timedelta(minutes=59) < limit.resets_at - datetime.now(UTC) <= timedelta(hours=1)
