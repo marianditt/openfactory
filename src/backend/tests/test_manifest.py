@@ -94,7 +94,7 @@ def test_agent_entries_roundtrip_and_backfill_every_agent(tmp_path: Path) -> Non
         "plan_reviewer",
         "orchestrator",
         "tester",
-        "reviewer",
+        "implementation_reviewer",
     }
     manifest = Manifest()
     assert set(manifest.agents) == every_agent

@@ -148,7 +148,7 @@ describe("PhaseGraph", () => {
       "Checks",
       "Escalate",
       "Tests",
-      "Reviewer",
+      "Implementation reviewer",
       "Publish",
       "Your review",
       "Merge",
@@ -170,7 +170,7 @@ describe("PhaseGraph", () => {
       "Prepare",
       "Interview",
       "Clarify",
-      "Plan review",
+      "Plan reviewer",
       "Escalation",
       "Confirm",
       "File",
@@ -179,7 +179,7 @@ describe("PhaseGraph", () => {
     // the interview is the focused phase: open, with its transitions
     expect(screen.getByRole("button", { name: /^Interview — running/ }).getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByText("the planner refines the idea with you")).toBeTruthy();
-    expect(screen.getByText("plan proposed → Plan review")).toBeTruthy();
+    expect(screen.getByText("plan proposed → Plan reviewer")).toBeTruthy();
     expect(screen.getByText("planner asks → Clarify")).toBeTruthy();
   });
 
@@ -312,7 +312,7 @@ describe("PhaseGraph", () => {
     expect(screen.queryByText("answered → the implementer → Implementer")).toBeNull();
   });
 
-  it("parks a reviewer's question with the answer returning to the Reviewer", () => {
+  it("parks a reviewer's question with the answer returning to the implementation reviewer", () => {
     renderGraph(
       [
         ...walkToCode(),
@@ -324,13 +324,13 @@ describe("PhaseGraph", () => {
         finished("checks", "Checks passed", { passed: true }),
         started("tests", "Running tests checks (3)"),
         finished("tests", "Tests passed", { passed: true }),
-        started("reviewer", "Agent review"),
+        started("implementation_reviewer", "Agent review"),
         anEvent("interrupt.created", "Should the verdict weigh the fixture's own tests?", {
           interrupt: {
             id: "int_6",
             kind: "clarify",
-            title: "The reviewer needs a clarification",
-            payload: { agent: "reviewer", return_to: "reviewer" },
+            title: "The implementation reviewer needs a clarification",
+            payload: { agent: "implementation_reviewer", return_to: "implementation_reviewer" },
           },
         }),
       ],
@@ -342,14 +342,14 @@ describe("PhaseGraph", () => {
     ).toBe("true");
     // the review round stays open while the human answers — asking is not
     // a verdict, so the run parks mid-judgment, never past it.
-    expect(screen.getByRole("button", { name: /^Reviewer — running/ })).toBeTruthy();
-    // the answer resumes the reviewer's own session at Agent Review — the
+    expect(screen.getByRole("button", { name: /^Implementation reviewer — running/ })).toBeTruthy();
+    // the answer resumes the implementation reviewer's own session at Agent Review — the
     // only return edge the card discloses.
-    expect(screen.getByText("answered → the reviewer → Reviewer")).toBeTruthy();
+    expect(screen.getByText("answered → the implementation reviewer → Implementation reviewer")).toBeTruthy();
     expect(screen.queryByText("answered → the implementer → Implementer")).toBeNull();
   });
 
-  it("walks a reviewer rejection back into the relay", () => {
+  it("walks an implementation reviewer rejection back into the relay", () => {
     renderGraph([
       ...walkToCode(),
       ...routedToCommit(),
@@ -360,8 +360,8 @@ describe("PhaseGraph", () => {
       finished("checks", "Checks passed", { passed: true }),
       started("tests", "Running tests checks (3)"),
       finished("tests", "Tests passed", { passed: true }),
-      started("reviewer", "Agent review"),
-      finished("reviewer", "Rejected — routing the round", {
+      started("implementation_reviewer", "Agent review"),
+      finished("implementation_reviewer", "Rejected — routing the round", {
         approved: false,
       }),
       started("orchestrator", "Routing the round"),
@@ -372,7 +372,7 @@ describe("PhaseGraph", () => {
     expect(screen.getByRole("button", { name: /^Orchestrator — running/ })).toBeTruthy();
     expect(screen.getByText("running — round 4 · Routing the round")).toBeTruthy();
     // the verdict is spent, its card holds the rejection
-    fireEvent.click(screen.getByRole("button", { name: /^Reviewer — done/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Implementation reviewer — done/ }));
     expect(screen.getByText("Agent review → Rejected — routing the round")).toBeTruthy();
     // the transitions name the relay the verdict can still re-enter
     expect(screen.getByText("approved → Publish")).toBeTruthy();
@@ -442,7 +442,7 @@ describe("PhaseGraph", () => {
     expect(screen.getByRole("button", { name: /^Checks — failed/ })).toBeTruthy();
   });
 
-  it("parks a reviewer escalation on the escalate card with the rejection kept", () => {
+  it("parks an implementation reviewer escalation on the escalate card with the rejection kept", () => {
     renderGraph(
       [
         ...walkToCode(),
@@ -454,33 +454,33 @@ describe("PhaseGraph", () => {
         finished("checks", "Checks passed", { passed: true }),
         started("tests", "Running tests checks (3)"),
         finished("tests", "Tests passed", { passed: true }),
-        started("reviewer", "Agent review"),
-        finished("reviewer", "Rejected — routing the round", {
+        started("implementation_reviewer", "Agent review"),
+        finished("implementation_reviewer", "Rejected — routing the round", {
           approved: false,
         }),
         started("escalation", "Waiting for a decision"),
-        anEvent("interrupt.created", "The reviewer rejected the change 3 time(s)", {
+        anEvent("interrupt.created", "The implementation reviewer rejected the change 3 time(s)", {
           interrupt: {
             id: "int_3",
             kind: "escalation",
-            payload: { origin: "reviewer", choices: ["Continue", "Cancel"] },
+            payload: { origin: "implementation_reviewer", choices: ["Continue", "Cancel"] },
           },
         }),
       ],
       aRun({ status: "needs_input" }),
     );
 
-    // the decision parks on the escalate card, not the reviewer's own —
+    // the decision parks on the escalate card, not the implementation reviewer's own —
     // an escalation is the whole run's pause, never one role's session.
     expect(
       screen.getByRole("button", { name: /^Escalate — waiting/ }).getAttribute("aria-expanded"),
     ).toBe("true");
     expect(
-      screen.getByText("The reviewer rejected the change 3 time(s)"),
+      screen.getByText("The implementation reviewer rejected the change 3 time(s)"),
     ).toBeTruthy();
-    // the reviewer's card keeps its own verdict, not the pause that
+    // the implementation reviewer's card keeps its own verdict, not the pause that
     // followed it — the same state a below-threshold rejection shows.
-    const review = screen.getByRole("button", { name: /^Reviewer — done/ });
+    const review = screen.getByRole("button", { name: /^Implementation reviewer — done/ });
     fireEvent.click(review);
     expect(
       screen.getByText("Agent review → Rejected — routing the round"),
@@ -532,8 +532,8 @@ describe("PhaseGraph", () => {
         finished("checks", "Checks passed", { passed: true }),
         started("tests", "Running tests checks (3)"),
         finished("tests", "Tests passed", { passed: true }),
-        started("reviewer", "Agent review"),
-        finished("reviewer", "Approved", { approved: true }),
+        started("implementation_reviewer", "Agent review"),
+        finished("implementation_reviewer", "Approved", { approved: true }),
         started("publish", "Publishing branch"),
         finished("publish", "Pull request opened"),
         started("pr_review", "Waiting for review"),
@@ -667,9 +667,9 @@ describe("PhaseGraph", () => {
     expect(screen.getByText("conflict → route back → Orchestrator")).toBeTruthy();
     expect(screen.getByText("conflicts ×N → Escalate")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /^Reviewer — pending/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Implementation reviewer — pending/ }));
     expect(screen.getByText("approved → Publish")).toBeTruthy();
-    expect(screen.getByText("reviewer asks → Clarify")).toBeTruthy();
+    expect(screen.getByText("implementation reviewer asks → Clarify")).toBeTruthy();
     expect(screen.getByText("rejected → route back → Orchestrator")).toBeTruthy();
     expect(screen.getByText("rejected ×N → Escalate")).toBeTruthy();
     expect(screen.getByText("no pull requests → Done")).toBeTruthy();

@@ -29,7 +29,7 @@ limit again. Everything else is files:
   files. An agent never writes its own outbox.
 - ``orchestrator/peers/`` — the tester's and the implementer's own
   skills, verbatim, for the hub to read before relaying to them. The
-  reviewer is deliberately absent: how it judges is a black box in both
+  implementation reviewer is deliberately absent: how it judges is a black box in both
   directions.
 
 Privacy is structural: the dossier stays in the run's workspace, which no
@@ -64,7 +64,7 @@ from .skills import AGENT_SKILLS
 DOSSIER_DIR = ".openfactory/run"
 SKILL_FILE = ".openfactory/skill.md"
 
-# The delegates whose contracts the orchestrator relays to. The reviewer
+# The delegates whose contracts the orchestrator relays to. The implementation reviewer
 # is deliberately not among them: its judgment is a black box on purpose,
 # and nothing about how it judges crosses out to the hub.
 PEER_SKILLS = ("tester", "implementer")
@@ -258,6 +258,11 @@ def _section(title: str, body: str) -> str:
     return f"## {title}\n\n{body.strip()}\n"
 
 
+def _quote(text: str) -> str:
+    """Someone's words as a blockquote, so no heading in them opens a section."""
+    return "\n".join(f"> {line}".rstrip() for line in text.strip().splitlines())
+
+
 def _delegate_result_section(result) -> str:
     files = (
         "\n".join(f"- {path}" for path in result.changed_files)
@@ -305,7 +310,7 @@ def _orchestrator_frame(request: AgentSend) -> tuple[str, list[str]]:
         sections = [_section("Check report", request.check_report)]
     elif request.review_feedback:
         framing = (
-            "From: the reviewer's verdict. The reviewer rejected the change. "
+            "From: the implementation reviewer's verdict: the change was rejected. "
             "Decide which delegate — the tester, the implementer, or both in "
             "sequence — should address it, and write the brief for the "
             "delegate you choose now. Relay only what the chosen delegate "
@@ -336,14 +341,26 @@ def _delegate_frame(request: AgentSend) -> tuple[str, list[str]]:
     return framing, sections
 
 
-def _reviewer_frame(request: AgentSend) -> tuple[str, list[str]]:
+def _implementation_reviewer_frame(request: AgentSend) -> tuple[str, list[str]]:
     framing = (
         "From: the factory. The change as it sits — judge it against the "
-        "run's prompt, which is authoritative. No brief, gate report, or "
-        "delegate conversation accompanies this round."
+        "run's prompt as the human's answers below amend it. Both are "
+        "authoritative, and an answer outranks the prompt. No brief or gate "
+        "report accompanies this round."
+    )
+    answers = "\n\n".join(
+        f"### {number}. Asked by the {item.asker}\n\n"
+        f"{_quote(item.question)}\n\nThe human answered:\n\n{_quote(item.answer)}"
+        for number, item in enumerate(request.human_answers, start=1)
     )
     diff = (request.diff or "").strip() or "(the run changed nothing)"
-    sections = [_section("The run's diff", diff)]
+    sections = [
+        _section(
+            "What the human answered in this run",
+            answers or "(nobody has asked the human anything yet)",
+        ),
+        _section("The run's diff", diff),
+    ]
     return framing, sections
 
 
@@ -403,8 +420,8 @@ def write_inbox(
     """Render this round's inbox: the whole input, as one markdown file."""
     if role == AgentRole.ORCHESTRATOR:
         framing, sections = _orchestrator_frame(request)
-    elif role == AgentRole.REVIEWER:
-        framing, sections = _reviewer_frame(request)
+    elif role == AgentRole.IMPLEMENTATION_REVIEWER:
+        framing, sections = _implementation_reviewer_frame(request)
     elif role == AgentRole.PLANNER:
         framing, sections = _planner_frame(request)
     elif role == AgentRole.PLAN_REVIEWER:
@@ -456,7 +473,8 @@ def write_inbox(
 def frame_prompt(role: str, round_no: int) -> str:
     """The constant argv prompt: who acts, on which files, and how it ends."""
     return (
-        f"You are the OpenFactory {role}. `{SKILL_FILE}` is your contract for every round: "
+        f"You are the OpenFactory {AgentRole(role).label}. "
+        f"`{SKILL_FILE}` is your contract for every round: "
         "read it before your first action, and again whenever you no longer have it in full. "
         f"Round {round_no}: read {inbox_relpath(role, round_no)} and act on it. "
         "Make the OPENFACTORY_RESULT line your entire final message."
@@ -493,7 +511,7 @@ def _delivery_target(role: str, result: AgentResult) -> str:
         if decision.role == "commit":
             return "the factory — commit, rebase, gates, and review"
         return f"the {decision.role} — the next round's inbox"
-    if role == AgentRole.REVIEWER:
+    if role == AgentRole.IMPLEMENTATION_REVIEWER:
         if result.payload.approved:
             return "the factory — publication"
         return "the orchestrator — the next round's inbox"

@@ -71,7 +71,7 @@ task · issue · branch · sha
 [ pull request card ]                   ← implement runs: number, state, branch, merged sha, Open, Reject, Sync
 [ filed issues card ]                   ← plan runs: #number, title, plan-label chip, Open link
 [ attention card + answer form ]        ← only while pending, else omitted
-phase timeline (implement: prepare → orchestrator ⇄ {tester, implementer} → commit → rebase → checks → tests → reviewer → publish → pr_review → merge → done; plan: prepare → interview → clarify → confirm → file → done)
+phase timeline (implement: prepare → orchestrator ⇄ {tester, implementer} → commit → rebase → checks → tests → implementation_reviewer → publish → pr_review → merge → done; plan: prepare → interview → clarify → confirm → file → done)
 [ Stream | Changes ]                    ← segmented tabs
   stream: live SSE event log (filterable)
   changes: unified diff with per-file stats
@@ -145,7 +145,7 @@ Rules:
   relative timestamps.
 - `PhaseGraph` — the run pipeline as a mobile-first, single-column timeline: one
   disclosure card per phase in workflow order (implement: prepare, orchestrator, tester,
-  implementer, clarify, commit, rebase, checks, escalation, tests, reviewer, publish,
+  implementer, clarify, commit, rebase, checks, escalation, tests, implementation_reviewer, publish,
   pr_review, merge, done; plan:
   prepare, interview, clarify, confirm, file, done), each showing its icon, state
   as a visible word, and status line. The focused phase — active, waiting, or

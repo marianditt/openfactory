@@ -75,7 +75,7 @@ class InterruptStatus(StrEnum):
 
 
 # Choices offered by the implement workflow's `escalation` interrupt when an
-# automatic failure loop — a QA gate, the reviewer, recurring rebase
+# automatic failure loop — a QA gate, the implementation reviewer, recurring rebase
 # conflicts, or a relay that never commits — reaches the `OPENFACTORY_ATTEMPTS`
 # bound. The human answers with
 # one of these exact strings; the cockpit renders them as buttons and the
@@ -97,7 +97,7 @@ class EscalationOrigin(StrEnum):
     """What the human is asked to decide about.
 
     The implement workflow's escalation interrupt carries one of these as
-    `origin` — a gate's stage label, the reviewer whose rejections piled
+    `origin` — a gate's stage label, the implementation reviewer whose rejections piled
     up, the rebase whose conflicts kept recurring, or the relay that kept
     delegating without ever committing — beside that loop's failure
     feedback, so the cockpit can say what the human is deciding about. The
@@ -111,7 +111,8 @@ class EscalationOrigin(StrEnum):
     # Docker cannot run the checks: nothing in the project is at fault, so
     # the first failure escalates at once, with nothing counted.
     UNAVAILABLE = "unavailable"
-    REVIEWER = "reviewer"
+    IMPLEMENTATION_REVIEWER = "implementation_reviewer"
+    PLAN_REVIEWER = "plan_reviewer"
     CONFLICTS = "conflicts"
     # The relay's own bound: more calls to one delegate than the
     # per-role round bound (the same `OPENFACTORY_ATTEMPTS` threshold)
@@ -285,8 +286,8 @@ class PlanReviewFeedback(BaseModel):
         return stripped
 
 
-class ReviewFeedback(BaseModel):
-    """The reviewer's structured rejection: one section per delegate role.
+class ImplementationReviewFeedback(BaseModel):
+    """The implementation reviewer's structured rejection: one section per delegate role.
 
     Both sections are mandatory non-empty strings; the explicit word `none`
     is how a role with nothing to address says so. An all-`none` rejection
@@ -306,7 +307,7 @@ class ReviewFeedback(BaseModel):
         return stripped
 
     @model_validator(mode="after")
-    def at_least_one_actionable(self) -> ReviewFeedback:
+    def at_least_one_actionable(self) -> ImplementationReviewFeedback:
         if self.tester.lower() == "none" and self.implementer.lower() == "none":
             raise ValueError("at least one feedback section must be actionable")
         return self

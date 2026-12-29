@@ -82,7 +82,7 @@ def test_structural_repair_completes_a_truncated_commit_decision() -> None:
         '"version":"minor",'
         '"mr_title":"Add the quality gate between commit and review",'
         '"mr_description":"Adds an optional third QA gate (`sonar`) that runs '
-        'sonar-scanner in the existing gate sandbox before the reviewer."}}'
+        'sonar-scanner in the existing gate sandbox before the implementation reviewer."}}'
     )
     result = parse_result("Summary of the round.\n" + line, agent=AgentRole.ORCHESTRATOR)
     assert result.status == "done"
@@ -94,7 +94,7 @@ def test_structural_repair_completes_a_truncated_commit_decision() -> None:
             mr_title="Add the quality gate between commit and review",
             mr_description=(
                 "Adds an optional third QA gate (`sonar`) that runs "
-                "sonar-scanner in the existing gate sandbox before the reviewer."
+                "sonar-scanner in the existing gate sandbox before the implementation reviewer."
             ),
         ),
     )
@@ -179,7 +179,7 @@ def test_parses_the_plan_reviewer_verdict(approved: bool) -> None:
 
 def test_an_error_without_a_message_still_parses() -> None:
     """A malformed line never crashes the parse; a message is filled in."""
-    errored = parse_result('OPENFACTORY_RESULT: {"status":"error"}', agent=AgentRole.REVIEWER)
+    errored = parse_result('OPENFACTORY_RESULT: {"status":"error"}', agent=AgentRole.IMPLEMENTATION_REVIEWER)
     assert isinstance(errored, AgentFailure)
     assert errored.error == "the agent reported an error without a message"
 

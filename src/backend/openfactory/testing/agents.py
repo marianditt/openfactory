@@ -22,15 +22,16 @@ from ..agents.base import (
     ConflictReport,
     DelegateResult,
     EmitFn,
+    HumanAnswer,
 )
 from ..agents.dossier import view_listing
 from ..config import Settings
 from ..models import (
     CommitDecision,
     DelegateDecision,
+    ImplementationReviewFeedback,
     PlanItem,
     PlanProposal,
-    ReviewFeedback,
 )
 
 # Seconds between two log lines, so a demo run can be watched.
@@ -172,7 +173,7 @@ class FakeAgent:
         self.sent_feedback.append(inp.review_feedback)
         await self._log(emit, "Reading the repository and the brief…")
 
-        # Raw gate reports, conflict reports, and reviewer sections never
+        # Raw gate reports, conflict reports, and implementation reviewer sections never
         # reach this session. A conflict round arrives as a brief asking to
         # resolve the marked files in this role's view.
         assert inp.check_report is None
@@ -564,7 +565,7 @@ class FakeOrchestratorAgent:
             decision = DelegateDecision(
                 role=role,
                 brief=(
-                    "Address the reviewer's rejection in your view "
+                    "Address the implementation reviewer's rejection in your view "
                     f"({target}), preserving the original task."
                 ),
             )
@@ -759,10 +760,10 @@ DEFAULT_FAKE_FEEDBACK = {
 }
 
 
-class FakeReviewerAgent:
-    """Deterministic reviewer for the test factory.
+class FakeImplementationReviewerAgent:
+    """Deterministic implementation reviewer for the test factory.
 
-    Follows the reviewer's result protocol: optionally one question
+    Follows the implementation reviewer's result protocol: optionally one question
     while no answer has arrived, then the binary verdict. It approves by
     default; a test scripts verdicts through `script` — one step per
     send, each `{"approved": True}`, `{"approved": False, "feedback":
@@ -778,11 +779,11 @@ class FakeReviewerAgent:
         ask: bool = False,
         script: list[dict] | None = None,
         feedback: dict | None = None,
-        agent: AgentRole = AgentRole.REVIEWER,
+        agent: AgentRole = AgentRole.IMPLEMENTATION_REVIEWER,
     ) -> None:
         if not settings.testing:
             raise RuntimeError(
-                "FakeReviewerAgent belongs to the test factory; set "
+                "FakeImplementationReviewerAgent belongs to the test factory; set "
                 "Settings(testing=True) in tests instead of production "
                 "configuration."
             )
@@ -798,6 +799,7 @@ class FakeReviewerAgent:
         self.sent_corrections: list[str | None] = []
         self.sent_briefs: list[str | None] = []
         self.sent_diffs: list[str | None] = []
+        self.sent_human_answers: list[list[HumanAnswer]] = []
         self.sent_views: list[str] = []
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
@@ -816,6 +818,7 @@ class FakeReviewerAgent:
         self.sent_corrections.append(inp.correction)
         self.sent_briefs.append(inp.brief)
         self.sent_diffs.append(inp.diff)
+        self.sent_human_answers.append(inp.human_answers)
         self.sent_views.append(view_listing(inp.workspace, self.agent, inp.checks))
         await self._log(emit, "Reading the change against the authoritative prompt…")
 
@@ -844,17 +847,17 @@ class FakeReviewerAgent:
         if not step.get("approved", True):
             feedback = step.get("feedback") or self.feedback or DEFAULT_FAKE_FEEDBACK
             try:
-                sections = ReviewFeedback.model_validate(feedback)
+                sections = ImplementationReviewFeedback.model_validate(feedback)
             except ValueError:
                 # Simulate a malformed wire rejection so the review node's
                 # loud validation can be tested end to end.
                 return malformed_result(
                     {"approved": False, "feedback": feedback},
                     agent=self.agent,
-                    summary="Rejected the change with reviewer feedback",
+                    summary="Rejected the change with implementation reviewer feedback",
                 )
             await self._log(emit, "Rejecting the change with structured feedback.")
-            summary = "Rejected the change with reviewer feedback"
+            summary = "Rejected the change with implementation reviewer feedback"
             return AgentDone(
                 agent=self.agent,
                 text="Rejected the change.",

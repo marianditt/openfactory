@@ -148,7 +148,7 @@ class Settings(BaseSettings):
     checks: list[CheckSpec] = Field(default_factory=list)
     # Bound on automatic retry attempts before the human is asked to continue
     # or cancel. Every automatic loop-back counts: a failed checks gate, a
-    # failed tests gate, a reviewer rejection, or a rebase that stops with
+    # failed tests gate, an implementation reviewer rejection, or a rebase that stops with
     # conflicts N times. The same bound also limits the relay itself — more
     # than N calls to either delegate (the tester, the implementer) without
     # a commit escalates. A clarifying question never counts and never

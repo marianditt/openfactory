@@ -2,6 +2,7 @@
 
 - Status: Accepted (amended 2026-12-23 by ADR 0029: the drafter is replaced by the orchestrator)
 - Date: 2026-12-21
+- Amended by: ADR 0040 (the implementation reviewer sees the human's answers)
 
 ## Context
 

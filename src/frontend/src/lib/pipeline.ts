@@ -125,8 +125,8 @@ const IMPLEMENT: PipelineSpec = {
     },
     { id: "tests", label: "Tests", hint: "run the repository's tests" },
     {
-      id: "reviewer",
-      label: "Reviewer",
+      id: "implementation_reviewer",
+      label: "Implementation reviewer",
       hint: "reviews the change before you do",
     },
     { id: "publish", label: "Publish", hint: "open the pull request" },
@@ -152,7 +152,7 @@ const IMPLEMENT: PipelineSpec = {
     { id: "checks" },
     { id: null, side: "escalation" },
     { id: "tests" },
-    { id: "reviewer" },
+    { id: "implementation_reviewer" },
     { id: "publish" },
     { id: "pr_review" },
     { id: "merge" },
@@ -185,15 +185,15 @@ const IMPLEMENT: PipelineSpec = {
       condition: "checks pass",
     },
     {
-      id: "tests-reviewer",
+      id: "tests-implementation_reviewer",
       from: "tests",
-      to: "reviewer",
+      to: "implementation_reviewer",
       kind: "rail",
       condition: "tests pass",
     },
     {
-      id: "reviewer-publish",
-      from: "reviewer",
+      id: "implementation_reviewer-publish",
+      from: "implementation_reviewer",
       to: "publish",
       kind: "rail",
       condition: "approved",
@@ -281,18 +281,18 @@ const IMPLEMENT: PipelineSpec = {
       condition: "answered → the implementer",
     },
     {
-      id: "reviewer-clarify",
-      from: "reviewer",
+      id: "implementation_reviewer-clarify",
+      from: "implementation_reviewer",
       to: "clarify",
       kind: "curve",
-      condition: "reviewer asks",
+      condition: "implementation reviewer asks",
     },
     {
-      id: "clarify-reviewer",
+      id: "clarify-implementation_reviewer",
       from: "clarify",
-      to: "reviewer",
+      to: "implementation_reviewer",
       kind: "curve",
-      condition: "answered → the reviewer",
+      condition: "answered → the implementation reviewer",
     },
     // A conflict or failed gate reaches the orchestrator, which chooses
     // the delegate for the next round; a delegate resolving the conflict
@@ -365,8 +365,8 @@ const IMPLEMENT: PipelineSpec = {
     // failures and rebase conflicts do: every automatic loop-back counts
     // on one `attempts` counter, so one threshold bounds them all.
     {
-      id: "reviewer-escalation",
-      from: "reviewer",
+      id: "implementation_reviewer-escalation",
+      from: "implementation_reviewer",
       to: "escalation",
       kind: "curve",
       condition: "rejected ×N",
@@ -407,16 +407,16 @@ const IMPLEMENT: PipelineSpec = {
     // A rejection loops back to the orchestrator, which decides which
     // delegate — tester, implementer, or both — addresses it.
     {
-      id: "reviewer-orchestrator",
-      from: "reviewer",
+      id: "implementation_reviewer-orchestrator",
+      from: "implementation_reviewer",
       to: "orchestrator",
       kind: "curve",
       condition: "rejected → route back",
       labeled: true,
     },
     {
-      id: "reviewer-done",
-      from: "reviewer",
+      id: "implementation_reviewer-done",
+      from: "implementation_reviewer",
       to: "done",
       kind: "curve",
       condition: "no pull requests",
@@ -443,7 +443,7 @@ const PLAN: PipelineSpec = {
       label: "Clarify",
       hint: "a question or your revision notes — both return to Interview",
     },
-    { id: "plan_reviewer", label: "Plan review", hint: "checks the plan is ready" },
+    { id: "plan_reviewer", label: "Plan reviewer", hint: "checks the plan is ready" },
     { id: "escalation", label: "Escalation", hint: "you decide when the review fails" },
     { id: "confirm", label: "Confirm", hint: "you approve the plan" },
     { id: "file", label: "File", hint: "create the issues on GitHub" },

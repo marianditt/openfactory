@@ -15,8 +15,8 @@ same declared globs so no role can bypass its view through bulk selectors:
   file, read-write, with the directories its globs are anchored under
   scaffolded so it can create new tests there, and blind to everything
   else;
-- the **orchestrator**, the **reviewer**, the **planner**, and the **plan
-  reviewer** read the full repository and never write.
+- the **orchestrator**, the **implementation reviewer**, the **planner**, and the **plan
+  implementation reviewer** read the full repository and never write.
 A view is more than a listing. ``project`` materializes it as the
 directory the agent sandbox mounts — the workspace itself is never mounted,
 so what a view hides does not exist for the agent, whatever its tools can
@@ -46,7 +46,7 @@ READ_ONLY_ROLES = frozenset(
         AgentRole.PLANNER,
         AgentRole.PLAN_REVIEWER,
         AgentRole.ORCHESTRATOR,
-        AgentRole.REVIEWER,
+        AgentRole.IMPLEMENTATION_REVIEWER,
     }
 )
 

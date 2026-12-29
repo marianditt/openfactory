@@ -20,7 +20,7 @@ const PLANNER_SKILL =
 const AGENTS = [
   { name: "planner", description: "Plans the work.", skill: PLANNER_SKILL, models: [] },
   { name: "coder", description: "Writes the code.", skill: "# coder-marker\nShip it.\n", models: [] },
-  { name: "reviewer", description: "Reviews the change.", skill: "# reviewer-marker\nRead it.\n", models: [] },
+  { name: "implementation_reviewer", description: "Reviews the change.", skill: "# implementation_reviewer-marker\nRead it.\n", models: [] },
 ];
 
 const writeText = vi.fn<(text: string) => Promise<void>>();
@@ -83,6 +83,12 @@ function actAndFlush(step: () => void) {
 }
 
 describe("AgentsPage skill copy button", () => {
+  it("names the agents in plain words", async () => {
+    await openPage();
+    const names = screen.getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent);
+    expect(names).toEqual(["Planner", "Coder", "Implementation reviewer"]);
+  });
+
   it("puts one copy button in the Details section of every agent", async () => {
     await openPage();
 

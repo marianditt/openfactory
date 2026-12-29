@@ -11,7 +11,7 @@ import {
 import type { Interrupt, PlanConfirmPayload } from "../lib/types";
 import { FormattedContent } from "./FormattedContent";
 import { useRespond } from "../hooks/useRuns";
-import { relativeTime, shortId, until } from "../lib/format";
+import { agentLabel, relativeTime, shortId, until } from "../lib/format";
 import { SUBMIT_KEY } from "../lib/platform";
 import { cn } from "../lib/cn";
 import { KindBadge } from "./StatusBadge";
@@ -223,7 +223,7 @@ function InterruptCard({
               }
             }}
             rows={2}
-            placeholder={asker ? `Answer the ${asker}…` : "Answer the agent…"}
+            placeholder={asker ? `Answer the ${agentLabel(asker)}…` : "Answer the agent…"}
             className="border-midnight-600/60 bg-midnight-950/70 text-xs"
           />
           <div className="mt-2 flex items-center justify-between gap-2">

@@ -190,14 +190,41 @@ async def _migrate(conn: aiosqlite.Connection) -> None:
         await conn.execute("ALTER TABLE interrupts ADD COLUMN prompt TEXT")
 
     await _migrate_models(conn)
-    # An install that chose its models before the plan reviewer existed gets
-    # the reviewer's list, so plan runs keep working after an upgrade.
+    await _split_reviewers(conn)
+
+
+async def _split_reviewers(conn: aiosqlite.Connection) -> None:
+    """Name the two reviewers apart in what an install stored as `reviewer`.
+
+    One reviewer became the implementation reviewer and the plan reviewer. Both
+    keep the models chosen for it, and the history of earlier runs stays
+    readable. The scan of every event is done once per database.
+    """
+    cursor = await conn.execute("PRAGMA user_version")
+    if (await cursor.fetchone())[0] >= 1:
+        return
     await conn.execute(
         "INSERT INTO agent_models (agent, position, account, model) "
         "SELECT 'plan_reviewer', position, account, model FROM agent_models "
         "WHERE agent = 'reviewer' AND NOT EXISTS "
         "(SELECT 1 FROM agent_models WHERE agent = 'plan_reviewer')"
     )
+    await conn.execute(
+        "UPDATE agent_models SET agent = 'implementation_reviewer' WHERE agent = 'reviewer'"
+    )
+    # The quotes match only a whole JSON value: inside a text they are escaped.
+    for table, column in (("events", "data"), ("interrupts", "payload")):
+        for workflow, name in (
+            ("implement", "implementation_reviewer"),
+            ("plan", "plan_reviewer"),
+        ):
+            await conn.execute(
+                f"UPDATE {table} SET {column} = replace({column}, '\"reviewer\"', ?) "
+                f"WHERE instr({column}, '\"reviewer\"') "
+                "AND run_id IN (SELECT id FROM runs WHERE workflow = ?)",
+                (f'"{name}"', workflow),
+            )
+    await conn.execute("PRAGMA user_version = 1")
 
 
 # What each role ran when the operator had not chosen a model, for the release

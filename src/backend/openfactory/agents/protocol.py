@@ -7,9 +7,9 @@ import re
 
 from ..models import (
     DelegateDecision,
+    ImplementationReviewFeedback,
     PlanProposal,
     PlanReviewFeedback,
-    ReviewFeedback,
 )
 from .base import (
     AgentDone,
@@ -165,13 +165,17 @@ def parse_result(text: str, *, agent: AgentRole) -> AgentResult:
                 done_data["delegate"] = DelegateDecision.model_validate(delegate)
             except ValueError:
                 pass
-    elif agent in (AgentRole.REVIEWER, AgentRole.PLAN_REVIEWER):
+    elif agent in (AgentRole.IMPLEMENTATION_REVIEWER, AgentRole.PLAN_REVIEWER):
         approved = payload.get("approved")
         if isinstance(approved, bool):
             done_data["approved"] = approved
         feedback = payload.get("feedback")
         if isinstance(feedback, dict):
-            shape = ReviewFeedback if agent == AgentRole.REVIEWER else PlanReviewFeedback
+            shape = (
+                ImplementationReviewFeedback
+                if agent == AgentRole.IMPLEMENTATION_REVIEWER
+                else PlanReviewFeedback
+            )
             try:
                 done_data["feedback"] = shape.model_validate(feedback)
             except ValueError:

@@ -63,8 +63,8 @@ const ICONS: Record<string, LucideIcon> = {
   checks: ShieldCheck,
   escalation: ShieldAlert,
   tests: FlaskConical,
-  // The agent reviewer: a bot judges the diff before anything publishes.
-  reviewer: Bot,
+  // The implementation reviewer: a bot judges the diff before anything publishes.
+  implementation_reviewer: Bot,
   plan_reviewer: Bot,
   publish: GitPullRequestArrow,
   // The human's review of the pull request, after the agent's own.

@@ -5,6 +5,7 @@ import { QualityPicker } from "../components/setup/QualityPicker";
 import { Button } from "../components/ui/button";
 import { ErrorText, PageHeader, Section } from "../components/ui/section";
 import { useAgents } from "../hooks/useRuns";
+import { agentTitle } from "../lib/format";
 import type { AgentInfo } from "../lib/types";
 
 function CopySkillButton({ skill }: { skill: string }) {
@@ -54,7 +55,7 @@ function AgentCard({ agent }: { agent: AgentInfo }) {
   return (
     <div className="space-y-2.5 rounded-xl border border-midnight-700/50 bg-midnight-950/40 p-3">
       <div>
-        <h3 className="text-sm font-medium capitalize text-ink">{agent.name}</h3>
+        <h3 className="text-sm font-medium text-ink">{agentTitle(agent.name)}</h3>
         <p className="mt-0.5 text-xs text-ink-faint">{agent.description}</p>
       </div>
       <ModelList agent={agent} />

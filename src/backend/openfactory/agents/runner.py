@@ -75,7 +75,7 @@ class SandboxedAgent:
 
     async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
         # Scoped to this role before any file is written: a delegate never
-        # receives a raw report, and the reviewer never receives a brief.
+        # receives a raw report, and the implementation reviewer never receives a brief.
         request = request.for_role(self.agent)
         before = inventory(request.workspace)
         models = await self.store.get_agent_models(self.agent)
@@ -126,7 +126,7 @@ class SandboxedAgent:
         usable = [choice for choice in models if choice.account in logins]
         if not usable:
             return None, self._blocked(
-                f"The {self.agent} has no AI account to work with. Connect one under AI accounts, "
+                f"The {self.agent.label} has no AI account to work with. Connect one under AI accounts, "
                 "then continue."
             )
         limits = await self.store.get_limits()
@@ -136,7 +136,7 @@ class SandboxedAgent:
         earliest = min(limits[choice] for choice in usable)
         names = ", ".join(_label(choice) for choice in usable)
         return None, self._blocked(
-            f"The {self.agent} has used up its allowance on {names}.", retry_at=earliest
+            f"The {self.agent.label} has used up its allowance on {names}.", retry_at=earliest
         )
 
     def _wait(self, limit: Limit, retries: int) -> float | None:

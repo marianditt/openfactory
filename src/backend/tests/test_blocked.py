@@ -16,11 +16,11 @@ from openfactory.models import InterruptStatus, RunCreate, RunStatus, RunWorkflo
 from openfactory.store import Store
 from openfactory.testing import (
     FakeAgent,
+    FakeImplementationReviewerAgent,
     FakeIssueTracker,
     FakeOrchestratorAgent,
     FakePlannerAgent,
     FakePlanReviewerAgent,
-    FakeReviewerAgent,
     FakeTesterAgent,
     FixtureRepoProvider,
 )
@@ -31,7 +31,7 @@ FAKES = {
     AgentRole.IMPLEMENTER: FakeAgent,
     AgentRole.ORCHESTRATOR: FakeOrchestratorAgent,
     AgentRole.TESTER: FakeTesterAgent,
-    AgentRole.REVIEWER: FakeReviewerAgent,
+    AgentRole.IMPLEMENTATION_REVIEWER: FakeImplementationReviewerAgent,
     AgentRole.PLANNER: FakePlannerAgent,
     AgentRole.PLAN_REVIEWER: FakePlanReviewerAgent,
 }

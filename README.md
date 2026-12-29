@@ -8,7 +8,7 @@ team of agents in an isolated workspace — a read-only orchestrator is the hub 
 round, routing to a tester that writes the tests that would falsify the change, an
 implementer that codes it (both reporting their results back), or, once the work is
 complete, deciding the commit with its message and merge-request title, while a
-reviewer judges the result before anything publishes — and
+implementation reviewer judges the result before anything publishes — and
 brings it back as a diff and a pull request for you to review, or as a set of issues
 filed on your tracker, one per planned step and all sharing the plan's label.
 
@@ -22,7 +22,7 @@ cockpit — so you stay in control without babysitting a terminal.
 2. **OpenFactory runs it as a relay** — in an isolated workspace, one commit for the
    whole run:
    - the **orchestrator** is the read-only hub of every round: it reads the
-     task or issue, failed gate reports, reviewer feedback, rebase-conflict
+     task or issue, failed gate reports, implementation reviewer feedback, rebase-conflict
      reports, and each delegate's report-back, then routes one of three ways —
      a brief to a delegate, or the commit decision once the relay's work is
      complete, carrying the commit message, the version impact, and the
@@ -37,10 +37,10 @@ cockpit — so you stay in control without babysitting a terminal.
      decides what happens next — including when the work is committed; the
      change lands as the run's single commit, is rebased onto the latest base,
      and passes both static-check gates;
-   - the **reviewer** judges the diff against the authoritative task or issue; its
+   - the **implementation reviewer** judges the diff against the authoritative task or issue; its
      approval is what publishes.
 
-   When checks fail, the reviewer rejects, or a rebase conflicts, the raw report goes
+   When checks fail, the implementation reviewer rejects, or a rebase conflicts, the raw report goes
    back to the orchestrator, which delegates the next round to the tester, the
    implementer, or both in sequence; if the delegation is unclear on a conflict, it
    asks you. Each role works behind an information barrier derived from the

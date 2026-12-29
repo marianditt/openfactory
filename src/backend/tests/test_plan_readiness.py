@@ -149,7 +149,7 @@ def _proposal(*items: dict[str, str], plan: str = PLAN) -> dict:
     return {"status": "done", "goal_title": "Reporting", "plan": plan, "items": list(items)}
 
 
-def _runner(settings, store, checkpointer, planner, reviewer) -> GraphRunner:
+def _runner(settings, store, checkpointer, planner, implementation_reviewer) -> GraphRunner:
     return GraphRunner(
         settings,
         store,
@@ -157,7 +157,7 @@ def _runner(settings, store, checkpointer, planner, reviewer) -> GraphRunner:
         FakeAgent(settings),
         checkpointer,
         planner=planner,
-        plan_reviewer=reviewer,
+        plan_reviewer=implementation_reviewer,
     )
 
 
@@ -218,15 +218,15 @@ async def _file(settings, store, checkpointer, proposal: dict):
 async def test_a_rejected_proposal_never_reaches_the_human(
     settings, store, checkpointer
 ) -> None:
-    reviewer = PlanReviewer(settings, REJECT)
+    implementation_reviewer = PlanReviewer(settings, REJECT)
     runner = _runner(
-        settings, store, checkpointer, RecordingPlanner(settings), reviewer
+        settings, store, checkpointer, RecordingPlanner(settings), implementation_reviewer
     )
     run = await _new_run(store)
 
     pause = await _proceed(store, runner, run.id)
 
-    assert reviewer.corrections, "the plan reviewer never judged the proposal"
+    assert implementation_reviewer.corrections, "the plan reviewer never judged the proposal"
     assert pause is None or pause.kind is not InterruptKind.PLAN_CONFIRM
     assert FakeIssueTracker.filed == []
 
@@ -235,13 +235,13 @@ async def test_an_approved_proposal_reaches_the_human(
     settings, store, checkpointer
 ) -> None:
     planner = RecordingPlanner(settings)
-    reviewer = PlanReviewer(settings, APPROVE)
-    runner = _runner(settings, store, checkpointer, planner, reviewer)
+    implementation_reviewer = PlanReviewer(settings, APPROVE)
+    runner = _runner(settings, store, checkpointer, planner, implementation_reviewer)
     run = await _new_run(store)
 
     pause = await _proceed(store, runner, run.id)
 
-    assert len(reviewer.corrections) == 1
+    assert len(implementation_reviewer.corrections) == 1
     assert len(planner.answers) == 1
     assert pause is not None and pause.kind is InterruptKind.PLAN_CONFIRM
 
@@ -250,13 +250,13 @@ async def test_a_rejection_returns_to_the_planner_with_the_feedback(
     settings, store, checkpointer
 ) -> None:
     planner = RecordingPlanner(settings)
-    reviewer = PlanReviewer(settings, REJECT, APPROVE)
-    runner = _runner(settings, store, checkpointer, planner, reviewer)
+    implementation_reviewer = PlanReviewer(settings, REJECT, APPROVE)
+    runner = _runner(settings, store, checkpointer, planner, implementation_reviewer)
     run = await _new_run(store)
 
     pause = await _proceed(store, runner, run.id)
 
-    assert len(reviewer.corrections) == 2
+    assert len(implementation_reviewer.corrections) == 2
     assert len(planner.feedback) == 2
     assert not planner.feedback[0]
     assert FEEDBACK in str(planner.feedback[1])
@@ -273,18 +273,18 @@ async def test_a_rejection_without_feedback_is_a_protocol_breach(
     settings, store, checkpointer, verdict
 ) -> None:
     planner = RecordingPlanner(settings)
-    reviewer = PlanReviewer(settings, verdict)
-    runner = _runner(settings, store, checkpointer, planner, reviewer)
+    implementation_reviewer = PlanReviewer(settings, verdict)
+    runner = _runner(settings, store, checkpointer, planner, implementation_reviewer)
     run = await _new_run(store)
 
     pause = await _proceed(store, runner, run.id)
 
     assert pause is not None and pause.kind.value == "escalation"
     assert pause.payload["origin"] == "protocol_breach"
-    # Corrected once in the reviewer's session; the planner saw no rejection.
-    assert len(reviewer.corrections) == 2
-    assert reviewer.corrections[0] is None
-    assert reviewer.corrections[1]
+    # Corrected once in the implementation reviewer's session; the planner saw no rejection.
+    assert len(implementation_reviewer.corrections) == 2
+    assert implementation_reviewer.corrections[0] is None
+    assert implementation_reviewer.corrections[1]
     assert len(planner.answers) == 1
     assert FakeIssueTracker.filed == []
 
@@ -304,7 +304,7 @@ async def test_the_rejection_limit_escalates_to_the_human(
 
     settings.attempts = 2
     planner = RecordingPlanner(settings)
-    reviewer = CountingReviewer(
+    implementation_reviewer = CountingReviewer(
         settings,
         script=[
             reject("first objection"),
@@ -314,12 +314,12 @@ async def test_the_rejection_limit_escalates_to_the_human(
             reject("fourth objection"),
         ],
     )
-    runner = _runner(settings, store, checkpointer, planner, reviewer)
+    runner = _runner(settings, store, checkpointer, planner, implementation_reviewer)
     run = await _new_run(store)
 
     def assert_escalation(pause) -> None:
         assert pause is not None and pause.kind is InterruptKind.ESCALATION
-        assert pause.payload["origin"] == "reviewer"
+        assert pause.payload["origin"] == "plan_reviewer"
         assert pause.title == "The plan reviewer keeps rejecting"
         assert pause.payload["choices"] == ["Continue", "Cancel"]
 
@@ -331,7 +331,7 @@ async def test_the_rejection_limit_escalates_to_the_human(
 
     # The second rejection is the limit: no further planner turn.
     assert_escalation(escalation)
-    assert reviewer.sends == 3
+    assert implementation_reviewer.sends == 3
     assert len(planner.answers) == 3
 
     # Continue hands the last feedback to the planner with a fresh count, so
@@ -339,7 +339,7 @@ async def test_the_rejection_limit_escalates_to_the_human(
     again = await _answer(store, runner, run.id, escalation, "Continue")
     assert_escalation(again)
     assert "second objection" in str(planner.feedback[3])
-    assert reviewer.sends == 5
+    assert implementation_reviewer.sends == 5
     assert len(planner.answers) == 5
 
     assert await _answer(store, runner, run.id, again, "Cancel") is None
@@ -355,8 +355,8 @@ async def test_only_the_file_choice_files_and_refining_returns_to_the_planner(
     settings, store, checkpointer
 ) -> None:
     planner = RecordingPlanner(settings)
-    reviewer = PlanReviewer(settings)
-    runner = _runner(settings, store, checkpointer, planner, reviewer)
+    implementation_reviewer = PlanReviewer(settings)
+    runner = _runner(settings, store, checkpointer, planner, implementation_reviewer)
     run = await _new_run(store)
 
     confirm = await _proceed(store, runner, run.id)
@@ -372,7 +372,7 @@ async def test_only_the_file_choice_files_and_refining_returns_to_the_planner(
     again = await _answer(store, runner, run.id, question, "Split the second step")
     assert again.kind is InterruptKind.PLAN_CONFIRM
     assert "Split the second step" in planner.answers[-1]
-    assert len(reviewer.corrections) == 2, "the revision was not judged again"
+    assert len(implementation_reviewer.corrections) == 2, "the revision was not judged again"
     assert FakeIssueTracker.filed == []
 
     assert await _answer(store, runner, run.id, again, "File the issues") is None
@@ -503,21 +503,21 @@ async def test_filing_runs_once_across_a_restart_and_a_redelivery(
     settings, store, checkpointer
 ) -> None:
     planner = RecordingPlanner(settings)
-    reviewer = PlanReviewer(settings)
-    first = _runner(settings, store, checkpointer, planner, reviewer)
+    implementation_reviewer = PlanReviewer(settings)
+    first = _runner(settings, store, checkpointer, planner, implementation_reviewer)
     run = await _new_run(store)
     confirm = await _proceed(store, first, run.id)
     await store.answer_interrupt(run.id, confirm.id, PLAN_FILE)
 
     # A restarted backend picks the confirmed run up from its checkpoint.
-    second = _runner(settings, store, checkpointer, planner, reviewer)
+    second = _runner(settings, store, checkpointer, planner, implementation_reviewer)
     claimed = await store.claim_next()
     assert claimed is not None
     await second.execute(claimed)
     assert len(FakeIssueTracker.filed) == 2
 
     # The same claim delivered again must not file again.
-    third = _runner(settings, store, checkpointer, planner, reviewer)
+    third = _runner(settings, store, checkpointer, planner, implementation_reviewer)
     await third.execute(claimed)
 
     assert len(FakeIssueTracker.filed) == 2
@@ -535,8 +535,8 @@ async def test_one_question_per_interview_round_answered_to_the_planner(
         {"status": "question", "question": "Which format do they need?"},
         _proposal(_item(0)),
     )
-    reviewer = PlanReviewer(settings)
-    runner = _runner(settings, store, checkpointer, planner, reviewer)
+    implementation_reviewer = PlanReviewer(settings)
+    runner = _runner(settings, store, checkpointer, planner, implementation_reviewer)
     run = await _new_run(store)
 
     first = await _proceed(store, runner, run.id)
@@ -550,7 +550,7 @@ async def test_one_question_per_interview_round_answered_to_the_planner(
     assert "Which format do they need?" in second.body
     assert "Who reads" not in second.body
     assert len(planner.answers) == 2
-    assert reviewer.corrections == [], "a question is not a proposal to judge"
+    assert implementation_reviewer.corrections == [], "a question is not a proposal to judge"
 
     third = await _answer(store, runner, run.id, second, "Plain text")
     assert third.kind is InterruptKind.PLAN_CONFIRM

@@ -152,7 +152,7 @@ async def test_an_approval_merges_the_pull_request(pr_review_settings: Settings)
             pr_review_settings, store, checkpointer, issue="3"
         )
 
-        # when the reviewer approves and asks for a merge
+        # when the implementation reviewer approves and asks for a merge
         finished = await when_the_review_is_answered(
             pr_review_settings, store, checkpointer, review, "Approve and merge"
         )
@@ -232,7 +232,7 @@ async def test_a_rejection_closes_the_pull_request(pr_review_settings: Settings)
         review = await given_a_run_awaiting_pr_review(pr_review_settings, store, checkpointer)
         assert "Reject and close" in review.payload["choices"]
 
-        # when the reviewer rejects the change
+        # when the implementation reviewer rejects the change
         finished = await when_the_review_is_answered(
             pr_review_settings, store, checkpointer, review, "Reject and close"
         )
@@ -273,7 +273,7 @@ async def test_free_text_leaves_the_pull_request_open(
         review = await given_a_run_awaiting_pr_review(pr_review_settings, store, checkpointer)
         assert review.payload["destructive"] == ["Reject and close"]
 
-        # when the reviewer answers with prose that used to read as
+        # when the implementation reviewer answers with prose that used to read as
         # "approve" via prefix matching
         finished = await when_the_review_is_answered(
             pr_review_settings, store, checkpointer, review, "lgtm, ship it please"

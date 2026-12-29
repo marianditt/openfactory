@@ -83,7 +83,7 @@ def test_every_role_gets_the_view_the_manifest_grants(tmp_path: Path) -> None:
         AgentRole.PLANNER,
         AgentRole.PLAN_REVIEWER,
         AgentRole.ORCHESTRATOR,
-        AgentRole.REVIEWER,
+        AgentRole.IMPLEMENTATION_REVIEWER,
     ):
         view = role_view(role, layout)
         assert view.include == ("**",)
@@ -158,7 +158,7 @@ def test_read_only_views_carry_everything_but_the_factorys_files(tmp_path: Path)
         AgentRole.PLANNER,
         AgentRole.PLAN_REVIEWER,
         AgentRole.ORCHESTRATOR,
-        AgentRole.REVIEWER,
+        AgentRole.IMPLEMENTATION_REVIEWER,
     ):
         projection = project(root, layout, role, tmp_path / "views" / role)
         assert projection.content == (
@@ -264,7 +264,7 @@ def test_links_out_of_the_workspace_never_enter_a_view(tmp_path: Path) -> None:
     (root / "inner").symlink_to("src/demo/app.py")
     (root / "inner-dir").symlink_to("src")
 
-    projection = project(root, layout, AgentRole.REVIEWER, tmp_path / "views" / "reviewer")
+    projection = project(root, layout, AgentRole.IMPLEMENTATION_REVIEWER, tmp_path / "views" / "implementation_reviewer")
 
     for name in ("file-link", "dir-link", "chain", "loop"):
         assert name not in projection.content
@@ -347,7 +347,7 @@ def test_workspace_scope_is_the_view_in_tool_form(tmp_path: Path) -> None:
 
     # Nobody may create git metadata, the factory's files, or a file that would
     # steer a coding-agent program.
-    protected = workspace_scope(AgentRole.REVIEWER, layout)["deny"]
+    protected = workspace_scope(AgentRole.IMPLEMENTATION_REVIEWER, layout)["deny"]
     assert {".git/**", ".openfactory/**", MANIFEST_NAME, "**/AGENTS.md", "**/.claude/**"} <= set(
         protected
     )

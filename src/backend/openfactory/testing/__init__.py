@@ -12,10 +12,10 @@ from __future__ import annotations
 from ..config import Settings
 from .agents import (
     FakeAgent,
+    FakeImplementationReviewerAgent,
     FakeOrchestratorAgent,
     FakePlannerAgent,
     FakePlanReviewerAgent,
-    FakeReviewerAgent,
     FakeTesterAgent,
     malformed_result,
 )
@@ -26,11 +26,11 @@ from .trackers import FakeIssueTracker
 __all__ = [
     "FakeAgent",
     "FakeGate",
+    "FakeImplementationReviewerAgent",
     "FakeIssueTracker",
     "FakeOrchestratorAgent",
     "FakePlanReviewerAgent",
     "FakePlannerAgent",
-    "FakeReviewerAgent",
     "FakeTesterAgent",
     "FixtureRepoProvider",
     "install_test_factory",

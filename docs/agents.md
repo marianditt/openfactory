@@ -17,7 +17,7 @@ has its own skill, models, view of the workspace, and conversation per run.
 | orchestrator | nothing (read-only) | `delegate` (`role` + `brief`, or `commit` + the structured `CommitDecision`) |
 | tester | declared test paths only | `summary` |
 | implementer | anything except declared test paths | `summary` |
-| reviewer | nothing (read-only) | `approved` + per-role `feedback` |
+| implementation reviewer | nothing (read-only) | `approved` + per-role `feedback` |
 | planner | nothing (read-only) | `goal_title`/`plan`/`items` |
 
 ## One round
@@ -92,18 +92,18 @@ the exact `OPENFACTORY_RESULT:` shapes last. Concretely:
   agent may write, rebuildable from the previous outbox, and always outranked by the
   current round. The orchestrator additionally carries `peers/` — the tester's and
   implementer's own contracts, verbatim — and reads one before relaying to that role;
-  the reviewer is a black box in both directions and its contract never crosses out.
+  the implementation reviewer is a black box in both directions and its contract never crosses out.
 - **Role views** — the implementer learns the tests are the tester's: every declared
   test path and `mise.test.toml` are outside its view, never to be read or written. The tester
   learns the reverse: it writes only there, and the source is
-  deliberately absent from its view. The orchestrator, reviewer, and planner read the
+  deliberately absent from its view. The orchestrator, implementation reviewer, and planner read the
   full repository — every role's listing is recomputed from
   the live workspace on every round, so they see every change — and the read-only
   roles have no
   mutating tool at all: every `edit` is denied but their own memory file, no `shell`
   is ever granted, and the bulk filesystem tool is not injected for them.
 - **Round policies** — the orchestrator is the read-only hub every round flows
-  through: its inbox receives the raw task/issue text, gate reports, reviewer feedback,
+  through: its inbox receives the raw task/issue text, gate reports, implementation reviewer feedback,
   rebase conflicts, and each delegate's report-back (role, summary, derived changed
   paths) — never another role's session —
   then routes one of three ways: a delegate round for `tester` or `implementer` with a
@@ -118,8 +118,10 @@ the exact `OPENFACTORY_RESULT:` shapes last. Concretely:
   round is delegated by the orchestrator; the human is asked only when the delegation
   is unclear, and committing is not an option while the conflict is unresolved — a
   decision that ignores that escalates to the human instead of executing. The
-  reviewer judges against the **authoritative prompt** alone — the
-  original task or issue, beside the run's diff in its inbox. The planner's interview
+  implementation reviewer judges against the **authoritative prompt** — the
+  original task or issue — as amended by everything the human answered in the run,
+  whichever agent asked (ADR 0040). Its inbox carries those answers beside the run's
+  diff. It asks the human instead of rejecting when only they can settle the point. The planner's interview
   and item-balance rules are unchanged from before.
 - **The result protocol** — the exact JSON lines for that role (see below).
 
@@ -155,7 +157,7 @@ OPENFACTORY_RESULT: {"status":"done","summary":"<the round's context for the orc
 # implementer — same: the changed files are derived, never reported
 OPENFACTORY_RESULT: {"status":"done","summary":"<the round's context for the orchestrator>"}
 
-# reviewer — the binary verdict; a rejection carries one actionable
+# implementation reviewer — the binary verdict; a rejection carries one actionable
 # section per delegate, or the explicit "none"
 OPENFACTORY_RESULT: {"status":"done","approved":true}
 OPENFACTORY_RESULT: {"status":"done","approved":false,"feedback":{"tester":"…","implementer":"…"}}
@@ -178,7 +180,7 @@ OPENFACTORY_RESULT: {"status":"done","approved":false,"feedback":{"tester":"…"
   relayed to the orchestrator beside the summary as the round's `DelegateResult`. The summary is the agent's
   context for the orchestrator and any follow-up round: what changed, what still needs
   attention, what the next delegate should know.
-- The reviewer's rejection needs both sections (`tester`, `implementer`); each is
+- The implementation reviewer's rejection needs both sections (`tester`, `implementer`); each is
   one actionable instruction for that delegate or the explicit word `none`, and a
   rejection whose every section is `none` — or a verdict without its shape — is
   rejected instead of looping without content. Every valid rejection re-enters
@@ -195,7 +197,7 @@ structurally — never by inventing a field or a value — and the parsed line b
 contract the graph enforces. Malformed output degrades gracefully only for the plain working
 roles: the implementer treats the whole reply as a summary.
 
-For a structured role (orchestrator, reviewer), a done result that still fails its contract
+For a structured role (orchestrator, implementation reviewer), a done result that still fails its contract
 gets **one correction round in that role's own session**: the exact violation and the closed
 set of valid options are delivered as a **protocol-correction section of the next round's
 inbox** — factory voice, never the human's reply section — keeping the round's
@@ -256,10 +258,10 @@ report for the human's escalation decision. Raw output and file content never
 reach a delegate — only the orchestrator's brief does. It describes a failed test to the
 implementer as behavior, expected and actual, and never names the test.
 
-Failed gates, reviewer rejections, and stopped rebases all spend one attempt on the shared
+Failed gates, implementation reviewer rejections, and stopped rebases all spend one attempt on the shared
 `OPENFACTORY_ATTEMPTS` counter (default 5); a clarifying question never does. When the bound
 is reached, the `escalation` node pauses on an `escalation` interrupt whose payload names
-the failing loop's `origin` — `checks`, `tests`, `unavailable`, `reviewer`, `conflicts`, `delegates`,
+the failing loop's `origin` — `checks`, `tests`, `unavailable`, `implementation_reviewer`, `conflicts`, `delegates`,
 `conflict_ignored`, `view_violation`, or `protocol_breach` — and offers
 **Continue** (resetting every counter and re-entering `orchestrator` with the same failure
 context) or **Cancel** (which ends the run as `cancelled`), optionally beside the human's
@@ -274,7 +276,7 @@ view escalates the same way, at once and uncounted, with origin `view_violation`
 Continue clears only the violation flag with the offending files still in place. A role
 that still cannot produce a valid decision after its in-session correction escalates with
 origin `protocol_breach`, also uncounted; its Continue clears only the breach flag and
-returns to that role (`orchestrator` or `reviewer`) with the human's note.
+returns to that role (`orchestrator` or `implementation_reviewer`) with the human's note.
 
 ### The project's tools
 
@@ -315,7 +317,7 @@ Each role knows what it needs, and no more:
 
 | Role | `mise.toml` | `mise.test.toml` | Check commands |
 | --- | --- | --- | --- |
-| Orchestrator, reviewer | reads | reads | sees |
+| Orchestrator, implementation reviewer | reads | reads | sees |
 | Implementer | changes | hidden | hidden |
 | Tester | names and versions only | changes | sees |
 

@@ -78,7 +78,7 @@ async def test_a_sign_in_connects_the_account_and_chooses_models(accounts, progr
     assert list(await accounts.store.get_logins()) == ["claude-code"]
     assert await accounts.quality() == "balanced"
     assert await accounts.store.get_agent_models(AgentRole.IMPLEMENTER) == [SONNET]
-    assert await accounts.store.get_agent_models(AgentRole.REVIEWER) == [OPUS]
+    assert await accounts.store.get_agent_models(AgentRole.IMPLEMENTATION_REVIEWER) == [OPUS]
 
 
 async def test_an_abandoned_sign_in_connects_nothing(accounts, programs) -> None:
@@ -128,8 +128,8 @@ async def test_a_used_up_model_can_still_be_chosen(accounts, programs) -> None:
     """It works again later, and the next entry covers the time until then."""
     await accounts.store.set_login("claude-code", "login")
     programs.limited = {"opus"}
-    await accounts.set_models(AgentRole.REVIEWER, [OPUS, SONNET])
-    assert await accounts.store.get_agent_models(AgentRole.REVIEWER) == [OPUS, SONNET]
+    await accounts.set_models(AgentRole.IMPLEMENTATION_REVIEWER, [OPUS, SONNET])
+    assert await accounts.store.get_agent_models(AgentRole.IMPLEMENTATION_REVIEWER) == [OPUS, SONNET]
 
 
 @pytest.mark.parametrize("level", ["economical", "balanced", "best"])
@@ -149,7 +149,7 @@ async def test_the_api_shows_accounts_and_saves_model_lists(
     }
     await accounts.store.set_login("claude-code", "login")
 
-    url = "/api/agents/reviewer/models"
+    url = "/api/agents/implementation_reviewer/models"
     saved = await api_client.put(url, json={"models": [OPUS.model_dump(), SONNET.model_dump()]})
     assert saved.status_code == 200
     assert [choice["model"] for choice in saved.json()["models"]] == ["opus", "sonnet"]
@@ -165,8 +165,8 @@ async def test_the_api_shows_accounts_and_saves_model_lists(
     ):
         assert (await api_client.put(url, json={"models": body})).status_code == status, body
     agents = {item["name"]: item for item in (await api_client.get("/api/agents")).json()}
-    assert [choice["model"] for choice in agents["reviewer"]["models"]] == ["opus", "sonnet"]
-    assert agents["reviewer"]["description"]
+    assert [choice["model"] for choice in agents["implementation_reviewer"]["models"]] == ["opus", "sonnet"]
+    assert agents["implementation_reviewer"]["description"]
 
 
 async def test_the_api_sets_a_quality_level_and_disconnects(

@@ -19,10 +19,10 @@ from ..agents.base import (
 from ..models import (
     CommitDecision,
     DelegateDecision,
+    ImplementationReviewFeedback,
     IssueLink,
     PlanProposal,
     ProtocolBreach,
-    ReviewFeedback,
     ViewViolation,
 )
 
@@ -122,11 +122,11 @@ class RunState(TypedDict, total=False):
     # this flag, returning to the role that breached.
     protocol_breach: ProtocolBreach | None
     # Where a surgical escalation Continue returns: the role that breached
-    # the result protocol (`orchestrator` or `reviewer`), or `rebase` to try
+    # the result protocol (`orchestrator` or `implementation_reviewer`), or `rebase` to try
     # checks that could not start again. Otherwise it is the hub.
     escalation_return: str | None
     # Automatic loop-backs since the run began or the human last chose
-    # Continue: failed checks, failed tests, reviewer rejections, and stopped
+    # Continue: failed checks, failed tests, implementation reviewer rejections, and stopped
     # rebases all count. Reaching `attempts` asks the human. A clarifying
     # question never touches this counter.
     attempts: int
@@ -139,7 +139,7 @@ class RunState(TypedDict, total=False):
     # orchestrator chooses commit.
     tester_rounds: int
     implementer_rounds: int
-    # The reviewer's binary verdict on the run's diff, set by `reviewer`:
+    # The `implementation_reviewer`'s binary verdict on the run's diff:
     # true publishes, false re-enters the orchestrator. A question round
     # never touches it — asking is not a verdict.
     review_approved: bool
@@ -148,7 +148,7 @@ class RunState(TypedDict, total=False):
     # role has nothing to address. It rides the checkpoint into the
     # orchestrator's rejection round and is spent there, so no delegate ever
     # re-consumes stale feedback.
-    review_feedback: ReviewFeedback | None
+    review_feedback: ImplementationReviewFeedback | None
     # Set by the runner (with a `commit` checkpoint) when a run cancelled at
     # escalation is resumed for verification: the thread re-enters at `rebase`
     # and the attempt count is kept, so a failing gate escalates again

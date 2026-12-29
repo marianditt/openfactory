@@ -63,7 +63,7 @@ def test_every_factory_agent_has_a_self_contained_skill() -> None:
         "implementer": "coding agent",
         "orchestrator": "orchestrator",
         "tester": "tester",
-        "reviewer": "reviewer",
+        "implementation_reviewer": "implementation_reviewer",
         "planner": "planner",
         "plan_reviewer": "plan reviewer",
     }
@@ -79,7 +79,7 @@ def test_every_factory_agent_has_a_self_contained_skill() -> None:
 def test_the_relay_skills_set_their_role_contracts() -> None:
     orchestrator = " ".join(AGENT_SKILLS[AgentRole.ORCHESTRATOR].split())
     tester = " ".join(AGENT_SKILLS[AgentRole.TESTER].split())
-    reviewer = " ".join(AGENT_SKILLS[AgentRole.REVIEWER].split())
+    implementation_reviewer = " ".join(AGENT_SKILLS[AgentRole.IMPLEMENTATION_REVIEWER].split())
 
     assert "route and relay only" in orchestrator.lower()
     # The provenance rule: briefs pass along and sharpen what already
@@ -115,17 +115,23 @@ def test_the_relay_skills_set_their_role_contracts() -> None:
     assert '"changed_files"' not in tester
     assert "you never report them" in tester
 
-    assert "authoritative" in reviewer
-    assert "one question per round" in reviewer
-    assert '"approved"' in reviewer
-    assert '"tester"' in reviewer
-    assert '"implementer"' in reviewer
-    assert "never reject without naming what must change" in reviewer
+    assert "authoritative" in implementation_reviewer
+    # The human's answers amend the prompt, and nothing else can.
+    assert "the answer wins" in implementation_reviewer
+    assert "counts only if an answer says so" in implementation_reviewer
+    # It asks instead of repeating a rejection only the human can settle.
+    assert "Ask instead of rejecting when only the human can settle the point" in implementation_reviewer
+    assert "Do not reject for it again: ask" in implementation_reviewer
+    assert "one question per round" in implementation_reviewer
+    assert '"approved"' in implementation_reviewer
+    assert '"tester"' in implementation_reviewer
+    assert '"implementer"' in implementation_reviewer
+    assert "never reject without naming what must change" in implementation_reviewer
     # The verdict is a closed option set with the same correction round
     # and human escalation as the relay's decision.
-    assert "entire final message" in reviewer
-    assert "one correction round" in reviewer
-    assert "escalates to the human" in reviewer
+    assert "entire final message" in implementation_reviewer
+    assert "one correction round" in implementation_reviewer
+    assert "escalates to the human" in implementation_reviewer
 
 
 def test_no_skill_names_a_harness_provider_or_model() -> None:

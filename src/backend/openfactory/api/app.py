@@ -122,7 +122,9 @@ async def lifespan(app: FastAPI):
     planner = get_agent_runner(settings, store=store, agent="planner")
     orchestrator = get_agent_runner(settings, store=store, agent="orchestrator")
     tester = get_agent_runner(settings, store=store, agent="tester")
-    reviewer = get_agent_runner(settings, store=store, agent="reviewer")
+    implementation_reviewer = get_agent_runner(
+        settings, store=store, agent="implementation_reviewer"
+    )
     plan_reviewer = get_agent_runner(settings, store=store, agent="plan_reviewer")
 
     # The agents' only way out; the test factory's agents need none.
@@ -137,7 +139,7 @@ async def lifespan(app: FastAPI):
             planner=planner,
             orchestrator=orchestrator,
             tester=tester,
-            reviewer=reviewer,
+            implementation_reviewer=implementation_reviewer,
             plan_reviewer=plan_reviewer,
             settings_loader=settings_loader,
         )

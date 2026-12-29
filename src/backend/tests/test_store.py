@@ -301,6 +301,7 @@ async def _old_install(path: Path, settings: dict[str, str], chosen: dict[str, s
     """A database as the releases with an API key left it."""
     await init_db(path)
     async with connect(path) as conn:
+        await conn.execute("PRAGMA user_version = 0")
         await conn.execute("CREATE TABLE agent_settings (agent TEXT PRIMARY KEY, model TEXT)")
         await conn.execute("CREATE TABLE gateway_tokens (token_hash TEXT PRIMARY KEY)")
         await conn.executemany("INSERT INTO agent_settings VALUES (?, ?)", chosen.items())
@@ -328,11 +329,13 @@ async def test_an_upgrade_keeps_every_agents_model(tmp_path: Path) -> None:
         await store.init()
         models = {
             agent: [choice.model for choice in await store.get_agent_models(agent)]
-            for agent in ("implementer", "tester")
+            for agent in ("implementer", "tester", "implementation_reviewer", "plan_reviewer")
         }
         assert models == {
             "implementer": ["opencode-go/kimi-k3"],
             "tester": ["opencode-go/glm-5.3"],
+            "implementation_reviewer": ["opencode-go/claude-opus-5"],
+            "plan_reviewer": ["opencode-go/claude-opus-5"],
         }
         assert await store.get_factory_settings() == {"repo_default": "acme/widgets"}
         assert await store.get_logins() == {}
@@ -345,3 +348,35 @@ async def test_an_upgrade_drops_the_models_of_a_custom_endpoint(tmp_path: Path) 
     store = Store(path)
     await store.init()
     assert await store.get_agent_models("implementer") == []
+
+
+async def test_an_upgrade_names_the_two_reviewers_apart(tmp_path: Path) -> None:
+    """Models and history stored for `reviewer` move to the role they belong to."""
+    path = tmp_path / "openfactory.db"
+    store = Store(path)
+    await store.init()
+    names = {"implement": "implementation_reviewer", "plan": "plan_reviewer"}
+    runs = {}
+    quoted = 'the word "reviewer" in a text'
+    for workflow in names:
+        run = runs[workflow] = await store.create_run(RunCreate(task="T", workflow=workflow))
+        await store.append_event(
+            run.id, "phase.started", message="m", data={"phase": "reviewer", "note": quoted}
+        )
+        await store.create_interrupt(
+            run.id, InterruptKind.ESCALATION, "t", payload={"origin": "reviewer"}
+        )
+    async with connect(path) as conn:
+        await conn.execute("INSERT INTO agent_models VALUES ('reviewer', 0, 'claude', 'opus')")
+        await conn.execute("PRAGMA user_version = 0")
+        await conn.commit()
+
+    for _boot in range(2):
+        await store.init()
+        for workflow, name in names.items():
+            event = (await store.list_events(runs[workflow].id))[-1]
+            assert event.data == {"phase": name, "note": quoted}
+            (interrupt,) = await store.list_interrupts(runs[workflow].id)
+            assert interrupt.payload == {"origin": name}
+            assert [choice.model for choice in await store.get_agent_models(name)] == ["opus"]
+        assert await store.get_agent_models("reviewer") == []

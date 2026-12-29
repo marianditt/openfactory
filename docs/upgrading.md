@@ -11,6 +11,22 @@ cd ~ && openfactory upgrade
 
 Upgrades from the cockpit work from then on. Settings, accounts, and runs are kept.
 
+## To the release with two named reviewers
+
+The reviewer of a finished change is now the **implementation reviewer**, next to the **plan
+reviewer**. It sees everything you answered in the run and follows your decisions. See
+[ADR 0040](adr/0040-reviewer-sees-the-humans-answers.md).
+
+**What you do**
+
+- Finish or cancel running work first. A run that waits on the reviewer's question or rejection
+  cannot continue after the upgrade.
+- If a script of yours reads the API, use `implementation_reviewer` instead of `reviewer`.
+
+**What changes**
+
+- Your model choices and the history of earlier runs are kept.
+
 ## To the release with project tools
 
 The image of the checks no longer contains Python, Node, or Go. Each project declares its tools in

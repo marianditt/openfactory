@@ -131,7 +131,7 @@ class Manifest(BaseModel):
     checks: ChecksConfig = Field(default_factory=ChecksConfig)
     # One subsetting per agent. The implementer of the coding workflow, the
     # planner of the plan workflow, and the implement workflow's three relay
-    # agents — the orchestrator, the tester, and the reviewer — each keep
+    # agents — the orchestrator, the tester, and the implementation reviewer — each keep
     # their own entry.
     agents: dict[str, AgentConfig] = Field(
         default_factory=lambda: {
@@ -139,7 +139,7 @@ class Manifest(BaseModel):
             "planner": AgentConfig(),
             "orchestrator": AgentConfig(),
             "tester": AgentConfig(),
-            "reviewer": AgentConfig(),
+            "implementation_reviewer": AgentConfig(),
             "plan_reviewer": AgentConfig(),
         }
     )
@@ -148,7 +148,7 @@ class Manifest(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _upgrade_agent_names(cls, data: object) -> object:
-        """Adopt manifests written before the builder→implementer rename, and
+        """Adopt the names of manifests written before a role was renamed, and
         backfill agents added by later workflows."""
         if not isinstance(data, dict):
             return data
@@ -158,10 +158,12 @@ class Manifest(BaseModel):
         upgraded = dict(agents)
         if "builder" in upgraded:
             upgraded.setdefault("implementer", upgraded.pop("builder"))
+        if "reviewer" in upgraded:
+            upgraded.setdefault("implementation_reviewer", upgraded.pop("reviewer"))
         # A manifest written before an agent existed still gets its entry so
         # the cockpit lists it. Old manifests may carry a `skill` key per
         # agent; it is ignored (skills are factory-owned built-ins now).
-        for name in ("planner", "orchestrator", "tester", "reviewer", "plan_reviewer"):
+        for name in cls.model_fields["agents"].get_default(call_default_factory=True):
             upgraded.setdefault(name, {})
         return {**data, "agents": upgraded}
 

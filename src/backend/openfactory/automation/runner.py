@@ -40,7 +40,7 @@ class GraphRunner:
         planner: AgentRunner | None = None,
         orchestrator: AgentRunner | None = None,
         tester: AgentRunner | None = None,
-        reviewer: AgentRunner | None = None,
+        implementation_reviewer: AgentRunner | None = None,
         settings_loader: Callable[[], Awaitable[Settings]] | None = None,
         plan_reviewer: AgentRunner | None = None,
     ) -> None:
@@ -51,7 +51,7 @@ class GraphRunner:
         self.agent = agent
         # The planner runs the plan workflow; the orchestrator routes and
         # relays briefs, the tester writes the falsifying tests, and the
-        # reviewer judges the finished diff — the relay the implement
+        # implementation reviewer judges the finished diff — the relay the implement
         # workflow builds on. Constructing them the same way as the
         # implementer keeps every role configurable (per-agent model
         # override, test factory double) without a second wiring path.
@@ -64,8 +64,8 @@ class GraphRunner:
         self.tester = tester or get_agent_runner(
             settings, store=store, agent=AgentRole.TESTER
         )
-        self.reviewer = reviewer or get_agent_runner(
-            settings, store=store, agent=AgentRole.REVIEWER
+        self.implementation_reviewer = implementation_reviewer or get_agent_runner(
+            settings, store=store, agent=AgentRole.IMPLEMENTATION_REVIEWER
         )
         self.plan_reviewer = plan_reviewer or get_agent_runner(
             settings, store=store, agent=AgentRole.PLAN_REVIEWER
@@ -83,7 +83,7 @@ class GraphRunner:
                 agent=self.agent,
                 orchestrator=self.orchestrator,
                 tester=self.tester,
-                reviewer=self.reviewer,
+                implementation_reviewer=self.implementation_reviewer,
                 gate=self.gate,
             ),
             self.checkpointer,

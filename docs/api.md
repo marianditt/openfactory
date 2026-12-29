@@ -105,7 +105,7 @@ Non-secret information for the cockpit.
   "missing": [],
   "account_connected": true,
   "repo_connected": true,
-  "agents": ["implementer", "orchestrator", "tester", "reviewer", "planner"],
+  "agents": ["implementer", "orchestrator", "tester", "implementation_reviewer", "planner", "plan_reviewer"],
   "quality": "balanced"
 }
 ```
@@ -113,7 +113,7 @@ Non-secret information for the cockpit.
 `agents` is the roster's names only; `/api/agents` has the rest. `quality` is `economical`,
 `balanced`, `best`, or `null` once the user chose models of their own.
 `attempts` is the `OPENFACTORY_ATTEMPTS` bound: every automatic loop-back (failed checks,
-failed tests, reviewer rejection, stopped rebase) spends one attempt and the `escalation`
+failed tests, implementation reviewer rejection, stopped rebase) spends one attempt and the `escalation`
 interrupt asks the human once it is reached; the same bound also limits the relay — more
 calls to either delegate than this without a commit decision escalates; a clarifying
 question never counts.

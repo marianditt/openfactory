@@ -1,6 +1,6 @@
 """The run graph.
 
-    prepare → orchestrator ⇄ {tester, implementer} → commit → rebase → checks → tests → reviewer → publish → pr_review → merge → done
+    prepare → orchestrator ⇄ {tester, implementer} → commit → rebase → checks → tests → implementation_reviewer → publish → pr_review → merge → done
 
 A run begins one of three ways: a typed prompt, a verification-only resume
 of a run cancelled at escalation (ADR 0024), or a selected GitHub issue. In
@@ -11,10 +11,10 @@ task label, is the agent prompt; the published PR statically carries
 behavior the agent cannot decide away.
 
 `orchestrator` is the single entry point and the hub of the relay: the
-initial task or issue, reviewer feedback, failed checks/tests, rebase
+initial task or issue, implementation reviewer feedback, failed checks/tests, rebase
 conflicts, and every delegate's report-back all arrive here. It runs the
 read-only orchestrator, which routes and relays only: its briefs organize,
-extract, and sharpen what the prompt, the reports, and the reviewer's
+extract, and sharpen what the prompt, the reports, and the implementation reviewer's
 sections already say — requirements, design, code, or tests are never
 the hub's to invent. A done round carries a
 validated `DelegateDecision` naming one of three routings: a delegate round
@@ -75,11 +75,11 @@ impact. A stopped rebase sends its conflict report to `orchestrator`,
 which delegates resolution to the tester, the implementer, or both in
 sequence, asking a human only when the delegation is unclear. Every
 automatic loop-back — a conflicted rebase, a failed checks gate, a failed
-tests gate, or a reviewer rejection — counts as one attempt on the same
+tests gate, or an implementation reviewer rejection — counts as one attempt on the same
 `attempts` counter; a `clarify` never counts. Once `attempts` is reached
 the `escalation` node — a real phase with its own events — raises an
 interrupt carrying the loop's `origin` (a gate's stage label, the
-reviewer, the conflicts, the relay that never commits, an orchestrator
+implementation reviewer, the conflicts, the relay that never commits, an orchestrator
 that tried to commit past an unresolved conflict, a delegate that crossed
 its role view, or a role whose decision broke the result protocol) and
 its failure feedback, deliberately nothing like a clarify's
@@ -87,26 +87,27 @@ its failure feedback, deliberately nothing like a clarify's
 optionally beside a free-text note that is delivered to the next round.
 Continue resets every counter and re-enters `orchestrator`, which
 re-delegates from its own session's context; then the amended commit
-moves through rebase → checks → tests → reviewer again. The surgical
+moves through rebase → checks → tests → implementation_reviewer again. The surgical
 Continues (`conflict_ignored`, `view_violation`, `protocol_breach`) clear
 only the violation flag, keep the counters, and return to the role that
 needs to act. A run
 cancelled at that decision can later be
 resumed for verification only: the runner re-enters the checkpointed
 thread at `rebase` (as if `commit` had just finished) with the attempt
-count kept, so the gates and the reviewer re-run against a possibly-fixed
+count kept, so the gates and the implementation reviewer re-run against a possibly-fixed
 base and either publish or escalate again immediately — never with
 another agent fix round. Every node checks for cancellation on entry, so
 no separate guard phase is needed; side effects happen before their
 interrupt, so resuming never repeats a commit or a push; failure-loop
 rounds amend the one run commit.
 
-`reviewer` runs once both gates have passed: the read-only reviewer, with
+`implementation_reviewer` runs once both gates have passed: the read-only role, with
 the full repository view — its listing recomputed at review time, so it
 sees the whole workspace with all changes — judges the run's whole diff
-against the task or issue that asked for it: the authoritative prompt,
-alone. Its verdict is binary. A question pauses through the shared
-`clarify` and the answer returns to the reviewer's own session; asking is
+against the task or issue that asked for it and everything the human
+answered in the run, whichever agent asked (ADR 0040). Its verdict is
+binary. A question pauses through the shared
+`clarify` and the answer returns to the implementation reviewer's own session; asking is
 never a rejection. A rejection validates whole — a `tester` and an
 `implementer` section, each non-empty, not all `none` — and fails the run
 loudly otherwise. An unshaped verdict or an all-`none` rejection is a
@@ -142,6 +143,7 @@ from ..agents.base import (
     Blocked,
     ConflictReport,
     DelegateResult,
+    HumanAnswer,
 )
 from ..agents.dossier import append_outbox_facts
 from ..checks import PRECOMMIT, PREPUSH, GateRunner, resolve_checks
@@ -158,6 +160,8 @@ from ..models import (
     GATE_RETRY,
     CheckSpec,
     EscalationOrigin,
+    InterruptKind,
+    InterruptStatus,
     ProtocolBreach,
     ViewViolation,
 )
@@ -206,8 +210,8 @@ def _protocol_breach(result: AgentDone, detail: str = "") -> RuntimeError:
             "message, version ('patch', 'minor', or 'major'), mr_title, "
             "and mr_description"
         )
-    elif result.agent == AgentRole.REVIEWER:
-        lead = "the reviewer returned no usable verdict"
+    elif result.agent == AgentRole.IMPLEMENTATION_REVIEWER:
+        lead = "the implementation reviewer returned no usable verdict"
         contract = (
             "the result protocol requires approved true or false and, on a "
             "rejection, feedback with a 'tester' and an 'implementer' "
@@ -260,7 +264,7 @@ def validated_decision(result: AgentDone) -> AgentResultDone:
     rejection. Anything else is a protocol breach, never a degraded guess.
     """
     done = _validate_done(result)
-    if done.agent in (AgentRole.REVIEWER, AgentRole.PLAN_REVIEWER):
+    if done.agent in (AgentRole.IMPLEMENTATION_REVIEWER, AgentRole.PLAN_REVIEWER):
         if done.approved is None:
             raise _protocol_breach(result)
         if not done.approved and done.feedback is None:
@@ -294,7 +298,7 @@ async def send_validated_round(
         detail = str(exc)
         await emit_fn(
             "log",
-            f"Invalid {phase} decision; requesting correction round",
+            f"Invalid {AgentRole(phase).label} decision; requesting correction round",
             {"stream": "system", "phase": phase},
         )
         correction = (
@@ -350,11 +354,11 @@ class GraphDeps:
     # brief, before any implementation exists; one persistent session per
     # (run, agent), like every role.
     tester: AgentRunner
-    # The read-only reviewer that judges the run's diff against the
+    # The read-only implementation reviewer that judges the run's diff against the
     # authoritative prompt once both gates pass, and whose structured
     # rejections re-enter the orchestrator; one persistent session per
     # (run, agent), like every role.
-    reviewer: AgentRunner
+    implementation_reviewer: AgentRunner
     gate: GateRunner
 
 
@@ -439,6 +443,27 @@ def _pr_body(state: RunState) -> str:
         parts.append(f"Closes #{number}")
     parts.append("_Generated by OpenFactory._")
     return "\n\n".join(parts)
+
+
+async def _human_answers(store: Store, run_id: str) -> list[HumanAnswer]:
+    """Everything the human told this run's agents, oldest first.
+
+    That is every answered clarification and every note beside an escalation
+    decision: both can decide what the change has to do.
+    """
+    answers = []
+    for item in reversed(await store.list_interrupts(run_id, InterruptStatus.ANSWERED)):
+        if item.kind is InterruptKind.CLARIFY:
+            asker, answer = AgentRole(item.payload["agent"]).label, item.response
+        elif item.kind is InterruptKind.ESCALATION:
+            asker, answer = "factory", item.prompt
+        else:
+            continue
+        if answer:
+            answers.append(
+                HumanAnswer(asker=asker, question=item.body or item.title, answer=answer)
+            )
+    return answers
 
 
 async def _load_repo_checks(
@@ -568,7 +593,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         """One orchestrator round: a question, or a validated routing decision.
 
         Every failure loop and every entry point arrives here: the initial
-        task, a failed gate's raw report, a reviewer's rejection sections,
+        task, a failed gate's raw report, an implementation reviewer's rejection sections,
         or a stopped rebase's conflict report — plus, after every delegate
         round, that delegate's report-back. The orchestrator alone sees
         those raw inputs and the previous delegate's result; on a done
@@ -849,7 +874,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         answer = interrupt(
             {
                 "kind": "clarify",
-                "title": f"The {asker} needs a clarification",
+                "title": f"The {AgentRole(asker).label} needs a clarification",
                 "question": question,
                 "agent": asker,
                 "return_to": asker,
@@ -1213,14 +1238,15 @@ def build_graph(deps: GraphDeps, checkpointer):
         return await _gate(state, "tests", PREPUSH)
 
     @agent_round
-    async def reviewer(state: RunState) -> RunState:
-        """One reviewer round: a question, or the binary verdict.
+    async def implementation_reviewer(state: RunState) -> RunState:
+        """One implementation reviewer round: a question, or the binary verdict.
 
-        The reviewer is read-only, with the full repository view — its
+        The implementation reviewer is read-only, with the full repository view — its
         listing recomputed at review time, so it sees the whole workspace
         with all changes — and judges the run's diff against the
-        authoritative prompt — the task
-        or issue alone, with no brief or report in its session. A question
+        authoritative prompt — the task or issue, as amended by everything
+        the human answered in this run, whichever agent asked. No brief or
+        report enters its session. A question
         pauses through `clarify` and the answer returns to this same session;
         asking is never a rejection. A done round is binary: approval
         publishes, and a rejection validates whole — both delegate sections
@@ -1230,7 +1256,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         the human rather than failing the run.
         """
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Agent review", {"phase": "reviewer"})
+        await emit(run_id, "phase.started", "Agent review", {"phase": "implementation_reviewer"})
 
         async def agent_emit(*args, **kwargs):
             return await emit(run_id, *args, **kwargs)
@@ -1239,13 +1265,14 @@ def build_graph(deps: GraphDeps, checkpointer):
             Path(state["workspace"]), state.get("base_sha")
         )
         result, breach = await send_validated_round(
-            deps.reviewer,
+            deps.implementation_reviewer,
             agent_emit,
-            phase="reviewer",
+            phase="implementation_reviewer",
             request=AgentSend(
                 task=state.get("issue_text") or state["task"],
                 answer=state.get("answer"),
                 diff=diff,
+                human_answers=await _human_answers(store, run_id),
                 workspace=Path(state["workspace"]),
                 run_id=run_id,
                 checks=await every_check(state),
@@ -1258,19 +1285,19 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "answer": None,
                 "question": None,
                 "question_agent": None,
-                "protocol_breach": ProtocolBreach(role="reviewer", detail=breach),
+                "protocol_breach": ProtocolBreach(role="implementation_reviewer", detail=breach),
             }
         if isinstance(result, AgentQuestion):
             await emit(
                 run_id,
                 "phase.finished",
                 "Waiting for clarification",
-                {"phase": "reviewer", "status": "question"},
+                {"phase": "implementation_reviewer", "status": "question"},
             )
             return {
                 "answer": None,
                 "question": result.question,
-                "question_agent": str(AgentRole.REVIEWER),
+                "question_agent": str(AgentRole.IMPLEMENTATION_REVIEWER),
             }
 
         assert isinstance(result, AgentDone)
@@ -1280,7 +1307,7 @@ def build_graph(deps: GraphDeps, checkpointer):
                 run_id,
                 "phase.finished",
                 "Approved",
-                {"phase": "reviewer", "approved": True},
+                {"phase": "implementation_reviewer", "approved": True},
             )
             return {
                 "answer": None,
@@ -1298,7 +1325,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             "phase.finished",
             "Rejected",
             {
-                "phase": "reviewer",
+                "phase": "implementation_reviewer",
                 "approved": False,
                 "feedback": feedback.model_dump(),
                 "attempts": attempts,
@@ -1320,7 +1347,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         human decides.
 
         The node is a real phase with its own events, and its interrupt
-        names its `origin` — the failing gate's stage label, the reviewer,
+        names its `origin` — the failing gate's stage label, the implementation reviewer,
         the rebase conflicts, the relay that kept delegating without
         committing, the orchestrator that tried to commit past an
         unresolved conflict, a delegate whose real file changes crossed
@@ -1337,7 +1364,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         counter — the shared attempts and the per-role delegate rounds —
         resets and `orchestrator` re-runs with the same failure context,
         just as a below-bound loop would, then the amended commit moves
-        through rebase → checks → tests → reviewer again. No feedback is
+        through rebase → checks → tests → implementation_reviewer again. No feedback is
         synthesized and no relay is statically selected: the orchestrator
         decides. The surgical exception is a violation Continue
         (`conflict_ignored`, `view_violation`, or `protocol_breach`): the
@@ -1373,15 +1400,16 @@ def build_graph(deps: GraphDeps, checkpointer):
             # contract violation and decides whether to continue with that
             # role or cancel, with nothing counted.
             origin = EscalationOrigin.PROTOCOL_BREACH
-            payload["title"] = f"The {breach.role} could not make a valid decision"
+            role = AgentRole(breach.role).label
+            payload["title"] = f"The {role} could not make a valid decision"
             payload["question"] = (
-                f"The {breach.role} returned an unusable result even after one "
+                f"The {role} returned an unusable result even after one "
                 "correction round. No decision was guessed and no round was "
-                f"counted. Continue with the {breach.role}, or cancel the run?\n\n"
+                f"counted. Continue with the {role}, or cancel the run?\n\n"
                 f"{breach.detail[:_REPORT_IN_EVENT]}"
             )
             cancel_detail = (
-                f"the {breach.role} could not satisfy the result protocol:\n"
+                f"the {role} could not satisfy the result protocol:\n"
                 f"{breach.detail[:_REPORT_IN_EVENT]}"
             )
         elif violation is not None:
@@ -1496,16 +1524,16 @@ def build_graph(deps: GraphDeps, checkpointer):
                 f"{report.strip()[:_REPORT_IN_EVENT]}"
             )
         else:
-            origin = EscalationOrigin.REVIEWER
+            origin = EscalationOrigin.IMPLEMENTATION_REVIEWER
             sections = feedback.render()
-            payload["title"] = "The reviewer keeps rejecting"
+            payload["title"] = "The implementation reviewer keeps rejecting"
             payload["question"] = (
-                f"The reviewer rejected the change {attempts} time(s). "
+                f"The implementation reviewer rejected the change {attempts} time(s). "
                 "Continue with the orchestrator, or cancel the run?\n\n"
                 f"{sections[:_REPORT_IN_EVENT]}"
             )
             cancel_detail = (
-                f"the reviewer rejected the change {attempts} time(s):\n"
+                f"the implementation reviewer rejected the change {attempts} time(s):\n"
                 f"{sections[:_REPORT_IN_EVENT]}"
             )
         payload["origin"] = str(origin)
@@ -1855,9 +1883,9 @@ def build_graph(deps: GraphDeps, checkpointer):
         return after_gate(state, "tests")
 
     def after_tests(state: RunState) -> str:
-        return after_gate(state, "reviewer")
+        return after_gate(state, "implementation_reviewer")
 
-    def after_reviewer(state: RunState) -> str:
+    def after_implementation_reviewer(state: RunState) -> str:
         """The verdict's exits: ask, publish, orchestrator, or escalate."""
         if state.get("question"):
             return "clarify"
@@ -1903,7 +1931,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         ("rebase", rebase),
         ("checks", checks),
         ("tests", tests),
-        ("reviewer", reviewer),
+        ("implementation_reviewer", implementation_reviewer),
         ("escalation", escalation),
         ("publish", publish),
         ("pr_review", pr_review),
@@ -1952,7 +1980,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             "orchestrator": "orchestrator",
             "tester": "tester",
             "implementer": "implementer",
-            "reviewer": "reviewer",
+            "implementation_reviewer": "implementation_reviewer",
         },
     )
     graph.add_edge("commit", "rebase")
@@ -1972,12 +2000,12 @@ def build_graph(deps: GraphDeps, checkpointer):
         {
             "orchestrator": "orchestrator",
             "escalation": "escalation",
-            "reviewer": "reviewer",
+            "implementation_reviewer": "implementation_reviewer",
         },
     )
     graph.add_conditional_edges(
-        "reviewer",
-        after_reviewer,
+        "implementation_reviewer",
+        after_implementation_reviewer,
         {
             "clarify": "clarify",
             "publish": "publish",
@@ -1989,7 +2017,11 @@ def build_graph(deps: GraphDeps, checkpointer):
     graph.add_conditional_edges(
         "escalation",
         after_escalation,
-        {"orchestrator": "orchestrator", "reviewer": "reviewer", "rebase": "rebase"},
+        {
+            "orchestrator": "orchestrator",
+            "implementation_reviewer": "implementation_reviewer",
+            "rebase": "rebase",
+        },
     )
     graph.add_edge("publish", "pr_review")
     graph.add_conditional_edges(

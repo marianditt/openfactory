@@ -24,6 +24,17 @@ export function clockTime(value: string): string {
   });
 }
 
+/** An agent's name as people read it: `plan_reviewer` is the "plan reviewer". */
+export function agentLabel(name: string): string {
+  return name.replaceAll("_", " ");
+}
+
+/** The same at the start of a heading or label: "Plan reviewer". */
+export function agentTitle(name: string): string {
+  const label = agentLabel(name);
+  return label.charAt(0).toUpperCase() + label.slice(1);
+}
+
 export function truncate(value: string, length: number): string {
   return value.length > length ? `${value.slice(0, length - 1)}…` : value;
 }

@@ -335,7 +335,7 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
         run_id = state["run_id"]
         breach = state.get("protocol_breach")
         if breach is not None:
-            role = breach.role.replace("_", " ")
+            role = AgentRole(breach.role).label
             origin = EscalationOrigin.PROTOCOL_BREACH
             detail = breach.detail[:_DETAIL_IN_QUESTION]
             title = f"The {role} could not make a valid decision"
@@ -347,7 +347,7 @@ def build_plan_graph(deps: PlanGraphDeps, checkpointer):
             cancel_detail = f"the {role} could not satisfy the result protocol:\n{detail}"
         else:
             rejections = state.get("plan_rejections") or 0
-            origin = EscalationOrigin.REVIEWER
+            origin = EscalationOrigin.PLAN_REVIEWER
             detail = (state.get("plan_feedback") or "")[:_DETAIL_IN_QUESTION]
             title = "The plan reviewer keeps rejecting"
             question = (

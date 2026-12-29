@@ -32,9 +32,9 @@ from ..config import Settings
 from ..models import (
     CheckSpec,
     DelegateDecision,
+    ImplementationReviewFeedback,
     PlanProposal,
     PlanReviewFeedback,
-    ReviewFeedback,
 )
 
 EmitFn = Callable[..., Awaitable[None]]
@@ -54,8 +54,13 @@ class AgentRole(StrEnum):
     PLANNER = "planner"
     ORCHESTRATOR = "orchestrator"
     TESTER = "tester"
-    REVIEWER = "reviewer"
+    IMPLEMENTATION_REVIEWER = "implementation_reviewer"
     PLAN_REVIEWER = "plan_reviewer"
+
+    @property
+    def label(self) -> str:
+        """The role as people read it, for every text a user or an agent sees."""
+        return self.value.replace("_", " ")
 
 
 class Blocked(BaseModel):
@@ -105,13 +110,21 @@ class DelegateResult(BaseModel):
     changed_files: list[str] = Field(default_factory=list)
 
 
+class HumanAnswer(BaseModel):
+    """What the human told one agent of the run, and what they were asked."""
+
+    asker: str
+    question: str
+    answer: str
+
+
 class AgentSend(BaseModel):
     """The typed input to one agent send.
 
     The graph constructs one of these per round. Every field is validated at
     the boundary, and the information barrier is structural: `brief` is the
     only round-specific payload a delegate sees, while raw check reports,
-    reviewer feedback, conflict reports, and the previous delegate's result
+    implementation reviewer feedback, conflict reports, and the previous delegate's result
     go to the orchestrator alone.
     """
 
@@ -125,6 +138,9 @@ class AgentSend(BaseModel):
     # round the orchestrator receives, and one no other role may see.
     delegate_result: DelegateResult | None = None
     diff: str | None = None
+    # Implementation reviewer: everything the human answered in this run, oldest first,
+    # whichever agent asked. Their decisions can change what the prompt asks.
+    human_answers: list[HumanAnswer] = Field(default_factory=list)
     # Plan reviewer: the proposal to judge, and what the human said so far.
     proposal: PlanProposal | None = None
     interview: list[str] = Field(default_factory=list)
@@ -146,7 +162,7 @@ class AgentSend(BaseModel):
         """The view of this input allowed to cross into `role`'s session."""
         if role == AgentRole.ORCHESTRATOR:
             return self
-        if role in (AgentRole.REVIEWER, AgentRole.PLAN_REVIEWER):
+        if role in (AgentRole.IMPLEMENTATION_REVIEWER, AgentRole.PLAN_REVIEWER):
             update: dict = {
                 "check_report": None,
                 "conflict_report": None,
@@ -154,8 +170,10 @@ class AgentSend(BaseModel):
                 "review_feedback": None,
                 "delegate_result": None,
             }
-            if role == AgentRole.REVIEWER:
+            if role == AgentRole.IMPLEMENTATION_REVIEWER:
                 update |= {"proposal": None, "interview": []}
+            else:
+                update["human_answers"] = []
             return self.model_copy(update=update)
         # Delegates (tester, implementer) and the planner receive only the
         # relayed brief and their clarification answer — never raw reports
@@ -173,6 +191,7 @@ class AgentSend(BaseModel):
                 "diff": None,
                 "proposal": None,
                 "interview": [],
+                "human_answers": [],
             }
         )
 
@@ -182,7 +201,7 @@ class AgentResultDone(BaseModel):
 
     An agent's result is one contract: the status plus exactly the payload
     its role is allowed to produce. The graph validates the whole payload
-    (`DelegateDecision`, `ReviewFeedback`, `PlanProposal`, or changed paths)
+    (`DelegateDecision`, `ImplementationReviewFeedback`, `PlanProposal`, or changed paths)
     before any of it reaches state or another agent.
     """
 
@@ -191,10 +210,10 @@ class AgentResultDone(BaseModel):
     changed_files: list[str] = Field(default_factory=list)
     # Orchestrator: a validated `DelegateDecision` (role + brief).
     delegate: DelegateDecision | None = None
-    # Reviewer and plan reviewer: a binary verdict and, on rejection, the
+    # Implementation reviewer and plan reviewer: a binary verdict and, on rejection, the
     # role's shaped feedback.
     approved: bool | None = None
-    feedback: ReviewFeedback | PlanReviewFeedback | None = None
+    feedback: ImplementationReviewFeedback | PlanReviewFeedback | None = None
     # Planner: a validated `PlanProposal` (goal_title, plan, items).
     proposal: PlanProposal | None = None
 
@@ -202,11 +221,13 @@ class AgentResultDone(BaseModel):
         """The role's done payload is complete and internally consistent."""
         if self.agent == AgentRole.ORCHESTRATOR:
             return self.delegate is not None
-        if self.agent in (AgentRole.REVIEWER, AgentRole.PLAN_REVIEWER):
+        if self.agent in (AgentRole.IMPLEMENTATION_REVIEWER, AgentRole.PLAN_REVIEWER):
             if self.approved is None:
                 return False
             shape = (
-                ReviewFeedback if self.agent == AgentRole.REVIEWER else PlanReviewFeedback
+                ImplementationReviewFeedback
+                if self.agent == AgentRole.IMPLEMENTATION_REVIEWER
+                else PlanReviewFeedback
             )
             return self.approved or isinstance(self.feedback, shape)
         if self.agent == AgentRole.PLANNER:
@@ -273,10 +294,10 @@ def get_agent_runner(
     if settings.testing:
         from ..testing import (
             FakeAgent,
+            FakeImplementationReviewerAgent,
             FakeOrchestratorAgent,
             FakePlannerAgent,
             FakePlanReviewerAgent,
-            FakeReviewerAgent,
             FakeTesterAgent,
         )
 
@@ -286,8 +307,8 @@ def get_agent_runner(
             return FakeOrchestratorAgent(settings)
         if agent == AgentRole.TESTER:
             return FakeTesterAgent(settings)
-        if agent == AgentRole.REVIEWER:
-            return FakeReviewerAgent(settings)
+        if agent == AgentRole.IMPLEMENTATION_REVIEWER:
+            return FakeImplementationReviewerAgent(settings)
         if agent == AgentRole.PLAN_REVIEWER:
             return FakePlanReviewerAgent(settings)
         return FakeAgent(settings, agent=agent)

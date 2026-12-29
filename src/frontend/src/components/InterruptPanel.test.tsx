@@ -136,6 +136,14 @@ describe("InterruptPanel", () => {
     );
   });
 
+  it("names the asking agent in plain words", () => {
+    renderPanel([
+      anInterrupt({ kind: "clarify", payload: { agent: "implementation_reviewer", return_to: "implementation_reviewer" } }),
+    ]);
+
+    expect(screen.getByPlaceholderText("Answer the implementation reviewer…")).toBeTruthy();
+  });
+
   it("answers a role-tagged clarification with free text, addressed to its asker", async () => {
     // given a pending clarify from the orchestrator — no choice buttons,
     // just the orchestrator's own question

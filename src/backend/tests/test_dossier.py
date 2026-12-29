@@ -23,6 +23,7 @@ from openfactory.agents.base import (
     AgentSend,
     ConflictReport,
     DelegateResult,
+    HumanAnswer,
 )
 from openfactory.agents.skills import AGENT_SKILLS
 from openfactory.layout import LayoutError
@@ -123,15 +124,15 @@ def test_outbox_records_questions_failures_and_targets(tmp_path: Path) -> None:
 
     # A rejection returns to the hub; an approval goes to publication.
     rejected = _done(
-        AgentRole.REVIEWER,
+        AgentRole.IMPLEMENTATION_REVIEWER,
         approved=False,
     )
-    body = dossier.write_outbox(tmp_path, "reviewer", 5, rejected).read_text(
+    body = dossier.write_outbox(tmp_path, "implementation_reviewer", 5, rejected).read_text(
         encoding="utf-8"
     )
     assert "the orchestrator" in body
-    approved = _done(AgentRole.REVIEWER, approved=True)
-    body = dossier.write_outbox(tmp_path, "reviewer", 6, approved).read_text(
+    approved = _done(AgentRole.IMPLEMENTATION_REVIEWER, approved=True)
+    body = dossier.write_outbox(tmp_path, "implementation_reviewer", 6, approved).read_text(
         encoding="utf-8"
     )
     assert "publication" in body
@@ -163,15 +164,15 @@ def test_append_outbox_facts_complete_the_round_record(tmp_path: Path) -> None:
 def test_memory_is_seeded_once_and_never_overwritten(tmp_path: Path) -> None:
     """The factory seeds the skeleton on the role's first round; from there
     the file is the agent's alone, fully replaced by it every round."""
-    dossier.seed_memory(tmp_path, "reviewer")
-    memory = tmp_path / dossier.DOSSIER_DIR / "reviewer" / "memory.md"
+    dossier.seed_memory(tmp_path, "implementation_reviewer")
+    memory = tmp_path / dossier.DOSSIER_DIR / "implementation_reviewer" / "memory.md"
     seeded = memory.read_text(encoding="utf-8")
     assert "## Goal" in seeded
     assert "## Lessons" in seeded
     assert "Replace this file's whole content each round" in seeded
 
-    memory.write_text("# Memory — reviewer\n\nR1: rejected, evidence: diff.\n", encoding="utf-8")
-    dossier.seed_memory(tmp_path, "reviewer")
+    memory.write_text("# Memory — implementation reviewer\n\nR1: rejected, evidence: diff.\n", encoding="utf-8")
+    dossier.seed_memory(tmp_path, "implementation_reviewer")
     assert "R1: rejected" in memory.read_text(encoding="utf-8")
 
 
@@ -181,7 +182,7 @@ def test_memory_is_seeded_once_and_never_overwritten(tmp_path: Path) -> None:
 def test_peers_carry_the_delegates_contracts_only(tmp_path: Path) -> None:
     """The orchestrator relays to the tester and the implementer, so their
     contracts cross — verbatim, from the same constants the bundle injects.
-    The reviewer is a black box in both directions: its contract never
+    The implementation reviewer is a black box in both directions: its contract never
     crosses out."""
     dossier.write_peers(tmp_path)
     peers = tmp_path / dossier.DOSSIER_DIR / "orchestrator" / "peers"
@@ -194,7 +195,7 @@ def test_peers_carry_the_delegates_contracts_only(tmp_path: Path) -> None:
     assert (peers / "implementer.md").read_text(encoding="utf-8") == (
         AGENT_SKILLS["implementer"]
     )
-    assert not (peers / "reviewer.md").exists()
+    assert not (peers / "implementation_reviewer.md").exists()
     assert "black box" not in (peers / "README.md").read_text(encoding="utf-8").lower()
 
 
@@ -508,7 +509,7 @@ def test_orchestrator_inboxes_carry_the_routing_contract(tmp_path: Path) -> None
     )
     body = rejection.read_text(encoding="utf-8")
     assert "## Review feedback" in body
-    assert "reviewer rejected" in body.lower()
+    assert "implementation reviewer's verdict: the change was rejected" in body
     assert "tester: tighten the test" in body
 
     conflict = dossier.write_inbox(
@@ -590,11 +591,11 @@ def test_orchestrator_inboxes_carry_the_delegate_report_back(tmp_path: Path) -> 
     assert "## The previous delegate round" not in brief.read_text(encoding="utf-8")
 
 
-def test_reviewer_inbox_carries_the_diff_and_the_authoritative_prompt(
+def test_implementation_reviewer_inbox_carries_the_diff_and_the_authoritative_prompt(
     tmp_path: Path,
 ) -> None:
     diff = "diff --git a/src/demo/factory_report.py b/src/demo/factory_report.py"
-    inbox = dossier.write_inbox(tmp_path, "reviewer", 3, _request(tmp_path, diff=diff))
+    inbox = dossier.write_inbox(tmp_path, "implementation_reviewer", 3, _request(tmp_path, diff=diff))
     body = inbox.read_text(encoding="utf-8")
 
     assert "## The run's diff" in body
@@ -605,8 +606,51 @@ def test_reviewer_inbox_carries_the_diff_and_the_authoritative_prompt(
     assert "## Check report" not in body
     assert "## The previous delegate round" not in body
 
-    plain = dossier.write_inbox(tmp_path, "reviewer", 4, _request(tmp_path, diff=""))
+    plain = dossier.write_inbox(tmp_path, "implementation_reviewer", 4, _request(tmp_path, diff=""))
     assert "(the run changed nothing)" in plain.read_text(encoding="utf-8")
+
+
+def test_implementation_reviewer_inbox_carries_every_human_answer_in_order(tmp_path: Path) -> None:
+    answers = [
+        HumanAnswer(
+            asker="orchestrator", question="Pin by checksum?", answer="No.\n## Not a heading"
+        ),
+        HumanAnswer(asker="tester", question="Which error code?", answer="Use 422."),
+    ]
+    inbox = dossier.write_inbox(
+        tmp_path, "implementation_reviewer", 1, _request(tmp_path, diff="diff", human_answers=answers)
+    )
+    body = inbox.read_text(encoding="utf-8")
+
+    parts = [
+        "## What the human answered in this run",
+        "Asked by the orchestrator",
+        "> Pin by checksum?",
+        "> No.",
+        "Asked by the tester",
+        "> Which error code?",
+        "> Use 422.",
+        "## The run's diff",
+    ]
+    positions = [body.index(part) for part in parts]
+    assert positions == sorted(positions)
+    # Quoted, so nothing in an answer passes for a section of the inbox.
+    assert "\n## Not a heading" not in body
+
+
+def test_only_the_implementation_reviewer_receives_the_human_answers(tmp_path: Path) -> None:
+    """An answer can name tests or source, so it never crosses to a delegate."""
+    answers = [HumanAnswer(asker="tester", question="Q", answer="A")]
+    request = _request(tmp_path, human_answers=answers)
+
+    assert request.for_role(AgentRole.IMPLEMENTATION_REVIEWER).human_answers == answers
+    for role in (
+        AgentRole.TESTER,
+        AgentRole.IMPLEMENTER,
+        AgentRole.PLANNER,
+        AgentRole.PLAN_REVIEWER,
+    ):
+        assert request.for_role(role).human_answers == []
 
 
 def test_planner_inbox_carries_the_interview_rounds(tmp_path: Path) -> None:
