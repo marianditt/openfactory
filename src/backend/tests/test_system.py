@@ -202,8 +202,8 @@ async def test_start_upgrade_stages_the_stack_through_the_writable_mount(
     # Staged through the read-write view of the state directory...
     staged = (container / "compose.yaml").read_text(encoding="utf-8")
     assert "openfactory-backend: {image: v9.9.10}" in staged
-    # ...with the previous definition kept for a reversible rollback.
-    assert (container / "compose.yaml.bak").read_text(encoding="utf-8") == previous
+    # ...without a backup copy, since rollback is not supported.
+    assert not (container / "compose.yaml.bak").exists()
     # The helper is still launched against the host paths.
     helper = launched[0]
     assert helper[0] == "/usr/bin/docker"

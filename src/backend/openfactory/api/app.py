@@ -6,7 +6,7 @@ import asyncio
 import logging
 import os
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -30,6 +30,7 @@ from ..models import HealthResponse
 from ..readiness import RuntimeReadiness
 from ..setup import effective_settings, remove_obsolete_env, seed_factory_settings
 from ..store import Store
+from ..upgrade_cleanup import clean_after_upgrade, run_docker
 from ..worker import Worker
 from .routes import health as api_health
 from .routes import router
@@ -142,6 +143,40 @@ def _agent_runners(settings: Settings, store: Store) -> dict:
     }
 
 
+async def _clean_after_upgrade(settings: Settings, store: Store, boot_id: str) -> None:
+    report = await clean_after_upgrade(
+        settings, run_docker, helper_timeout=600, attempts=5, retry_delay=5
+    )
+    await record(
+        store,
+        "backend.upgrade_cleanup",
+        level="warning" if report.failed else "info",
+        source="lifespan",
+        message=(
+            f"upgrade cleanup removed {len(report.removed)}, "
+            f"could not remove {len(report.failed)}"
+        ),
+        data={"boot_id": boot_id, "removed": report.removed, "failed": report.failed},
+    )
+
+
+@asynccontextmanager
+async def _upgrade_cleanup(settings: Settings, store: Store, boot_id: str):
+    """The cleanup of a release install, in the background while the app serves."""
+    if not settings.self_image or settings.testing:
+        yield
+        return
+    task = asyncio.create_task(
+        _clean_after_upgrade(settings, store, boot_id), name="openfactory-upgrade-cleanup"
+    )
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
 @asynccontextmanager
 async def _serving(worker: Worker, store: Store, boot_id: str, proxy):
     """The worker and memory telemetry, for as long as the app serves."""
@@ -208,7 +243,10 @@ async def lifespan(app: FastAPI):
         app.state.worker = worker
         app.state.runner = runner
 
-        async with _serving(worker, store, boot_id, proxy):
+        async with (
+            _serving(worker, store, boot_id, proxy),
+            _upgrade_cleanup(settings, store, boot_id),
+        ):
             yield
 
 

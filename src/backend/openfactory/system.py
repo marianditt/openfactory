@@ -138,7 +138,7 @@ async def version_status(settings: Settings) -> SystemVersion:  # noqa: ARG001 -
 
 
 def _stage_compose(path: Path, content: str) -> None:
-    """Put a downloaded stack definition in place, backing up the old one.
+    """Put a downloaded stack definition in place of the old one.
 
     Writing through a temp file keeps a failed download from leaving a
     truncated Compose file behind. The files belong to the state directory's
@@ -148,11 +148,6 @@ def _stage_compose(path: Path, content: str) -> None:
     temp = path.with_suffix(".yaml.new")
     temp.write_text(content, encoding="utf-8")
     os.chown(temp, owner.st_uid, owner.st_gid)
-    if path.is_file():
-        # A failed upgrade should be reversible from the state directory alone.
-        backup = path.with_name(path.name + ".bak")
-        shutil.copyfile(path, backup)
-        os.chown(backup, owner.st_uid, owner.st_gid)
     temp.replace(path)
 
 
