@@ -133,6 +133,13 @@ class RoleView:
         return None
 
 
+def _test_globs(layout: Layout) -> list[str]:
+    """Every app's declared test globs, once each, and the tests' tool file."""
+    tests = list(dict.fromkeys(glob for app in layout.apps for glob in app.tests))
+    tests.append(TEST_TOOLS)
+    return tests
+
+
 def role_view(role: str, layout: Layout) -> RoleView:
     """The role's view generated from a validated ``apps:`` registry.
 
@@ -144,12 +151,7 @@ def role_view(role: str, layout: Layout) -> RoleView:
     implementer's view — not to read, not to write, not even to name.
     The read-only roles read all.
     """
-    tests: list[str] = []
-    for app in layout.apps:
-        for glob in app.tests:
-            if glob not in tests:
-                tests.append(glob)
-    tests.append(TEST_TOOLS)
+    tests = _test_globs(layout)
     if role == AgentRole.TESTER:
         scaffold: list[str] = []
         for glob in tests:
@@ -285,28 +287,33 @@ def repo_listing(workspace: Path, hidden: tuple[str, ...] = ()) -> str:
     Factory-injected artifacts (the bundle, the run dossier, git scratch)
     are never listed: they are the machinery around the run, not content.
     """
-    readme = ""
-    for name in ("README.md", "README.rst", "README.txt"):
-        candidate = workspace / name
-        if candidate.is_file() and _stays_inside(workspace, candidate):
-            readme = candidate.read_text(encoding="utf-8", errors="replace")[:4000]
-            break
     files: list[str] = []
     for path in sorted(workspace.rglob("*")):
         if len(files) >= 120:
-            continue
-        if not path.is_file() or not _stays_inside(workspace, path):
-            continue
-        rel = str(path.relative_to(workspace))
-        # Machinery is not content; the layout manifest is the repository's own
-        # file, and naming it (never reading it) is allowed for every role.
-        if is_factory_path(rel) and rel != MANIFEST_NAME:
-            continue
-        if any(glob_matches(glob, rel) for glob in hidden):
-            continue
-        files.append(rel)
+            break
+        if _is_listed(workspace, path, hidden):
+            files.append(str(path.relative_to(workspace)))
     listing = "\n".join(files)
-    return f"Files:\n{listing}\n\nREADME:\n{readme}".strip()
+    return f"Files:\n{listing}\n\nREADME:\n{_readme(workspace)}".strip()
+
+
+def _readme(workspace: Path) -> str:
+    for name in ("README.md", "README.rst", "README.txt"):
+        candidate = workspace / name
+        if candidate.is_file() and _stays_inside(workspace, candidate):
+            return candidate.read_text(encoding="utf-8", errors="replace")[:4000]
+    return ""
+
+
+def _is_listed(workspace: Path, path: Path, hidden: tuple[str, ...]) -> bool:
+    if not path.is_file() or not _stays_inside(workspace, path):
+        return False
+    rel = str(path.relative_to(workspace))
+    # Machinery is not content; the layout manifest is the repository's own
+    # file, and naming it (never reading it) is allowed for every role.
+    if is_factory_path(rel) and rel != MANIFEST_NAME:
+        return False
+    return not any(glob_matches(glob, rel) for glob in hidden)
 
 
 def tester_listing(workspace: Path, layout: Layout) -> str:
@@ -414,6 +421,29 @@ def project(root: Path, layout: Layout, role: str, target: Path) -> Projection:
     )
 
 
+def _incoming_changes(projection: Projection) -> list[str]:
+    """The view's changed files; raises before any would leave the workspace."""
+    root = projection.root
+    view = projection.view
+    incoming: list[str] = []
+    for rel in all_files(view):
+        if not projection.may_return(rel) or _same_entry(view / rel, root / rel):
+            continue
+        if (view / rel).is_symlink() or not _stays_inside(
+            root, (root / rel).parent, strict=False
+        ):
+            raise ViewError(f"the round's change at {rel} would leave the workspace")
+        incoming.append(rel)
+    return incoming
+
+
+def _remove_deleted(projection: Projection) -> None:
+    for rel in projection.content:
+        entry = projection.view / rel
+        if not os.path.lexists(entry) or (entry.is_dir() and not entry.is_symlink()):
+            (projection.root / rel).unlink(missing_ok=True)
+
+
 def copy_back(projection: Projection) -> None:
     """Merge the round's written changes back into the workspace.
 
@@ -426,21 +456,10 @@ def copy_back(projection: Projection) -> None:
     """
     root = projection.root
     view = projection.view
-    incoming: list[str] = []
-    for rel in all_files(view):
-        if not projection.may_return(rel) or _same_entry(view / rel, root / rel):
-            continue
-        if (view / rel).is_symlink() or not _stays_inside(
-            root, (root / rel).parent, strict=False
-        ):
-            raise ViewError(f"the round's change at {rel} would leave the workspace")
-        incoming.append(rel)
+    incoming = _incoming_changes(projection)
     # Deletions first: a round may replace a file with a directory of the
     # same name, or the other way around.
-    for rel in projection.content:
-        entry = view / rel
-        if not os.path.lexists(entry) or (entry.is_dir() and not entry.is_symlink()):
-            (root / rel).unlink(missing_ok=True)
+    _remove_deleted(projection)
     for rel in incoming:
         if (root / rel).is_dir():
             for base, _dirs, _names in os.walk(root / rel, topdown=False):

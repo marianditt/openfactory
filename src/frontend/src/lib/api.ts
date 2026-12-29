@@ -9,6 +9,9 @@ import type {
   ModelChoice,
   PublicConfig,
   Quality,
+  QualityException,
+  QualityExceptionInput,
+  QualityGrant,
   RepoChecksConfig,
   Run,
   RunEvent,
@@ -100,10 +103,27 @@ export const api = {
   events: (id: string) => request<RunEvent[]>(`/runs/${id}/events.json`),
   interrupts: (id: string) => request<Interrupt[]>(`/runs/${id}/interrupts`),
   inbox: () => request<Interrupt[]>("/interrupts?status=pending"),
-  respond: (runId: string, interruptId: string, response: string, prompt?: string) =>
+  respond: (
+    runId: string,
+    interruptId: string,
+    response: string,
+    prompt?: string,
+    exceptions?: QualityGrant,
+  ) =>
     request<Interrupt>(`/runs/${runId}/interrupts/${interruptId}/respond`, {
       method: "POST",
-      body: JSON.stringify({ response, ...(prompt ? { prompt } : {}) }),
+      body: JSON.stringify({ response, ...(prompt ? { prompt } : {}), exceptions }),
+    }),
+  qualityExceptions: (repo: string) =>
+    request<QualityException[]>(`/quality-exceptions?repo=${encodeURIComponent(repo)}`),
+  addQualityException: (repo: string, input: QualityExceptionInput) =>
+    request<QualityException>(`/quality-exceptions?repo=${encodeURIComponent(repo)}`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  revokeQualityException: (repo: string, id: string) =>
+    request<undefined>(`/quality-exceptions/${id}?repo=${encodeURIComponent(repo)}`, {
+      method: "DELETE",
     }),
   cancel: (id: string) => request<Run>(`/runs/${id}/cancel`, { method: "POST" }),
   retry: (id: string) => request<Run>(`/runs/${id}/retry`, { method: "POST" }),

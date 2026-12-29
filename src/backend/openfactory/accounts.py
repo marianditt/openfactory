@@ -236,14 +236,7 @@ class Accounts:
         does not include.
         """
         wanted = preset(level)
-        logins = await self.store.get_logins()
-        candidates = {
-            choice for choices in wanted.values() for choice in choices if choice.account in logins
-        }
-        results = await asyncio.gather(*(self.check(choice) for choice in candidates))
-        usable = {
-            choice for choice, problem in zip(candidates, results, strict=True) if problem is None
-        }
+        usable = await self._answering(wanted)
         lists = {
             role: [choice for choice in choices if choice in usable]
             for role, choices in wanted.items()
@@ -255,6 +248,17 @@ class Accounts:
             )
         await self.store.set_agent_models(lists)
         await self.store.set_factory_settings({KEY_QUALITY: level})
+
+    async def _answering(self, wanted: dict) -> set[ModelChoice]:
+        """The models of connected accounts that answer when tried."""
+        logins = await self.store.get_logins()
+        candidates = {
+            choice for choices in wanted.values() for choice in choices if choice.account in logins
+        }
+        results = await asyncio.gather(*(self.check(choice) for choice in candidates))
+        return {
+            choice for choice, problem in zip(candidates, results, strict=True) if problem is None
+        }
 
     async def set_models(self, agent: AgentRole, choices: list[ModelChoice]) -> None:
         """Save the user's own list for one agent, after trying new entries."""

@@ -5,24 +5,20 @@ from pathlib import Path
 
 import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from support import graph_runner, new_store, pending_interrupts, register_fakes
 
 from openfactory.agents.base import AgentFailure, AgentRole
 from openfactory.automation.runner import GraphRunner
 from openfactory.config import Settings
-from openfactory.connectors.issues import register_issue_tracker
-from openfactory.connectors.repos import register_repo_provider
-from openfactory.events import EventBus, EventRecorder
-from openfactory.models import InterruptStatus, RunCreate, RunStatus, RunWorkflow
+from openfactory.models import RunCreate, RunStatus, RunWorkflow
 from openfactory.store import Store
 from openfactory.testing import (
     FakeAgent,
     FakeImplementationReviewerAgent,
-    FakeIssueTracker,
     FakeOrchestratorAgent,
     FakePlannerAgent,
     FakePlanReviewerAgent,
     FakeTesterAgent,
-    FixtureRepoProvider,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -37,8 +33,7 @@ FAKES = {
 }
 PLAN_ROLES = (AgentRole.PLANNER, AgentRole.PLAN_REVIEWER)
 
-register_repo_provider("fixture", FixtureRepoProvider)
-register_issue_tracker("fake", FakeIssueTracker)
+register_fakes()
 
 
 @pytest.fixture
@@ -85,15 +80,13 @@ def build(fake: type, role: AgentRole, settings: Settings):
 
 
 async def start(settings: Settings, role: AgentRole, agent, checkpointer):
-    store = Store(settings.db_path)
-    await store.init()
+    store = await new_store(settings)
     agents = {name: build(fake, name, settings) for name, fake in FAKES.items()} | {role: agent}
-    runner = GraphRunner(
+    runner = graph_runner(
         settings,
         store,
-        EventRecorder(store, EventBus()),
-        agents.pop(AgentRole.IMPLEMENTER),
         checkpointer,
+        agents.pop(AgentRole.IMPLEMENTER),
         **{str(name): fake for name, fake in agents.items()},
     )
     workflow = RunWorkflow.PLAN if role in PLAN_ROLES else RunWorkflow.IMPLEMENT
@@ -104,7 +97,7 @@ async def start(settings: Settings, role: AgentRole, agent, checkpointer):
 async def proceed(store: Store, runner: GraphRunner, run_id: str):
     """Execute until the next pause; return the pending decision, if any."""
     await runner.execute(await store.claim_next())
-    pending = await store.list_interrupts(run_id, InterruptStatus.PENDING)
+    pending = await pending_interrupts(store, run_id)
     return pending[0] if pending else None
 
 

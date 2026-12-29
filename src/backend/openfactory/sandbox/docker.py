@@ -104,6 +104,45 @@ def docker_failed(result: SandboxResult) -> bool:
     return result.returncode == 125
 
 
+@dataclass
+class _Container:
+    """The keyword options of `DockerSandbox.build_command`."""
+
+    name: str
+    role: str = "agent"
+    image: str | None = None
+    labels: dict[str, str] | None = None
+    volumes: list[tuple[str, str]] = ()
+    extra_env: dict[str, str] | None = None
+    interactive: bool = False
+
+
+@dataclass
+class _Job:
+    """The keyword options of `DockerSandbox.run`."""
+
+    run_id: str
+    role: str = "agent"
+    image: str | None = None
+    on_line: Callable[[str], Awaitable[None]] | None = None
+    labels: dict[str, str] | None = None
+    volumes: list[tuple[str, str]] = ()
+    name: str | None = None
+    extra_env: dict[str, str] | None = None
+
+
+async def _remove_container(docker: str, container: str) -> None:
+    removal = await asyncio.create_subprocess_exec(
+        docker,
+        "rm",
+        "-f",
+        container,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    await asyncio.wait_for(removal.wait(), timeout=30)
+
+
 class DockerSandbox:
     # Per-role container profiles. The agent sandbox is the tight one: today's
     # hardening, unchanged. The checks (gate) sandbox runs repo toolchains and
@@ -159,44 +198,45 @@ class DockerSandbox:
         return docker
 
     def build_command(
-        self,
-        host_workspace: Path | None,
-        command: list[str],
-        *,
-        name: str,
-        role: str = "agent",
-        image: str | None = None,
-        labels: dict[str, str] | None = None,
-        volumes: list[tuple[str, str]] = (),
-        extra_env: dict[str, str] | None = None,
-        interactive: bool = False,
+        self, host_workspace: Path | None, command: list[str], **options
     ) -> list[str]:
         """Assemble a hardened `docker run` invocation.
 
-        `volumes` are extra `(source, container_path[:ro])` mounts such as
-        an account's storage or a gate round's home; `labels` mark the
-        container for the startup reconciler (`MANAGED_LABEL` is always set);
-        `extra_env` sets plain environment variables, never a secret. Without
-        a workspace the container gets an empty one. `interactive` attaches
-        the caller's terminal, for a login.
+        Keyword options are `_Container`'s fields. `volumes` are extra
+        `(source, container_path[:ro])` mounts such as an account's storage or
+        a gate round's home; `labels` mark the container for the startup
+        reconciler (`MANAGED_LABEL` is always set); `extra_env` sets plain
+        environment variables, never a secret. Without a workspace the
+        container gets an empty one. `interactive` attaches the caller's
+        terminal, for a login.
         """
-        profile = self._profile(role)
-        uid = self.settings.sandbox_uid
-        gid = self.settings.sandbox_gid
+        spec = _Container(**options)
+        profile = self._profile(spec.role)
         argv = [
             self._binary(),
             "run",
             "--rm",
             "--init",
-            *(["--interactive", "--tty"] if interactive else []),
+            *(["--interactive", "--tty"] if spec.interactive else []),
             "--name",
-            name,
+            spec.name,
         ]
-        for key, value in {MANAGED_LABEL: "true", **(labels or {})}.items():
+        for key, value in {MANAGED_LABEL: "true", **(spec.labels or {})}.items():
             argv.extend(["--label", f"{key}={value}"])
-        argv += [
-            "--network",
-            self._network(role),
+        argv += ["--network", self._network(spec.role)]
+        argv += self._filesystem(host_workspace, profile, spec.volumes)
+        argv += self._confinement(profile)
+        for key, value in (spec.extra_env or {}).items():
+            argv.extend(["--env", f"{key}={value}"])
+        argv.extend([spec.image or self._default_image(spec.role), *command])
+        return argv
+
+    @staticmethod
+    def _filesystem(
+        host_workspace: Path | None, profile: dict, volumes: list[tuple[str, str]]
+    ) -> list[str]:
+        """The read-only root, its scratch mounts, and the volumes."""
+        argv = [
             "--read-only",
             "--tmpfs",
             profile["tmp"],
@@ -211,11 +251,15 @@ class DockerSandbox:
         ]
         for host_path, target in volumes:
             argv.extend(["--volume", f"{host_path}:{target}"])
-        argv += [
+        return argv
+
+    def _confinement(self, profile: dict) -> list[str]:
+        """The user, privileges, and resource limits of a container."""
+        return [
             "--workdir",
             "/workspace",
             "--user",
-            f"{uid}:{gid}",
+            f"{self.settings.sandbox_uid}:{self.settings.sandbox_gid}",
             "--cap-drop",
             "ALL",
             "--security-opt",
@@ -235,10 +279,6 @@ class DockerSandbox:
             "--env",
             "HOME=/home/agent",
         ]
-        for key, value in (extra_env or {}).items():
-            argv.extend(["--env", f"{key}={value}"])
-        argv.extend([image or self._default_image(role), *command])
-        return argv
 
     def _network(self, role: str) -> str:
         if role == "quality":
@@ -266,15 +306,7 @@ class DockerSandbox:
     async def _force_remove(self, name: str) -> None:
         """Stop and remove a sandbox container. Best effort; never raises."""
         try:
-            cleanup = await asyncio.create_subprocess_exec(
-                self._binary(),
-                "rm",
-                "-f",
-                name,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await asyncio.wait_for(cleanup.wait(), timeout=30)
+            await _remove_container(self._binary(), name)
         except (OSError, TimeoutError, SandboxError):
             # The startup reconciler sweeps anything left behind.
             logger.warning("could not force-remove the sandbox container %s", name)
@@ -435,17 +467,10 @@ class DockerSandbox:
             raise SandboxError(f"the checks image {image} is missing")
         return found
 
-    async def derive_image(
-        self, image: str, command: list[str], files: Path, *, run_id: str
-    ) -> SandboxResult:
-        """Run ``command`` as root in the checks image; save the result as ``image``.
-
-        The container has the checks' network and limits, and of the host only
-        ``files``, read-only. Nothing is saved when the command fails.
-        """
+    def _derive_prefix(self, name: str, files: Path, run_id: str) -> list[str]:
+        """`docker run` for `derive_image`, up to the image."""
         profile = self._profile("checks")
-        name = _safe_name(f"openfactory-tools-{run_id}-{uuid.uuid4().hex[:8]}")
-        argv = [
+        return [
             self._binary(),
             "run",
             "--init",
@@ -471,9 +496,18 @@ class DockerSandbox:
             profile["memory"],
             "--cpus",
             profile["cpus"],
-            self.settings.checks_image,
-            *command,
         ]
+
+    async def derive_image(
+        self, image: str, command: list[str], files: Path, *, run_id: str
+    ) -> SandboxResult:
+        """Run ``command`` as root in the checks image; save the result as ``image``.
+
+        The container has the checks' network and limits, and of the host only
+        ``files``, read-only. Nothing is saved when the command fails.
+        """
+        name = _safe_name(f"openfactory-tools-{run_id}-{uuid.uuid4().hex[:8]}")
+        argv = [*self._derive_prefix(name, files, run_id), self.settings.checks_image, *command]
         try:
             result = await self._execute(argv, name, None, self.settings.checks_timeout)
             if docker_failed(result):
@@ -497,19 +531,11 @@ class DockerSandbox:
             await self._docker("image", "rm", image)
 
     async def run(
-        self,
-        workspace: Path | None,
-        command: list[str],
-        *,
-        run_id: str,
-        role: str = "agent",
-        image: str | None = None,
-        on_line=None,
-        labels: dict[str, str] | None = None,
-        volumes: list[tuple[str, str]] = (),
-        name: str | None = None,
-        extra_env: dict[str, str] | None = None,
+        self, workspace: Path | None, command: list[str], **options
     ) -> SandboxResult:
+        """Run one command in a sandbox; keyword options are `_Job`'s fields."""
+        job = _Job(**options)
+        role, image = job.role, job.image
         host_workspace = None
         if workspace is not None:
             if os.geteuid() == 0:
@@ -517,10 +543,10 @@ class DockerSandbox:
             host_workspace = self.settings.host_path_for(workspace)
         # One run now performs several sends and gate rounds; a short unique
         # suffix keeps container names collision-free across them.
-        name = name or _safe_name(f"openfactory-job-{run_id}-{uuid.uuid4().hex[:8]}")
+        name = job.name or _safe_name(f"openfactory-job-{job.run_id}-{uuid.uuid4().hex[:8]}")
         # The run label is always the true run id, so every container stays
         # attributable to its run for the cancel sweep; caller labels ride along.
-        labels = {**(labels or {}), RUN_LABEL: run_id}
+        labels = {**(job.labels or {}), RUN_LABEL: job.run_id}
         argv = self.build_command(
             host_workspace,
             command,
@@ -528,19 +554,19 @@ class DockerSandbox:
             role=role,
             image=image,
             labels=labels,
-            volumes=volumes,
-            extra_env=extra_env,
+            volumes=job.volumes,
+            extra_env=job.extra_env,
         )
         gate = role in ("checks", "quality")
         timeout = self.settings.checks_timeout if gate else self.settings.agent_timeout
 
-        result = await self._execute(argv, name, on_line, timeout)
+        result = await self._execute(argv, name, job.on_line, timeout)
         ours = image in (None, self._default_image(role))
         if ours and result.returncode == 125 and _image_missing(result.stderr):
             # The image is local-only: Docker's pull error is a symptom, not a
             # real registry problem. Rebuild once from the checkout and retry.
             await self._rebuild_image(role)
-            result = await self._execute(argv, name, on_line, timeout)
+            result = await self._execute(argv, name, job.on_line, timeout)
         return result
 
 
@@ -573,15 +599,7 @@ async def remove_run_containers(settings: Settings, run_id: str) -> int:  # noqa
     ids = [line.strip() for line in stdout.decode(errors="replace").splitlines() if line.strip()]
     for container_id in ids:
         try:
-            removal = await asyncio.create_subprocess_exec(
-                docker,
-                "rm",
-                "-f",
-                container_id,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await asyncio.wait_for(removal.wait(), timeout=30)
+            await _remove_container(docker, container_id)
         except (OSError, TimeoutError):
             logger.warning(
                 "could not remove the sandbox container %s for run %s",
@@ -631,7 +649,12 @@ class DindSidecar:
         Returns the `DOCKER_HOST` value the gate's check containers use.
         """
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        host_data = self.settings.host_path_for(self.data_dir)
+        await self._launch(self.settings.host_path_for(self.data_dir))
+        self._started = True
+        await self._wait_until_ready()
+        return self.docker_host
+
+    async def _launch(self, host_data) -> None:
         argv = [
             shutil.which("docker") or "docker",
             "run",
@@ -665,7 +688,8 @@ class DindSidecar:
                 # it by design); `openfactory up` owns its lifecycle.
                 detail += " — run `openfactory up` to create it"
             raise SandboxError(f"could not start the docker-in-docker sidecar: {detail[-500:]}")
-        self._started = True
+
+    async def _wait_until_ready(self) -> None:
         # dockerd needs a moment to come up; poll it through the sidecar's
         # own CLI (`docker exec` runs inside its namespaces, against its own
         # socket) until `docker info` answers.
@@ -681,7 +705,7 @@ class DindSidecar:
                 stderr=asyncio.subprocess.DEVNULL,
             )
             if await probe.wait() == 0:
-                return self.docker_host
+                return
             await asyncio.sleep(0.5)
         await self.stop()
         raise SandboxError("the docker-in-docker sidecar did not become ready within 60s")
@@ -691,15 +715,7 @@ class DindSidecar:
         if not self._started:
             return
         try:
-            removal = await asyncio.create_subprocess_exec(
-                shutil.which("docker") or "docker",
-                "rm",
-                "-f",
-                self.name,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await asyncio.wait_for(removal.wait(), timeout=30)
+            await _remove_container(shutil.which("docker") or "docker", self.name)
         except (OSError, TimeoutError):
             logger.warning("could not remove the dind sidecar %s", self.name)
         else:

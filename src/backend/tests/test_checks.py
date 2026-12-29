@@ -1,4 +1,6 @@
 import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
 
@@ -104,6 +106,20 @@ def test_stage_split_keeps_heavy_checks_off_every_round(tmp_path: Path) -> None:
     assert [spec.name for spec in prepush] == ["tests"]
 
 
+@dataclass
+class _RunOptions:
+    """The keyword arguments of `DockerSandbox.run`; unknown ones are refused."""
+
+    run_id: str
+    role: str = "agent"
+    image: str | None = None
+    on_line: Callable | None = None
+    labels: dict | None = None
+    volumes: tuple = ()
+    name: str | None = None
+    extra_env: dict | None = None
+
+
 class _RecordingSandbox:
     """Stands in for DockerSandbox; scripts results per invocation."""
 
@@ -131,28 +147,16 @@ class _RecordingSandbox:
     async def keep_newest_images(self, repository: str, count: int) -> None:
         pass
 
-    async def run(
-        self,
-        workspace,  # noqa: ARG002
-        command,
-        *,
-        run_id,  # noqa: ARG002
-        role="agent",  # noqa: ARG002
-        image=None,
-        on_line=None,  # noqa: ARG002
-        labels=None,
-        volumes=(),
-        name=None,
-        extra_env=None,
-    ):
+    async def run(self, workspace, command, **kwargs):  # noqa: ARG002
+        options = _RunOptions(**kwargs)
         self.calls.append(
             {
                 "command": command,
-                "image": image,
-                "labels": labels,
-                "volumes": volumes,
-                "name": name,
-                "extra_env": extra_env,
+                "image": options.image,
+                "labels": options.labels,
+                "volumes": options.volumes,
+                "name": options.name,
+                "extra_env": options.extra_env,
             }
         )
         return self.results.pop(0)
@@ -172,20 +176,8 @@ class _PollutingSandbox:
         self.mounts: list[Path] = []
         self.snapshots: list[str] = []
 
-    async def run(
-        self,
-        workspace,
-        command,  # noqa: ARG002
-        *,
-        run_id,  # noqa: ARG002
-        role="agent",  # noqa: ARG002
-        image=None,  # noqa: ARG002
-        on_line=None,  # noqa: ARG002
-        labels=None,  # noqa: ARG002
-        volumes=(),  # noqa: ARG002
-        name=None,  # noqa: ARG002
-        extra_env=None,  # noqa: ARG002
-    ):
+    async def run(self, workspace, command, **kwargs):  # noqa: ARG002
+        _RunOptions(**kwargs)
         mount = Path(workspace)
         self.mounts.append(mount)
         if (mount / "app.py").exists():
@@ -217,10 +209,28 @@ async def _noop_emit(*args, **kwargs) -> None:  # noqa: ARG001
     return None
 
 
-async def test_docker_gate_runs_all_checks_and_builds_a_report(tmp_path: Path) -> None:
-    settings = _settings(tmp_path)
+class _Emitted(list):
+    """Every emitted event as `(args, kwargs)`."""
+
+    async def emit(self, *args, **kwargs) -> None:
+        self.append((args, kwargs))
+
+
+def _workspace(tmp_path: Path) -> Path:
     workspace = tmp_path / "ws"
     workspace.mkdir()
+    return workspace
+
+
+async def _run_gate(gate, workspace: Path, emit=_noop_emit, command: str = "x", **options):
+    """One gate round with a single `lint` check."""
+    checks = [CheckSpec(name="lint", command=command)]
+    return await gate.run(workspace, checks, run_id="run_x", emit=emit, **options)
+
+
+async def test_docker_gate_runs_all_checks_and_builds_a_report(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    workspace = _workspace(tmp_path)
     sandbox = _RecordingSandbox(
         settings,
         [
@@ -231,10 +241,7 @@ async def test_docker_gate_runs_all_checks_and_builds_a_report(tmp_path: Path) -
         ],
     )
     gate = DockerGate(settings, sandbox=sandbox)
-    emitted: list[tuple] = []
-
-    async def emit(*args, **kwargs):
-        emitted.append((args, kwargs))
+    emitted = _Emitted()
 
     outcome = await gate.run(
         workspace,
@@ -243,7 +250,7 @@ async def test_docker_gate_runs_all_checks_and_builds_a_report(tmp_path: Path) -
             CheckSpec(name="lint", command="ruff check ."),
         ],
         run_id="run_x",
-        emit=emit,
+        emit=emitted.emit,
     )
 
     assert outcome.passed is False
@@ -265,17 +272,14 @@ async def test_docker_gate_runs_all_checks_and_builds_a_report(tmp_path: Path) -
 async def test_a_docker_failure_is_never_the_projects(tmp_path: Path) -> None:
     """Docker missing, or refusing to start the container: no check failed."""
     settings = _settings(tmp_path)
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
+    workspace = _workspace(tmp_path)
     refused = SandboxResult(125, "", "docker: network openfactory-gate not found.\n", [])
 
     for sandbox, reason in (
         (_RaisingSandbox(settings, SandboxError("docker was not found")), "was not found"),
         (_RecordingSandbox(settings, [refused]), "network openfactory-gate"),
     ):
-        outcome = await DockerGate(settings, sandbox=sandbox).run(
-            workspace, [CheckSpec(name="lint", command="x")], run_id="run_x", emit=_noop_emit
-        )
+        outcome = await _run_gate(DockerGate(settings, sandbox=sandbox), workspace)
         assert outcome.unavailable is True
         assert outcome.passed is False
         assert reason in outcome.report
@@ -283,13 +287,10 @@ async def test_a_docker_failure_is_never_the_projects(tmp_path: Path) -> None:
 
 async def test_a_check_that_runs_too_long_is_a_failed_check(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
+    workspace = _workspace(tmp_path)
     sandbox = _RaisingSandbox(settings, SandboxTimeout("job exceeded the 5s sandbox timeout"))
 
-    outcome = await DockerGate(settings, sandbox=sandbox).run(
-        workspace, [CheckSpec(name="lint", command="x")], run_id="run_x", emit=_noop_emit
-    )
+    outcome = await _run_gate(DockerGate(settings, sandbox=sandbox), workspace)
 
     assert outcome.unavailable is False
     assert [result.name for result in outcome.failures] == ["lint"]
@@ -298,16 +299,13 @@ async def test_a_check_that_runs_too_long_is_a_failed_check(tmp_path: Path) -> N
 async def test_checks_run_in_the_image_with_the_projects_tools(tmp_path: Path) -> None:
     """Installed once per list; a changed list never touches another's image."""
     settings = _settings(tmp_path)
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
+    workspace = _workspace(tmp_path)
     ok = SandboxResult(0, "", "", [])
     sandbox = _RecordingSandbox(settings, [ok] * 5)
     gate = DockerGate(settings, sandbox=sandbox)
 
     async def image_of_a_round() -> str:
-        outcome = await gate.run(
-            workspace, [CheckSpec(name="lint", command="x")], run_id="run_x", emit=_noop_emit
-        )
+        outcome = await _run_gate(gate, workspace)
         assert outcome.passed is True
         return sandbox.calls[-1]["image"]
 
@@ -332,15 +330,12 @@ async def test_checks_run_in_the_image_with_the_projects_tools(tmp_path: Path) -
 
 async def test_tools_that_cannot_be_installed_are_a_failed_check(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
+    workspace = _workspace(tmp_path)
     (workspace / "mise.toml").write_text("[tools]\nnope = '1'\n", encoding="utf-8")
     sandbox = _RecordingSandbox(settings, [])
     sandbox.install_result = SandboxResult(1, "", "nope not found in registry\n", [])
 
-    outcome = await DockerGate(settings, sandbox=sandbox).run(
-        workspace, [CheckSpec(name="lint", command="x")], run_id="run_x", emit=_noop_emit
-    )
+    outcome = await _run_gate(DockerGate(settings, sandbox=sandbox), workspace)
 
     assert outcome.unavailable is False
     assert [result.name for result in outcome.results] == ["tools"]
@@ -360,10 +355,7 @@ async def test_docker_gate_runs_setup_once_before_checks(tmp_path: Path) -> None
         ],
     )
     gate = DockerGate(settings, sandbox=sandbox)
-    emitted: list[tuple] = []
-
-    async def emit(*args, **kwargs):
-        emitted.append((args, kwargs))
+    emitted = _Emitted()
 
     outcome = await gate.run(
         tmp_path / "ws",
@@ -372,7 +364,7 @@ async def test_docker_gate_runs_setup_once_before_checks(tmp_path: Path) -> None
             CheckSpec(name="test", command="pytest"),
         ],
         run_id="run_x",
-        emit=emit,
+        emit=emitted.emit,
         setup_command="make install",
     )
 
@@ -404,19 +396,11 @@ async def test_docker_gate_setup_failure_skips_checks(tmp_path: Path) -> None:
         [SandboxResult(1, "", "uv: not found\n", [])],
     )
     gate = DockerGate(settings, sandbox=sandbox)
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
-    emitted: list[tuple] = []
+    workspace = _workspace(tmp_path)
+    emitted = _Emitted()
 
-    async def emit(*args, **kwargs):
-        emitted.append((args, kwargs))
-
-    outcome = await gate.run(
-        workspace,
-        [CheckSpec(name="lint", command="ruff check .")],
-        run_id="run_x",
-        emit=emit,
-        setup_command="make install",
+    outcome = await _run_gate(
+        gate, workspace, emitted.emit, "ruff check .", setup_command="make install"
     )
 
     assert outcome.passed is False
@@ -451,17 +435,11 @@ async def test_a_check_reports_its_progress(
     tmp_path: Path, returncode: int, state: str, final: str
 ) -> None:
     settings = _settings(tmp_path)
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
+    workspace = _workspace(tmp_path)
     sandbox = _RecordingSandbox(settings, [SandboxResult(returncode, "", "", [])])
-    emitted: list[tuple] = []
+    emitted = _Emitted()
 
-    async def emit(*args, **kwargs):
-        emitted.append((args, kwargs))
-
-    await DockerGate(settings, sandbox=sandbox).run(
-        workspace, [CheckSpec(name="lint", command="x")], run_id="run_x", emit=emit
-    )
+    await _run_gate(DockerGate(settings, sandbox=sandbox), workspace, emitted.emit)
 
     # Project-tools preparation is a step of its own; only the check's count here.
     steps = [
@@ -480,19 +458,13 @@ async def test_tool_installation_reports_its_progress(
     tmp_path: Path, returncode: int, final: str
 ) -> None:
     settings = _settings(tmp_path)
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
+    workspace = _workspace(tmp_path)
     (workspace / "mise.toml").write_text('[tools]\nnode = "24"\n', encoding="utf-8")
     sandbox = _RecordingSandbox(settings, [SandboxResult(0, "", "", [])])
     sandbox.install_result = SandboxResult(returncode, "", "", [])
-    emitted: list[tuple] = []
+    emitted = _Emitted()
 
-    async def emit(*args, **kwargs):
-        emitted.append((args, kwargs))
-
-    await DockerGate(settings, sandbox=sandbox).run(
-        workspace, [CheckSpec(name="lint", command="x")], run_id="run_x", emit=emit
-    )
+    await _run_gate(DockerGate(settings, sandbox=sandbox), workspace, emitted.emit)
 
     messages = [_message(item) for item in emitted]
     assert messages.index("Preparing project tools") < messages.index(final)
@@ -500,13 +472,9 @@ async def test_tool_installation_reports_its_progress(
 
 @pytest.mark.parametrize("command", [None, "make lint"])
 async def test_gate_progress_event_shape(tmp_path: Path, command: str | None) -> None:
-    emitted: list[tuple] = []
-
-    async def emit(*args, **kwargs):
-        emitted.append((args, kwargs))
-
+    emitted = _Emitted()
     gate = DockerGate(_settings(tmp_path), sandbox=None)
-    await gate._emit_state(emit, "lint", "running", command=command)
+    await gate._emit_state(emitted.emit, "lint", "running", command=command)
 
     ((args, kwargs),) = emitted
     assert (args[0] if args else kwargs["kind"]) == "log"
@@ -596,12 +564,7 @@ async def test_gate_fix_round_runs_on_a_fresh_copy(tmp_path: Path) -> None:
     )
     gate = DockerGate(settings, sandbox=sandbox)
 
-    first = await gate.run(
-        workspace,
-        [CheckSpec(name="lint", command="make lint")],
-        run_id="run_x",
-        emit=_noop_emit,
-    )
+    first = await _run_gate(gate, workspace, command="make lint")
     assert first.passed is False
 
     # The agent fixes the original workspace; the first round's pollution
@@ -609,12 +572,7 @@ async def test_gate_fix_round_runs_on_a_fresh_copy(tmp_path: Path) -> None:
     assert sorted(path.name for path in workspace.iterdir()) == ["app.py"]
     (workspace / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
 
-    second = await gate.run(
-        workspace,
-        [CheckSpec(name="lint", command="make lint")],
-        run_id="run_x",
-        emit=_noop_emit,
-    )
+    second = await _run_gate(gate, workspace, command="make lint")
 
     assert second.passed is True
     # A fresh copy per round: different directories, the second one carrying

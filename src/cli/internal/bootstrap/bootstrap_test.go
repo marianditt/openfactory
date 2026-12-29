@@ -22,12 +22,54 @@ func TestEnsureTreeCreatesEveryMountPoint(t *testing.T) {
 	}
 }
 
-func TestEnsureStateSeedsDefaultsOnce(t *testing.T) {
+// newState returns a release-mode state directory with its tree in place.
+func newState(t *testing.T) statedir.Resolved {
+	t.Helper()
 	state := filepath.Join(t.TempDir(), "openfactory")
 	if err := EnsureTree(state); err != nil {
 		t.Fatal(err)
 	}
-	resolved := statedir.Resolved{Dir: state}
+	return statedir.Resolved{Dir: state}
+}
+
+func mustEnsureState(t *testing.T, resolved statedir.Resolved, version string) {
+	t.Helper()
+	if _, err := EnsureState(resolved, version); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func assertProdEnvWithoutImages(t *testing.T, env string) {
+	t.Helper()
+	if !strings.Contains(env, "OPENFACTORY_ENV=prod") {
+		t.Fatal("prod env should be recorded in .env")
+	}
+	if strings.Contains(env, "_IMAGE=openfactory") || strings.Contains(env, "_IMAGE=ghcr.io") {
+		t.Fatal("an image name in .env would outlive the next upgrade")
+	}
+}
+
+func assertComposePinnedTo(t *testing.T, compose, version string) {
+	t.Helper()
+	if !strings.Contains(compose, product.BackendImage(version)) {
+		t.Fatal("release compose should pin the backend image version")
+	}
+	if strings.Contains(compose, "__VERSION__") {
+		t.Fatal("no placeholder may survive rendering")
+	}
+}
+
+func TestEnsureStateSeedsDefaultsOnce(t *testing.T) {
+	resolved := newState(t)
 
 	first, err := EnsureState(resolved, "v9.9.9")
 	if err != nil {
@@ -37,17 +79,7 @@ func TestEnsureStateSeedsDefaultsOnce(t *testing.T) {
 		t.Fatalf("first seed should create everything: %+v", first)
 	}
 
-	raw, err := os.ReadFile(resolved.EnvFile())
-	if err != nil {
-		t.Fatal(err)
-	}
-	env := string(raw)
-	if !strings.Contains(env, "OPENFACTORY_ENV=prod") {
-		t.Fatal("prod env should be recorded in .env")
-	}
-	if strings.Contains(env, "_IMAGE=openfactory") || strings.Contains(env, "_IMAGE=ghcr.io") {
-		t.Fatal("an image name in .env would outlive the next upgrade")
-	}
+	assertProdEnvWithoutImages(t, readFile(t, resolved.EnvFile()))
 
 	second, err := EnsureState(resolved, "v9.9.9")
 	if err != nil {
@@ -58,16 +90,7 @@ func TestEnsureStateSeedsDefaultsOnce(t *testing.T) {
 	}
 
 	// The generated Compose file always follows the requested version.
-	compose, err := os.ReadFile(resolved.ComposeFile())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(compose), product.BackendImage("v9.9.9")) {
-		t.Fatal("release compose should pin the backend image version")
-	}
-	if strings.Contains(string(compose), "__VERSION__") {
-		t.Fatal("no placeholder may survive rendering")
-	}
+	assertComposePinnedTo(t, readFile(t, resolved.ComposeFile()), "v9.9.9")
 }
 
 func TestEnsureStateDevRendersBuildBasedCompose(t *testing.T) {
@@ -75,26 +98,18 @@ func TestEnsureStateDevRendersBuildBasedCompose(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(checkout, "src", "backend"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	state := filepath.Join(t.TempDir(), "openfactory")
-	if err := EnsureTree(state); err != nil {
-		t.Fatal(err)
-	}
-	resolved := statedir.Resolved{Dir: state, Dev: true, Checkout: checkout}
+	resolved := newState(t)
+	resolved.Dev, resolved.Checkout = true, checkout
 
-	if _, err := EnsureState(resolved, "v9.9.9"); err != nil {
-		t.Fatal(err)
-	}
-	compose, err := os.ReadFile(resolved.ComposeFile())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(compose), "build: ${OPENFACTORY_BACKEND_CONTEXT:-./src/backend}") {
+	mustEnsureState(t, resolved, "v9.9.9")
+	compose := readFile(t, resolved.ComposeFile())
+	if !strings.Contains(compose, "build: ${OPENFACTORY_BACKEND_CONTEXT:-./src/backend}") {
 		t.Fatal("dev compose should build the backend from the checkout")
 	}
-	if !strings.Contains(string(compose), "build: ${OPENFACTORY_COCKPIT_CONTEXT:-./src/frontend}") {
+	if !strings.Contains(compose, "build: ${OPENFACTORY_COCKPIT_CONTEXT:-./src/frontend}") {
 		t.Fatal("dev compose should build the cockpit from the checkout")
 	}
-	if strings.Contains(string(compose), "__VERSION__") || strings.Contains(string(compose), "__BACKEND_SOURCE__") {
+	if strings.Contains(compose, "__VERSION__") || strings.Contains(compose, "__BACKEND_SOURCE__") {
 		t.Fatal("no placeholder may survive rendering")
 	}
 
@@ -122,11 +137,7 @@ func TestEnsureTreeReportsUnwritableState(t *testing.T) {
 }
 
 func TestEnsureStateRetiresOurImagesButKeepsTheOperators(t *testing.T) {
-	state := filepath.Join(t.TempDir(), "openfactory")
-	if err := EnsureTree(state); err != nil {
-		t.Fatal(err)
-	}
-	resolved := statedir.Resolved{Dir: state}
+	resolved := newState(t)
 	env := resolved.EnvFile()
 	before := "OPENFACTORY_AGENT_IMAGE=ghcr.io/marianditt/openfactory-agent:v1.2.15\n" +
 		"OPENFACTORY_CHECKS_IMAGE=registry.example/my-toolchain:7\n" +
@@ -136,15 +147,10 @@ func TestEnsureStateRetiresOurImagesButKeepsTheOperators(t *testing.T) {
 	if err := os.WriteFile(env, []byte(before), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := EnsureState(resolved, "v4.0.0"); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(env)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustEnsureState(t, resolved, "v4.0.0")
+	raw := readFile(t, env)
 	want := "OPENFACTORY_CHECKS_IMAGE=registry.example/my-toolchain:7\nUNRELATED=kept\n"
-	if string(raw) != want {
+	if raw != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", raw, want)
 	}
 }
@@ -152,24 +158,15 @@ func TestEnsureStateRetiresOurImagesButKeepsTheOperators(t *testing.T) {
 // An upgrade from the cockpit used to leave a stack file that belongs to
 // root. Read-only files stand in for it: neither can be written into.
 func TestEnsureStateReplacesAStackFileItCannotWriteTo(t *testing.T) {
-	state := filepath.Join(t.TempDir(), "openfactory")
-	if err := EnsureTree(state); err != nil {
-		t.Fatal(err)
-	}
-	resolved := statedir.Resolved{Dir: state}
+	resolved := newState(t)
 	for _, path := range []string{resolved.ComposeFile(), resolved.ComposeFile() + ".new"} {
 		if err := os.WriteFile(path, []byte("old"), 0o444); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := EnsureState(resolved, "v9.9.9"); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(resolved.ComposeFile())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(raw), "openfactory-backend:v9.9.9") {
+	mustEnsureState(t, resolved, "v9.9.9")
+	raw := readFile(t, resolved.ComposeFile())
+	if !strings.Contains(raw, "openfactory-backend:v9.9.9") {
 		t.Fatalf("the stack file was not replaced:\n%s", raw)
 	}
 }

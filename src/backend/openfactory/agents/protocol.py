@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
+
+from pydantic import BaseModel
 
 from ..models import (
     DelegateDecision,
@@ -34,27 +37,26 @@ def _missing_closers(body: str) -> str:
     word on whether the completed line satisfies the contract.
     """
     stack: list[str] = []
-    in_string = False
-    escaped = False
-    for char in body:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-        elif char == '"':
-            in_string = True
+    chars = iter(body)
+    for char in chars:
+        if char == '"':
+            if not _skip_string(chars):
+                return ""
         elif char in "{[":
             stack.append("}" if char == "{" else "]")
-        elif char in "}]":
-            if not stack or stack[-1] != char:
-                return ""
-            stack.pop()
-    if in_string:
-        return ""
+        elif char in "}]" and (not stack or stack.pop() != char):
+            return ""
     return "".join(reversed(stack))
+
+
+def _skip_string(chars: Iterator[str]) -> bool:
+    """Consume a JSON string past its closing quote; False when it has none."""
+    for char in chars:
+        if char == "\\":
+            next(chars, None)
+        elif char == '"':
+            return True
+    return False
 
 
 def _decode_object(body: str, *, repair: bool = False) -> dict | None:
@@ -76,27 +78,42 @@ def _decode_object(body: str, *, repair: bool = False) -> dict | None:
 
 
 def _extract_json(text: str) -> dict | None:
-    index = text.rfind(SENTINEL)
-    if index != -1:
-        tail = text[index + len(SENTINEL) :].strip()
-        start = tail.find("{")
-        if start != -1:
-            body = tail[start:]
-            value = _decode_object(body)
-            if value is not None and "status" in value:
-                return value
-            # A dropped closing brace (or a trailing sentence after a
-            # truncated decision) is structural, not a missing decision:
-            # complete the containers and let the typed contract judge it.
-            ends = [pos + 1 for pos, char in enumerate(body) if char == "}"][-4:]
-            for end in reversed(ends):
-                value = _decode_object(body[:end], repair=True)
-                if value is not None and "status" in value:
-                    return value
-            value = _decode_object(body, repair=True)
-            if value is not None and "status" in value:
-                return value
+    value = _sentinel_object(text)
+    return _fenced_object(text) if value is None else value
 
+
+def _status_object(body: str, *, repair: bool = False) -> dict | None:
+    """The object `body` starts with, when it names a status."""
+    value = _decode_object(body, repair=repair)
+    return value if value is not None and "status" in value else None
+
+
+def _sentinel_object(text: str) -> dict | None:
+    """The result object after the last sentinel."""
+    index = text.rfind(SENTINEL)
+    if index == -1:
+        return None
+    tail = text[index + len(SENTINEL) :].strip()
+    start = tail.find("{")
+    if start == -1:
+        return None
+    body = tail[start:]
+    value = _status_object(body)
+    if value is not None:
+        return value
+    # A dropped closing brace (or a trailing sentence after a truncated
+    # decision) is structural, not a missing decision: complete the
+    # containers and let the typed contract judge it.
+    ends = [pos + 1 for pos, char in enumerate(body) if char == "}"][-4:]
+    for candidate in [*(body[:end] for end in reversed(ends)), body]:
+        value = _status_object(candidate, repair=True)
+        if value is not None:
+            return value
+    return None
+
+
+def _fenced_object(text: str) -> dict | None:
+    """The last fenced JSON block that names a status."""
     for match in reversed(_FENCED_JSON.findall(text)):
         try:
             value = json.loads(match)
@@ -135,62 +152,70 @@ def parse_result(text: str, *, agent: AgentRole) -> AgentResult:
 
     status = payload.get("status", "done")
     if status == "question":
-        question = payload.get("question")
-        if not isinstance(question, str) or not question.strip():
-            question = "Could you clarify what you want?"
-        return AgentQuestion(agent=agent, question=question.strip(), text=text)
+        return _question(payload, agent, text)
     if status == "error":
-        error = payload.get("error")
-        if not isinstance(error, str) or not error.strip():
-            # The typed result refuses a failing status without a message;
-            # never let a malformed line crash the parse itself.
-            error = "the agent reported an error without a message"
-        return AgentFailure(agent=agent, error=error, text=text)
-
+        return _error(payload, agent, text)
     # Anything else reads as done, whose payload validation fails loudly
     # downstream at the node that consumes it.
+    done_data = {**_common_fields(payload, agent), **_role_fields(payload, agent)}
+    return AgentDone(
+        agent=agent, text=text, payload=AgentResultDone.model_validate(done_data)
+    )
+
+
+def _question(payload: dict, agent: AgentRole, text: str) -> AgentQuestion:
+    question = payload.get("question")
+    if not isinstance(question, str) or not question.strip():
+        question = "Could you clarify what you want?"
+    return AgentQuestion(agent=agent, question=question.strip(), text=text)
+
+
+def _error(payload: dict, agent: AgentRole, text: str) -> AgentFailure:
+    error = payload.get("error")
+    if not isinstance(error, str) or not error.strip():
+        # The typed result refuses a failing status without a message;
+        # never let a malformed line crash the parse itself.
+        error = "the agent reported an error without a message"
+    return AgentFailure(agent=agent, error=error, text=text)
+
+
+def _common_fields(payload: dict, agent: AgentRole) -> dict:
     summary = payload.get("summary")
     changed = payload.get("changed_files") or []
     if not isinstance(changed, list):
         changed = [str(changed)]
-    done_data: dict = {
+    return {
         "agent": agent,
         "summary": summary.strip() if isinstance(summary, str) else None,
         "changed_files": [str(item) for item in changed],
     }
+
+
+def _role_fields(payload: dict, agent: AgentRole) -> dict:
+    """The done fields only this role reports; an unshaped one is left out."""
     if agent == AgentRole.ORCHESTRATOR:
-        delegate = payload.get("delegate")
-        if isinstance(delegate, dict):
-            try:
-                done_data["delegate"] = DelegateDecision.model_validate(delegate)
-            except ValueError:
-                pass
-    elif agent in (AgentRole.IMPLEMENTATION_REVIEWER, AgentRole.PLAN_REVIEWER):
-        approved = payload.get("approved")
-        if isinstance(approved, bool):
-            done_data["approved"] = approved
-        feedback = payload.get("feedback")
-        if isinstance(feedback, dict):
-            shape = (
-                ImplementationReviewFeedback
-                if agent == AgentRole.IMPLEMENTATION_REVIEWER
-                else PlanReviewFeedback
-            )
-            try:
-                done_data["feedback"] = shape.model_validate(feedback)
-            except ValueError:
-                pass
-    elif agent == AgentRole.PLANNER:
-        try:
-            done_data["proposal"] = PlanProposal.model_validate(
-                {
-                    "goal_title": payload.get("goal_title"),
-                    "plan": payload.get("plan"),
-                    "items": payload.get("items"),
-                }
-            )
-        except ValueError:
-            pass
-    return AgentDone(
-        agent=agent, text=text, payload=AgentResultDone.model_validate(done_data)
-    )
+        return _shaped("delegate", DelegateDecision, payload.get("delegate"))
+    if agent == AgentRole.IMPLEMENTATION_REVIEWER:
+        return _verdict_fields(payload, ImplementationReviewFeedback)
+    if agent == AgentRole.PLAN_REVIEWER:
+        return _verdict_fields(payload, PlanReviewFeedback)
+    if agent == AgentRole.PLANNER:
+        proposal = {key: payload.get(key) for key in ("goal_title", "plan", "items")}
+        return _shaped("proposal", PlanProposal, proposal)
+    return {}
+
+
+def _verdict_fields(
+    payload: dict, shape: type[ImplementationReviewFeedback | PlanReviewFeedback]
+) -> dict:
+    approved = payload.get("approved")
+    verdict = {"approved": approved} if isinstance(approved, bool) else {}
+    return {**verdict, **_shaped("feedback", shape, payload.get("feedback"))}
+
+
+def _shaped(key: str, model: type[BaseModel], value: object) -> dict:
+    """`{key: model}` when the value satisfies the model, else nothing."""
+    try:
+        return {key: model.model_validate(value)}
+    except ValueError:
+        return {}

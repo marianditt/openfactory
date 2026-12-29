@@ -1,18 +1,24 @@
 """The plan workflow: interview, confirm, file issues on the tracker."""
 
 import re
-from pathlib import Path
+from contextlib import asynccontextmanager
 
-import httpx
 import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from support import (
+    client_for,
+    graph_runner,
+    new_plan_run,
+    new_store,
+    pending_interrupts,
+    register_fakes,
+    status_of,
+    wire_app,
+)
 
 from openfactory.automation.plan import PLAN_CHOICES, PLAN_FILE, PLAN_REVISE
 from openfactory.automation.runner import GraphRunner
 from openfactory.config import Settings
-from openfactory.connectors.issues import register_issue_tracker
-from openfactory.connectors.repos import register_repo_provider
-from openfactory.events import EventBus, EventRecorder
 from openfactory.models import (
     InterruptKind,
     InterruptStatus,
@@ -21,19 +27,9 @@ from openfactory.models import (
     RunWorkflow,
 )
 from openfactory.store import Store
-from openfactory.testing import (
-    FakeAgent,
-    FakeIssueTracker,
-    FakePlannerAgent,
-    FakePlanReviewerAgent,
-    FixtureRepoProvider,
-)
+from openfactory.testing import FakeIssueTracker, FakePlannerAgent, FakePlanReviewerAgent
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-
-
-register_repo_provider("fixture", FixtureRepoProvider)
-register_issue_tracker("fake", FakeIssueTracker)
+register_fakes()
 
 
 class ConventionalPlanner(FakePlannerAgent):
@@ -51,18 +47,8 @@ class ConventionalPlanner(FakePlannerAgent):
 
 
 @pytest.fixture
-def settings(tmp_path: Path) -> Settings:
-    return Settings(
-        _env_file=None,
-        db_path=tmp_path / "openfactory.db",
-        checkpoints_path=tmp_path / "checkpoints.db",
-        workspaces_dir=tmp_path / "workspaces",
-        mirrors_dir=tmp_path / "mirrors",
-        fixture_repo=REPO_ROOT / "fixtures" / "demo-repo",
-        repo_connector="fixture",
-        issue_tracker="fake",
-        testing=True,
-    )
+def settings(demo_settings) -> Settings:
+    return demo_settings(repo_connector="fixture", issue_tracker="fake")
 
 
 @pytest.fixture(autouse=True)
@@ -74,10 +60,6 @@ def _fresh_tracker():
     FakeIssueTracker.filed.clear()
     FakeIssueTracker.fail_titles.clear()
     FakeIssueTracker.warning_titles.clear()
-
-
-def _pending(store: Store, run_id: str):
-    return store.list_interrupts(run_id, InterruptStatus.PENDING)
 
 
 async def _drive(runner: GraphRunner, store: Store, run_id: str, answers: list[str]):
@@ -93,7 +75,7 @@ async def _drive(runner: GraphRunner, store: Store, run_id: str, answers: list[s
         claimed = await store.claim_next()
         assert claimed is not None, "the run is not queued to continue"
         await runner.execute(claimed)
-        pending = await _pending(store, run_id)
+        pending = await pending_interrupts(store, run_id)
         if not pending:
             return seen
         seen.append(pending[0])
@@ -101,35 +83,30 @@ async def _drive(runner: GraphRunner, store: Store, run_id: str, answers: list[s
         await store.answer_interrupt(run_id, pending[0].id, queue.pop(0))
 
 
-async def test_plan_run_interviews_then_files_issues(settings: Settings) -> None:
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
-
+@asynccontextmanager
+async def _graph(settings: Settings, **roles):
+    """A new store and a runner over the settings' checkpoint database."""
+    store = await new_store(settings)
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        planner = ConventionalPlanner(settings)
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            FakeAgent(settings),
-            checkpointer,
-            planner=planner,
-            plan_reviewer=FakePlanReviewerAgent(settings),
-        )
+        yield store, graph_runner(settings, store, checkpointer, **roles)
 
-        run = await store.create_run(
-            RunCreate(task="A reporting feature", workflow=RunWorkflow.PLAN)
-        )
+
+def _planning(settings: Settings, planner: ConventionalPlanner):
+    """`_graph` with the plan workflow's two roles."""
+    return _graph(settings, planner=planner, plan_reviewer=FakePlanReviewerAgent(settings))
+
+
+async def test_plan_run_interviews_then_files_issues(settings: Settings) -> None:
+    planner = ConventionalPlanner(settings)
+
+    async with _planning(settings, planner) as (store, runner):
+        run = await new_plan_run(store)
         assert run.workflow is RunWorkflow.PLAN
         seen = await _drive(
             runner, store, run.id, ["The demo area first", PLAN_FILE]
         )
 
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+        finished = await status_of(store, run.id, RunStatus.SUCCEEDED)
 
         # The interview question, then the confirm decision.
         assert [interrupt.kind for interrupt in seen] == [
@@ -139,32 +116,12 @@ async def test_plan_run_interviews_then_files_issues(settings: Settings) -> None
         # The agent-question interrupt carries the question as its body.
         assert seen[0].body and "repository area" in seen[0].body.lower()
         decision = seen[1].payload
-        assert decision["choices"] == [PLAN_FILE, PLAN_REVISE]
-        assert decision["destructive"] == []
-        # The confirm question carries the proposed plan.
-        assert "Goal: Reporting for the demo app" in seen[1].body
-        assert "Plan:" in seen[1].body
-        assert "1. Add the report module." in seen[1].body
-        assert "Add the report module" in seen[1].body
+        _assert_confirm_decision(seen[1])
 
         # The interview answers reached the planner's session, in order.
         assert planner.sent_answers == [None, "The demo area first"]
 
-        # Two issues filed, once — one per plan step — with links back.
-        assert len(FakeIssueTracker.filed) == 2
-        first = FakeIssueTracker.filed[0]
-        assert first["label"] == "Reporting for the demo app"
-        # The body: the plan as the introduction, the contribution as the
-        # scope section, and every other step fenced out.
-        assert re.search(r"(?m)^## Plan\b", first["body"])
-        assert "1. Add the report module." in first["body"]
-        assert "2. Cover the report module with a test." in first["body"]
-        assert re.search(r"(?m)^## Scope\b", first["body"])
-        assert "describe()" in first["body"]
-        assert "## Out of scope" in first["body"]
-        assert "step 1 of the plan" in first["body"]
-        second = FakeIssueTracker.filed[1]
-        assert "step 2 of the plan" in second["body"]
+        _assert_two_filed_issues()
         assert len(finished.issue_links) == 2
         # The human confirmed exactly what was filed, in the same order.
         assert [issue["title"] for issue in decision["issues"]] == [
@@ -183,41 +140,55 @@ async def test_plan_run_interviews_then_files_issues(settings: Settings) -> None
         assert finished.branch is None
         assert finished.pr_number is None
 
-        events = await store.list_events(run.id)
-        types = [event.type for event in events]
-        assert "issue.created" in types
-        assert "run.issues" in types
-        assert "artifact.updated" not in types
-        phases = {event.data.get("phase") for event in events if event.type == "phase.started"}
-        assert {"prepare", "interview", "clarify", "confirm", "file", "done"} <= phases
+        _assert_plan_events(await store.list_events(run.id))
+
+
+def _assert_confirm_decision(confirm) -> None:
+    assert confirm.payload["choices"] == [PLAN_FILE, PLAN_REVISE]
+    assert confirm.payload["destructive"] == []
+    # The confirm question carries the proposed plan.
+    assert "Goal: Reporting for the demo app" in confirm.body
+    assert "Plan:" in confirm.body
+    assert "1. Add the report module." in confirm.body
+    assert "Add the report module" in confirm.body
+
+
+def _assert_two_filed_issues() -> None:
+    # Two issues filed, once — one per plan step — with links back.
+    assert len(FakeIssueTracker.filed) == 2
+    first = FakeIssueTracker.filed[0]
+    assert first["label"] == "Reporting for the demo app"
+    # The body: the plan as the introduction, the contribution as the
+    # scope section, and every other step fenced out.
+    assert re.search(r"(?m)^## Plan\b", first["body"])
+    assert "1. Add the report module." in first["body"]
+    assert "2. Cover the report module with a test." in first["body"]
+    assert re.search(r"(?m)^## Scope\b", first["body"])
+    assert "describe()" in first["body"]
+    assert "## Out of scope" in first["body"]
+    assert "step 1 of the plan" in first["body"]
+    second = FakeIssueTracker.filed[1]
+    assert "step 2 of the plan" in second["body"]
+
+
+def _assert_plan_events(events) -> None:
+    types = [event.type for event in events]
+    assert "issue.created" in types
+    assert "run.issues" in types
+    assert "artifact.updated" not in types
+    phases = {event.data.get("phase") for event in events if event.type == "phase.started"}
+    assert {"prepare", "interview", "clarify", "confirm", "file", "done"} <= phases
 
 
 async def test_plan_run_reports_label_warning_without_failing(settings: Settings) -> None:
     """A tracker that cannot apply a label still files the issue and says why."""
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
     FakeIssueTracker.warning_titles.add("Add the report module")
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            FakeAgent(settings),
-            checkpointer,
-            planner=ConventionalPlanner(settings),
-            plan_reviewer=FakePlanReviewerAgent(settings),
-        )
-        run = await store.create_run(
-            RunCreate(task="A reporting feature", workflow=RunWorkflow.PLAN)
-        )
+    async with _planning(settings, ConventionalPlanner(settings)) as (store, runner):
+        run = await new_plan_run(store)
         await _drive(runner, store, run.id, ["The demo area first", PLAN_FILE])
 
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+        finished = await status_of(store, run.id, RunStatus.SUCCEEDED)
         assert len(finished.issue_links) == 2
 
         events = await store.list_events(run.id)
@@ -231,26 +202,10 @@ async def test_plan_run_revision_loop_closes_only_on_confirmation(
     settings: Settings,
 ) -> None:
     """The human is not done refining: feedback re-enters the interview."""
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
+    planner = ConventionalPlanner(settings)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        planner = ConventionalPlanner(settings)
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            FakeAgent(settings),
-            checkpointer,
-            planner=planner,
-            plan_reviewer=FakePlanReviewerAgent(settings),
-        )
-
-        run = await store.create_run(
-            RunCreate(task="A reporting feature", workflow=RunWorkflow.PLAN)
-        )
+    async with _planning(settings, planner) as (store, runner):
+        run = await new_plan_run(store)
         # Answer the question, refuse to file, give feedback, then confirm.
         seen = await _drive(
             runner,
@@ -259,9 +214,7 @@ async def test_plan_run_revision_loop_closes_only_on_confirmation(
             ["The demo area first", PLAN_REVISE, "Nothing, file as proposed", PLAN_FILE],
         )
 
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+        finished = await status_of(store, run.id, RunStatus.SUCCEEDED)
 
         assert [interrupt.kind for interrupt in seen] == [
             InterruptKind.AGENT_QUESTION,  # the planner's interview question
@@ -282,23 +235,13 @@ async def test_plan_run_revision_loop_closes_only_on_confirmation(
 
 async def test_implement_run_unchanged_by_the_plan_workflow(settings: Settings) -> None:
     """The default workflow stays the coding pipeline."""
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
-
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        runner = GraphRunner(
-            settings, store, recorder, FakeAgent(settings), checkpointer
-        )
+    async with _graph(settings) as (store, runner):
         run = await store.create_run(RunCreate(task="Add a health check endpoint"))
         assert run.workflow is RunWorkflow.IMPLEMENT
 
         seen = await _drive(runner, store, run.id, ["Yes, add a test"])
 
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.SUCCEEDED
+        finished = await status_of(store, run.id, RunStatus.SUCCEEDED)
         assert finished.commit_sha
         # The implement workflow's agent question rides the role-tagged
         # clarify kind; the plan workflow above keeps agent_question.
@@ -309,33 +252,16 @@ async def test_implement_run_unchanged_by_the_plan_workflow(settings: Settings) 
 
 async def test_partial_tracker_failure_keeps_the_filed_links(settings: Settings) -> None:
     """A rejected issue fails the run, but the human still sees what landed."""
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-    recorder = EventRecorder(store, EventBus())
+    # The planner proposes without interviewing, so the only pause is confirm.
+    planner = ConventionalPlanner(settings, ask=False)
 
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        # The planner proposes without interviewing, so the only pause is confirm.
-        planner = ConventionalPlanner(settings, ask=False)
-        runner = GraphRunner(
-            settings,
-            store,
-            recorder,
-            FakeAgent(settings),
-            checkpointer,
-            planner=planner,
-            plan_reviewer=FakePlanReviewerAgent(settings),
-        )
-        run = await store.create_run(
-            RunCreate(task="A reporting feature", workflow=RunWorkflow.PLAN)
-        )
+    async with _planning(settings, planner) as (store, runner):
+        run = await new_plan_run(store)
         FakeIssueTracker.fail_titles.add("Cover the report module with a test")
 
         seen = await _drive(runner, store, run.id, [PLAN_FILE])
 
-        finished = await store.get_run(run.id)
-        assert finished is not None
-        assert finished.status is RunStatus.FAILED
+        finished = await status_of(store, run.id, RunStatus.FAILED)
         assert [interrupt.kind for interrupt in seen] == [InterruptKind.PLAN_CONFIRM]
         assert "rejected 1 of 2" in (finished.error or "")
         assert "Cover the report module with a test" in (finished.error or "")
@@ -350,34 +276,25 @@ async def test_partial_tracker_failure_keeps_the_filed_links(settings: Settings)
         assert "run.issues" not in types
 
 
+class _IdleWorker:
+    def wake(self) -> None:
+        pass
+
+
+def _api(settings: Settings, store: Store):
+    """A client over the API routes, wired to the given store."""
+    return client_for(wire_app(settings, store, _IdleWorker()))
+
+
 async def test_plan_confirm_refuses_prose(settings: Settings) -> None:
     """The respond API is the boundary for the plan confirm decision too.
 
     Prose can never be matched into filing: only the exact choices are
     accepted (ADR 0019), and the pending decision stays pending otherwise.
     """
-    from fastapi import FastAPI
+    store = await new_store(settings)
 
-    from openfactory.api.routes import router
-
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-
-    class _IdleWorker:
-        def wake(self) -> None:
-            pass
-
-    app = FastAPI()
-    app.include_router(router)
-    app.state.settings = settings
-    app.state.store = store
-    app.state.recorder = EventRecorder(store, EventBus())
-    app.state.worker = _IdleWorker()
-
-    run = await store.create_run(
-        RunCreate(task="A reporting feature", workflow=RunWorkflow.PLAN)
-    )
+    run = await new_plan_run(store)
     decision = await store.create_interrupt(
         run.id,
         InterruptKind.PLAN_CONFIRM,
@@ -386,8 +303,7 @@ async def test_plan_confirm_refuses_prose(settings: Settings) -> None:
         payload={"choices": list(PLAN_CHOICES), "destructive": []},
     )
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with _api(settings, store) as client:
         # Prose that reads as agreement is refused; filing is a decision.
         refused = await client.post(
             f"/api/runs/{run.id}/interrupts/{decision.id}/respond",
@@ -413,27 +329,9 @@ async def test_plan_confirm_refuses_prose(settings: Settings) -> None:
 
 async def test_create_run_accepts_the_workflow(settings: Settings) -> None:
     """POST /api/runs carries the workflow; the default stays implement."""
-    from fastapi import FastAPI
+    store = await new_store(settings)
 
-    from openfactory.api.routes import router
-
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-
-    class _IdleWorker:
-        def wake(self) -> None:
-            pass
-
-    app = FastAPI()
-    app.include_router(router)
-    app.state.settings = settings
-    app.state.store = store
-    app.state.recorder = EventRecorder(store, EventBus())
-    app.state.worker = _IdleWorker()
-
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with _api(settings, store) as client:
         response = await client.post(
             "/api/runs",
             json={"task": "A reporting feature", "workflow": "plan"},

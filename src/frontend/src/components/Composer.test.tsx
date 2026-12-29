@@ -1,57 +1,78 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { IssueInfo } from "../lib/types";
 import { aConfig, anAccount, renderApp } from "../test/data";
 import { Composer } from "./Composer";
 
-// The network is replaced at fetch, so the tests depend on the HTTP contract
-// and not on the names of the client functions.
-
-type Handler = () => Response | Promise<Response>;
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
+function json(body: unknown, status = 200): Promise<Response> {
+  const headers = { "Content-Type": "application/json" };
+  return Promise.resolve(new Response(JSON.stringify(body), { status, headers }));
 }
 
-const never = () => new Promise<Response>(() => {});
+function never(): Promise<Response> {
+  return new Promise<Response>(() => {});
+}
 
-let listIssues: Handler;
-let createRun: Handler;
-let created: Record<string, unknown>[];
+function anIssue(number: number, title: string) {
+  const url = `https://github.test/owner/name/issues/${number}`;
+  return { number, title, url, labels: ["feature"] };
+}
 
-beforeEach(() => {
+function createdRun(): Promise<Response> {
+  return json({ id: "run_1", status: "queued" });
+}
+
+function openIssues(): Promise<Response> {
+  return json([anIssue(3, "Add pagination")]);
+}
+
+/** What the stubbed backend answers, and the runs it was asked to create. */
+const network = {
+  created: [] as Record<string, unknown>[],
+  createRun: createdRun,
+  listIssues: openIssues,
+};
+
+function answerGet(path: string): Promise<Response> {
+  if (path === "/api/issues") return network.listIssues();
+  if (path === "/api/config") return json(aConfig());
+  if (path === "/api/accounts") return json([anAccount()]);
+  return json([]);
+}
+
+function urlOf(input: RequestInfo | URL): string {
+  if (typeof input === "string") return input;
+  return input instanceof URL ? input.href : input.url;
+}
+
+function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const path = new URL(urlOf(input), "http://localhost").pathname;
+  if (path === "/api/runs" && init?.method === "POST") {
+    const body: BodyInit | null | undefined = init.body;
+    if (typeof body === "string") {
+      network.created.push(JSON.parse(body) as Record<string, unknown>);
+    }
+    return network.createRun();
+  }
+  return answerGet(path);
+}
+
+function stubNetwork() {
+  Object.assign(network, { created: [], createRun: createdRun, listIssues: openIssues });
+  vi.stubGlobal("fetch", fakeFetch);
+}
+
+function resetBrowser() {
   window.localStorage?.clear();
   window.sessionStorage?.clear();
-  created = [];
-  listIssues = () => json([anIssue()]);
-  createRun = () => json({ id: "run_new", status: "queued" }, 201);
-  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-    const request = input instanceof Request ? input : null;
-    const target = input instanceof Request ? input.url : input instanceof URL ? input.href : input;
-    const url = new URL(target, "http://localhost");
-    const method = (init?.method ?? request?.method ?? "GET").toUpperCase();
-    if (url.pathname === "/api/runs" && method === "POST") {
-      const body = typeof init?.body === "string" ? init.body : ((await request?.text()) ?? "");
-      created.push(JSON.parse(body) as Record<string, unknown>);
-      return createRun();
-    }
-    if (url.pathname === "/api/issues") return listIssues();
-    if (url.pathname === "/api/config") return json(aConfig());
-    if (url.pathname === "/api/accounts") return json([anAccount()]);
-    return json([]);
-  });
-});
-
-afterEach(() => {
-  vi.unstubAllGlobals();
-});
-
-function anIssue(number = 3, title = "Add pagination"): IssueInfo {
-  return { number, title, url: `https://github.test/owner/name/issues/${number}`, labels: [] };
+  stubNetwork();
 }
+
+function restoreGlobals() {
+  vi.unstubAllGlobals();
+}
+
+beforeEach(resetBrowser);
+afterEach(restoreGlobals);
 
 const PLAN = /^plan\b/i;
 const IMPLEMENT = /^implement\b/i;
@@ -59,7 +80,9 @@ const WRITE = /^write a prompt/i;
 const PICK = /pick a github issue/i;
 
 function controls(name: RegExp): HTMLElement[] {
-  return ["radio", "tab", "button", "link"].flatMap((role) => screen.queryAllByRole(role, { name }));
+  return ["radio", "tab", "button", "link"].flatMap((role) => {
+    return screen.queryAllByRole(role, { name });
+  });
 }
 
 function control(name: RegExp): HTMLElement {
@@ -70,19 +93,33 @@ function control(name: RegExp): HTMLElement {
 
 function isSelected(element: HTMLElement): boolean {
   return (
-    ["aria-checked", "aria-selected", "aria-pressed"].some((a) => element.getAttribute(a) === "true") ||
+    ["aria-checked", "aria-selected", "aria-pressed"].some((a) => {
+      return element.getAttribute(a) === "true";
+    }) ||
     (element instanceof HTMLInputElement && element.checked)
   );
 }
 
-const prompt = () => screen.getByRole<HTMLTextAreaElement>("textbox");
-const type = (text: string) => fireEvent.change(prompt(), { target: { value: text } });
-const startButton = () => screen.getByRole<HTMLButtonElement>("button", { name: /^start/i });
-const isDisabled = (button: HTMLButtonElement) =>
-  button.disabled || button.getAttribute("aria-disabled") === "true";
+function prompt(): HTMLTextAreaElement {
+  return screen.getByRole<HTMLTextAreaElement>("textbox");
+}
+
+function type(text: string) {
+  fireEvent.change(prompt(), { target: { value: text } });
+}
+
+function startButton(): HTMLButtonElement {
+  return screen.getByRole<HTMLButtonElement>("button", { name: /^start/i });
+}
+
+function isDisabled(button: HTMLButtonElement): boolean {
+  return button.disabled || button.getAttribute("aria-disabled") === "true";
+}
 
 /** Lets queued requests run, so that "nothing was created" means something. */
-const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+function settle() {
+  return act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+}
 
 async function renderComposer() {
   const onCreated = vi.fn();
@@ -96,12 +133,19 @@ async function start() {
   fireEvent.click(startButton());
 }
 
+/** Waits for exactly one created run and returns its request body. */
+async function theCreatedRun(onCreated: ReturnType<typeof vi.fn>) {
+  await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+  expect(network.created).toHaveLength(1);
+  return network.created[0];
+}
+
 async function openPicker() {
   fireEvent.click(control(PICK));
   await settle();
 }
 
-describe("Composer modes", () => {
+function modeSelectionTests() {
   it("shows Plan before Implement, with Implement selected", async () => {
     await renderComposer();
 
@@ -118,10 +162,9 @@ describe("Composer modes", () => {
     type("Add a health check");
     await start();
 
-    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
-    expect(created).toHaveLength(1);
-    expect(created[0]).toMatchObject({ task: "Add a health check", workflow: "implement" });
-    expect(created[0].issue ?? null).toBeNull();
+    const run = await theCreatedRun(onCreated);
+    expect(run).toMatchObject({ task: "Add a health check", workflow: "implement" });
+    expect(run.issue ?? null).toBeNull();
   });
 
   it("starts a plan run under Plan", async () => {
@@ -131,12 +174,14 @@ describe("Composer modes", () => {
     type("A reporting feature");
     await start();
 
-    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
-    expect(created).toHaveLength(1);
-    expect(created[0]).toMatchObject({ task: "A reporting feature", workflow: "plan" });
-    expect(created[0].issue ?? null).toBeNull();
+    const run = await theCreatedRun(onCreated);
+    expect(run).toMatchObject({ task: "A reporting feature", workflow: "plan" });
+    expect(run.issue ?? null).toBeNull();
   });
 
+}
+
+function modeSwitchingTests() {
   it("sends the mode selected last after repeated switching", async () => {
     await renderComposer();
     type("Add a health check");
@@ -149,8 +194,8 @@ describe("Composer modes", () => {
     expect(prompt().value).toBe("Add a health check");
     await start();
 
-    await waitFor(() => expect(created).toHaveLength(1));
-    expect(created[0].workflow).toBe("implement");
+    await waitFor(() => expect(network.created).toHaveLength(1));
+    expect(network.created[0].workflow).toBe("implement");
   });
 
   it("keeps the typed text across mode switches", async () => {
@@ -162,9 +207,9 @@ describe("Composer modes", () => {
     fireEvent.click(control(IMPLEMENT));
     expect(prompt().value).toBe("Keep this draft");
   });
-});
+}
 
-describe("Composer input", () => {
+function inputTests() {
   it("shows the prompt by default under Implement", async () => {
     await renderComposer();
 
@@ -196,32 +241,21 @@ describe("Composer input", () => {
     expect(screen.queryByText("Add pagination")).toBeNull();
     expect(prompt().value).toBe("Keep this draft");
   });
-});
+}
 
-describe("Composer issues", () => {
-  it("lists the highest issue number first", async () => {
-    listIssues = () =>
-      json([anIssue(12, "Backlog item b"), anIssue(101, "Backlog item c"), anIssue(3, "Backlog item a")]);
-    await renderComposer();
-    await openPicker();
-
-    const rows = await screen.findAllByRole("button", { name: /Backlog item/ });
-
-    expect(rows.map((row) => row.textContent?.match(/#(\d+)/)?.[1])).toEqual(["101", "12", "3"]);
-  });
-
+function issueConfirmationTests() {
   it("creates nothing when the confirmation is cancelled", async () => {
     const onCreated = await renderComposer();
     await openPicker();
 
     fireEvent.click(await screen.findByRole("button", { name: /Add pagination/ }));
     await settle();
-    expect(created).toHaveLength(0);
+    expect(network.created).toHaveLength(0);
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
     await settle();
 
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(created).toHaveLength(0);
+    expect(network.created).toHaveLength(0);
     expect(onCreated).not.toHaveBeenCalled();
   });
 
@@ -233,33 +267,52 @@ describe("Composer issues", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Add pagination/ }));
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Start" }));
 
-    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
-    expect(created).toHaveLength(1);
-    expect(created[0]).toMatchObject({
+    expect(await theCreatedRun(onCreated)).toMatchObject({
       workflow: "implement",
       issue: "3",
       task: "Issue #3: Add pagination",
     });
   });
+}
 
+async function renderIssuePicker() {
+  await renderComposer();
+  await openPicker();
+}
+
+function issueNumber(row: HTMLElement) {
+  return row.textContent?.match(/#(\d+)/)?.[1];
+}
+
+function issueOrderTests() {
+  it("lists the highest issue number first", async () => {
+    network.listIssues = () =>
+      json([anIssue(12, "Backlog item b"), anIssue(101, "Backlog item c"), anIssue(3, "Backlog item a")]);
+    await renderIssuePicker();
+
+    const rows = await screen.findAllByRole("button", { name: /Backlog item/ });
+
+    expect(rows.map(issueNumber)).toEqual(["101", "12", "3"]);
+  });
+}
+
+function issueListStatusTests() {
   it("indicates that issues are loading", async () => {
-    listIssues = never;
-    await renderComposer();
-    await openPicker();
+    network.listIssues = never;
+    await renderIssuePicker();
 
     expect(await screen.findByText("Loading open issues…")).toBeTruthy();
   });
 
   it("says when there are no open issues", async () => {
-    listIssues = () => json([]);
-    await renderComposer();
-    await openPicker();
+    network.listIssues = () => json([]);
+    await renderIssuePicker();
 
     expect(await screen.findByText("No open issues to pick.")).toBeTruthy();
   });
-});
+}
 
-describe("Composer start action", () => {
+function startAvailabilityTests() {
   it("is disabled while the prompt is empty, and enabled by text", async () => {
     await renderComposer();
     expect(isDisabled(startButton())).toBe(true);
@@ -278,7 +331,7 @@ describe("Composer start action", () => {
     fireEvent.keyDown(prompt(), { key: "Enter", metaKey: true });
     await settle();
 
-    expect(created).toHaveLength(0);
+    expect(network.created).toHaveLength(0);
   });
 
   it.each([
@@ -291,12 +344,15 @@ describe("Composer start action", () => {
 
     fireEvent.keyDown(prompt(), { key: "Enter", ...modifier });
 
-    await waitFor(() => expect(created).toHaveLength(1));
-    expect(created[0]).toMatchObject({ task: "Add a health check", workflow: "implement" });
+    await waitFor(() => expect(network.created).toHaveLength(1));
+    expect(network.created[0]).toMatchObject({ task: "Add a health check", workflow: "implement" });
   });
 
+}
+
+function createRequestTests() {
   it("is blocked while a create is pending", async () => {
-    createRun = never;
+    network.createRun = never;
     await renderComposer();
     type("Add a health check");
     await start();
@@ -305,11 +361,11 @@ describe("Composer start action", () => {
     fireEvent.keyDown(prompt(), { key: "Enter", ctrlKey: true });
     await settle();
 
-    expect(created).toHaveLength(1);
+    expect(network.created).toHaveLength(1);
   });
 
   it("shows why a create failed", async () => {
-    createRun = () => json({ detail: "The repository is not reachable." }, 409);
+    network.createRun = () => json({ detail: "The repository is not reachable." }, 409);
     const onCreated = await renderComposer();
     type("Add a health check");
     await start();
@@ -317,4 +373,25 @@ describe("Composer start action", () => {
     expect(await screen.findByText(/The repository is not reachable\./)).toBeTruthy();
     expect(onCreated).not.toHaveBeenCalled();
   });
-});
+}
+
+function modeSuite() {
+  modeSelectionTests();
+  modeSwitchingTests();
+}
+
+function issueSuite() {
+  issueOrderTests();
+  issueListStatusTests();
+  issueConfirmationTests();
+}
+
+function startActionSuite() {
+  startAvailabilityTests();
+  createRequestTests();
+}
+
+describe("Composer modes", modeSuite);
+describe("Composer input", inputTests);
+describe("Composer issues", issueSuite);
+describe("Composer start action", startActionSuite);

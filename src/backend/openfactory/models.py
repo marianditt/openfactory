@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 
 def utcnow() -> datetime:
@@ -363,6 +370,8 @@ class Run(BaseModel):
     pr_state: str | None = None
     merged_sha: str | None = None
     awaiting_interrupt_id: str | None = None
+    # Findings the human's exceptions covered in the latest quality round.
+    excepted_findings: int = 0
     # True while a running run has been asked to stop: nodes honor it on entry
     # and the runner's watcher interrupts mid-node.
     cancel_requested: bool = False
@@ -425,6 +434,65 @@ class Interrupt(BaseModel):
     answered_at: datetime | None = None
 
 
+# Why a human excepts a finding; blank is no reason.
+ExceptionReason = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)
+]
+
+# The fields that say what each scope of quality exception covers.
+_EXCEPTION_TARGETS = {
+    "finding": ("rule", "file", "fingerprint"),
+    "rule": ("rule", "path"),
+    "path": ("path",),
+}
+
+
+class FindingRef(BaseModel):
+    """One quality finding, as an exception of scope `finding` names it."""
+
+    rule: str = Field(min_length=1, max_length=200)
+    file: str = Field(min_length=1, max_length=4000)
+    fingerprint: str = Field(min_length=1, max_length=200)
+
+
+class QualityExceptionCreate(BaseModel):
+    """A human's permanent or temporary exception from the quality gate."""
+
+    scope: Literal["finding", "rule", "path"]
+    reason: ExceptionReason
+    # The last day the exception applies; None never expires.
+    expires_on: date | None = None
+    rule: str | None = Field(default=None, max_length=200)
+    file: str | None = Field(default=None, max_length=4000)
+    fingerprint: str | None = Field(default=None, max_length=200)
+    path: str | None = Field(default=None, max_length=4000)
+
+    @model_validator(mode="after")
+    def target_matches_scope(self) -> QualityExceptionCreate:
+        targets = _EXCEPTION_TARGETS[self.scope]
+        missing = [name for name in targets if not (getattr(self, name) or "").strip()]
+        if missing:
+            raise ValueError(f"scope {self.scope!r} requires {', '.join(missing)}")
+        for name in {"rule", "file", "fingerprint", "path"} - set(targets):
+            setattr(self, name, None)
+        return self
+
+
+class QualityException(QualityExceptionCreate):
+    """A stored quality exception of one repository."""
+
+    id: str
+    created_at: datetime
+
+
+class QualityGrant(BaseModel):
+    """The findings a human excepts while answering a quality escalation."""
+
+    findings: list[FindingRef] = Field(min_length=1)
+    reason: ExceptionReason
+    expires_on: date | None = None
+
+
 class InterruptResponse(BaseModel):
     """One answer to an interrupt.
 
@@ -436,6 +504,8 @@ class InterruptResponse(BaseModel):
 
     response: str = Field(min_length=1, max_length=20_000)
     prompt: str | None = Field(default=None, max_length=20_000)
+    # Only for a quality escalation answered with Continue.
+    exceptions: QualityGrant | None = None
 
 
 class DiffResponse(BaseModel):

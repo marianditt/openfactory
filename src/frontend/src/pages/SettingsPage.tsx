@@ -16,19 +16,14 @@ import { api } from "../lib/api";
 import { useConfig } from "../hooks/useRuns";
 import type { SystemVersion } from "../lib/types";
 
-function CardLink({
-  to,
-  icon: Icon,
-  title,
-  description,
-  meta,
-}: {
+function CardLink(link: {
   to: string;
   icon: typeof Settings2;
   title: string;
   description: string;
   meta?: string;
 }) {
+  const { to, icon: Icon, title, description, meta } = link;
   return (
     <Link
       to={to}
@@ -55,7 +50,23 @@ function CardLink({
 
 const stripV = (value: string) => value.replace(/^v/, "");
 
-function SystemCard() {
+/** Polls until the backend answers as `target`; null when that takes too long. */
+async function waitForVersion(target: string | null): Promise<string | null> {
+  const deadline = Date.now() + 5 * 60_000;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    try {
+      const health = await api.health();
+      if (!target || stripV(health.version) === target) return health.version;
+    } catch {
+      /* the old backend is gone; the new one is not up yet */
+    }
+  }
+  return null;
+}
+
+/** The installed version, and upgrading it. */
+function useSystemUpgrade() {
   const [system, setSystem] = useState<SystemVersion | null>(null);
   const [phase, setPhase] = useState<"idle" | "upgrading" | "done">("idle");
   const [message, setMessage] = useState<string | null>(null);
@@ -73,29 +84,59 @@ function SystemCard() {
       // The upgrade helper replaces the backend serving this request; poll
       // until the new version answers (the in-between requests just fail).
       const target = started.target ? stripV(started.target) : null;
-      const deadline = Date.now() + 5 * 60_000;
-      while (Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 2500));
-        try {
-          const health = await api.health();
-          if (!target || stripV(health.version) === target) {
-            setPhase("done");
-            setMessage(`OpenFactory ${health.version} is running.`);
-            api.systemVersion().then(setSystem).catch(() => undefined);
-            return;
-          }
-        } catch {
-          /* the old backend is gone; the new one is not up yet */
-        }
+      const version = await waitForVersion(target);
+      if (version === null) {
+        setPhase("idle");
+        setMessage("The upgrade takes longer than usual. This page reconnects when it is done.");
+        return;
       }
-      setPhase("idle");
-      setMessage("The upgrade takes longer than usual. This page reconnects when it is done.");
+      setPhase("done");
+      setMessage(`OpenFactory ${version} is running.`);
+      api.systemVersion().then(setSystem).catch(() => undefined);
     } catch (error) {
       setPhase("idle");
       setMessage(error instanceof Error ? error.message : "the upgrade could not be started");
     }
   };
 
+  return { system, phase, message, upgrade };
+}
+
+function ReleaseStatus({
+  upgrading,
+  latest,
+  updateAvailable,
+}: {
+  upgrading: boolean;
+  latest: string | null;
+  updateAvailable: boolean | undefined;
+}) {
+  if (upgrading) {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-amber-200/90">
+        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+        Upgrading{latest ? ` to ${latest}` : ""} — this page reconnects when it is done.
+      </span>
+    );
+  }
+  if (updateAvailable && latest) {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-amber-200/90">
+        <ArrowUpCircle className="h-3.5 w-3.5" />
+        {latest} is available
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1.5 text-ink-faint">
+      <RefreshCw className="h-3 w-3" />
+      {latest ? `${latest} is the latest release` : "Could not look for updates"}
+    </span>
+  );
+}
+
+function SystemCard() {
+  const { system, phase, message, upgrade } = useSystemUpgrade();
   const current = system?.current ? `v${stripV(system.current)}` : "unknown";
   const latest = system?.latest ? `v${stripV(system.latest)}` : null;
 
@@ -109,27 +150,11 @@ function SystemCard() {
           <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300/80" />
           Running <span className="font-medium text-ink">{current}</span>
         </span>
-        {phase === "upgrading" ? (
-          <span className="inline-flex items-center gap-1.5 text-amber-200/90">
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            Upgrading{latest ? ` to ${latest}` : ""} — this page reconnects when it is done.
-          </span>
-        ) : system?.update_available && latest ? (
-          <span className="inline-flex items-center gap-1.5 text-amber-200/90">
-            <ArrowUpCircle className="h-3.5 w-3.5" />
-            {latest} is available
-          </span>
-        ) : latest ? (
-          <span className="inline-flex items-center gap-1.5 text-ink-faint">
-            <RefreshCw className="h-3 w-3" />
-            {latest} is the latest release
-          </span>
-        ) : (
-          <span className="inline-flex items-center gap-1.5 text-ink-faint">
-            <RefreshCw className="h-3 w-3" />
-            Could not look for updates
-          </span>
-        )}
+        <ReleaseStatus
+          upgrading={phase === "upgrading"}
+          latest={latest}
+          updateAvailable={system?.update_available}
+        />
         {phase !== "upgrading" && system?.update_available ? (
           <button
             type="button"
@@ -151,23 +176,29 @@ function SystemCard() {
   );
 }
 
+function PageHeading() {
+  return (
+    <div className="flex items-center gap-3">
+      <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-midnight-600/70 bg-control shadow-glow-sm">
+        <Settings2 className="h-[18px] w-[18px] text-glow-soft" />
+      </div>
+      <div>
+        <h1 className="text-lg font-semibold tracking-tight text-ink">Settings</h1>
+        <p className="text-xs text-ink-faint">
+          Your accounts, your repository, and how the agents work.
+        </p>
+      </div>
+    </div>
+  );
+}
+
 export default function SettingsPage() {
   const config = useConfig();
   const data = config.data;
 
   return (
     <div className="page-shell space-y-3">
-      <div className="flex items-center gap-3">
-        <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-midnight-600/70 bg-control shadow-glow-sm">
-          <Settings2 className="h-[18px] w-[18px] text-glow-soft" />
-        </div>
-        <div>
-          <h1 className="text-lg font-semibold tracking-tight text-ink">Settings</h1>
-          <p className="text-xs text-ink-faint">
-            Your accounts, your repository, and how the agents work.
-          </p>
-        </div>
-      </div>
+      <PageHeading />
 
       {data && !data.ready && (
         <CardLink

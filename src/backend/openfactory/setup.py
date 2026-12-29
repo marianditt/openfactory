@@ -137,13 +137,8 @@ async def effective_settings(settings: Settings, store: Store) -> Settings:
     return settings.model_copy(update=updates)
 
 
-def _update_env(path: Path, values: dict[str, str]) -> None:
-    """Upsert values in the generated .env without disturbing other entries."""
-    for key, value in values.items():
-        if "\n" in value or "\r" in value:
-            raise SetupError(f"{key} must not contain line breaks.")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+def _upsert_lines(lines: list[str], values: dict[str, str]) -> list[str]:
+    """`lines` with each of `values` replacing its entry, or appended."""
     remaining = dict(values)
     output: list[str] = []
     for line in lines:
@@ -156,6 +151,17 @@ def _update_env(path: Path, values: dict[str, str]) -> None:
         output.append(line)
     for key, value in remaining.items():
         output.append(f"{key}={value}")
+    return output
+
+
+def _update_env(path: Path, values: dict[str, str]) -> None:
+    """Upsert values in the generated .env without disturbing other entries."""
+    for key, value in values.items():
+        if "\n" in value or "\r" in value:
+            raise SetupError(f"{key} must not contain line breaks.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    output = _upsert_lines(lines, values)
     path.write_text("\n".join(output) + "\n", encoding="utf-8")
     try:
         path.chmod(0o600)
@@ -173,20 +179,14 @@ def remove_obsolete_env(path: Path) -> None:
         path.write_text("".join(kept), encoding="utf-8")
 
 
-async def _validate_github(repo: str, token: str, api_url: str) -> tuple[str, str]:
-    """Return ``(normalized_repo, message)`` or raise SetupError."""
-    try:
-        ref = parse_repo_ref(repo)
-    except GitHubError as exc:
-        raise SetupError(str(exc)) from exc
-
+async def _fetch_repository(base: str, token: str, full_name: str) -> httpx.Response:
+    """Check the token, then ask GitHub for the repository."""
     headers = {
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "openfactory",
         "Authorization": f"Bearer {token}",
     }
-    base = api_url.rstrip("/")
     try:
         async with httpx.AsyncClient(timeout=20.0, headers=headers) as client:
             who = await client.get(f"{base}/user")
@@ -194,10 +194,19 @@ async def _validate_github(repo: str, token: str, api_url: str) -> tuple[str, st
                 raise SetupError("GitHub rejected the token (401/403)")
             if who.status_code >= 400:
                 raise SetupError(f"GitHub /user returned {who.status_code}")
-            repository = await client.get(f"{base}/repos/{ref.full_name}")
+            return await client.get(f"{base}/repos/{full_name}")
     except httpx.HTTPError as exc:
         raise SetupError(f"could not reach {base}: {exc}") from exc
 
+
+async def _validate_github(repo: str, token: str, api_url: str) -> tuple[str, str]:
+    """Return ``(normalized_repo, message)`` or raise SetupError."""
+    try:
+        ref = parse_repo_ref(repo)
+    except GitHubError as exc:
+        raise SetupError(str(exc)) from exc
+
+    repository = await _fetch_repository(api_url.rstrip("/"), token, ref.full_name)
     if repository.status_code == 404:
         raise SetupError(f"{ref.full_name} was not found, or the token cannot see it")
     if repository.status_code >= 400:
@@ -228,31 +237,40 @@ async def connect_repository(
     if payload.connector == "github":
         if not token:
             raise SetupError("A GitHub token is required to connect a repository.")
-        repo, message = await _validate_github(payload.repo.strip(), token, settings.github_api_url)
+        # The validation detail is intentionally not persisted.
+        repo, _message = await _validate_github(
+            payload.repo.strip(), token, settings.github_api_url
+        )
     else:
         repo = payload.repo.strip()
-        message = ""
-    branch = (payload.branch or "").strip() or None
+    branch = (payload.branch or "").strip()
+    secret = token if payload.connector == "github" else None
+    await _save_repository(settings, store, repo, branch, secret)
+    return await factory_readiness(await effective_settings(settings, store), store)
 
+
+async def _save_repository(
+    settings: Settings, store: Store, repo: str, branch: str, token: str | None
+) -> None:
+    """Record the connected repository; `token` is written to `.env` only."""
+    pr_review = "1" if settings.pr_review else "0"
     await store.set_factory_settings(
         {
-            KEY_REPO_CONNECTOR: payload.connector,
+            KEY_REPO_CONNECTOR: settings.repo_connector,
             KEY_REPO_DEFAULT: repo,
-            KEY_REPO_BRANCH: branch or "",
-            KEY_PR_REVIEW: "1" if settings.pr_review else "0",
+            KEY_REPO_BRANCH: branch,
+            KEY_PR_REVIEW: pr_review,
         }
     )
     env_values = {
-        "OPENFACTORY_REPO_CONNECTOR": payload.connector,
+        "OPENFACTORY_REPO_CONNECTOR": settings.repo_connector,
         "OPENFACTORY_REPO_DEFAULT": repo,
-        "OPENFACTORY_REPO_DEFAULT_BRANCH": branch or "",
-        "OPENFACTORY_PR_REVIEW": "1" if settings.pr_review else "0",
+        "OPENFACTORY_REPO_DEFAULT_BRANCH": branch,
+        "OPENFACTORY_PR_REVIEW": pr_review,
     }
-    if payload.connector == "github" and token:
+    if token:
         env_values["OPENFACTORY_GITHUB_TOKEN"] = token
     _update_env(settings.env_file_path, env_values)
-    _ = message  # validation detail is intentionally not persisted
-    return await factory_readiness(await effective_settings(settings, store), store)
 
 
 async def disconnect_repository(settings: Settings, store: Store) -> FactoryReadiness:

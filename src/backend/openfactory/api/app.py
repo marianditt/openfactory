@@ -35,13 +35,7 @@ from .routes import health as api_health
 from .routes import router
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
-    )
-    boot_id = uuid.uuid4().hex[:12]
+def _boot_settings() -> Settings:
     # Every boot builds a fresh settings snapshot; no process-global cache or
     # in-place mutation. The loader rebuilds it from env + database on demand
     # so cockpit setup switches take effect without a restart.
@@ -54,9 +48,16 @@ async def lifespan(app: FastAPI):
         from ..testing import install_test_factory
 
         install_test_factory(settings)
+    return settings
 
-    store = Store(settings.db_path)
-    await store.init()
+
+async def _record_lifecycle(
+    store: Store, boot_id: str, kind: str, message: str
+) -> None:
+    await record(store, kind, source="lifespan", message=message, data={"boot_id": boot_id})
+
+
+async def _record_boot(store: Store, settings: Settings, boot_id: str) -> None:
     restarts = await unclean_restart_evidence()
     await record(
         store,
@@ -74,31 +75,39 @@ async def lifespan(app: FastAPI):
         },
     )
     if restarts and restarts.get("restart_count"):
-        # RestartCount is per container: any count above zero at boot means
-        # the previous process of THIS container died without the graceful
-        # shutdown that would have recorded `backend.stopping`. Stale runs
-        # recovered below were interrupted by that death.
-        await record(
-            store,
-            "backend.unclean_shutdown",
-            level="warning",
-            source="lifespan",
-            message=(
-                "the previous backend instance died without a graceful "
-                f"shutdown (container restart count {restarts['restart_count']}); "
-                "likely a crash or the host kernel's OOM killer — check "
-                "`journalctl -k` for an oom-kill line and free host memory"
-            ),
-            data={"boot_id": boot_id, **restarts},
-        )
+        await _record_unclean_shutdown(store, boot_id, restarts)
+
+
+async def _record_unclean_shutdown(store: Store, boot_id: str, restarts: dict) -> None:
+    # RestartCount is per container: any count above zero at boot means the
+    # previous process of THIS container died without the graceful shutdown
+    # that would have recorded `backend.stopping`. Stale runs recovered below
+    # were interrupted by that death.
+    await record(
+        store,
+        "backend.unclean_shutdown",
+        level="warning",
+        source="lifespan",
+        message=(
+            "the previous backend instance died without a graceful "
+            f"shutdown (container restart count {restarts['restart_count']}); "
+            "likely a crash or the host kernel's OOM killer — check "
+            "`journalctl -k` for an oom-kill line and free host memory"
+        ),
+        data={"boot_id": boot_id, **restarts},
+    )
+
+
+async def _seeded_settings(settings: Settings, store: Store) -> Settings:
     # Cockpit setup choices are authoritative for non-secret configuration;
     # seed the database from the env/manifest on first boot of an existing
     # install, then build a fresh snapshot for the running process.
     remove_obsolete_env(settings.env_file_path)
     await seed_factory_settings(settings, store)
-    settings = await effective_settings(settings, store)
-    async def settings_loader() -> Settings:
-        return await effective_settings(Settings(), store)
+    return await effective_settings(settings, store)
+
+
+async def _reconciled_accounts(settings: Settings, store: Store, boot_id: str) -> Accounts:
     # Close orphaned agent sessions (crashed runs) and remove stray sandbox
     # containers before the worker claims anything; sessions of runs that can
     # still resume are kept on disk.
@@ -114,19 +123,64 @@ async def lifespan(app: FastAPI):
             **reconciliation,
         },
     )
-    bus = EventBus()
-    recorder = EventRecorder(store, bus)
+    return accounts
+
+
+def _agent_runners(settings: Settings, store: Store) -> dict:
     # One wiring path for all six roles: each role's runner comes from the
     # same factory with its own per-agent model override and test double.
-    agent = get_agent_runner(settings, store=store, agent="implementer")
-    planner = get_agent_runner(settings, store=store, agent="planner")
-    orchestrator = get_agent_runner(settings, store=store, agent="orchestrator")
-    tester = get_agent_runner(settings, store=store, agent="tester")
-    implementation_reviewer = get_agent_runner(
-        settings, store=store, agent="implementation_reviewer"
-    )
-    plan_reviewer = get_agent_runner(settings, store=store, agent="plan_reviewer")
+    roles = {
+        "agent": "implementer",
+        "planner": "planner",
+        "orchestrator": "orchestrator",
+        "tester": "tester",
+        "implementation_reviewer": "implementation_reviewer",
+        "plan_reviewer": "plan_reviewer",
+    }
+    return {
+        name: get_agent_runner(settings, store=store, agent=role) for name, role in roles.items()
+    }
 
+
+@asynccontextmanager
+async def _serving(worker: Worker, store: Store, boot_id: str, proxy):
+    """The worker and memory telemetry, for as long as the app serves."""
+    await worker.start()
+    # Memory telemetry: the growth curve that ends in a kernel OOM kill
+    # becomes a handful of `backend.memory` rows instead of a mystery.
+    sampler = asyncio.create_task(memory_sampler(store), name="openfactory-memory-sampler")
+    await _record_lifecycle(store, boot_id, "backend.ready", "backend ready")
+    try:
+        yield
+    finally:
+        await _record_lifecycle(store, boot_id, "backend.stopping", "backend shutting down")
+        sampler.cancel()
+        await worker.stop()
+        if proxy is not None:
+            proxy.close()
+        await _record_lifecycle(store, boot_id, "backend.stopped", "backend stopped")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+    )
+    boot_id = uuid.uuid4().hex[:12]
+    settings = _boot_settings()
+    store = Store(settings.db_path)
+    await store.init()
+    await _record_boot(store, settings, boot_id)
+    settings = await _seeded_settings(settings, store)
+
+    async def settings_loader() -> Settings:
+        return await effective_settings(Settings(), store)
+
+    accounts = await _reconciled_accounts(settings, store, boot_id)
+    bus = EventBus()
+    recorder = EventRecorder(store, bus)
+    agents = _agent_runners(settings, store)
     # The agents' only way out; the test factory's agents need none.
     proxy = None if settings.testing else await egress.serve()
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
@@ -134,14 +188,9 @@ async def lifespan(app: FastAPI):
             settings,
             store,
             recorder,
-            agent,
-            checkpointer,
-            planner=planner,
-            orchestrator=orchestrator,
-            tester=tester,
-            implementation_reviewer=implementation_reviewer,
-            plan_reviewer=plan_reviewer,
+            checkpointer=checkpointer,
             settings_loader=settings_loader,
+            **agents,
         )
         worker = Worker(
             store,
@@ -159,40 +208,8 @@ async def lifespan(app: FastAPI):
         app.state.worker = worker
         app.state.runner = runner
 
-        await worker.start()
-        # Memory telemetry: the growth curve that ends in a kernel OOM kill
-        # becomes a handful of `backend.memory` rows instead of a mystery.
-        sampler = asyncio.create_task(
-            memory_sampler(store), name="openfactory-memory-sampler"
-        )
-        await record(
-            store,
-            "backend.ready",
-            source="lifespan",
-            message="backend ready",
-            data={"boot_id": boot_id},
-        )
-        try:
+        async with _serving(worker, store, boot_id, proxy):
             yield
-        finally:
-            await record(
-                store,
-                "backend.stopping",
-                source="lifespan",
-                message="backend shutting down",
-                data={"boot_id": boot_id},
-            )
-            sampler.cancel()
-            await worker.stop()
-            if proxy is not None:
-                proxy.close()
-            await record(
-                store,
-                "backend.stopped",
-                source="lifespan",
-                message="backend stopped",
-                data={"boot_id": boot_id},
-            )
 
 
 def create_app() -> FastAPI:

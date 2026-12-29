@@ -38,6 +38,16 @@ class ReadinessProbe(Protocol):
     async def __call__(self) -> Readiness: ...
 
 
+@dataclass
+class _GateTiming:
+    """How a `RuntimeReadiness` probes, and how often."""
+
+    probe: ReadinessProbe | None = None
+    settings_loader: Callable[[], Awaitable[Settings]] | None = None
+    settle_seconds: float = 5.0
+    cache_seconds: float = 2.0
+
+
 class RuntimeReadiness:
     """Cached gate shared by the worker loop.
 
@@ -47,22 +57,15 @@ class RuntimeReadiness:
     when the factory is activated.
     """
 
-    def __init__(
-        self,
-        settings: Settings,
-        store: Store,
-        *,
-        probe: ReadinessProbe | None = None,
-        settings_loader: Callable[[], Awaitable[Settings]] | None = None,
-        settle_seconds: float = 5.0,
-        cache_seconds: float = 2.0,
-    ) -> None:
+    def __init__(self, settings: Settings, store: Store, **options) -> None:
+        """Keyword options are `_GateTiming`'s fields."""
+        chosen = _GateTiming(**options)
         self.settings = settings
         self.store = store
-        self.settings_loader = settings_loader
-        self.probe: ReadinessProbe = probe or self._probe_services
-        self.settle_seconds = settle_seconds
-        self.cache_seconds = cache_seconds
+        self.settings_loader = chosen.settings_loader
+        self.probe: ReadinessProbe = chosen.probe or self._probe_services
+        self.settle_seconds = chosen.settle_seconds
+        self.cache_seconds = chosen.cache_seconds
         self._last: Readiness | None = None
         self._checked_at = 0.0
         self._ready_since: float | None = None

@@ -1,5 +1,6 @@
 import { GitBranch } from "lucide-react";
 import { ChecksCard } from "../components/setup/ChecksCard";
+import { QualityExceptionsCard } from "../components/setup/QualityExceptionsCard";
 import { RepositoryForm } from "../components/setup/RepositoryForm";
 import { PageHeader, Section } from "../components/ui/section";
 import { useConfig } from "../hooks/useRuns";
@@ -17,6 +18,9 @@ export default function RepositoryPage() {
         <RepositoryForm />
       </Section>
       {config?.repo_connected && <ChecksCard repo={config.repo_default} />}
+      {config?.repo_connected && config.repo_default && (
+        <QualityExceptionsCard repo={config.repo_default} />
+      )}
     </div>
   );
 }

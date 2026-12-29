@@ -47,93 +47,144 @@ function CodeBlock({ children }: { children: string }) {
   );
 }
 
+/** A rendered block and the index of the first line after it. */
+interface Block {
+  node: ReactNode;
+  next: number;
+}
+
+/** The first index from `start` whose line does not belong to the block. */
+function endOf(lines: string[], start: number, belongs: (line: string) => boolean): number {
+  let index = start;
+  while (index < lines.length && belongs(lines[index])) index += 1;
+  return index;
+}
+
+function fenced(lines: string[], start: number, key: number): Block {
+  const end = endOf(lines, start + 1, (line) => !FENCE.test(line));
+  const body = lines.slice(start + 1, end).join("\n");
+  return { node: <CodeBlock key={key}>{pretty(body)}</CodeBlock>, next: end + 1 };
+}
+
+function heading(lines: string[], start: number, key: number): Block {
+  const [, marks, text] = HEADING.exec(lines[start])!;
+  const node = (
+    <p key={key} role="heading" aria-level={marks.length} className="font-semibold">
+      {inline(text)}
+    </p>
+  );
+  return { node, next: start + 1 };
+}
+
+interface ListEntry {
+  depth: number;
+  text: string;
+}
+
+/** Adds a line to the list; false when the line is not part of it. */
+function addListLine(items: ListEntry[], line: string): boolean {
+  const match = ITEM.exec(line);
+  if (match) {
+    items.push({ depth: Math.floor(match[1].length / 2), text: match[3] });
+    return true;
+  }
+  if (!/^\s+\S/.test(line)) return false;
+  items[items.length - 1].text += ` ${line.trim()}`;
+  return true;
+}
+
+function list(lines: string[], start: number, key: number): Block {
+  const ordered = /\d/.test(ITEM.exec(lines[start])![2]);
+  const items: ListEntry[] = [];
+  const next = endOf(lines, start, (line) => addListLine(items, line));
+  const List = ordered ? "ol" : "ul";
+  const node = (
+    <List key={key} className={ordered ? "list-decimal pl-5" : "list-disc pl-5"}>
+      {items.map((item, position) => (
+        <li key={position} style={{ marginLeft: `${item.depth}rem` }}>
+          {inline(item.text)}
+        </li>
+      ))}
+    </List>
+  );
+  return { node, next };
+}
+
+function quote(lines: string[], start: number, key: number): Block {
+  const next = endOf(lines, start, (line) => QUOTE.test(line));
+  const body = lines.slice(start, next).map((line) => line.replace(QUOTE, ""));
+  const node = (
+    <blockquote key={key} className="border-l-2 border-midnight-600 pl-2">
+      {markdown(body.join("\n"))}
+    </blockquote>
+  );
+  return { node, next };
+}
+
+function table(lines: string[], start: number, key: number): Block {
+  const head = cells(lines[start]);
+  const next = endOf(lines, start + 2, (line) => line.includes("|"));
+  const rows = lines.slice(start + 2, next).map(cells);
+  const node = (
+    <table key={key} className="border-collapse">
+      <thead>
+        <tr>
+          {head.map((cell, column) => (
+            <th key={column} className="border border-midnight-700/60 px-2 text-left">
+              {inline(cell)}
+            </th>
+          ))}
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((row, position) => (
+          <tr key={position}>
+            {row.map((cell, column) => (
+              <td key={column} className="border border-midnight-700/60 px-2">
+                {inline(cell)}
+              </td>
+            ))}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+  return { node, next };
+}
+
+function paragraph(lines: string[], start: number, key: number): Block {
+  const next = endOf(lines, start + 1, (line) => Boolean(line.trim()) && !startsBlock(line));
+  const node = (
+    <p key={key} className="whitespace-pre-wrap">
+      {inline(lines.slice(start, next).join("\n"))}
+    </p>
+  );
+  return { node, next };
+}
+
+/** The renderer for the block that begins on a non-blank line. */
+function blockReader(line: string, following: string) {
+  if (FENCE.test(line)) return fenced;
+  if (HEADING.test(line)) return heading;
+  if (ITEM.test(line)) return list;
+  if (QUOTE.test(line)) return quote;
+  if (line.includes("|") && TABLE_RULE.test(following)) return table;
+  return paragraph;
+}
+
 function markdown(source: string): ReactNode[] {
   const lines = source.replace(/\r\n/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
   let index = 0;
   while (index < lines.length) {
-    const line = lines[index];
-    const key = blocks.length;
-    if (!line.trim()) {
+    if (!lines[index].trim()) {
       index += 1;
-    } else if (FENCE.test(line)) {
-      const body: string[] = [];
-      for (index += 1; index < lines.length && !FENCE.test(lines[index]); index += 1) body.push(lines[index]);
-      index += 1;
-      blocks.push(<CodeBlock key={key}>{pretty(body.join("\n"))}</CodeBlock>);
-    } else if (HEADING.test(line)) {
-      blocks.push(
-        <p key={key} role="heading" aria-level={HEADING.exec(line)![1].length} className="font-semibold">
-          {inline(HEADING.exec(line)![2])}
-        </p>,
-      );
-      index += 1;
-    } else if (ITEM.test(line)) {
-      const ordered = /\d/.test(ITEM.exec(line)![2]);
-      const items: { depth: number; text: string }[] = [];
-      while (index < lines.length) {
-        const match = ITEM.exec(lines[index]);
-        if (match) items.push({ depth: Math.floor(match[1].length / 2), text: match[3] });
-        else if (/^\s+\S/.test(lines[index])) items[items.length - 1].text += ` ${lines[index].trim()}`;
-        else break;
-        index += 1;
-      }
-      const List = ordered ? "ol" : "ul";
-      blocks.push(
-        <List key={key} className={ordered ? "list-decimal pl-5" : "list-disc pl-5"}>
-          {items.map((item, position) => (
-            <li key={position} style={{ marginLeft: `${item.depth}rem` }}>
-              {inline(item.text)}
-            </li>
-          ))}
-        </List>,
-      );
-    } else if (QUOTE.test(line)) {
-      const body: string[] = [];
-      for (; index < lines.length && QUOTE.test(lines[index]); index += 1) body.push(lines[index].replace(QUOTE, ""));
-      blocks.push(
-        <blockquote key={key} className="border-l-2 border-midnight-600 pl-2">
-          {markdown(body.join("\n"))}
-        </blockquote>,
-      );
-    } else if (line.includes("|") && TABLE_RULE.test(lines[index + 1] ?? "")) {
-      const head = cells(line);
-      const rows: string[][] = [];
-      for (index += 2; index < lines.length && lines[index].includes("|"); index += 1) rows.push(cells(lines[index]));
-      blocks.push(
-        <table key={key} className="border-collapse">
-          <thead>
-            <tr>
-              {head.map((cell, column) => (
-                <th key={column} className="border border-midnight-700/60 px-2 text-left">
-                  {inline(cell)}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((row, position) => (
-              <tr key={position}>
-                {row.map((cell, column) => (
-                  <td key={column} className="border border-midnight-700/60 px-2">
-                    {inline(cell)}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>,
-      );
-    } else {
-      const body = [line];
-      for (index += 1; index < lines.length && lines[index].trim() && !startsBlock(lines[index]); index += 1)
-        body.push(lines[index]);
-      blocks.push(
-        <p key={key} className="whitespace-pre-wrap">
-          {inline(body.join("\n"))}
-        </p>,
-      );
+      continue;
     }
+    const read = blockReader(lines[index], lines[index + 1] ?? "");
+    const { node, next } = read(lines, index, blocks.length);
+    blocks.push(node);
+    index = next;
   }
   return blocks;
 }

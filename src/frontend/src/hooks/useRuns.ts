@@ -1,8 +1,54 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type QueryClient,
+  type QueryKey,
+} from "@tanstack/react-query";
 import { api } from "../lib/api";
-import type { ModelChoice, Quality, RepoChecksConfig, Run, RunWorkflow } from "../lib/types";
+import type {
+  ModelChoice,
+  Quality,
+  QualityExceptionInput,
+  QualityGrant,
+  RepoChecksConfig,
+  Run,
+  RunWorkflow,
+} from "../lib/types";
 
 const ACTIVE = new Set<Run["status"]>(["queued", "running", "needs_input"]);
+
+function invalidate(queryClient: QueryClient, stale: QueryKey[]) {
+  for (const queryKey of stale) {
+    void queryClient.invalidateQueries({ queryKey });
+  }
+}
+
+/** A mutation that refreshes the `stale` queries once it succeeds. */
+function useRefreshingMutation<TData, TInput = void>(
+  stale: QueryKey[],
+  mutationFn: (input: TInput) => Promise<TData>,
+) {
+  const queryClient = useQueryClient();
+  return useMutation({ mutationFn, onSuccess: () => invalidate(queryClient, stale) });
+}
+
+/** A mutation whose resulting run replaces the cached one, then refreshes `stale`. */
+function useRunChange(mutationFn: () => Promise<Run>, stale: QueryKey[]) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn,
+    onSuccess: (run) => {
+      void queryClient.setQueryData(["run", run.id], run);
+      invalidate(queryClient, stale);
+    },
+  });
+}
+
+/** Everything an answered or closed decision changes. */
+function decisionKeys(runId: string | null): QueryKey[] {
+  return [["run", runId], ["runs"], ["interrupts", runId], ["inbox"]];
+}
 
 export function useConfig() {
   return useQuery({ queryKey: ["config"], queryFn: api.config, staleTime: 60_000 });
@@ -133,21 +179,23 @@ export function useCreateRun() {
 }
 
 export function useRespond(runId: string | null) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    // The note is passed only when there is one, so a plain choice stays a
-    // three-argument call — the escalation's optional guidance is additive.
-    mutationFn: (input: { interruptId: string; response: string; prompt?: string }) =>
-      input.prompt
-        ? api.respond(runId!, input.interruptId, input.response, input.prompt)
-        : api.respond(runId!, input.interruptId, input.response),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["run", runId] });
-      void queryClient.invalidateQueries({ queryKey: ["runs"] });
-      void queryClient.invalidateQueries({ queryKey: ["interrupts", runId] });
-      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+  // The note is passed only when there is one, so a plain choice stays a
+  // three-argument call — the escalation's optional guidance is additive.
+  return useRefreshingMutation(
+    decisionKeys(runId),
+    (input: {
+      interruptId: string;
+      response: string;
+      prompt?: string;
+      exceptions?: QualityGrant;
+    }) => {
+      const { interruptId, response, prompt, exceptions } = input;
+      if (exceptions) return api.respond(runId!, interruptId, response, undefined, exceptions);
+      return prompt
+        ? api.respond(runId!, interruptId, response, prompt)
+        : api.respond(runId!, interruptId, response);
     },
-  });
+  );
 }
 
 export function useAgents() {
@@ -163,57 +211,46 @@ export function useRepoChecks(repo?: string | null) {
 }
 
 export function useSaveRepoChecks(repo?: string | null) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (config: RepoChecksConfig) => api.saveRepoChecks(config, repo ?? undefined),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["repo-checks", repo ?? ""] });
-    },
-  });
+  return useRefreshingMutation([["repo-checks", repo ?? ""]], (config: RepoChecksConfig) =>
+    api.saveRepoChecks(config, repo ?? undefined),
+  );
 }
 
 export function useDiscoverRepoChecks(repo?: string | null) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: () => api.discoverRepoChecks(repo ?? undefined),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["repo-checks", repo ?? ""] });
-    },
+  return useRefreshingMutation([["repo-checks", repo ?? ""]], () =>
+    api.discoverRepoChecks(repo ?? undefined),
+  );
+}
+
+export function useQualityExceptions(repo: string) {
+  return useQuery({
+    queryKey: ["quality-exceptions", repo],
+    queryFn: () => api.qualityExceptions(repo),
   });
+}
+
+export function useAddQualityException(repo: string) {
+  return useRefreshingMutation([["quality-exceptions", repo]], (input: QualityExceptionInput) =>
+    api.addQualityException(repo, input),
+  );
+}
+
+export function useRevokeQualityException(repo: string) {
+  return useRefreshingMutation([["quality-exceptions", repo]], (id: string) =>
+    api.revokeQualityException(repo, id),
+  );
 }
 
 export function useCancel(runId: string | null) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: () => api.cancel(runId!),
-    onSuccess: (run) => {
-      void queryClient.setQueryData(["run", run.id], run);
-      void queryClient.invalidateQueries({ queryKey: ["run", runId] });
-      void queryClient.invalidateQueries({ queryKey: ["runs"] });
-    },
-  });
+  return useRunChange(() => api.cancel(runId!), [["run", runId], ["runs"]]);
 }
 
 export function useRetry(runId: string | null) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: () => api.retry(runId!),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["runs"] });
-    },
-  });
+  return useRefreshingMutation([["runs"]], () => api.retry(runId!));
 }
 
 export function useResumeVerification(runId: string | null) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: () => api.resumeVerification(runId!),
-    onSuccess: (run) => {
-      void queryClient.setQueryData(["run", run.id], run);
-      void queryClient.invalidateQueries({ queryKey: ["run", runId] });
-      void queryClient.invalidateQueries({ queryKey: ["runs"] });
-    },
-  });
+  return useRunChange(() => api.resumeVerification(runId!), [["run", runId], ["runs"]]);
 }
 
 export function useCanResumeVerification(runId: string | null, enabled: boolean) {
@@ -226,26 +263,9 @@ export function useCanResumeVerification(runId: string | null, enabled: boolean)
 }
 
 export function useSyncPullRequest(runId: string | null) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: () => api.syncPullRequest(runId!),
-    onSuccess: (run) => {
-      void queryClient.setQueryData(["run", run.id], run);
-      void queryClient.invalidateQueries({ queryKey: ["runs"] });
-    },
-  });
+  return useRunChange(() => api.syncPullRequest(runId!), [["runs"]]);
 }
 
 export function useRejectPullRequest(runId: string | null) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: () => api.closePullRequest(runId!),
-    onSuccess: (run) => {
-      void queryClient.setQueryData(["run", run.id], run);
-      void queryClient.invalidateQueries({ queryKey: ["run", runId] });
-      void queryClient.invalidateQueries({ queryKey: ["runs"] });
-      void queryClient.invalidateQueries({ queryKey: ["interrupts", runId] });
-      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
-    },
-  });
+  return useRunChange(() => api.closePullRequest(runId!), decisionKeys(runId));
 }

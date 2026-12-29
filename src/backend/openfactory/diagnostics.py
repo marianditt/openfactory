@@ -20,26 +20,14 @@ from .store import Store
 logger = logging.getLogger(__name__)
 
 
-async def record(
-    store: Store,
-    kind: str,
-    *,
-    level: str = "info",
-    source: str | None = None,
-    message: str | None = None,
-    run_id: str | None = None,
-    data: dict[str, Any] | None = None,
-) -> None:
-    """Append one diagnostic record; ignore any storage error."""
+async def record(store: Store, kind: str, **fields: Any) -> None:
+    """Append one diagnostic record; ignore any storage error.
+
+    `fields` are `Store.append_system_event`'s: level, source, message,
+    run_id, data.
+    """
     try:
-        await store.append_system_event(
-            kind,
-            level=level,
-            source=source,
-            message=message,
-            run_id=run_id,
-            data=data or {},
-        )
+        await store.append_system_event(kind, **fields)
     except Exception:
         logger.debug("could not record diagnostic event %s", kind, exc_info=True)
 
@@ -74,6 +62,27 @@ def memavailable_kb() -> int | None:
     return None
 
 
+async def _watch_headroom(store: Store, usage: dict, low_kb: int, notified: bool) -> bool:
+    """Record a drop below `low_kb` once; returns whether it is still noted."""
+    available = usage["memavailable_kb"]
+    if available is None:
+        return notified
+    if available < low_kb and not notified:
+        await record(
+            store,
+            "backend.memory",
+            level="warning",
+            source="lifespan",
+            message=(
+                "host memory is running low; the kernel OOM killer "
+                "may target the backend (the largest process)"
+            ),
+            data=usage,
+        )
+        return True
+    return notified and available < low_kb * 2
+
+
 async def memory_sampler(
     store: Store,
     *,
@@ -96,7 +105,7 @@ async def memory_sampler(
         try:
             await asyncio.sleep(interval_seconds)
             current_rss = rss_kb()
-            available = memavailable_kb()
+            usage = {"rss_kb": current_rss, "memavailable_kb": memavailable_kb()}
             if current_rss is not None and current_rss - recorded_rss >= rss_step_kb:
                 recorded_rss = current_rss
                 await record(
@@ -104,24 +113,9 @@ async def memory_sampler(
                     "backend.memory",
                     source="lifespan",
                     message="backend memory usage increased",
-                    data={"rss_kb": current_rss, "memavailable_kb": available},
+                    data=usage,
                 )
-            if available is not None:
-                if available < low_available_kb and not low_notified:
-                    low_notified = True
-                    await record(
-                        store,
-                        "backend.memory",
-                        level="warning",
-                        source="lifespan",
-                        message=(
-                            "host memory is running low; the kernel OOM killer "
-                            "may target the backend (the largest process)"
-                        ),
-                        data={"rss_kb": current_rss, "memavailable_kb": available},
-                    )
-                elif available >= low_available_kb * 2 and low_notified:
-                    low_notified = False
+            low_notified = await _watch_headroom(store, usage, low_available_kb, low_notified)
         except asyncio.CancelledError:
             raise
         except Exception:

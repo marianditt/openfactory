@@ -61,23 +61,29 @@ def _display(args: tuple[str, ...]) -> str:
     )
 
 
-async def _git(
-    cwd: Path,
-    *args: str,
-    home: Path | None = None,
-    token: str | None = None,
-    git_dir: Path | None = None,
-    work_tree: Path | None = None,
-) -> str:
-    home = home or (cwd / ".git-home")
+@dataclass
+class _GitOptions:
+    """The keyword options of `_git`."""
+
+    home: Path | None = None
+    token: str | None = None
+    git_dir: Path | None = None
+    work_tree: Path | None = None
+
+
+async def _git(cwd: Path, *args: str, **options) -> str:
+    """Run git in `cwd`; keyword options are `_GitOptions`'s fields."""
+    chosen = _GitOptions(**options)
+    git_dir = chosen.git_dir
+    home = chosen.home or (cwd / ".git-home")
     home.mkdir(parents=True, exist_ok=True)
-    auth = git_auth_args(token)
+    auth = git_auth_args(chosen.token)
     # Address repos explicitly when the git dir lives outside the work tree:
     # nothing inside the (agent-owned) work tree can then redirect git — not a
     # rewritten `.git` pointer, config, or hooks.
     scope: tuple[str, ...] = ()
     if git_dir is not None:
-        scope = ("--git-dir", str(git_dir), "--work-tree", str(work_tree or cwd))
+        scope = ("--git-dir", str(git_dir), "--work-tree", str(chosen.work_tree or cwd))
     process = await asyncio.create_subprocess_exec(
         "git",
         *scope,
@@ -145,50 +151,62 @@ def guard_staged_commit(
     by design and never silently dropping or excluding anything: the commit
     simply does not happen.
     """
-    reasons: list[str] = []
-    if settings.commit_max_files and len(staged) > settings.commit_max_files:
-        reasons.append(
-            f"{len(staged)} staged files exceed the limit of "
-            f"{settings.commit_max_files}"
+    largest = _staged_sizes(workspace, staged)
+    total = sum(size for size, _ in largest)
+    per_file = settings.commit_max_file_bytes
+    oversized = [entry for entry in largest if per_file and entry[0] > per_file]
+    checked = (
+        _count_reason(len(staged), settings.commit_max_files),
+        _total_reason(total, settings.commit_max_total_bytes),
+        _oversized_reason(len(oversized), per_file),
+    )
+    reasons = [reason for reason in checked if reason]
+    if reasons:
+        raise _guard_error(reasons, oversized or largest)
+
+
+def _count_reason(count: int, limit: int) -> str | None:
+    if limit and count > limit:
+        return f"{count} staged files exceed the limit of {limit}"
+    return None
+
+
+def _total_reason(total: int, limit: int) -> str | None:
+    if limit and total > limit:
+        return (
+            f"the staged change totals {_format_bytes(total)}, over the "
+            f"{_format_bytes(limit)} limit"
         )
-    oversized: list[tuple[int, str]] = []
-    total = 0
-    largest: list[tuple[int, str]] = []
+    return None
+
+
+def _oversized_reason(count: int, limit: int) -> str | None:
+    if count:
+        return f"{count} file(s) exceed the {_format_bytes(limit)} single-file limit"
+    return None
+
+
+def _staged_sizes(workspace: Path, staged: list[str]) -> list[tuple[int, str]]:
+    sizes: list[tuple[int, str]] = []
     for path in staged:
         try:
             # lstat: a staged symlink commits its target path, not the
             # target's content, so the link's own size is the honest number.
-            size = (workspace / path).lstat().st_size
+            sizes.append(((workspace / path).lstat().st_size, path))
         except OSError:
             # A staged deletion has no file to size; it counts, weighs nothing.
             continue
-        total += size
-        largest.append((size, path))
-        if (
-            settings.commit_max_file_bytes
-            and size > settings.commit_max_file_bytes
-        ):
-            oversized.append((size, path))
-    if settings.commit_max_total_bytes and total > settings.commit_max_total_bytes:
-        reasons.append(
-            f"the staged change totals {_format_bytes(total)}, over the "
-            f"{_format_bytes(settings.commit_max_total_bytes)} limit"
-        )
-    if oversized:
-        limit = _format_bytes(settings.commit_max_file_bytes)
-        reasons.append(
-            f"{len(oversized)} file(s) exceed the {limit} single-file limit"
-        )
-    if not reasons:
-        return
-    offenders = oversized or largest
+    return sizes
+
+
+def _guard_error(reasons: list[str], offenders: list[tuple[int, str]]) -> GitError:
     offenders.sort(reverse=True)
     listing = "\n".join(
         f"- {_format_bytes(size)}  {path}" for size, path in offenders[:_GUARD_LISTING_LIMIT]
     )
     if len(offenders) > _GUARD_LISTING_LIMIT:
         listing += f"\n- … and {len(offenders) - _GUARD_LISTING_LIMIT} more"
-    raise GitError(
+    return GitError(
         "the pre-commit guard rejected this change:\n"
         + "\n".join(f"- {reason}" for reason in reasons)
         + "\nlargest staged files:\n"
@@ -230,6 +248,25 @@ def _has_leftover_markers(text: str) -> bool:
         elif split and line.startswith(">>>>>>>"):
             return True
     return False
+
+
+def _commit_args(message: str, amend: bool) -> list[str]:
+    amending = ["--amend"] if amend else []
+    return ["commit", "--quiet", *amending, "--allow-empty", "-m", message]
+
+
+def _stopped_report(base: str, conflicts: list[str], exc: GitError, stashed: bool) -> str:
+    report = (
+        f"the rebase onto origin/{base} stopped with conflicts; resolve "
+        f"the marked files in the workspace to continue it:"
+        f"{_marked_files(conflicts)}\n{exc}"
+    )
+    if stashed:
+        report += (
+            "\nthe uncommitted work snapshot taken before the rebase is "
+            "kept aside and is restored once the rebase continues"
+        )
+    return report
 
 
 @dataclass
@@ -365,31 +402,7 @@ class DirectoryRepoProvider:
         workspace.mkdir(parents=True, exist_ok=True)
 
         if (self.source / ".git").is_dir():
-            # Copy tracked content only, so the workspace starts without history.
-            archive = await asyncio.create_subprocess_exec(
-                "git",
-                "-C",
-                str(self.source),
-                "archive",
-                "HEAD",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await archive.communicate()
-            if archive.returncode != 0:
-                raise GitError(f"git archive failed: {stderr.decode(errors='replace')}")
-            tar = await asyncio.create_subprocess_exec(
-                "tar",
-                "-x",
-                "-C",
-                str(workspace),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _, tar_err = await tar.communicate(stdout)
-            if tar.returncode != 0:
-                raise GitError(f"tar extract failed: {tar_err.decode(errors='replace')}")
+            await self._extract_tracked(workspace)
         else:
             shutil.copytree(
                 self.source,
@@ -411,6 +424,33 @@ class DirectoryRepoProvider:
             home=home,
         )
         return await _git(workspace, "rev-parse", "HEAD", home=home)
+
+    async def _extract_tracked(self, workspace: Path) -> None:
+        """Copy tracked content only, so the workspace starts without history."""
+        archive = await asyncio.create_subprocess_exec(
+            "git",
+            "-C",
+            str(self.source),
+            "archive",
+            "HEAD",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await archive.communicate()
+        if archive.returncode != 0:
+            raise GitError(f"git archive failed: {stderr.decode(errors='replace')}")
+        tar = await asyncio.create_subprocess_exec(
+            "tar",
+            "-x",
+            "-C",
+            str(workspace),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, tar_err = await tar.communicate(stdout)
+        if tar.returncode != 0:
+            raise GitError(f"tar extract failed: {tar_err.decode(errors='replace')}")
 
     async def _rebase_noop(self, workspace: Path, reason: str) -> RebaseResult:
         """The explicit no-op answer of a provider without an upstream.
@@ -452,11 +492,7 @@ class DirectoryRepoProvider:
             await _git(workspace, "diff", "--cached", "--name-only", "-z", home=home)
         )
         guard_staged_commit(workspace, staged, self.settings)
-        args = ["commit", "--quiet"]
-        if amend:
-            args.append("--amend")
-        args.extend(["--allow-empty", "-m", message])
-        await _git(workspace, *args, home=home)
+        await _git(workspace, *_commit_args(message, amend), home=home)
         branch = await _git(workspace, "rev-parse", "--abbrev-ref", "HEAD", home=home)
         sha = await _git(workspace, "rev-parse", "HEAD", home=home)
         return branch, sha
@@ -788,38 +824,20 @@ class GitHubRepoProvider:
         # A rebase stopped by an earlier attempt already is the resolvable
         # state this method produces: report it, never restart over it.
         if self._rebase_in_progress(workspace):
-            base = await self._configured_base_branch(workspace)
-            conflicts = await self._unmerged_paths(workspace)
-            return RebaseResult(
-                status="conflict",
-                base_branch=base,
-                base_sha=await self._remote_tip(workspace, base) if base else None,
-                head_sha=await self._run_branch_head(workspace),
-                conflicts=conflicts,
-                output=(
-                    "a rebase is already in progress in this workspace; resolve "
-                    "the marked files and continue it instead of starting another"
-                    f"{_marked_files(conflicts)}"
-                ),
+            return await self._still_stopped(
+                workspace,
+                "a rebase is already in progress in this workspace; resolve "
+                "the marked files and continue it instead of starting another",
             )
         # A half-finished restoration of an earlier move is just as mid-flight:
         # starting a second cycle here would stack snapshots over unresolved
         # work. It too is reported, never restarted over.
         if await self._snapshot_ref(workspace) is not None:
-            base = await self._configured_base_branch(workspace)
-            conflicts = await self._unmerged_paths(workspace)
-            return RebaseResult(
-                status="conflict",
-                base_branch=base,
-                base_sha=await self._remote_tip(workspace, base) if base else None,
-                head_sha=await self._run_branch_head(workspace),
-                conflicts=conflicts,
-                output=(
-                    "restoring the uncommitted work taken aside before an "
-                    "earlier move is still in progress; resolve the marked "
-                    "files and continue it instead of starting another move"
-                    f"{_marked_files(conflicts)}"
-                ),
+            return await self._still_stopped(
+                workspace,
+                "restoring the uncommitted work taken aside before an "
+                "earlier move is still in progress; resolve the marked "
+                "files and continue it instead of starting another move",
             )
 
         ref = self._ref(repo_ref)
@@ -829,12 +847,26 @@ class GitHubRepoProvider:
         base_sha = await self._remote_tip(workspace, base)
         if not base_sha:
             raise GitError(f"the base branch {base!r} does not exist on the upstream mirror")
-        head_before = await self._wgit(workspace, "rev-parse", "HEAD")
+        return await self._replay(workspace, base, base_sha)
 
-        # The replay needs a clean tree. Snapshot everything dirty aside —
-        # untracked files included — so the rebase cannot clobber it.
-        stashed = bool(await self._wgit(workspace, "status", "--porcelain"))
-        if stashed:
+    async def _still_stopped(self, workspace: Path, explanation: str) -> RebaseResult:
+        """The report for a move an earlier attempt left mid-flight."""
+        base = await self._configured_base_branch(workspace)
+        conflicts = await self._unmerged_paths(workspace)
+        return RebaseResult(
+            status="conflict",
+            base_branch=base,
+            base_sha=await self._remote_tip(workspace, base) if base else None,
+            head_sha=await self._run_branch_head(workspace),
+            conflicts=conflicts,
+            output=f"{explanation}{_marked_files(conflicts)}",
+        )
+
+    async def _set_aside(self, workspace: Path) -> bool:
+        """Snapshot everything dirty aside — untracked files included — so the
+        replay has a clean tree and cannot clobber it."""
+        dirty = bool(await self._wgit(workspace, "status", "--porcelain"))
+        if dirty:
             await self._wgit(
                 workspace,
                 "stash",
@@ -844,7 +876,22 @@ class GitHubRepoProvider:
                 "-m",
                 _SNAPSHOT_MESSAGE,
             )
+        return dirty
 
+    async def _put_back(self, workspace: Path, failure: GitError) -> None:
+        """Restore the snapshot after a rebase that cannot be resolved."""
+        try:
+            await self._wgit(workspace, "stash", "pop", "--quiet", "--index")
+        except GitError as restore_error:
+            raise GitError(
+                f"{failure}\nrestoring the workspace snapshot also failed "
+                f"({restore_error}); the snapshot is kept in the run's "
+                "git metadata, so no work is lost"
+            ) from failure
+
+    async def _replay(self, workspace: Path, base: str, base_sha: str) -> RebaseResult:
+        head_before = await self._wgit(workspace, "rev-parse", "HEAD")
+        stashed = await self._set_aside(workspace)
         try:
             output = await self._wgit(workspace, "rebase", f"origin/{base}")
         except GitError as exc:
@@ -854,36 +901,19 @@ class GitHubRepoProvider:
                 # both sides of every conflict, so it stays resolvable there.
                 # The snapshot stays aside for the same reason: it is restored
                 # when the rebase continues, never discarded.
-                report = (
-                    f"the rebase onto origin/{base} stopped with conflicts; resolve "
-                    f"the marked files in the workspace to continue it:"
-                    f"{_marked_files(conflicts)}\n{exc}"
-                )
-                if stashed:
-                    report += (
-                        "\nthe uncommitted work snapshot taken before the rebase is "
-                        "kept aside and is restored once the rebase continues"
-                    )
                 return RebaseResult(
                     status="conflict",
                     base_branch=base,
                     base_sha=base_sha,
                     head_sha=head_before,
                     conflicts=conflicts,
-                    output=report,
+                    output=_stopped_report(base, conflicts, exc, stashed),
                 )
             # A failure nothing can resolve must not strand the workspace:
             # put the snapshot back — `pop` also drops it, so no temporary
             # state is left behind — and surface the error.
             if stashed:
-                try:
-                    await self._wgit(workspace, "stash", "pop", "--quiet", "--index")
-                except GitError as restore_error:
-                    raise GitError(
-                        f"{exc}\nrestoring the workspace snapshot also failed "
-                        f"({restore_error}); the snapshot is kept in the run's "
-                        "git metadata, so no work is lost"
-                    ) from exc
+                await self._put_back(workspace, exc)
             raise
 
         # The rebase landed: restore the pre-gate work exactly and report the
@@ -1088,11 +1118,7 @@ class GitHubRepoProvider:
             await self._wgit(workspace, "diff", "--cached", "--name-only", "-z")
         )
         guard_staged_commit(workspace, staged, self.settings)
-        args = ["commit", "--quiet"]
-        if amend:
-            args.append("--amend")
-        args.extend(["--allow-empty", "-m", message])
-        await self._wgit(workspace, *args)
+        await self._wgit(workspace, *_commit_args(message, amend))
         branch = await self._branch(workspace)
         sha = await self._wgit(workspace, "rev-parse", "HEAD")
         return branch, sha

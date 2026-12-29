@@ -79,18 +79,21 @@ def test_outbox_archives_the_result_target_and_memory_snapshot(
     assert body.splitlines()[0] == "# Outbox — round 1 — tester"
 
 
+def _outbox(tmp_path: Path, role: str, number: int, result) -> str:
+    """Archive one round's result and return the outbox text."""
+    return dossier.write_outbox(tmp_path, role, number, result).read_text(encoding="utf-8")
+
+
 def test_outbox_records_questions_failures_and_targets(tmp_path: Path) -> None:
     question = AgentQuestion(
         agent=AgentRole.ORCHESTRATOR, question="Who resolves the conflict?"
     )
-    body = dossier.write_outbox(tmp_path, "orchestrator", 1, question).read_text(
-        encoding="utf-8"
-    )
+    body = _outbox(tmp_path, "orchestrator", 1, question)
     assert '"status": "question"' in body
     assert "the human" in body
 
     failure = AgentFailure(status="error", agent=AgentRole.TESTER, error="the agent failed")
-    body = dossier.write_outbox(tmp_path, "tester", 2, failure).read_text(encoding="utf-8")
+    body = _outbox(tmp_path, "tester", 2, failure)
     assert '"status": "error"' in body
     assert "the round failed" in body
 
@@ -100,9 +103,7 @@ def test_outbox_records_questions_failures_and_targets(tmp_path: Path) -> None:
         summary="Delegated.",
         delegate=DelegateDecision(role="tester", brief="Write the tests."),
     )
-    body = dossier.write_outbox(tmp_path, "orchestrator", 3, routed).read_text(
-        encoding="utf-8"
-    )
+    body = _outbox(tmp_path, "orchestrator", 3, routed)
     assert "the tester" in body
     committed = _done(
         AgentRole.ORCHESTRATOR,
@@ -117,9 +118,7 @@ def test_outbox_records_questions_failures_and_targets(tmp_path: Path) -> None:
             },
         ),
     )
-    body = dossier.write_outbox(tmp_path, "orchestrator", 4, committed).read_text(
-        encoding="utf-8"
-    )
+    body = _outbox(tmp_path, "orchestrator", 4, committed)
     assert "commit, rebase, gates, and review" in body
 
     # A rejection returns to the hub; an approval goes to publication.
@@ -127,14 +126,10 @@ def test_outbox_records_questions_failures_and_targets(tmp_path: Path) -> None:
         AgentRole.IMPLEMENTATION_REVIEWER,
         approved=False,
     )
-    body = dossier.write_outbox(tmp_path, "implementation_reviewer", 5, rejected).read_text(
-        encoding="utf-8"
-    )
+    body = _outbox(tmp_path, "implementation_reviewer", 5, rejected)
     assert "the orchestrator" in body
     approved = _done(AgentRole.IMPLEMENTATION_REVIEWER, approved=True)
-    body = dossier.write_outbox(tmp_path, "implementation_reviewer", 6, approved).read_text(
-        encoding="utf-8"
-    )
+    body = _outbox(tmp_path, "implementation_reviewer", 6, approved)
     assert "publication" in body
 
 

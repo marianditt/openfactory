@@ -50,14 +50,7 @@ export function Dialog({
 }
 
 /** Asks before something that costs, changes, or deletes. */
-export function ConfirmDialog({
-  title,
-  children,
-  confirm,
-  variant = "primary",
-  onConfirm,
-  onClose,
-}: {
+export function ConfirmDialog(props: {
   title: string;
   children: ReactNode;
   confirm: string;
@@ -65,6 +58,7 @@ export function ConfirmDialog({
   onConfirm: () => void;
   onClose: () => void;
 }) {
+  const { title, children, confirm, variant = "primary", onConfirm, onClose } = props;
   return (
     <Dialog title={title} onClose={onClose}>
       <div className="text-[13px] leading-relaxed text-ink-muted">{children}</div>

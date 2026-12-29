@@ -149,7 +149,7 @@ from ..agents.base import (
     HumanAnswer,
 )
 from ..agents.dossier import QUALITY_SECTION, append_outbox_facts
-from ..checks import PRECOMMIT, PREPUSH, GateRunner, resolve_checks
+from ..checks import PRECOMMIT, PREPUSH, GateOutcome, GateRunner, resolve_checks
 from ..config import Settings
 from ..connectors.github import issue_number
 from ..connectors.repos import RebaseResult, RepoProvider, get_repo_provider
@@ -157,24 +157,24 @@ from ..events import EventRecorder
 from ..layout import load_layout, parse_layout
 from ..models import (
     GATE_CANCEL,
-    GATE_CHOICES,
     GATE_CONTINUE,
-    GATE_DESTRUCTIVE,
-    GATE_RETRY,
     CheckSpec,
-    EscalationOrigin,
     InterruptKind,
     InterruptStatus,
     ProtocolBreach,
     ViewViolation,
 )
-from ..quality import QualityGate, QualityOutcome, get_quality_gate
+from ..quality import Finding, QualityGate, QualityOutcome, get_quality_gate
+from ..quality_exceptions import remaining_findings
 from ..store import Store
 from ..views import (
     inventory,
     inventory_changes,
     role_view,
 )
+from .escalation import REPORT_IN_EVENT as _REPORT_IN_EVENT
+from .escalation import continue_updates, escalation_case, escalation_payload
+from .nodes import RunCancelled, finish_prepare, guarded, prepare_workspace
 from .state import RunState
 
 # Choices offered by the `pr_review` interrupt. Decisions are deterministic
@@ -190,11 +190,12 @@ PR_REVIEW_CHOICES = [PR_REVIEW_APPROVE, PR_REVIEW_REJECT, PR_REVIEW_LEAVE_OPEN]
 # exactly these as danger buttons — it never guesses from the label text.
 PR_REVIEW_DESTRUCTIVE = [PR_REVIEW_REJECT]
 
-_REPORT_IN_EVENT = 2000
+# What every implementation review round consumes.
+_REVIEWED: RunState = {"answer": None, "question": None, "question_agent": None}
 
 
-class RunCancelled(Exception):
-    """Raised on node entry (or at escalation) when the user cancels a run."""
+def _gate_passed() -> RunState:
+    return {"check_report": None, "check_stage": None, "checks_unavailable": False}
 
 
 def _protocol_breach(result: AgentDone, detail: str = "") -> RuntimeError:
@@ -345,6 +346,206 @@ def failed_round(
     }
 
 
+async def _log_layout(emit, run_id: str, layout) -> None:
+    if not layout.apps:
+        return
+    await emit(
+        run_id,
+        "log",
+        "Resolved workspace layout: "
+        + ", ".join(f"{app.name} at {app.path}" for app in layout.apps),
+        {
+            "stream": "system",
+            "phase": "prepare",
+            "apps": [
+                {"name": app.name, "path": app.path, "tests": list(app.tests)}
+                for app in layout.apps
+            ],
+        },
+    )
+
+
+# What an orchestrator round that routes nowhere leaves in state.
+_UNROUTED: RunState = {
+    "answer": None,
+    "question": None,
+    "question_agent": None,
+    "delegate": None,
+    "brief": None,
+}
+
+
+def _orchestrator_request(state: RunState, checks: list[CheckSpec]) -> AgentSend:
+    feedback = state.get("review_feedback")
+    return AgentSend(
+        task=state.get("issue_text") or state["task"],
+        answer=state.get("answer"),
+        check_report=state.get("check_report"),
+        check_stage=state.get("check_stage"),
+        conflict_report=state.get("conflict_report"),
+        delegate_result=state.get("delegate_result"),
+        review_feedback=feedback.render() if feedback else None,
+        workspace=Path(state["workspace"]),
+        run_id=state["run_id"],
+        checks=checks,
+    )
+
+
+def _routed_updates(state: RunState, result: AgentDone, decision) -> RunState:
+    return {
+        "answer": None,
+        "question": None,
+        "question_agent": None,
+        "delegate": decision,
+        "brief": decision.brief,
+        # The raw reports and the previous delegate's result were consumed by
+        # this round; the session keeps the conversation, and only the brief
+        # rides into the next delegate.
+        "check_report": None,
+        "check_stage": None,
+        "review_feedback": None,
+        "delegate_result": None,
+        "view_violation": None,
+        # `conflict_report` stays in state through the delegate's resolution
+        # round: `after_implementer` / `after_tester` use it to route back to
+        # `rebase`, which continues the stopped rebase and clears it.
+        # Delegates never receive the report — only the brief.
+        "summary": result.payload.summary or state.get("summary") or state["task"],
+    }
+
+
+async def _refuse_commit(emit, run_id: str, updates: RunState) -> RunState:
+    """Refuse to commit past an unresolved conflict.
+
+    The edge is unavailable while the rebase is stopped. A decision that
+    ignores that is not a run failure and never a commit: the round is
+    uncounted and the first violation is the human's to judge, with the
+    conflict still in place for the orchestrator to delegate properly.
+    """
+    await emit(
+        run_id,
+        "phase.finished",
+        "Commit refused: unresolved rebase conflict",
+        {"phase": "orchestrator", "status": "conflict_ignored", "delegate": "commit"},
+    )
+    return {**updates, "delegate": None, "brief": None, "conflict_ignored": True}
+
+
+async def _emit_routed(emit, run_id: str, decision) -> None:
+    data = {"phase": "orchestrator", "status": "done", "delegate": decision.role}
+    if decision.brief:
+        data["brief"] = decision.brief
+    if decision.commit:
+        data["commit"] = decision.commit.model_dump(mode="json")
+    await emit(run_id, "phase.finished", "Routed to " + decision.role, data)
+
+
+def _delegate_request(
+    state: RunState, before: dict[str, str], checks: list[CheckSpec] | None = None
+) -> AgentSend:
+    """A delegate's round: its brief, and what an interrupted attempt changed."""
+    workspace = Path(state["workspace"])
+    extra = {} if checks is None else {"checks": checks}
+    return AgentSend(
+        task=state.get("issue_text") or state["task"],
+        answer=state.get("answer"),
+        brief=state.get("brief"),
+        workspace=workspace,
+        run_id=state["run_id"],
+        unfinished=inventory_changes(before, inventory(workspace)),
+        **extra,
+    )
+
+
+def _derived_changes(workspace: Path, role: AgentRole, before: dict[str, str]) -> list[str]:
+    """What a delegate's round changed, also recorded in its outbox.
+
+    The agent never reports changed files itself (ADR 0033).
+    """
+    changed = inventory_changes(before, inventory(workspace))
+    append_outbox_facts(workspace, str(role), "Changed files (derived by the factory)", changed)
+    return changed
+
+
+async def _refuse_outside_view(
+    emit, state: RunState, role: AgentRole, changed: list[str]
+) -> RunState | None:
+    """The barrier's backstop on real file changes; None when all are allowed.
+
+    A change outside the role's view is never accepted: the round is uncounted
+    and escalates to the human at once.
+    """
+    # Parse-only, never the full validation: `prepare` already judged the tree,
+    # and this re-read happens while the run itself is changing it.
+    offenders, bounds = _view_offenders(Path(state["workspace"]), role, changed)
+    if not offenders:
+        return None
+    await emit(
+        state["run_id"],
+        "phase.finished",
+        f"Changes refused: outside {role} view",
+        {"phase": str(role), "status": "view_violation", "offenders": offenders},
+    )
+    return {
+        **_UNROUTED,
+        "view_violation": ViewViolation(
+            role=str(role), offenders=offenders, bounds=list(bounds)
+        ),
+    }
+
+
+def _delegate_report(
+    state: RunState, role: AgentRole, summary: str, changed: list[str]
+) -> RunState:
+    """The round's report-back and its count.
+
+    The role, the summary and the derived paths are all the orchestrator sees
+    of a round — the session's conversation never crosses roles. The count is
+    reset by the orchestrator's commit decision (or a human Continue).
+    """
+    counter = f"{role}_rounds"
+    return {
+        "delegate_result": DelegateResult(role=role, summary=summary, changed_files=changed),
+        counter: (state.get(counter) or 0) + 1,
+    }
+
+
+async def _tests_ready(
+    emit, state: RunState, done: AgentResultDone, changed: list[str]
+) -> RunState:
+    await emit(
+        state["run_id"],
+        "phase.finished",
+        "Tests ready",
+        {
+            "phase": "tester",
+            "status": "done",
+            "tests": changed,
+            **({"summary": done.summary} if done.summary else {}),
+        },
+    )
+    summary = done.summary or "the tests are ready"
+    return {**_UNROUTED, **_delegate_report(state, AgentRole.TESTER, summary, changed)}
+
+
+async def _emit_implemented(
+    emit, run_id: str, result: AgentResult, question: str | None
+) -> None:
+    data = {"phase": "implementer", "status": "question" if question else "done"}
+    if isinstance(result, AgentDone) and result.payload.summary:
+        data["summary"] = result.payload.summary
+    message = "Implementation ready" if question is None else "Waiting for clarification"
+    await emit(run_id, "phase.finished", message, data)
+
+
+def _implemented(state: RunState, done: AgentResultDone, changed: list[str]) -> RunState:
+    summary = done.summary or "the change is implemented"
+    return {
+        **_delegate_report(state, AgentRole.IMPLEMENTER, summary, changed),
+        "summary": done.summary or state.get("summary") or "Change implemented",
+    }
+
+
 @dataclass
 class GraphDeps:
     settings: Settings
@@ -387,6 +588,29 @@ def _quality_report(workspace: Path, outcome: QualityOutcome) -> str:
                 f"### {QUALITY_SECTION} {role} ({title})\n\n{QualityOutcome(findings).report}"
             )
     return "\n\n".join(sections)
+
+
+async def _apply_exceptions(
+    store: Store, state: RunState, outcome: QualityOutcome
+) -> QualityOutcome:
+    """The outcome without what the human excepted, recording how many that were."""
+    findings = outcome.findings
+    if findings:
+        exceptions = await store.list_quality_exceptions(state.get("repo") or "")
+        findings = remaining_findings(findings, exceptions)
+    await store.update_run(
+        state["run_id"], excepted_findings=len(outcome.findings) - len(findings)
+    )
+    return QualityOutcome(findings, unavailable=outcome.unavailable, error=outcome.error)
+
+
+def _finding_refs(findings: list[Finding]) -> list[dict]:
+    """Each distinct finding once, as a grant of exceptions names it."""
+    refs = {(item.rule, item.file, item.fingerprint): item.line for item in findings}
+    return [
+        {"rule": rule, "file": file, "fingerprint": fingerprint, "line": line}
+        for (rule, file, fingerprint), line in refs.items()
+    ]
 
 
 def _round_start(state: RunState, workspace: Path) -> dict[str, str]:
@@ -515,53 +739,50 @@ async def _load_repo_checks(
     return checks, await store.get_repo_checks_setup(repo_ref)
 
 
-def build_graph(deps: GraphDeps, checkpointer):
-    settings = deps.settings
-    store = deps.store
-    recorder = deps.recorder
-    quality_gate = deps.quality_gate or get_quality_gate(settings)
+def _agent_round(fn):
+    """A round that ends without pausing leaves no pause behind."""
 
-    async def emit(run_id: str, type: str, message: str | None = None, data: dict | None = None):
-        return await recorder.emit(run_id, type, message=message, data=data or {})
+    @functools.wraps(fn)
+    async def node(self, state: RunState) -> RunState:
+        return {"blocked": None, "gate_rerun": False, **await fn(self, state)}
 
-    def provider_for(state: RunState) -> RepoProvider:
-        return get_repo_provider(settings, state.get("repo"))
+    return node
 
-    async def every_check(state: RunState) -> list[CheckSpec]:
+
+class _Nodes:
+    """The graph's nodes and routes, around the dependencies they share."""
+
+    def __init__(self, deps: GraphDeps) -> None:
+        self.deps = deps
+        self.settings = deps.settings
+        self.store = deps.store
+        self.recorder = deps.recorder
+        self.quality_gate = deps.quality_gate or get_quality_gate(deps.settings)
+
+    async def emit(
+        self, run_id: str, type: str, message: str | None = None, data: dict | None = None
+    ):
+        return await self.recorder.emit(run_id, type, message=message, data=data or {})
+
+    def provider_for(self, state: RunState) -> RepoProvider:
+        return get_repo_provider(self.settings, state.get("repo"))
+
+    async def every_check(self, state: RunState) -> list[CheckSpec]:
         """The commands of both gate stages, setup first, in running order."""
-        repo_checks, setup_command = await _load_repo_checks(store, state.get("repo"))
+        repo_checks, setup_command = await _load_repo_checks(self.store, state.get("repo"))
         setup = [CheckSpec(name="setup", command=setup_command)] if setup_command else []
         return setup + [
             spec
             for stage in (PRECOMMIT, PREPUSH)
-            for spec in resolve_checks(settings, stage, repo_checks)
+            for spec in resolve_checks(self.settings, stage, repo_checks)
         ]
 
-    def agent_round(fn):
-        """A round that ends without pausing leaves no pause behind."""
-
-        @functools.wraps(fn)
-        async def node(state: RunState) -> RunState:
-            return {"blocked": None, **await fn(state)}
-
-        return node
-
-    def guarded(name: str, fn):
-        """Check cancellation on entry to every node, without a guard phase."""
-        async def node(state: RunState) -> RunState:
-            if await store.is_cancel_requested(state["run_id"]):
-                raise RunCancelled(f"cancelled by user before {name}")
-            return await fn(state)
-
-        node.__name__ = name
-        return node
-
-    async def prepare(state: RunState) -> RunState:
+    async def prepare(self, state: RunState) -> RunState:
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Preparing workspace", {"phase": "prepare"})
-        workspace = (settings.workspaces_dir / run_id).resolve()
-        provider = provider_for(state)
-        base_sha = await provider.prepare(workspace, state.get("repo"))
+        provider = self.provider_for(state)
+        workspace, base_sha = await prepare_workspace(
+            self.settings, self.emit, state, provider
+        )
         # The layout contract: the root `apps:` registry of the workspace's
         # openfactory.yaml is the one place that decides which paths are
         # source and which are test. It is loaded and validated here —
@@ -569,26 +790,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         # unmapped path fails the run with the app path and the offending
         # glob, never as a surprise mid-run. The plan workflow skips this
         # gate: it files issues, it never judges the tree.
-        layout = load_layout(workspace)
-        if layout.apps:
-            await emit(
-                run_id,
-                "log",
-                "Resolved workspace layout: "
-                + ", ".join(f"{app.name} at {app.path}" for app in layout.apps),
-                {
-                    "stream": "system",
-                    "phase": "prepare",
-                    "apps": [
-                        {
-                            "name": app.name,
-                            "path": app.path,
-                            "tests": list(app.tests),
-                        }
-                        for app in layout.apps
-                    ],
-                },
-            )
+        await _log_layout(self.emit, run_id, load_layout(workspace))
         # The issue entry point: the workflow — never the agent — pulls the
         # selected issue with the backend-owned token, and the content becomes
         # the agent prompt. Only text crosses toward the session, and a
@@ -597,27 +799,21 @@ def build_graph(deps: GraphDeps, checkpointer):
         issue_text = None
         if state.get("issue"):
             issue_text = await provider.issue_content(state.get("repo"), state.get("issue"))
-            await emit(
+            await self.emit(
                 run_id,
                 "log",
                 "Loaded selected issue as prompt",
                 {"stream": "system", "phase": "prepare", "issue": state.get("issue")},
             )
-        await store.update_run(run_id, base_sha=base_sha)
-        await emit(
-            run_id,
-            "phase.finished",
-            "Workspace ready",
-            {"phase": "prepare", "base_sha": base_sha, "provider": provider.name},
-        )
-        return {
+        updates: RunState = {
             "workspace": str(workspace),
             "base_sha": base_sha,
             "issue_text": issue_text,
         }
+        return await finish_prepare(self.store, self.emit, run_id, updates, provider)
 
-    @agent_round
-    async def orchestrator(state: RunState) -> RunState:
+    @_agent_round
+    async def orchestrator(self, state: RunState) -> RunState:
         """One orchestrator round: a question, or a validated routing decision.
 
         Every failure loop and every entry point arrives here: the initial
@@ -637,29 +833,12 @@ def build_graph(deps: GraphDeps, checkpointer):
         to the human at once.
         """
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Routing round", {"phase": "orchestrator"})
-
-        async def agent_emit(*args, **kwargs):
-            return await emit(run_id, *args, **kwargs)
-
-        feedback = state.get("review_feedback")
-        workspace = Path(state["workspace"])
+        await self.emit(run_id, "phase.started", "Routing round", {"phase": "orchestrator"})
         result, breach = await send_validated_round(
-            deps.orchestrator,
-            agent_emit,
+            self.deps.orchestrator,
+            functools.partial(self.emit, run_id),
             phase="orchestrator",
-            request=AgentSend(
-                task=state.get("issue_text") or state["task"],
-                answer=state.get("answer"),
-                check_report=state.get("check_report"),
-                check_stage=state.get("check_stage"),
-                conflict_report=state.get("conflict_report"),
-                delegate_result=state.get("delegate_result"),
-                review_feedback=feedback.render() if feedback else None,
-                workspace=workspace,
-                run_id=run_id,
-                checks=await every_check(state),
-            ),
+            request=_orchestrator_request(state, await self.every_check(state)),
         )
         if breach is not None:
             # Neither round produced a decision from the closed set. No
@@ -667,103 +846,53 @@ def build_graph(deps: GraphDeps, checkpointer):
             # gets the contract violation and decides whether to continue
             # with the orchestrator or cancel. Nothing is counted.
             return {
-                "answer": None,
-                "question": None,
-                "question_agent": None,
-                "delegate": None,
-                "brief": None,
+                **_UNROUTED,
                 "protocol_breach": ProtocolBreach(role="orchestrator", detail=breach),
             }
         if isinstance(result, AgentFailure):
             return failed_round(result)
         if isinstance(result, AgentQuestion):
-            await emit(
-                run_id,
-                "phase.finished",
-                "Waiting for clarification",
-                {"phase": "orchestrator", "status": "question"},
+            asked = await self._waiting(
+                run_id, "orchestrator", AgentRole.ORCHESTRATOR, result.question
             )
-            return {
-                "answer": None,
-                "question": result.question,
-                "question_agent": str(AgentRole.ORCHESTRATOR),
-                "delegate": None,
-                "brief": None,
-            }
+            return {**_UNROUTED, **asked}
 
         assert isinstance(result, AgentDone)
+        return await self._route(state, result)
+
+    async def _waiting(
+        self, run_id: str, phase: str, role: AgentRole, question: str
+    ) -> RunState:
+        """Close a phase on a role's question."""
+        await self.emit(
+            run_id,
+            "phase.finished",
+            "Waiting for clarification",
+            {"phase": phase, "status": "question"},
+        )
+        return {"question": question, "question_agent": str(role)}
+
+    async def _route(self, state: RunState, result: AgentDone) -> RunState:
+        """Apply the orchestrator's validated decision."""
+        run_id = state["run_id"]
         decision = validated_decision(result).delegate
         assert decision is not None
-        updates: RunState = {
-            "answer": None,
-            "question": None,
-            "question_agent": None,
-            "delegate": decision,
-            "brief": decision.brief,
-            # The raw reports and the previous delegate's result were
-            # consumed by this round; the session keeps the conversation,
-            # and only the brief rides into the next delegate.
-            "check_report": None,
-            "check_stage": None,
-            "review_feedback": None,
-            "delegate_result": None,
-            "view_violation": None,
-            # `conflict_report` stays in state through the delegate's
-            # resolution round: `after_implementer` / `after_tester` use it to
-            # route back to `rebase`, which continues the stopped rebase and
-            # clears it. Delegates never receive the report — only the brief.
-            "summary": result.payload.summary or state.get("summary") or state["task"],
-        }
+        updates = _routed_updates(state, result, decision)
         if decision.role == "commit":
             assert decision.commit is not None
             if state.get("conflict_report"):
-                # Committing past an unresolved conflict is never executed:
-                # the edge is unavailable while the rebase is stopped — the
-                # skill and the conflict round's prompt both say so. A
-                # decision that ignores that is not a run failure and never
-                # a commit: the round is uncounted and the first violation
-                # is the human's to judge, with the conflict still in
-                # place for the orchestrator to delegate properly.
-                updates["delegate"] = None
-                updates["brief"] = None
-                updates["conflict_ignored"] = True
-                await emit(
-                    run_id,
-                    "phase.finished",
-                    "Commit refused: unresolved rebase conflict",
-                    {
-                        "phase": "orchestrator",
-                        "status": "conflict_ignored",
-                        "delegate": "commit",
-                    },
-                )
-                return updates
+                return await _refuse_commit(self.emit, run_id, updates)
             # The relay's completion signal: the per-role delegate counters
             # measured rounds since the last commit, so they reset here —
             # the next cycle starts its own count.
             updates["commit_decision"] = decision.commit
             updates["tester_rounds"] = 0
             updates["implementer_rounds"] = 0
-        await emit(
-            run_id,
-            "phase.finished",
-            "Routed to " + decision.role,
-            {
-                "phase": "orchestrator",
-                "status": "done",
-                "delegate": decision.role,
-                **({"brief": decision.brief} if decision.brief else {}),
-                **(
-                    {"commit": decision.commit.model_dump(mode="json")}
-                    if decision.commit
-                    else {}
-                ),
-            },
-        )
+        await _emit_routed(self.emit, run_id, decision)
         return updates
 
-    @agent_round
-    async def write_tests(state: RunState) -> RunState:
+    @_agent_round
+    async def write_tests(self, state: RunState) -> RunState:
         """One testing round: a question, or the falsifying tests.
 
         The tester writes the tests that would falsify a buggy implementation
@@ -782,64 +911,20 @@ def build_graph(deps: GraphDeps, checkpointer):
         follow-up round need — beside the derived changed paths.
         """
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Writing tests", {"phase": "tester"})
+        await self.emit(run_id, "phase.started", "Writing tests", {"phase": "tester"})
         workspace = Path(state["workspace"])
-
-        async def agent_emit(*args, **kwargs):
-            return await emit(run_id, *args, **kwargs)
-
         before = _round_start(state, workspace)
-        result = await deps.tester.send(
-            request=AgentSend(
-                task=state.get("issue_text") or state["task"],
-                answer=state.get("answer"),
-                brief=state.get("brief"),
-                workspace=workspace,
-                run_id=run_id,
-                checks=await every_check(state),
-                unfinished=inventory_changes(before, inventory(workspace)),
-            ),
-            emit=agent_emit,
+        result = await self.deps.tester.send(
+            request=_delegate_request(state, before, await self.every_check(state)),
+            emit=functools.partial(self.emit, run_id),
         )
         if isinstance(result, AgentFailure):
             return failed_round(result, before)
-        changed = inventory_changes(before, inventory(workspace))
-        # The round's outbox archive gains the paths the factory derived —
-        # the agent never reports changed files itself (ADR 0033).
-        append_outbox_facts(
-            workspace,
-            str(AgentRole.TESTER),
-            "Changed files (derived by the factory)",
-            changed,
-        )
-        # Parse-only, never the full validation: `prepare` already judged
-        # the tree, and this re-read happens mid-run, while the run
-        # itself is changing the tree. The declared test globs decide what
-        # the tester may change — anything else, derived from the
-        # workspace rather than reported, is never accepted: the round is
-        # uncounted and escalates to the human at once.
-        offenders, bounds = _view_offenders(workspace, AgentRole.TESTER, changed)
-        if offenders:
-            await emit(
-                run_id,
-                "phase.finished",
-                "Changes refused: outside tester view",
-                {"phase": "tester", "status": "view_violation", "offenders": offenders},
-            )
-            return {
-                "answer": None,
-                "question": None,
-                "question_agent": None,
-                "brief": None,
-                "delegate": None,
-                "view_violation": ViewViolation(
-                    role=str(AgentRole.TESTER),
-                    offenders=offenders,
-                    bounds=list(bounds),
-                ),
-            }
+        changed = _derived_changes(workspace, AgentRole.TESTER, before)
+        if refused := await _refuse_outside_view(self.emit, state, AgentRole.TESTER, changed):
+            return refused
         if isinstance(result, AgentQuestion):
-            await emit(
+            await self.emit(
                 run_id,
                 "phase.finished",
                 "Waiting for clarification",
@@ -851,39 +936,9 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "question_agent": str(AgentRole.TESTER),
             }
 
-        done = _validate_done(result)
-        await emit(
-            run_id,
-            "phase.finished",
-            "Tests ready",
-            {
-                "phase": "tester",
-                "status": "done",
-                "tests": changed,
-                **({"summary": done.summary} if done.summary else {}),
-            },
-        )
-        return {
-            "answer": None,
-            "question": None,
-            "question_agent": None,
-            "brief": None,
-            "delegate": None,
-            # The round's report-back to the orchestrator: the role, the
-            # summary the agent authored, and the paths the factory derived
-            # from the workspace. This is all the orchestrator sees of the
-            # round — the session's conversation never crosses roles.
-            "delegate_result": DelegateResult(
-                role=AgentRole.TESTER,
-                summary=done.summary or "the tests are ready",
-                changed_files=changed,
-            ),
-            # One completed tester round on the per-role counter; the
-            # orchestrator's commit decision (or a human Continue) resets it.
-            "tester_rounds": (state.get("tester_rounds") or 0) + 1,
-        }
+        return await _tests_ready(self.emit, state, _validate_done(result), changed)
 
-    async def clarify(state: RunState) -> RunState:
+    async def clarify(self, state: RunState) -> RunState:
         """Relay one role's question to the human, tagged for its return.
 
         The payload names who asked (`agent`) and where the answer returns
@@ -898,8 +953,8 @@ def build_graph(deps: GraphDeps, checkpointer):
         run_id = state["run_id"]
         asker = str(state.get("question_agent") or AgentRole.IMPLEMENTER)
         if blocked := state.get("blocked"):
-            return await wait_until_unblocked(store, run_id, asker, question, blocked)
-        await emit(run_id, "phase.started", "Clarification needed", {"phase": "clarify"})
+            return await wait_until_unblocked(self.store, run_id, asker, question, blocked)
+        await self.emit(run_id, "phase.started", "Clarification needed", {"phase": "clarify"})
         answer = interrupt(
             {
                 "kind": "clarify",
@@ -909,11 +964,11 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "return_to": asker,
             }
         )
-        await emit(run_id, "phase.finished", "Clarified", {"phase": "clarify"})
+        await self.emit(run_id, "phase.finished", "Clarified", {"phase": "clarify"})
         return {"answer": str(answer)}
 
-    @agent_round
-    async def implementer(state: RunState) -> RunState:
+    @_agent_round
+    async def implementer(self, state: RunState) -> RunState:
         """One implementing round: a question, or the code change.
 
         The implementer codes from the orchestrator's relayed brief alone,
@@ -930,23 +985,12 @@ def build_graph(deps: GraphDeps, checkpointer):
         happens next.
         """
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Implementing", {"phase": "implementer"})
+        await self.emit(run_id, "phase.started", "Implementing", {"phase": "implementer"})
         workspace = Path(state["workspace"])
-
-        async def agent_emit(*args, **kwargs):
-            return await emit(run_id, *args, **kwargs)
-
         before = _round_start(state, workspace)
-        result = await deps.agent.send(
-            request=AgentSend(
-                task=state.get("issue_text") or state["task"],
-                answer=state.get("answer"),
-                brief=state.get("brief"),
-                workspace=workspace,
-                run_id=run_id,
-                unfinished=inventory_changes(before, inventory(workspace)),
-            ),
-            emit=agent_emit,
+        result = await self.deps.agent.send(
+            request=_delegate_request(state, before),
+            emit=functools.partial(self.emit, run_id),
         )
         if isinstance(result, AgentFailure):
             return failed_round(result, before)
@@ -955,56 +999,10 @@ def build_graph(deps: GraphDeps, checkpointer):
             if isinstance(result, AgentQuestion)
             else None
         )
-        changed = inventory_changes(before, inventory(workspace))
-        # The round's outbox archive gains the paths the factory derived —
-        # the agent never reports changed files itself (ADR 0033).
-        append_outbox_facts(
-            workspace,
-            str(AgentRole.IMPLEMENTER),
-            "Changed files (derived by the factory)",
-            changed,
-        )
-        # The barrier's backstop on real file changes: no derived change
-        # may sit at a declared test path — the tests are the tester's,
-        # and the implementer's view denies every one of them. Such a
-        # change is never accepted: the round is uncounted and escalates
-        # to the human at once.
-        offenders, bounds = _view_offenders(
-            workspace, AgentRole.IMPLEMENTER, changed
-        )
-        if offenders:
-            await emit(
-                run_id,
-                "phase.finished",
-                "Changes refused: outside implementer view",
-                {"phase": "implementer", "status": "view_violation", "offenders": offenders},
-            )
-            return {
-                "answer": None,
-                "question": None,
-                "question_agent": None,
-                "brief": None,
-                "delegate": None,
-                "view_violation": ViewViolation(
-                    role=str(AgentRole.IMPLEMENTER),
-                    offenders=offenders,
-                    bounds=list(bounds),
-                ),
-            }
-        await emit(
-            run_id,
-            "phase.finished",
-            "Implementation ready" if question is None else "Waiting for clarification",
-            {
-                "phase": "implementer",
-                "status": "question" if question else "done",
-                **(
-                    {"summary": result.payload.summary}
-                    if isinstance(result, AgentDone) and result.payload.summary
-                    else {}
-                ),
-            },
-        )
+        changed = _derived_changes(workspace, AgentRole.IMPLEMENTER, before)
+        if refused := await _refuse_outside_view(self.emit, state, AgentRole.IMPLEMENTER, changed):
+            return refused
+        await _emit_implemented(self.emit, run_id, result, question)
         updates: RunState = {
             "question": question,
             "question_agent": str(AgentRole.IMPLEMENTER) if question else None,
@@ -1012,22 +1010,10 @@ def build_graph(deps: GraphDeps, checkpointer):
             "delegate": None,
         }
         if question is None:
-            done = _validate_done(result)
-            # The round's report-back to the orchestrator: the role, the
-            # summary the agent authored, and the paths the factory derived
-            # from the workspace. This is all the orchestrator sees of the
-            # round — the session's conversation never crosses roles.
-            updates["delegate_result"] = DelegateResult(
-                role=AgentRole.IMPLEMENTER,
-                summary=done.summary or "the change is implemented",
-                changed_files=changed,
-            )
-            # One completed implementer round on the per-role counter; the
-            # orchestrator's commit decision (or a human Continue) resets it.
-            updates["implementer_rounds"] = (state.get("implementer_rounds") or 0) + 1
-            updates["summary"] = done.summary or state.get("summary") or "Change implemented"
+            updates.update(_implemented(state, _validate_done(result), changed))
         return updates
 
+    @staticmethod
     def _conflict_report_of(result: RebaseResult) -> ConflictReport:
         return ConflictReport(
             base_branch=result.base_branch,
@@ -1037,7 +1023,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             output=result.output,
         )
 
-    async def rebase(state: RunState) -> RunState:
+    async def rebase(self, state: RunState) -> RunState:
         """Move the one run commit onto the latest base before the gates.
 
         Runs immediately after `commit`, always: the quality gate judges every
@@ -1046,40 +1032,47 @@ def build_graph(deps: GraphDeps, checkpointer):
         each resolution round returns here to continue the rebase. A conflict
         is one automatic attempt on the shared `attempts` counter.
         """
-        run_id = state["run_id"]
         workspace = Path(state["workspace"])
-        phase = "rebase"
-        provider = provider_for(state)
-        pending = state.get("conflict_report")
+        provider = self.provider_for(state)
         report = (
             await provider.continue_rebase(workspace, state.get("repo"))
-            if pending
+            if state.get("conflict_report")
             else await provider.rebase(workspace, state.get("repo"))
         )
         if report.status == "conflict":
-            attempts = (state.get("attempts") or 0) + 1
-            await emit(
-                run_id,
-                "log",
-                f"Rebase onto {report.base_branch or 'latest base'} stopped with "
-                f"{len(report.conflicts)} conflict(s); delegating resolution "
-                f"(attempt {attempts} of {settings.attempts})",
-                {
-                    "stream": "system",
-                    "phase": phase,
-                    "conflicts": list(report.conflicts),
-                    "attempt": attempts,
-                },
-            )
-            return {
-                "conflict_report": _conflict_report_of(report),
-                "attempts": attempts,
-            }
+            return await self._rebase_stopped(state, report)
+        return await self._rebase_landed(state, provider, report)
 
-        updates = await _persist_move(state, provider, report)
+    async def _rebase_stopped(self, state: RunState, report: RebaseResult) -> RunState:
+        attempts = (state.get("attempts") or 0) + 1
+        await self.emit(
+            state["run_id"],
+            "log",
+            f"Rebase onto {report.base_branch or 'latest base'} stopped with "
+            f"{len(report.conflicts)} conflict(s); delegating resolution "
+            f"(attempt {attempts} of {self.settings.attempts})",
+            {
+                "stream": "system",
+                "phase": "rebase",
+                "conflicts": list(report.conflicts),
+                "attempt": attempts,
+            },
+        )
+        return {
+            "conflict_report": self._conflict_report_of(report),
+            "attempts": attempts,
+        }
+
+    async def _rebase_landed(
+        self, state: RunState, provider: RepoProvider, report: RebaseResult
+    ) -> RunState:
+        run_id = state["run_id"]
+        phase = "rebase"
+        pending = state.get("conflict_report")
+        updates = await self._persist_move(state, provider, report)
         updates["conflict_report"] = None
         if not pending:
-            await emit(
+            await self.emit(
                 run_id, "phase.started", "Rebasing onto latest base", {"phase": phase}
             )
         if report.status == "noop":
@@ -1090,7 +1083,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             message = "Rebased onto latest base"
         else:
             message = f"Rebase finished ({report.status})"
-        await emit(
+        await self.emit(
             run_id,
             "phase.finished",
             message,
@@ -1104,7 +1097,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         return updates
 
     async def _persist_move(
-        state: RunState, provider: RepoProvider, result: RebaseResult
+        self, state: RunState, provider: RepoProvider, result: RebaseResult
     ) -> RunState:
         """Record a landed move: refreshed base, rewritten commit, diff metadata.
 
@@ -1137,11 +1130,11 @@ def build_graph(deps: GraphDeps, checkpointer):
             store_fields["commit_sha"] = head
             _, files = await provider.diff(workspace, base or old_base)
             updates["changed_files"] = files
-        await store.update_run(run_id, **store_fields)
+        await self.store.update_run(run_id, **store_fields)
         # No log line here: the phase's finish reports the move with its SHAs.
         return updates
 
-    async def _repo_touched(state: RunState, provider: RepoProvider) -> bool:
+    async def _repo_touched(self, state: RunState, provider: RepoProvider) -> bool:
         """Whether the run changed the repository, committed or not.
 
         Determined statically (no agent), against the recorded base.
@@ -1152,7 +1145,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         dirty = True if has_uncommitted is None else await has_uncommitted(workspace)
         return bool(committed or dirty)
 
-    async def quality(state: RunState) -> RunState:
+    async def quality(self, state: RunState) -> RunState:
         """The factory's gate: complexity and duplication, on every project.
 
         A failure counts as one attempt and loops back like the other gates.
@@ -1160,39 +1153,42 @@ def build_graph(deps: GraphDeps, checkpointer):
         """
         run_id = state["run_id"]
         workspace = Path(state["workspace"])
-        passed: RunState = {"check_report": None, "check_stage": None, "checks_unavailable": False}
-
-        async def agent_emit(*args, **kwargs):
-            return await emit(run_id, *args, **kwargs)
-
-        if not await _repo_touched(state, provider_for(state)):
-            await emit(
+        if not await self._repo_touched(state, self.provider_for(state)):
+            await self.store.update_run(run_id, excepted_findings=0)
+            await self.emit(
                 run_id,
                 "phase.finished",
                 "Quality skipped: no repository changes",
                 {"phase": "quality", "skipped": True, "reason": "repo_not_touched"},
             )
-            return passed
+            return _gate_passed()
 
-        await emit(run_id, "phase.started", "Checking code quality", {"phase": "quality"})
-        outcome = await quality_gate.run(workspace, run_id=run_id, emit=agent_emit)
+        await self.emit(run_id, "phase.started", "Checking code quality", {"phase": "quality"})
+        outcome = await self.quality_gate.run(
+            workspace, run_id=run_id, emit=functools.partial(self.emit, run_id)
+        )
+        outcome = await _apply_exceptions(self.store, state, outcome)
         if outcome.passed:
-            await emit(
+            await self.emit(
                 run_id,
                 "phase.finished",
                 "Quality passed",
                 {"phase": "quality", "passed": True, "failed": []},
             )
-            return passed
+            return _gate_passed()
+        return await self._quality_failed(state, outcome)
 
+    async def _quality_failed(self, state: RunState, outcome: QualityOutcome) -> RunState:
+        run_id = state["run_id"]
+        workspace = Path(state["workspace"])
         attempts = state.get("attempts") or 0
         if outcome.unavailable:
             report = outcome.report
         else:
-            attempts += 1
+            attempts += not state.get("gate_rerun")
             report = _quality_report(workspace, outcome)
-            await store.save_quality_report(run_id, outcome.full_report)
-        await emit(
+            await self.store.save_quality_report(run_id, outcome.full_report)
+        await self.emit(
             run_id,
             "phase.finished",
             "Quality gate could not run" if outcome.unavailable else "Quality failed",
@@ -1211,9 +1207,10 @@ def build_graph(deps: GraphDeps, checkpointer):
             "check_stage": "quality",
             "checks_unavailable": outcome.unavailable,
             "attempts": attempts,
+            "quality_findings": _finding_refs(outcome.findings),
         }
 
-    async def _gate(state: RunState, phase: str, stage: str) -> RunState:
+    async def _gate(self, state: RunState, phase: str, stage: str) -> RunState:
         """Run one QA gate; on failure count it and loop back to orchestrator.
 
         Both gates run after the single post-commit rebase, so the work has
@@ -1224,64 +1221,67 @@ def build_graph(deps: GraphDeps, checkpointer):
         """
         run_id = state["run_id"]
         workspace = Path(state["workspace"])
-        repo_checks, setup_command = await _load_repo_checks(store, state.get("repo"))
-        specs = resolve_checks(settings, stage, repo_checks)
+        repo_checks, setup_command = await _load_repo_checks(self.store, state.get("repo"))
+        specs = resolve_checks(self.settings, stage, repo_checks)
         if not specs:
-            await emit(
-                run_id, "phase.started", "Checks skipped", {"phase": phase, "skipped": True}
-            )
-            await emit(
-                run_id,
-                "phase.finished",
-                "No checks configured",
-                {"phase": phase, "skipped": True},
-            )
-            return {"check_report": None, "check_stage": None, "checks_unavailable": False}
+            return await self._no_checks(run_id, phase)
 
-        async def agent_emit(*args, **kwargs):
-            return await emit(run_id, *args, **kwargs)
-
-        provider = provider_for(state)
-
-        if not await _repo_touched(state, provider):
-            await emit(
+        if not await self._repo_touched(state, self.provider_for(state)):
+            await self.emit(
                 run_id,
                 "phase.finished",
                 "Checks skipped: no repository changes",
                 {"phase": phase, "skipped": True, "reason": "repo_not_touched"},
             )
-            return {"check_report": None, "check_stage": None, "checks_unavailable": False}
+            return _gate_passed()
 
         label = "checks" if stage == PRECOMMIT else "tests"
-        await emit(
+        await self.emit(
             run_id,
             "phase.started",
             f"Running {label} ({len(specs)})",
             {"phase": phase, "checks": [spec.name for spec in specs], "stage": stage},
         )
 
-        outcome = await deps.gate.run(
+        outcome = await self.deps.gate.run(
             workspace,
             specs,
             run_id=run_id,
-            emit=agent_emit,
+            emit=functools.partial(self.emit, run_id),
             setup_command=setup_command,
         )
         if outcome.passed:
-            await emit(
+            await self.emit(
                 run_id,
                 "phase.finished",
                 "Checks passed",
                 {"phase": phase, "passed": True, "failed": []},
             )
-            return {"check_report": None, "check_stage": None, "checks_unavailable": False}
+            return _gate_passed()
+        return await self._gate_failed(state, phase, stage, outcome)
 
+    async def _no_checks(self, run_id: str, phase: str) -> RunState:
+        await self.emit(
+            run_id, "phase.started", "Checks skipped", {"phase": phase, "skipped": True}
+        )
+        await self.emit(
+            run_id,
+            "phase.finished",
+            "No checks configured",
+            {"phase": phase, "skipped": True},
+        )
+        return _gate_passed()
+
+    async def _gate_failed(
+        self, state: RunState, phase: str, stage: str, outcome: GateOutcome
+    ) -> RunState:
+        run_id = state["run_id"]
         report = outcome.report
         failed = [result.name for result in outcome.failures]
         attempts = state.get("attempts") or 0
         if not outcome.unavailable:
-            attempts += 1
-        await emit(
+            attempts += not state.get("gate_rerun")
+        await self.emit(
             run_id,
             "phase.finished",
             "Checks could not start" if outcome.unavailable else "Checks failed",
@@ -1305,14 +1305,14 @@ def build_graph(deps: GraphDeps, checkpointer):
             "attempts": attempts,
         }
 
-    async def checks(state: RunState) -> RunState:
-        return await _gate(state, "checks", PRECOMMIT)
+    async def checks(self, state: RunState) -> RunState:
+        return await self._gate(state, "checks", PRECOMMIT)
 
-    async def tests(state: RunState) -> RunState:
-        return await _gate(state, "tests", PREPUSH)
+    async def tests(self, state: RunState) -> RunState:
+        return await self._gate(state, "tests", PREPUSH)
 
-    @agent_round
-    async def implementation_reviewer(state: RunState) -> RunState:
+    @_agent_round
+    async def implementation_reviewer(self, state: RunState) -> RunState:
         """One implementation reviewer round: a question, or the binary verdict.
 
         The implementation reviewer is read-only, with the full repository view — its
@@ -1330,71 +1330,62 @@ def build_graph(deps: GraphDeps, checkpointer):
         the human rather than failing the run.
         """
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Agent review", {"phase": "implementation_reviewer"})
-
-        async def agent_emit(*args, **kwargs):
-            return await emit(run_id, *args, **kwargs)
-
-        diff, _files = await provider_for(state).diff(
-            Path(state["workspace"]), state.get("base_sha")
-        )
-        result, breach = await send_validated_round(
-            deps.implementation_reviewer,
-            agent_emit,
-            phase="implementation_reviewer",
-            request=AgentSend(
-                task=state.get("issue_text") or state["task"],
-                answer=state.get("answer"),
-                diff=diff,
-                human_answers=await _human_answers(store, run_id),
-                workspace=Path(state["workspace"]),
-                run_id=run_id,
-                checks=await every_check(state),
-            ),
-        )
+        await self.emit(run_id, "phase.started", "Agent review", {"phase": "implementation_reviewer"})
+        result, breach = await self._send_review(state)
         if isinstance(result, AgentFailure):
             return failed_round(result)
         if breach is not None:
             return {
-                "answer": None,
-                "question": None,
-                "question_agent": None,
+                **_REVIEWED,
                 "protocol_breach": ProtocolBreach(role="implementation_reviewer", detail=breach),
             }
         if isinstance(result, AgentQuestion):
-            await emit(
+            asked = await self._waiting(
                 run_id,
-                "phase.finished",
-                "Waiting for clarification",
-                {"phase": "implementation_reviewer", "status": "question"},
+                "implementation_reviewer",
+                AgentRole.IMPLEMENTATION_REVIEWER,
+                result.question,
             )
-            return {
-                "answer": None,
-                "question": result.question,
-                "question_agent": str(AgentRole.IMPLEMENTATION_REVIEWER),
-            }
+            return {"answer": None, **asked}
 
         assert isinstance(result, AgentDone)
         done = validated_decision(result)
         if done.approved:
-            await emit(
+            await self.emit(
                 run_id,
                 "phase.finished",
                 "Approved",
                 {"phase": "implementation_reviewer", "approved": True},
             )
-            return {
-                "answer": None,
-                "question": None,
-                "question_agent": None,
-                "review_approved": True,
-                "review_feedback": None,
-            }
+            return {**_REVIEWED, "review_approved": True, "review_feedback": None}
 
-        feedback = done.feedback
-        assert feedback is not None
+        assert done.feedback is not None
+        return await self._reject_review(state, done.feedback)
+
+    async def _send_review(self, state: RunState) -> tuple[AgentResult, str | None]:
+        run_id = state["run_id"]
+        diff, _files = await self.provider_for(state).diff(
+            Path(state["workspace"]), state.get("base_sha")
+        )
+        return await send_validated_round(
+            self.deps.implementation_reviewer,
+            functools.partial(self.emit, run_id),
+            phase="implementation_reviewer",
+            request=AgentSend(
+                task=state.get("issue_text") or state["task"],
+                answer=state.get("answer"),
+                diff=diff,
+                human_answers=await _human_answers(self.store, run_id),
+                workspace=Path(state["workspace"]),
+                run_id=run_id,
+                checks=await self.every_check(state),
+            ),
+        )
+
+    async def _reject_review(self, state: RunState, feedback) -> RunState:
+        run_id = state["run_id"]
         attempts = (state.get("attempts") or 0) + 1
-        await emit(
+        await self.emit(
             run_id,
             "phase.finished",
             "Rejected",
@@ -1406,9 +1397,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             },
         )
         return {
-            "answer": None,
-            "question": None,
-            "question_agent": None,
+            **_REVIEWED,
             "review_approved": False,
             "review_feedback": feedback,
             # A rejection is one automatic attempt on the same counter as
@@ -1416,282 +1405,40 @@ def build_graph(deps: GraphDeps, checkpointer):
             "attempts": attempts,
         }
 
-    async def escalation(state: RunState) -> RunState:
+    async def escalation(self, state: RunState) -> RunState:
         """A failure loop reached its bound, or a role broke a rule: the
-        human decides.
-
-        The node is a real phase with its own events, and its interrupt
-        names its `origin` — the failing gate's stage label, the implementation reviewer,
-        the rebase conflicts, the relay that kept delegating without
-        committing, the orchestrator that tried to commit past an
-        unresolved conflict, a delegate whose real file changes crossed
-        its role view, or a role whose decision could not satisfy its
-        closed result protocol — carrying that loop's failure feedback.
-        That is deliberately nothing like a clarify's routing: an
-        escalation parks the whole run on one decision, never one role's
-        session. The answer is one of the listed choices (buttons in the
-        cockpit; the respond API refuses anything else), optionally beside
-        a free-text note — the human's guidance, delivered to the next
-        round when the choice is Continue.
-
-        Continue behaves as if the human were not in the loop: every
-        counter — the shared attempts and the per-role delegate rounds —
-        resets and `orchestrator` re-runs with the same failure context,
-        just as a below-bound loop would, then the amended commit moves
-        through rebase → checks → tests → implementation_reviewer again. No feedback is
-        synthesized and no relay is statically selected: the orchestrator
-        decides. The surgical exception is a violation Continue
-        (`conflict_ignored`, `view_violation`, or `protocol_breach`): the
-        decision was about the violation, not about buying another batch
-        of attempts, so only the violation flag clears and the counters
-        keep their counts. Checks that Docker cannot run (`unavailable`)
-        are simply tried again, back through the rebase.
-        Cancel ends the run as cancelled
-        at escalation, which keeps it eligible to resume later for
-        verification only.
+        human decides. A real phase with its own events; what it asks and
+        what the answer changes live in `escalation`.
         """
         run_id = state["run_id"]
-        report = state.get("check_report") or ""
-        stage_of_failure = state.get("check_stage")
-        feedback = state.get("review_feedback")
-        attempts = state.get("attempts") or 0
-        tester_rounds = state.get("tester_rounds") or 0
-        implementer_rounds = state.get("implementer_rounds") or 0
-        payload: dict = {
-            "kind": "escalation",
-            "choices": list(GATE_CHOICES),
-            "destructive": list(GATE_DESTRUCTIVE),
-            # The escalation alone may carry the human's optional note.
-            "prompt": True,
-        }
-        conflict = state.get("conflict_report")
-        violation = state.get("view_violation")
-        breach = state.get("protocol_breach")
-        if breach is not None:
-            # The role could not produce a decision from its closed option
-            # set even after one correction in its own session. No decision
-            # is guessed and the run never fails: the human gets the exact
-            # contract violation and decides whether to continue with that
-            # role or cancel, with nothing counted.
-            origin = EscalationOrigin.PROTOCOL_BREACH
-            role = AgentRole(breach.role).label
-            payload["title"] = f"The {role} could not make a valid decision"
-            payload["question"] = (
-                f"The {role} returned an unusable result even after one "
-                "correction round. No decision was guessed and no round was "
-                f"counted. Continue with the {role}, or cancel the run?\n\n"
-                f"{breach.detail[:_REPORT_IN_EVENT]}"
-            )
-            cancel_detail = (
-                f"the {role} could not satisfy the result protocol:\n"
-                f"{breach.detail[:_REPORT_IN_EVENT]}"
-            )
-        elif violation is not None:
-            # A delegate's derived changes crossed its role view: source
-            # content from the tester, test content from the implementer.
-            # First violation, nothing counted: the offending files are
-            # still in the workspace, and the human decides whether the
-            # orchestrator gets another round to direct their removal.
-            origin = EscalationOrigin.VIEW_VIOLATION
-            paths = ", ".join(violation.offenders) or "(none reported)"
-            bounds = ", ".join(violation.bounds) or "none declared"
-            payload["title"] = f"The {violation.role} crossed its role view"
-            payload["question"] = (
-                f"The {violation.role} changed files outside its view — "
-                "test content and source content must not cross roles. "
-                "Nothing was committed and no round was counted. Continue "
-                "with the orchestrator (it should direct the offending "
-                "changes away), or cancel the run?\n\n"
-                f"Offending paths: {paths}\n\n"
-                f"Role bounds ({violation.role}): {bounds}"
-            )
-            cancel_detail = (
-                f"the {violation.role} changed files outside its view "
-                f"({paths})"
-            )
-        elif state.get("conflict_ignored"):
-            # The orchestrator tried to commit past an unresolved conflict.
-            # First violation, nothing counted: the conflict is still in
-            # place, and the human decides whether the orchestrator gets
-            # another round at delegating its resolution.
-            origin = EscalationOrigin.CONFLICT_IGNORED
-            assert conflict is not None
-            paths = ", ".join(conflict.conflicts) or "(none reported)"
-            payload["title"] = "The orchestrator ignored the conflict"
-            payload["question"] = (
-                "The orchestrator chose to commit while the rebase still has "
-                "unresolved conflicts — committing is not available until "
-                "they are resolved and the rebase has continued. Continue "
-                "with the orchestrator (it should delegate the resolution), "
-                "or cancel the run?\n\n"
-                f"Conflicted paths: {paths}\n\n"
-                f"{conflict.output.strip()[:_REPORT_IN_EVENT]}"
-            )
-            cancel_detail = (
-                "the orchestrator tried to commit past unresolved rebase "
-                f"conflicts ({paths}):\n"
-                f"{conflict.output.strip()[:_REPORT_IN_EVENT]}"
-            )
-        elif conflict is not None and not stage_of_failure and not report and feedback is None:
-            origin = EscalationOrigin.CONFLICTS
-            paths = ", ".join(conflict.conflicts) or "(none reported)"
-            payload["title"] = "Rebase conflicts keep recurring"
-            payload["question"] = (
-                f"The rebase stopped with conflicts {attempts} attempt(s). "
-                "Continue with the orchestrator, or cancel the run?\n\n"
-                f"Conflicted paths: {paths}\n\n"
-                f"{conflict.output.strip()[:_REPORT_IN_EVENT]}"
-            )
-            cancel_detail = (
-                f"the rebase conflicted {attempts} time(s):\n"
-                f"{conflict.output.strip()[:_REPORT_IN_EVENT]}"
-            )
-        elif (
-            not stage_of_failure
-            and not report
-            and feedback is None
-            and max(tester_rounds, implementer_rounds) > settings.attempts
-        ):
-            origin = EscalationOrigin.DELEGATES
-            payload["title"] = "The relay never commits"
-            payload["question"] = (
-                "The orchestrator has called the tester "
-                f"{tester_rounds} time(s) and the implementer "
-                f"{implementer_rounds} time(s) since the last commit — past "
-                f"the {settings.attempts}-round bound. Continue with "
-                "the orchestrator, or cancel the run?"
-            )
-            cancel_detail = (
-                f"the orchestrator delegated {tester_rounds} tester "
-                f"round(s) and {implementer_rounds} implementer round(s) "
-                "without committing"
-            )
-        elif state.get("checks_unavailable"):
-            origin = EscalationOrigin.UNAVAILABLE
-            subject = "quality gate" if stage_of_failure == "quality" else "checks"
-            payload["title"] = (
-                "The quality gate can't run"
-                if stage_of_failure == "quality"
-                else "The checks can't start"
-            )
-            payload["question"] = (
-                f"Docker could not run the {subject}. The change is safe, and no "
-                "attempt was counted. Solve the problem below on the machine "
-                "that runs OpenFactory, then try again.\n\n"
-                f"{report.strip()[:_REPORT_IN_EVENT]}"
-            )
-            payload["choices"] = [GATE_RETRY, GATE_CANCEL]
-            # Only agents could read a note, and trying again asks none.
-            payload["prompt"] = False
-            cancel_detail = (
-                f"the checks could not start:\n{report.strip()[:_REPORT_IN_EVENT]}"
-            )
-        elif stage_of_failure or report or feedback is None:
-            stage = stage_of_failure or PRECOMMIT
-            origin = {
-                PREPUSH: EscalationOrigin.TESTS,
-                "quality": EscalationOrigin.QUALITY,
-            }.get(stage, EscalationOrigin.CHECKS)
-            payload["title"] = "QA gate keeps failing"
-            payload["question"] = (
-                f"The agent did not make the {origin} gate pass "
-                f"{attempts} attempt(s). Continue with the "
-                "orchestrator, or cancel the run?\n\n"
-                f"{report.strip()[:_REPORT_IN_EVENT]}"
-            )
-            cancel_detail = (
-                f"the gate failed {attempts} time(s):\n"
-                f"{report.strip()[:_REPORT_IN_EVENT]}"
-            )
-        else:
-            origin = EscalationOrigin.IMPLEMENTATION_REVIEWER
-            sections = feedback.render()
-            payload["title"] = "The implementation reviewer keeps rejecting"
-            payload["question"] = (
-                f"The implementation reviewer rejected the change {attempts} time(s). "
-                "Continue with the orchestrator, or cancel the run?\n\n"
-                f"{sections[:_REPORT_IN_EVENT]}"
-            )
-            cancel_detail = (
-                f"the implementation reviewer rejected the change {attempts} time(s):\n"
-                f"{sections[:_REPORT_IN_EVENT]}"
-            )
-        payload["origin"] = str(origin)
-        await emit(
+        case = escalation_case(state, self.settings.attempts)
+        origin = str(case.origin)
+        await self.emit(
             run_id,
             "phase.started",
             "Waiting for a decision",
-            {"phase": "escalation", "origin": str(origin)},
+            {"phase": "escalation", "origin": origin},
         )
-        answer = interrupt(payload)
+        answer = interrupt(escalation_payload(state, case))
         choice, human_prompt = _escalation_answer(answer)
         if choice == GATE_CANCEL:
             raise RunCancelled(
-                f"cancelled by user at the {origin} escalation: {cancel_detail}"
+                f"cancelled by user at the {origin} escalation: {case.cancel_detail}"
             )
-        await emit(
+        await self.emit(
             run_id,
             "phase.finished",
             "Continuing",
             {
                 "phase": "escalation",
                 "decision": choice,
-                "origin": str(origin),
+                "origin": origin,
                 **({"prompt": True} if human_prompt else {}),
             },
         )
-        if origin is EscalationOrigin.PROTOCOL_BREACH:
-            # Surgical: return to the role whose decision breached the
-            # contract, with the human's optional note in `<latest_answer>`.
-            # Nothing is counted and no decision is synthesized.
-            assert breach is not None
-            return {
-                "protocol_breach": None,
-                "escalation_return": breach.role,
-                "answer": human_prompt,
-            }
-        if origin is EscalationOrigin.CONFLICT_IGNORED:
-            # Surgical: the decision was about the conflict, not about
-            # buying another batch of attempts — only the violation flag
-            # clears (the conflict stays for the orchestrator to delegate),
-            # and the human's optional note reaches the next round.
-            return {
-                "conflict_ignored": False,
-                "escalation_return": None,
-                "answer": human_prompt,
-            }
-        if origin is EscalationOrigin.VIEW_VIOLATION:
-            # Surgical, like the conflict violation: the offending files
-            # stay in the workspace for the orchestrator to direct away,
-            # nothing is counted, and the human's optional note reaches
-            # the next round.
-            return {
-                "view_violation": None,
-                "escalation_return": None,
-                "answer": human_prompt,
-            }
-        if origin is EscalationOrigin.UNAVAILABLE:
-            return {
-                "check_report": None,
-                "check_stage": None,
-                "checks_unavailable": False,
-                "escalation_return": "rebase",
-            }
-        # The orchestrator re-delegates from its own session's context; the
-        # failure feedback stays in state for this one Continue and is spent
-        # when `orchestrator` consumes it. Every counter resets — the shared
-        # attempts and the per-role delegate rounds — so Continue buys a full
-        # cycle, whatever loop reached the bound. The human's optional note
-        # rides the answer channel into the orchestrator's next round.
-        return {
-            "attempts": 0,
-            "tester_rounds": 0,
-            "implementer_rounds": 0,
-            "escalation_return": None,
-            "answer": human_prompt,
-        }
+        return continue_updates(state, case.origin, answer, human_prompt)
 
-    async def commit(state: RunState) -> RunState:
+    async def commit(self, state: RunState) -> RunState:
         """Commit the relay's work — the tester's and the implementer's files.
 
         Reached only through the orchestrator's `commit` decision, whose
@@ -1704,7 +1451,7 @@ def build_graph(deps: GraphDeps, checkpointer):
         amend = bool(state.get("commit_sha"))
         decision = state.get("commit_decision")
         message = decision.message if decision else f"OpenFactory: {state['task'][:60]}"
-        await emit(
+        await self.emit(
             run_id,
             "phase.started",
             "Amending" if amend else "Committing",
@@ -1715,10 +1462,10 @@ def build_graph(deps: GraphDeps, checkpointer):
             },
         )
         workspace = Path(state["workspace"])
-        provider = provider_for(state)
+        provider = self.provider_for(state)
         branch, sha = await provider.commit(workspace, message, amend=amend)
         diff, files = await provider.diff(workspace, state.get("base_sha"))
-        await emit(
+        await self.emit(
             run_id,
             "phase.finished",
             "Amended" if amend else "Committed",
@@ -1744,12 +1491,12 @@ def build_graph(deps: GraphDeps, checkpointer):
             "brief": None,
         }
 
-    async def publish(state: RunState) -> RunState:
-        provider = provider_for(state)
+    async def publish(self, state: RunState) -> RunState:
+        provider = self.provider_for(state)
         if not provider.supports_pull_requests or not state.get("repo"):
             return {}
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Publishing branch", {"phase": "publish"})
+        await self.emit(run_id, "phase.started", "Publishing branch", {"phase": "publish"})
         # The orchestrator's commit decision owns the merge request's title
         # (the description rides in the body); without one — a legacy
         # checkpoint — the task's first line is the title, as it always was.
@@ -1767,13 +1514,13 @@ def build_graph(deps: GraphDeps, checkpointer):
         )
         if pr is None:
             return {}
-        await store.update_run(
+        await self.store.update_run(
             run_id,
             pr_url=pr.url,
             pr_number=pr.number,
             pr_state=pr.state,
         )
-        await emit(
+        await self.emit(
             run_id,
             "phase.finished",
             f"Opened PR #{pr.number}",
@@ -1790,13 +1537,13 @@ def build_graph(deps: GraphDeps, checkpointer):
             "pr_state": pr.state,
         }
 
-    async def pr_review(state: RunState) -> RunState:
+    async def pr_review(self, state: RunState) -> RunState:
         if not state.get("pr_number"):
             return {}
-        if not settings.pr_review:
+        if not self.settings.pr_review:
             return {"review_decision": PR_REVIEW_APPROVE}
         run_id = state["run_id"]
-        await emit(
+        await self.emit(
             run_id, "phase.started", "Waiting for review", {"phase": "pr_review"}
         )
         answer = interrupt(
@@ -1816,50 +1563,29 @@ def build_graph(deps: GraphDeps, checkpointer):
                 "destructive": list(PR_REVIEW_DESTRUCTIVE),
             }
         )
-        await emit(
+        await self.emit(
             run_id, "phase.finished", "Review received", {"phase": "pr_review"}
         )
         return {"review_decision": str(answer)}
 
-    async def merge(state: RunState) -> RunState:
+    async def merge(self, state: RunState) -> RunState:
         number = state.get("pr_number")
         if not number:
             return {}
         run_id = state["run_id"]
-        provider = provider_for(state)
+        provider = self.provider_for(state)
         decision = str(state.get("review_decision") or "")
         if decision == PR_REVIEW_REJECT:
-            await emit(run_id, "phase.started", f"Closing PR #{number}", {"phase": "merge"})
-            pr = await provider.close_pull_request(state.get("repo"), int(number))
-            await store.update_run(run_id, pr_state=pr.state or "closed")
-            await emit(
-                run_id,
-                "phase.finished",
-                f"Rejected PR #{number}",
-                {"phase": "merge", "merged": False, "closed": True, "pr_number": number},
-            )
-            summary = state.get("summary") or "Change implemented"
-            return {
-                "pr_state": pr.state or "closed",
-                "summary": f"{summary} (PR #{number} rejected and closed)",
-            }
+            return await self._close_pr(state, provider, number)
         if decision != PR_REVIEW_APPROVE:
-            summary = state.get("summary") or "Change implemented"
-            await store.update_run(run_id, pr_state="open")
-            await emit(
-                run_id,
-                "phase.finished",
-                f"PR #{number} left open",
-                {"phase": "merge", "merged": False, "pr_number": number},
-            )
-            return {"summary": f"{summary} (PR #{number} left open)"}
+            return await self._leave_pr_open(state, number)
 
-        await emit(run_id, "phase.started", f"Merging PR #{number}", {"phase": "merge"})
+        await self.emit(run_id, "phase.started", f"Merging PR #{number}", {"phase": "merge"})
         merged_sha = await provider.merge_pull_request(
             state.get("repo"), int(number), title=state["task"].splitlines()[0][:72]
         )
-        await store.update_run(run_id, pr_state="merged", merged_sha=merged_sha or None)
-        await emit(
+        await self.store.update_run(run_id, pr_state="merged", merged_sha=merged_sha or None)
+        await self.emit(
             run_id,
             "phase.finished",
             f"Merged PR #{number}",
@@ -1871,21 +1597,51 @@ def build_graph(deps: GraphDeps, checkpointer):
             "summary": f"Merged PR #{number}: {state.get('summary') or state['task']}",
         }
 
-    async def done(state: RunState) -> RunState:
+    async def _close_pr(self, state: RunState, provider: RepoProvider, number) -> RunState:
         run_id = state["run_id"]
-        await emit(run_id, "phase.started", "Finishing", {"phase": "done"})
+        await self.emit(run_id, "phase.started", f"Closing PR #{number}", {"phase": "merge"})
+        pr = await provider.close_pull_request(state.get("repo"), int(number))
+        await self.store.update_run(run_id, pr_state=pr.state or "closed")
+        await self.emit(
+            run_id,
+            "phase.finished",
+            f"Rejected PR #{number}",
+            {"phase": "merge", "merged": False, "closed": True, "pr_number": number},
+        )
+        summary = state.get("summary") or "Change implemented"
+        return {
+            "pr_state": pr.state or "closed",
+            "summary": f"{summary} (PR #{number} rejected and closed)",
+        }
+
+    async def _leave_pr_open(self, state: RunState, number) -> RunState:
+        run_id = state["run_id"]
+        summary = state.get("summary") or "Change implemented"
+        await self.store.update_run(run_id, pr_state="open")
+        await self.emit(
+            run_id,
+            "phase.finished",
+            f"PR #{number} left open",
+            {"phase": "merge", "merged": False, "pr_number": number},
+        )
+        return {"summary": f"{summary} (PR #{number} left open)"}
+
+    async def done(self, state: RunState) -> RunState:
+        run_id = state["run_id"]
+        await self.emit(run_id, "phase.started", "Finishing", {"phase": "done"})
         try:
-            await deps.agent.close_run(run_id)
+            await self.deps.agent.close_run(run_id)
         except Exception:  # noqa: BLE001 - never fail a finished run here
-            await emit(
+            await self.emit(
                 run_id,
                 "log",
                 "Could not delete run conversations; next start retries",
                 {"stream": "system"},
             )
-        await emit(run_id, "phase.finished", "Done", {"phase": "done"})
+        await self.emit(run_id, "phase.finished", "Done", {"phase": "done"})
         return {}
 
+    @staticmethod
     def after_orchestrator(state: RunState) -> str:
         """The hub's exits: ask, either delegate, commit — or the commit the
         graph refused because a conflict is unresolved, or an unusable
@@ -1903,7 +1659,7 @@ def build_graph(deps: GraphDeps, checkpointer):
             return "commit"
         return "implementer"
 
-    def _delegate_rounds_exhausted(state: RunState) -> bool:
+    def _delegate_rounds_exhausted(self, state: RunState) -> bool:
         """One role's delegate rounds passed the bound since the last commit.
 
         The per-role counters are the relay's own bound: an orchestrator
@@ -1916,119 +1672,120 @@ def build_graph(deps: GraphDeps, checkpointer):
         return max(
             state.get("tester_rounds") or 0,
             state.get("implementer_rounds") or 0,
-        ) > settings.attempts
+        ) > self.settings.attempts
 
-    def after_tester(state: RunState) -> str:
+    def _after_delegate(self, state: RunState) -> str:
+        """Both delegates leave their round the same way."""
         if state.get("view_violation"):
             return "escalation"
         if state.get("question"):
             return "clarify"
-        # The relay's own bound: too many tester rounds since the last
+        # The relay's own bound: too many delegate rounds since the last
         # commit parks the run on the human instead of looping forever.
-        if _delegate_rounds_exhausted(state):
+        if self._delegate_rounds_exhausted(state):
             return "escalation"
         # A conflict resolution round continues the rebase — a commit can
         # never bypass an unresolved conflict; the normal flow returns to
         # the orchestrator, carrying the round's report-back.
         return "rebase" if state.get("conflict_report") else "orchestrator"
 
-    def after_implementer(state: RunState) -> str:
-        if state.get("view_violation"):
-            return "escalation"
-        if state.get("question"):
-            return "clarify"
-        if _delegate_rounds_exhausted(state):
-            return "escalation"
-        # Exactly like the tester: a conflict resolution round continues
-        # the rebase, and every other round reports back to the
-        # orchestrator, which decides what happens next — including
-        # committing the relay's work.
-        return "rebase" if state.get("conflict_report") else "orchestrator"
+    def after_tester(self, state: RunState) -> str:
+        return self._after_delegate(state)
 
+    def after_implementer(self, state: RunState) -> str:
+        return self._after_delegate(state)
+
+    @staticmethod
     def after_clarify(state: RunState) -> str:
         """The answer returns to the asking role's own node."""
         return str(state.get("question_agent") or AgentRole.IMPLEMENTER)
 
-    def after_gate(state: RunState, next_ok: str) -> str:
+    def after_gate(self, state: RunState, next_ok: str) -> str:
         if state.get("checks_unavailable"):
             return "escalation"
         if state.get("check_report"):
-            if (state.get("attempts") or 0) >= settings.attempts:
+            if state.get("gate_rerun") or (state.get("attempts") or 0) >= self.settings.attempts:
                 return "escalation"
             # A failed gate loops back to the orchestrator with its report.
             return "orchestrator"
         return next_ok
 
-    def after_checks(state: RunState) -> str:
-        return after_gate(state, "quality")
+    def after_checks(self, state: RunState) -> str:
+        return self.after_gate(state, "quality")
 
-    def after_quality(state: RunState) -> str:
-        return after_gate(state, "tests")
+    def after_quality(self, state: RunState) -> str:
+        return self.after_gate(state, "tests")
 
-    def after_tests(state: RunState) -> str:
-        return after_gate(state, "implementation_reviewer")
+    def after_tests(self, state: RunState) -> str:
+        return self.after_gate(state, "implementation_reviewer")
 
-    def after_implementation_reviewer(state: RunState) -> str:
+    def after_implementation_reviewer(self, state: RunState) -> str:
         """The verdict's exits: ask, publish, orchestrator, or escalate."""
         if state.get("question"):
             return "clarify"
         if state.get("protocol_breach"):
             return "escalation"
         if state.get("review_approved"):
-            provider = provider_for(state)
+            provider = self.provider_for(state)
             if provider.supports_pull_requests and state.get("repo"):
                 return "publish"
             return "done"
-        if (state.get("attempts") or 0) >= settings.attempts:
+        if (state.get("attempts") or 0) >= self.settings.attempts:
             return "escalation"
         return "orchestrator"
 
+    @staticmethod
     def after_escalation(state: RunState) -> str:
         """Back to the breaching role, the gates, or the orchestrator; Cancel
         raised in the node."""
         return state.get("escalation_return") or "orchestrator"
 
-    def after_rebase(state: RunState) -> str:
+    def after_rebase(self, state: RunState) -> str:
         """A stopped rebase goes to the orchestrator; a landed one to checks.
 
         Every conflict is an automatic attempt: once `attempts` is reached,
         the human decides via `escalation` instead of another delegate round.
         """
         if state.get("conflict_report"):
-            if (state.get("attempts") or 0) >= settings.attempts:
+            if (state.get("attempts") or 0) >= self.settings.attempts:
                 return "escalation"
             return "orchestrator"
         return "checks"
 
+    @staticmethod
     def after_pr_review(state: RunState) -> str:
         return "merge" if state.get("pr_number") else "done"
 
-    graph = StateGraph(RunState)
-    for name, node in (
-        ("prepare", prepare),
-        ("orchestrator", orchestrator),
-        ("tester", write_tests),
-        ("clarify", clarify),
-        ("implementer", implementer),
-        ("commit", commit),
-        ("rebase", rebase),
-        ("checks", checks),
-        ("quality", quality),
-        ("tests", tests),
-        ("implementation_reviewer", implementation_reviewer),
-        ("escalation", escalation),
-        ("publish", publish),
-        ("pr_review", pr_review),
-        ("merge", merge),
-        ("done", done),
-    ):
-        graph.add_node(name, guarded(name, node))
 
+def _add_nodes(graph: StateGraph, nodes: _Nodes) -> None:
+    for name, node in (
+        ("prepare", nodes.prepare),
+        ("orchestrator", nodes.orchestrator),
+        ("tester", nodes.write_tests),
+        ("clarify", nodes.clarify),
+        ("implementer", nodes.implementer),
+        ("commit", nodes.commit),
+        ("rebase", nodes.rebase),
+        ("checks", nodes.checks),
+        ("quality", nodes.quality),
+        ("tests", nodes.tests),
+        ("implementation_reviewer", nodes.implementation_reviewer),
+        ("escalation", nodes.escalation),
+        ("publish", nodes.publish),
+        ("pr_review", nodes.pr_review),
+        ("merge", nodes.merge),
+        ("done", nodes.done),
+    ):
+        graph.add_node(name, guarded(nodes.store, name, node))
+
+
+def _add_relay_edges(graph: StateGraph, nodes: _Nodes) -> None:
+    """The hub, its delegates, and the questions, up to the commit."""
     graph.add_edge(START, "prepare")
     graph.add_edge("prepare", "orchestrator")
     graph.add_conditional_edges(
         "orchestrator",
-        after_orchestrator,
+        nodes.after_orchestrator,
         {
             "clarify": "clarify",
             "tester": "tester",
@@ -2037,29 +1794,23 @@ def build_graph(deps: GraphDeps, checkpointer):
             "escalation": "escalation",
         },
     )
-    graph.add_conditional_edges(
-        "tester",
-        after_tester,
-        {
-            "clarify": "clarify",
-            "escalation": "escalation",
-            "rebase": "rebase",
-            "orchestrator": "orchestrator",
-        },
-    )
-    graph.add_conditional_edges(
-        "implementer",
-        after_implementer,
-        {
-            "clarify": "clarify",
-            "escalation": "escalation",
-            "rebase": "rebase",
-            "orchestrator": "orchestrator",
-        },
-    )
+    for delegate, route in (
+        ("tester", nodes.after_tester),
+        ("implementer", nodes.after_implementer),
+    ):
+        graph.add_conditional_edges(
+            delegate,
+            route,
+            {
+                "clarify": "clarify",
+                "escalation": "escalation",
+                "rebase": "rebase",
+                "orchestrator": "orchestrator",
+            },
+        )
     graph.add_conditional_edges(
         "clarify",
-        after_clarify,
+        nodes.after_clarify,
         {
             "orchestrator": "orchestrator",
             "tester": "tester",
@@ -2068,33 +1819,28 @@ def build_graph(deps: GraphDeps, checkpointer):
         },
     )
     graph.add_edge("commit", "rebase")
-    graph.add_conditional_edges(
-        "rebase",
-        after_rebase,
-        {"orchestrator": "orchestrator", "escalation": "escalation", "checks": "checks"},
-    )
-    graph.add_conditional_edges(
-        "checks",
-        after_checks,
-        {"orchestrator": "orchestrator", "escalation": "escalation", "quality": "quality"},
-    )
-    graph.add_conditional_edges(
-        "quality",
-        after_quality,
-        {"orchestrator": "orchestrator", "escalation": "escalation", "tests": "tests"},
-    )
-    graph.add_conditional_edges(
-        "tests",
-        after_tests,
-        {
-            "orchestrator": "orchestrator",
-            "escalation": "escalation",
-            "implementation_reviewer": "implementation_reviewer",
-        },
-    )
+
+
+def _add_gate_edges(graph: StateGraph, nodes: _Nodes) -> None:
+    """From the rebase through the gates: onwards, back to the hub, or to the human."""
+    for gate, route, onwards in (
+        ("rebase", nodes.after_rebase, "checks"),
+        ("checks", nodes.after_checks, "quality"),
+        ("quality", nodes.after_quality, "tests"),
+        ("tests", nodes.after_tests, "implementation_reviewer"),
+    ):
+        graph.add_conditional_edges(
+            gate,
+            route,
+            {"orchestrator": "orchestrator", "escalation": "escalation", onwards: onwards},
+        )
+
+
+def _add_closing_edges(graph: StateGraph, nodes: _Nodes) -> None:
+    """The review, the escalation, and publication."""
     graph.add_conditional_edges(
         "implementation_reviewer",
-        after_implementation_reviewer,
+        nodes.after_implementation_reviewer,
         {
             "clarify": "clarify",
             "publish": "publish",
@@ -2105,7 +1851,7 @@ def build_graph(deps: GraphDeps, checkpointer):
     )
     graph.add_conditional_edges(
         "escalation",
-        after_escalation,
+        nodes.after_escalation,
         {
             "orchestrator": "orchestrator",
             "implementation_reviewer": "implementation_reviewer",
@@ -2114,9 +1860,17 @@ def build_graph(deps: GraphDeps, checkpointer):
     )
     graph.add_edge("publish", "pr_review")
     graph.add_conditional_edges(
-        "pr_review", after_pr_review, {"merge": "merge", "done": "done"}
+        "pr_review", nodes.after_pr_review, {"merge": "merge", "done": "done"}
     )
     graph.add_edge("merge", "done")
     graph.add_edge("done", END)
 
+
+def build_graph(deps: GraphDeps, checkpointer):
+    nodes = _Nodes(deps)
+    graph = StateGraph(RunState)
+    _add_nodes(graph, nodes)
+    _add_relay_edges(graph, nodes)
+    _add_gate_edges(graph, nodes)
+    _add_closing_edges(graph, nodes)
     return graph.compile(checkpointer=checkpointer)

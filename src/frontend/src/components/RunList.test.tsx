@@ -2,37 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { Run } from "../lib/types";
 import { RunList } from "./RunList";
-
-/** A run with everything the list renders, ready for per-test overrides. */
-function aRun(overrides: Partial<Run> = {}): Run {
-  const now = new Date().toISOString();
-  return {
-    id: "run_1",
-    status: "succeeded",
-    task: "Add a health check",
-    workflow: "implement",
-    repo: "owner/repo",
-    issue: null,
-    issue_links: [],
-    branch: null,
-    commit_sha: null,
-    base_sha: null,
-    plan: null,
-    summary: null,
-    error: null,
-    pr_url: null,
-    pr_number: null,
-    pr_state: null,
-    merged_sha: null,
-    awaiting_interrupt_id: null,
-    cancel_requested: false,
-    created_at: now,
-    updated_at: now,
-    started_at: now,
-    finished_at: now,
-    ...overrides,
-  };
-}
+import { aRun } from "./runs.test-helper";
 
 /** Every filter's population, one run per status class. */
 function theRuns(): Run[] {

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..checks import CheckResult, GateOutcome
+from ..checks import CheckResult, GateOptions, GateOutcome
 from ..config import Settings
 from ..models import CheckSpec
 from ..quality import QualityOutcome
@@ -51,17 +51,15 @@ class FakeGate:
         self,
         workspace: Path,  # noqa: ARG002 - interface signature
         checks: list[CheckSpec],
-        *,
-        run_id: str,  # noqa: ARG002 - interface signature
-        emit,
-        setup_command: str = "",
+        **options,
     ) -> GateOutcome:
-        self.last_setup_command = setup_command
+        round_ = GateOptions(**options)
+        self.last_setup_command = round_.setup_command
         stage = checks[0].stage if checks else "precommit"
         count = self.calls.get(stage, 0) + 1
         self.calls[stage] = count
         if count <= self.fail_times:
-            await emit(
+            await round_.emit(
                 "log",
                 f"Fake gate failure #{count}",
                 {"stream": "checks", "stage": stage},

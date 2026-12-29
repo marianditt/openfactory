@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
 
 from langgraph.types import Command
 
@@ -19,7 +21,7 @@ from ..agents.base import AgentRole, AgentRunner, get_agent_runner
 from ..checks import GateRunner, get_gate_runner
 from ..config import Settings
 from ..events import EventRecorder
-from ..models import InterruptKind, Run, RunStatus, RunWorkflow
+from ..models import Interrupt, InterruptKind, Run, RunStatus, RunWorkflow
 from ..quality import QualityGate, get_quality_gate
 from ..sandbox import remove_run_containers
 from ..store import Store
@@ -29,52 +31,71 @@ from .plan import PlanGraphDeps, build_plan_graph
 logger = logging.getLogger(__name__)
 
 
+def _resume_value(interrupt: Interrupt) -> str | dict:
+    """What the paused node receives for the human's answer."""
+    if interrupt.kind is InterruptKind.ESCALATION:
+        # The escalation node unpacks what rides beside the choice: a grant of
+        # quality exceptions, or a note for the orchestrator's next round.
+        if interrupt.payload.get("granted"):
+            return {"choice": interrupt.response, "granted": True}
+        if interrupt.prompt:
+            return {"choice": interrupt.response, "prompt": interrupt.prompt}
+    return interrupt.response
+
+
+@dataclass
+class _RunnerParts:
+    """What a `GraphRunner` is built from, in its constructor's order."""
+
+    settings: Settings
+    store: Store
+    recorder: EventRecorder
+    agent: AgentRunner
+    checkpointer: Any
+    gate: GateRunner | None = None
+    planner: AgentRunner | None = None
+    orchestrator: AgentRunner | None = None
+    tester: AgentRunner | None = None
+    implementation_reviewer: AgentRunner | None = None
+    settings_loader: Callable[[], Awaitable[Settings]] | None = None
+    plan_reviewer: AgentRunner | None = None
+    quality_gate: QualityGate | None = None
+
+
 class GraphRunner:
-    def __init__(
-        self,
-        settings: Settings,
-        store: Store,
-        recorder: EventRecorder,
-        agent: AgentRunner,
-        checkpointer,
-        gate: GateRunner | None = None,
-        planner: AgentRunner | None = None,
-        orchestrator: AgentRunner | None = None,
-        tester: AgentRunner | None = None,
-        implementation_reviewer: AgentRunner | None = None,
-        settings_loader: Callable[[], Awaitable[Settings]] | None = None,
-        plan_reviewer: AgentRunner | None = None,
-        quality_gate: QualityGate | None = None,
-    ) -> None:
+    def __init__(self, *args, **kwargs) -> None:
+        """Takes `_RunnerParts`'s fields, positionally or by name."""
+        parts = _RunnerParts(*args, **kwargs)
+        settings, store = parts.settings, parts.store
         self.settings = settings
-        self.settings_loader = settings_loader
+        self.settings_loader = parts.settings_loader
         self.store = store
-        self.recorder = recorder
-        self.agent = agent
+        self.recorder = parts.recorder
+        self.agent = parts.agent
         # The planner runs the plan workflow; the orchestrator routes and
         # relays briefs, the tester writes the falsifying tests, and the
         # implementation reviewer judges the finished diff — the relay the implement
         # workflow builds on. Constructing them the same way as the
         # implementer keeps every role configurable (per-agent model
         # override, test factory double) without a second wiring path.
-        self.planner = planner or get_agent_runner(
+        self.planner = parts.planner or get_agent_runner(
             settings, store=store, agent=AgentRole.PLANNER
         )
-        self.orchestrator = orchestrator or get_agent_runner(
+        self.orchestrator = parts.orchestrator or get_agent_runner(
             settings, store=store, agent=AgentRole.ORCHESTRATOR
         )
-        self.tester = tester or get_agent_runner(
+        self.tester = parts.tester or get_agent_runner(
             settings, store=store, agent=AgentRole.TESTER
         )
-        self.implementation_reviewer = implementation_reviewer or get_agent_runner(
+        self.implementation_reviewer = parts.implementation_reviewer or get_agent_runner(
             settings, store=store, agent=AgentRole.IMPLEMENTATION_REVIEWER
         )
-        self.plan_reviewer = plan_reviewer or get_agent_runner(
+        self.plan_reviewer = parts.plan_reviewer or get_agent_runner(
             settings, store=store, agent=AgentRole.PLAN_REVIEWER
         )
-        self.gate = gate or get_gate_runner(settings)
-        self.quality_gate = quality_gate or get_quality_gate(settings)
-        self.checkpointer = checkpointer
+        self.gate = parts.gate or get_gate_runner(settings)
+        self.quality_gate = parts.quality_gate or get_quality_gate(settings)
+        self.checkpointer = parts.checkpointer
         self.graph, self.plan_graph, self.graphs = self._build_graphs(settings)
 
     def _build_graphs(self, settings: Settings):
@@ -216,24 +237,9 @@ class GraphRunner:
                 message = "cannot resume: the interrupt or its answer is missing"
                 await self._fail(run, message)
                 return
-            resume = interrupt.response
-            if interrupt.kind is InterruptKind.ESCALATION and interrupt.prompt:
-                # The human's optional note rides beside the choice; the
-                # escalation node unpacks it and hands it to the
-                # orchestrator's next round.
-                resume = {"choice": interrupt.response, "prompt": interrupt.prompt}
-            graph_input = Command(resume=resume)
+            graph_input = Command(resume=_resume_value(interrupt))
         elif resume_verify:
-            # Verification resume never prompts the agent again: the thread
-            # is re-entered at `rebase` below, and `attempts` keeps its
-            # count, so a failing gate escalates again immediately.
-            await self.recorder.emit(
-                run.id,
-                "run.resumed_verification",
-                message="Resuming verification: rebasing and rerunning checks",
-                data={"mode": "verification"},
-            )
-            graph_input = None
+            graph_input = await self._verification_input(run)
         else:
             graph_input = {
                 "run_id": run.id,
@@ -243,22 +249,7 @@ class GraphRunner:
             }
 
         try:
-            graphs = self.graphs
-            if self.settings_loader is not None:
-                _, _, graphs = self._build_graphs(await self.settings_loader())
-            graph = self._graph_for(run, graphs)
-            if resume_verify:
-                # Park the checkpointed thread as if `commit` had just
-                # finished: the next node is `rebase`, and the thread's
-                # state (workspace, commit, attempts, report) is
-                # exactly what the gates need. A missing or unreadable
-                # checkpoint fails the run through the error path below.
-                await graph.aupdate_state(
-                    {"configurable": {"thread_id": run.id}},
-                    {"resume_verify": True},
-                    as_node="commit",
-                )
-            result = await self._invoke(run, graph_input, graph)
+            result = await self._run_graph(run, graph_input, resume_verify)
         except RunCancelled:
             await self._cancelled(run)
             return
@@ -267,7 +258,39 @@ class GraphRunner:
             await self._close_session(run)
             await self._fail(run, str(exc) or exc.__class__.__name__)
             return
+        await self._settle(run, result)
 
+    async def _verification_input(self, run: Run) -> None:
+        """Verification resume never prompts the agent again: the thread is
+        re-entered at `rebase`, and `attempts` keeps its count, so a failing
+        gate escalates again immediately. The graph gets no input."""
+        await self.recorder.emit(
+            run.id,
+            "run.resumed_verification",
+            message="Resuming verification: rebasing and rerunning checks",
+            data={"mode": "verification"},
+        )
+
+    async def _run_graph(self, run: Run, graph_input, resume_verify: bool) -> dict | None:
+        graphs = self.graphs
+        if self.settings_loader is not None:
+            _, _, graphs = self._build_graphs(await self.settings_loader())
+        graph = self._graph_for(run, graphs)
+        if resume_verify:
+            # Park the checkpointed thread as if `commit` had just finished:
+            # the next node is `rebase`, and the thread's state (workspace,
+            # commit, attempts, report) is exactly what the gates need. A
+            # missing or unreadable checkpoint fails the run through the
+            # caller's error path.
+            await graph.aupdate_state(
+                {"configurable": {"thread_id": run.id}},
+                {"resume_verify": True},
+                as_node="commit",
+            )
+        return await self._invoke(run, graph_input, graph)
+
+    async def _settle(self, run: Run, result: dict | None) -> None:
+        """Close out, pause, or finish a run whose graph call returned."""
         if result is None:
             await self._cancelled(run)
             return
@@ -282,7 +305,9 @@ class GraphRunner:
             # A paused run keeps its session on disk; the next send reattaches.
             await self._pause(run, result, interrupts[-1])
             return
+        await self._succeed(run, result)
 
+    async def _succeed(self, run: Run, result: dict) -> None:
         updated = await self.store.finish_run(
             run.id,
             RunStatus.SUCCEEDED,

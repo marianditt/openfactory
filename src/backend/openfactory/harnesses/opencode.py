@@ -16,6 +16,7 @@ from .base import (
     Model,
     ToolUse,
     expand_braces,
+    json_object,
 )
 
 if TYPE_CHECKING:
@@ -36,6 +37,34 @@ _UNAUTHORIZED = 401
 
 def _session(session: str) -> str:
     return f"ses_{session.replace('-', '')[:26]}"
+
+
+def _part_event(kind: object, part: dict) -> Event | None:
+    """What a message part says, or None when `kind` is not one."""
+    if kind == "text":
+        return Event(text=str(part.get("text") or ""))
+    if kind == "reasoning":
+        return Event(thinking=str(part.get("text") or ""))
+    if kind != "tool_use":
+        return None
+    state = part.get("state")
+    arguments = state.get("input") if isinstance(state, dict) else None
+    tool = ToolUse(str(part.get("tool") or "tool"), arguments or {})
+    return Event(tools=(tool,))
+
+
+def _error_event(error: dict, payload: dict) -> Event:
+    message = str(error.get("message") or "the model provider reported an error")
+    status = error.get("status")
+    limit = None
+    if status in (_TOO_MANY_REQUESTS, _OVERLOADED):
+        wait = error.get("retryAfterMs", payload.get("retryAfterMs"))
+        limit = Limit(
+            datetime.now(UTC) + timedelta(milliseconds=wait)
+            if isinstance(wait, int | float) and wait > 0
+            else None
+        )
+    return Event(error=message, limit=limit, signed_out=status == _UNAUTHORIZED)
 
 
 class OpenCode:
@@ -116,36 +145,16 @@ class OpenCode:
         return ["opencode", "session", "delete", "--standalone", _session(session)]
 
     def read(self, line: str) -> Event:
-        try:
-            payload = json.loads(line)
-        except ValueError:
-            return Event()
-        if not isinstance(payload, dict):
-            return Event()
+        payload = json_object(line)
         part = payload.get("part")
-        if payload.get("type") == "text" and isinstance(part, dict):
-            return Event(text=str(part.get("text") or ""))
-        if payload.get("type") == "reasoning" and isinstance(part, dict):
-            return Event(thinking=str(part.get("text") or ""))
-        if payload.get("type") == "tool_use" and isinstance(part, dict):
-            state = part.get("state")
-            arguments = state.get("input") if isinstance(state, dict) else None
-            tool = ToolUse(str(part.get("tool") or "tool"), arguments or {})
-            return Event(tools=(tool,))
+        if isinstance(part, dict):
+            event = _part_event(payload.get("type"), part)
+            if event is not None:
+                return event
         error = payload.get("error")
         if payload.get("type") != "error" or not isinstance(error, dict):
             return Event()
-        message = str(error.get("message") or "the model provider reported an error")
-        status = error.get("status")
-        limit = None
-        if status in (_TOO_MANY_REQUESTS, _OVERLOADED):
-            wait = error.get("retryAfterMs", payload.get("retryAfterMs"))
-            limit = Limit(
-                datetime.now(UTC) + timedelta(milliseconds=wait)
-                if isinstance(wait, int | float) and wait > 0
-                else None
-            )
-        return Event(error=message, limit=limit, signed_out=status == _UNAUTHORIZED)
+        return _error_event(error, payload)
 
     def signed_in(self, returncode: int, output: str) -> bool:
         if returncode != 0:

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -73,38 +73,20 @@ function Detail({ detail, preformatted }: { detail: LogDetail; preformatted: boo
   );
 }
 
-export function LogStream({
-  events,
-  connection,
-}: {
-  events: RunEvent[];
-  connection: ConnectionState;
-}) {
-  const [filter, setFilter] = useState<Filter>("all");
-  const [showDetails, setShowDetails] = useState(false);
-  // Entries the user opened or closed against the `showDetails` default.
-  const [toggled, setToggled] = useState<ReadonlySet<number>>(new Set());
-  const [target, setTarget] = useState<JumpTarget>("phase");
+/** Scroll position of the stream: pinned to the end, or on a jumped-to entry. */
+function useStreamScroll(filtered: LogEntry[], eventCount: number, filter: Filter) {
   const [current, setCurrent] = useState<number | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
-
-  const entries = useMemo(() => buildLogEntries(events), [events]);
-  const filtered = useMemo(() => {
-    if (filter === "logs") return entries.filter((entry) => entry.category === "log");
-    if (filter === "phases") return entries.filter((entry) => entry.category === "phase");
-    return entries;
-  }, [entries, filter]);
-  const running = runningEntryIds(entries, filtered);
 
   useEffect(() => {
     const node = scroller.current;
     if (node && pinned.current) {
       node.scrollTop = node.scrollHeight;
     }
-  }, [events.length, filter]);
+  }, [eventCount, filter]);
 
-  const jump = (direction: 1 | -1) => {
+  const jump = (target: JumpTarget, direction: 1 | -1) => {
     const { matches } = JUMP_TARGETS.find((item) => item.id === target)!;
     const candidates = filtered.filter(matches);
     const next =
@@ -124,6 +106,19 @@ export function LogStream({
     if (node) node.scrollTop = node.scrollHeight;
   };
 
+  const onScroll = (node: HTMLDivElement) => {
+    pinned.current = node.scrollHeight - node.scrollTop - node.clientHeight < 64;
+  };
+
+  return { current, scroller, jump, jumpToLatest, onScroll };
+}
+
+/** Which entries show their details. */
+function useOpenEntries() {
+  const [showDetails, setShowDetails] = useState(false);
+  // Entries the user opened or closed against the `showDetails` default.
+  const [toggled, setToggled] = useState<ReadonlySet<number>>(new Set());
+
   const toggle = (id: number) =>
     setToggled((previous) => {
       const next = new Set(previous);
@@ -131,78 +126,237 @@ export function LogStream({
       return next;
     });
 
+  const toggleAll = () => {
+    setShowDetails((value) => !value);
+    setToggled(new Set());
+  };
+
+  const isOpen = (id: number) => showDetails !== toggled.has(id);
+
+  return { showDetails, isOpen, toggle, toggleAll };
+}
+
+function connectionLabel(connection: ConnectionState): string {
+  if (connection === "live") return "streaming";
+  return connection === "reconnecting" ? "reconnecting…" : "not connected";
+}
+
+function StreamHeader({
+  connection,
+  filter,
+  onFilter,
+  children,
+}: {
+  connection: ConnectionState;
+  filter: Filter;
+  onFilter: (filter: Filter) => void;
+  children: ReactNode;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-2 border-b border-midnight-700/50 px-4 py-2.5">
+      <Radio
+        className={cn(
+          "h-3.5 w-3.5",
+          connection === "live" ? "text-emerald-400" : "text-amber-400",
+        )}
+      />
+      <span className="text-xs font-semibold uppercase tracking-[0.18em] text-ink-faint">
+        Live stream
+      </span>
+      <span className="text-xs text-ink-faint">{connectionLabel(connection)}</span>
+      <div className="ml-auto flex gap-1">
+        {FILTERS.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => onFilter(item.id)}
+            className={cn(BUTTON, filter === item.id ? ACTIVE : IDLE)}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+      <div className="flex w-full flex-wrap items-center gap-1">{children}</div>
+    </div>
+  );
+}
+
+function JumpControls({
+  onJump,
+  onLatest,
+}: {
+  onJump: (target: JumpTarget, direction: 1 | -1) => void;
+  onLatest: () => void;
+}) {
+  const [target, setTarget] = useState<JumpTarget>("phase");
+  return (
+    <>
+      <select
+        aria-label="Jump target"
+        value={target}
+        onChange={(event) => setTarget(event.target.value as JumpTarget)}
+        className="ml-auto rounded-md bg-midnight-900 px-1 py-1 text-xs text-ink-muted"
+      >
+        {JUMP_TARGETS.map((item) => (
+          <option key={item.id} value={item.id}>
+            {item.label}
+          </option>
+        ))}
+      </select>
+      <button type="button" onClick={() => onJump(target, -1)} className={cn(BUTTON, IDLE)}>
+        <ChevronUp className="h-3 w-3" />
+        Previous
+      </button>
+      <button type="button" onClick={() => onJump(target, 1)} className={cn(BUTTON, IDLE)}>
+        <ChevronDown className="h-3 w-3" />
+        Next
+      </button>
+      <button type="button" onClick={onLatest} className={cn(BUTTON, IDLE)}>
+        <ArrowDown className="h-3 w-3" />
+        Latest
+      </button>
+    </>
+  );
+}
+
+function DetailsButton({
+  entry,
+  open,
+  onToggle,
+}: {
+  entry: LogEntry;
+  open: boolean;
+  onToggle: (id: number) => void;
+}) {
+  const steps = entry.kind === "activity" ? entry.details.length : 0;
+  return (
+    <button
+      type="button"
+      aria-expanded={open}
+      onClick={() => onToggle(entry.id)}
+      className="flex items-center gap-1 text-ink-faint transition hover:text-ink-muted"
+    >
+      {open ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+      {open ? "Hide details" : "Show details"}
+      {steps > 1 && ` (${steps} steps)`}
+    </button>
+  );
+}
+
+function DetailList({ entry }: { entry: LogEntry }) {
+  return (
+    <div className="mt-1 space-y-2 border-l border-midnight-700/60 pl-2">
+      {entry.details.map((detail) => (
+        <Detail
+          key={detail.id}
+          // A single step or output block is already named by the headline.
+          detail={
+            detail.label === entry.title || detail.label === "output"
+              ? { ...detail, label: null }
+              : detail
+          }
+          preformatted={detail.label === "output" || detail.label === "command"}
+        />
+      ))}
+    </div>
+  );
+}
+
+function EntryBody({
+  entry,
+  open,
+  onToggle,
+}: {
+  entry: LogEntry;
+  open: boolean;
+  onToggle: (id: number) => void;
+}) {
+  const detailed = entry.details.length > 0;
+  return (
+    <div
+      className={cn(
+        "min-w-0 flex-1 break-words text-xs leading-relaxed",
+        entry.error ? "text-rose-200" : "text-ink-muted",
+      )}
+    >
+      <FormattedContent content={entry.title} />
+      {detailed && <DetailsButton entry={entry} open={open} onToggle={onToggle} />}
+      {open && detailed && <DetailList entry={entry} />}
+    </div>
+  );
+}
+
+function EntryRow({
+  entry,
+  current,
+  running,
+  children,
+}: {
+  entry: LogEntry;
+  current: boolean;
+  running: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      data-entry-id={entry.id}
+      data-entry-kind={entry.kind}
+      aria-current={current ? "true" : undefined}
+      className={cn(
+        "flex items-start gap-2 rounded-md px-2 py-1.5 transition hover:bg-midnight-800/40",
+        current && "bg-midnight-800/60",
+      )}
+    >
+      <span className="w-[66px] shrink-0 pt-px font-mono text-xs text-ink-faint">
+        {clockTime(entry.at)}
+      </span>
+      <EntryIcon entry={entry} running={running} />
+      {children}
+    </div>
+  );
+}
+
+function filterEntries(entries: LogEntry[], filter: Filter): LogEntry[] {
+  if (filter === "logs") return entries.filter((entry) => entry.category === "log");
+  if (filter === "phases") return entries.filter((entry) => entry.category === "phase");
+  return entries;
+}
+
+export function LogStream({
+  events,
+  connection,
+}: {
+  events: RunEvent[];
+  connection: ConnectionState;
+}) {
+  const [filter, setFilter] = useState<Filter>("all");
+  const { showDetails, isOpen, toggle, toggleAll } = useOpenEntries();
+  const entries = useMemo(() => buildLogEntries(events), [events]);
+  const filtered = useMemo(() => filterEntries(entries, filter), [entries, filter]);
+  const running = runningEntryIds(entries, filtered);
+  const { current, scroller, jump, jumpToLatest, onScroll } = useStreamScroll(
+    filtered,
+    events.length,
+    filter,
+  );
+
   return (
     <section className="surface flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className="flex flex-wrap items-center gap-2 border-b border-midnight-700/50 px-4 py-2.5">
-        <Radio
-          className={cn(
-            "h-3.5 w-3.5",
-            connection === "live" ? "text-emerald-400" : "text-amber-400",
-          )}
-        />
-        <span className="text-xs font-semibold uppercase tracking-[0.18em] text-ink-faint">
-          Live stream
-        </span>
-        <span className="text-xs text-ink-faint">
-          {connection === "live" ? "streaming" : connection === "reconnecting" ? "reconnecting…" : "not connected"}
-        </span>
-        <div className="ml-auto flex gap-1">
-          {FILTERS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setFilter(item.id)}
-              className={cn(BUTTON, filter === item.id ? ACTIVE : IDLE)}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
-        <div className="flex w-full flex-wrap items-center gap-1">
-          <button
-            type="button"
-            aria-pressed={showDetails}
-            onClick={() => {
-              setShowDetails((value) => !value);
-              setToggled(new Set());
-            }}
-            className={cn(BUTTON, showDetails ? ACTIVE : IDLE)}
-          >
-            Details
-          </button>
-          <select
-            aria-label="Jump target"
-            value={target}
-            onChange={(event) => setTarget(event.target.value as JumpTarget)}
-            className="ml-auto rounded-md bg-midnight-900 px-1 py-1 text-xs text-ink-muted"
-          >
-            {JUMP_TARGETS.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.label}
-              </option>
-            ))}
-          </select>
-          <button type="button" onClick={() => jump(-1)} className={cn(BUTTON, IDLE)}>
-            <ChevronUp className="h-3 w-3" />
-            Previous
-          </button>
-          <button type="button" onClick={() => jump(1)} className={cn(BUTTON, IDLE)}>
-            <ChevronDown className="h-3 w-3" />
-            Next
-          </button>
-          <button type="button" onClick={jumpToLatest} className={cn(BUTTON, IDLE)}>
-            <ArrowDown className="h-3 w-3" />
-            Latest
-          </button>
-        </div>
-      </div>
+      <StreamHeader connection={connection} filter={filter} onFilter={setFilter}>
+        <button
+          type="button"
+          aria-pressed={showDetails}
+          onClick={toggleAll}
+          className={cn(BUTTON, showDetails ? ACTIVE : IDLE)}
+        >
+          Details
+        </button>
+        <JumpControls onJump={jump} onLatest={jumpToLatest} />
+      </StreamHeader>
 
       <div
         ref={scroller}
-        onScroll={(event) => {
-          const node = event.currentTarget;
-          pinned.current = node.scrollHeight - node.scrollTop - node.clientHeight < 64;
-        }}
+        onScroll={(event) => onScroll(event.currentTarget)}
         className="min-h-0 flex-1 overflow-y-auto px-2 py-2"
       >
         {filtered.length === 0 && (
@@ -212,63 +366,16 @@ export function LogStream({
           </div>
         )}
 
-        {filtered.map((entry) => {
-          const open = showDetails !== toggled.has(entry.id);
-          const steps = entry.kind === "activity" ? entry.details.length : 0;
-          return (
-            <div
-              key={entry.id}
-              data-entry-id={entry.id}
-              data-entry-kind={entry.kind}
-              aria-current={current === entry.id ? "true" : undefined}
-              className={cn(
-                "flex items-start gap-2 rounded-md px-2 py-1.5 transition hover:bg-midnight-800/40",
-                current === entry.id && "bg-midnight-800/60",
-              )}
-            >
-              <span className="w-[66px] shrink-0 pt-px font-mono text-xs text-ink-faint">
-                {clockTime(entry.at)}
-              </span>
-              <EntryIcon entry={entry} running={running.has(entry.id)} />
-              <div
-                className={cn(
-                  "min-w-0 flex-1 break-words text-xs leading-relaxed",
-                  entry.error ? "text-rose-200" : "text-ink-muted",
-                )}
-              >
-                <FormattedContent content={entry.title} />
-                {entry.details.length > 0 && (
-                  <button
-                    type="button"
-                    aria-expanded={open}
-                    onClick={() => toggle(entry.id)}
-                    className="flex items-center gap-1 text-ink-faint transition hover:text-ink-muted"
-                  >
-                    {open ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-                    {open ? "Hide details" : "Show details"}
-                    {steps > 1 && ` (${steps} steps)`}
-                  </button>
-                )}
-                {open && entry.details.length > 0 && (
-                  <div className="mt-1 space-y-2 border-l border-midnight-700/60 pl-2">
-                    {entry.details.map((detail) => (
-                      <Detail
-                        key={detail.id}
-                        // A single step or output block is already named by the headline.
-                        detail={
-                          detail.label === entry.title || detail.label === "output"
-                            ? { ...detail, label: null }
-                            : detail
-                        }
-                        preformatted={detail.label === "output" || detail.label === "command"}
-                      />
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          );
-        })}
+        {filtered.map((entry) => (
+          <EntryRow
+            key={entry.id}
+            entry={entry}
+            current={current === entry.id}
+            running={running.has(entry.id)}
+          >
+            <EntryBody entry={entry} open={isOpen(entry.id)} onToggle={toggle} />
+          </EntryRow>
+        ))}
         <div className="flex items-center gap-2 px-2 py-2 text-xs text-ink-faint">
           <Circle className="h-2 w-2 fill-current" />
           end of stream

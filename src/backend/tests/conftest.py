@@ -9,6 +9,8 @@ without any actual Gherkin.
 
 from __future__ import annotations
 
+import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,11 +18,13 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from openfactory.accounts import Accounts
-from openfactory.api.routes import router
 from openfactory.config import Settings
-from openfactory.events import EventBus, EventRecorder
 from openfactory.store import Store
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+# Lets test modules `import support` whatever pytest's import mode is.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 @dataclass
@@ -44,8 +48,29 @@ class ApiStack:
 
 
 @pytest.fixture
+def demo_settings(tmp_path: Path) -> Callable[..., Settings]:
+    """Test-mode settings over the demo fixture repository, with overrides."""
+
+    def build(**overrides: object) -> Settings:
+        return Settings(
+            _env_file=None,
+            db_path=tmp_path / "openfactory.db",
+            checkpoints_path=tmp_path / "checkpoints.db",
+            workspaces_dir=tmp_path / "workspaces",
+            mirrors_dir=tmp_path / "mirrors",
+            fixture_repo=REPO_ROOT / "fixtures" / "demo-repo",
+            testing=True,
+            **overrides,
+        )
+
+    return build
+
+
+@pytest.fixture
 async def api_stack(tmp_path: Path) -> ApiStack:
     """Given a test-mode backend state: settings, a store, and the routes."""
+    from support import new_store, wire_app
+
     settings = Settings(
         _env_file=None,
         db_path=tmp_path / "openfactory.db",
@@ -53,26 +78,18 @@ async def api_stack(tmp_path: Path) -> ApiStack:
         agent_proxy_url="http://backend:3128",
         testing=True,
     )
-    settings.ensure_dirs()
-    store = Store(settings.db_path)
-    await store.init()
-
+    store = await new_store(settings)
     worker = IdleWorker()
-    app = FastAPI()
-    app.include_router(router)
-    app.state.settings = settings
-    app.state.store = store
-    app.state.recorder = EventRecorder(store, EventBus())
-    app.state.worker = worker
-    app.state.accounts = Accounts(settings, store)
+    app = wire_app(settings, store, worker)
     return ApiStack(settings=settings, store=store, worker=worker, app=app)
 
 
 @pytest.fixture
 async def api_client(api_stack: ApiStack) -> httpx.AsyncClient:
     """A client that talks to the given app without crossing a socket."""
-    transport = httpx.ASGITransport(app=api_stack.app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    from support import client_for
+
+    async with client_for(api_stack.app) as client:
         yield client
 
 

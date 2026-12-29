@@ -2,6 +2,7 @@ package cmds
 
 import (
 	"github.com/marianditt/openfactory/cli/internal/dockerx"
+	"github.com/marianditt/openfactory/cli/internal/statedir"
 	"github.com/marianditt/openfactory/cli/internal/ui"
 )
 
@@ -19,45 +20,58 @@ func Reset(flags Flags, force, keepData, noDocker bool) error {
 		return nil
 	}
 
-	if !force {
-		what := "configuration and runtime data under " + resolved.Dir
-		if !noDocker {
-			what += " and OpenFactory Docker artifacts"
-			if !keepData {
-				what += ", and sign out of your AI accounts"
-			}
-		}
-		if !Confirm("Delete " + what + "? [y/N]") {
-			ui.Warn("Cancelled.")
-			return nil
-		}
+	if !force && !Confirm("Delete "+resetScope(resolved.Dir, keepData, noDocker)+"? [y/N]") {
+		ui.Warn("Cancelled.")
+		return nil
 	}
 
 	if !noDocker {
-		stack := runStack(resolved)
-		for _, note := range dockerx.Cleanup(
-			resolved.Dir, stack.ProjectDir, resolved.ComposeFile(), sandboxNetworks(resolved.EnvFile()), keepData,
-		) {
-			ui.Step("%s", note)
-		}
+		cleanupDocker(resolved, keepData)
 	}
 
 	if missing {
 		ui.Plain("No state directory to remove at %s.", resolved.Dir)
-		ui.Plain("Run openfactory up to set up again.")
-		return nil
-	}
-	if keepData {
-		if err := dockerx.RemoveChildrenExcept(resolved.Dir, "data"); err != nil {
-			return err
-		}
-		ui.OK("Removed generated configuration (kept %s/data)", resolved.Dir)
-	} else {
-		if err := dockerx.RemoveTree(resolved.Dir); err != nil {
-			return err
-		}
-		ui.OK("Removed %s", resolved.Dir)
+	} else if err := removeState(resolved.Dir, keepData); err != nil {
+		return err
 	}
 	ui.Plain("Run openfactory up to set up again.")
+	return nil
+}
+
+// resetScope names what a reset is about to delete.
+func resetScope(dir string, keepData, noDocker bool) string {
+	what := "configuration and runtime data under " + dir
+	if noDocker {
+		return what
+	}
+	what += " and OpenFactory Docker artifacts"
+	if !keepData {
+		what += ", and sign out of your AI accounts"
+	}
+	return what
+}
+
+// cleanupDocker removes the factory's Docker artifacts and reports each step.
+func cleanupDocker(resolved statedir.Resolved, keepData bool) {
+	stack := runStack(resolved)
+	for _, note := range dockerx.Cleanup(
+		resolved.Dir, stack.ProjectDir, resolved.ComposeFile(), sandboxNetworks(resolved.EnvFile()), keepData,
+	) {
+		ui.Step("%s", note)
+	}
+}
+
+func removeState(dir string, keepData bool) error {
+	if keepData {
+		if err := dockerx.RemoveChildrenExcept(dir, "data"); err != nil {
+			return err
+		}
+		ui.OK("Removed generated configuration (kept %s/data)", dir)
+		return nil
+	}
+	if err := dockerx.RemoveTree(dir); err != nil {
+		return err
+	}
+	ui.OK("Removed %s", dir)
 	return nil
 }

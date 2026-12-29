@@ -24,26 +24,27 @@ func Uninstall(flags Flags, force bool) error {
 				"The binary itself is removed from the location it runs from")
 	}
 
-	if !force {
-		if !Confirm("Uninstall OpenFactory? This stops and removes the factory stack,\n" +
-			"deletes " + resolved.Dir + " (all state), the openfactory command,\n" +
-			"and its shell completions. [y/N]") {
-			ui.Warn("Cancelled.")
-			return nil
-		}
+	if !force && !Confirm("Uninstall OpenFactory? This stops and removes the factory stack,\n"+
+		"deletes "+resolved.Dir+" (all state), the openfactory command,\n"+
+		"and its shell completions. [y/N]") {
+		ui.Warn("Cancelled.")
+		return nil
 	}
 
-	stack := runStack(resolved)
-	for _, note := range dockerx.Cleanup(
-		resolved.Dir, stack.ProjectDir, resolved.ComposeFile(), sandboxNetworks(resolved.EnvFile()), false,
-	) {
-		ui.Step("%s", note)
-	}
+	cleanupDocker(resolved, false)
 	if err := dockerx.RemoveTree(resolved.Dir); err != nil {
 		return err
 	}
 	ui.Step("removed %s", resolved.Dir)
 
+	removeCompletions()
+	removeBinary()
+
+	ui.OK("OpenFactory is uninstalled. Nothing is left on this system.")
+	return nil
+}
+
+func removeCompletions() {
 	for _, path := range completionPaths() {
 		if _, err := os.Stat(path); err == nil {
 			if err := os.Remove(path); err == nil {
@@ -53,7 +54,9 @@ func Uninstall(flags Flags, force bool) error {
 			}
 		}
 	}
+}
 
+func removeBinary() {
 	if exe, err := os.Executable(); err == nil {
 		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 			exe = resolved
@@ -64,9 +67,6 @@ func Uninstall(flags Flags, force bool) error {
 			ui.Step("removed %s", exe)
 		}
 	}
-
-	ui.OK("OpenFactory is uninstalled. Nothing is left on this system.")
-	return nil
 }
 
 // completionPaths are the user-local completion files the installer writes.

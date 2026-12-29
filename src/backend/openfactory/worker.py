@@ -66,68 +66,81 @@ class Worker:
             # once a second.
             status = await self.readiness.check()
             if not status.ready:
-                if not self._blocked:
-                    self._blocked = True
-                    logger.warning("worker waiting for runtime readiness: %s", status.message)
-                    await record(
-                        self.store,
-                        "worker.readiness_blocked",
-                        level="warning",
-                        source="worker",
-                        message=status.message,
-                        data={"reasons": list(status.reasons)},
-                    )
-                self._wake.clear()
-                try:
-                    await asyncio.wait_for(self._wake.wait(), timeout=1.0)
-                except TimeoutError:
-                    pass
+                await self._note_blocked(status)
+                await self._wait_for_wake()
                 continue
-            if self._blocked:
-                self._blocked = False
-                await record(
-                    self.store,
-                    "worker.readiness_recovered",
-                    source="worker",
-                    message="runtime services are ready; claiming queued runs",
-                )
+            await self._note_recovered()
 
             run = await self.store.claim_next()
             if run is None:
-                self._wake.clear()
-                try:
-                    await asyncio.wait_for(self._wake.wait(), timeout=1.0)
-                except TimeoutError:
-                    pass
+                await self._wait_for_wake()
                 continue
+            await self._execute(run)
 
+    async def _wait_for_wake(self) -> None:
+        """Sleep until woken, at most one second."""
+        self._wake.clear()
+        try:
+            await asyncio.wait_for(self._wake.wait(), timeout=1.0)
+        except TimeoutError:
+            pass
+
+    async def _note_blocked(self, status) -> None:
+        if self._blocked:
+            return
+        self._blocked = True
+        logger.warning("worker waiting for runtime readiness: %s", status.message)
+        await record(
+            self.store,
+            "worker.readiness_blocked",
+            level="warning",
+            source="worker",
+            message=status.message,
+            data={"reasons": list(status.reasons)},
+        )
+
+    async def _note_recovered(self) -> None:
+        if not self._blocked:
+            return
+        self._blocked = False
+        await record(
+            self.store,
+            "worker.readiness_recovered",
+            source="worker",
+            message="runtime services are ready; claiming queued runs",
+        )
+
+    async def _execute(self, run) -> None:
+        await self.recorder.emit(
+            run.id,
+            "run.status",
+            message="running",
+            data={"status": RunStatus.RUNNING.value, "run_id": run.id},
+        )
+        try:
+            await self.runner.execute(run)
+        except Exception as exc:
+            logger.exception("unhandled error executing run %s", run.id)
+            await self._fail(run.id, exc)
+
+    async def _fail(self, run_id: str, exc: Exception) -> None:
+        await record(
+            self.store,
+            "run.execution_exception",
+            level="error",
+            source="worker",
+            message=str(exc) or exc.__class__.__name__,
+            run_id=run_id,
+            data={"exception": exc.__class__.__name__},
+        )
+        updated = await self.store.finish_run(
+            run_id, RunStatus.FAILED, error=str(exc) or exc.__class__.__name__
+        )
+        await self.recorder.emit(run_id, "error", message=str(exc), level="error")
+        if updated:
             await self.recorder.emit(
-                run.id,
+                run_id,
                 "run.status",
-                message="running",
-                data={"status": RunStatus.RUNNING.value, "run_id": run.id},
+                message=updated.status.value,
+                data={"status": updated.status.value},
             )
-            try:
-                await self.runner.execute(run)
-            except Exception as exc:
-                logger.exception("unhandled error executing run %s", run.id)
-                await record(
-                    self.store,
-                    "run.execution_exception",
-                    level="error",
-                    source="worker",
-                    message=str(exc) or exc.__class__.__name__,
-                    run_id=run.id,
-                    data={"exception": exc.__class__.__name__},
-                )
-                updated = await self.store.finish_run(
-                    run.id, RunStatus.FAILED, error=str(exc) or exc.__class__.__name__
-                )
-                await self.recorder.emit(run.id, "error", message=str(exc), level="error")
-                if updated:
-                    await self.recorder.emit(
-                        run.id,
-                        "run.status",
-                        message=updated.status.value,
-                        data={"status": updated.status.value},
-                    )
