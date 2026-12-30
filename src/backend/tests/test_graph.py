@@ -2184,7 +2184,8 @@ async def test_a_failed_quality_gate_is_counted_and_escalates_at_the_limit(
     )
 
     assert order == ["quality", "quality"]
-    assert "too_complex" in as_text(orchestrator.decisions[3])
+    (problem,) = orchestrator.decisions[3].problems
+    assert problem.source == ["def too_complex(value):"]
     (pending,) = await store.list_interrupts(run_id, InterruptStatus.PENDING)
     assert pending.kind is InterruptKind.ESCALATION
     assert pending.payload["choices"] == ["Continue", "Cancel"]

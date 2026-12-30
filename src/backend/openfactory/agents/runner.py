@@ -383,9 +383,7 @@ class SandboxedAgent:
         try:
             match json.loads(file.read_text(encoding="utf-8")):
                 case {"tool": str(name), "message": dict(given)}:
-                    return complete(
-                        self.agent, name, given, step=request.step, asked=request.open_question
-                    )
+                    return complete(self.agent, name, given, request)
         except InvalidMessage as exc:
             return self._failure("\n".join(exc.errors), "invalid")
         except ValueError:

@@ -12,11 +12,15 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 
+from ..layout import LayoutError, parse_layout
 from ..messages import (
     Commit,
+    ConflictProblem,
+    Finding,
     InvalidMessage,
     Message,
     Plan,
+    QualityProblem,
     Question,
     RemarkProblem,
     Result,
@@ -24,6 +28,8 @@ from ..messages import (
     read_message,
 )
 from ..models import AgentRole, utcnow
+from ..views import role_view
+from .base import AgentSend
 
 
 @dataclass(frozen=True)
@@ -46,11 +52,7 @@ class MessageTool:
         shapes = whole.get("$defs", {})
         properties = {name: _plain(whole["properties"][name], shapes) for name in self.fields}
         if "problems" in properties:
-            properties["problems"] = {
-                "type": "array",
-                "items": self._remark(),
-                "description": "What is wrong and has to change; an empty list when nothing is.",
-            }
+            properties["problems"] = self._problems()
         if self.verdicts:
             properties["status"] = {
                 "enum": list(self.verdicts),
@@ -62,6 +64,22 @@ class MessageTool:
         if "requirements" in properties:
             properties["requirements"]["minItems"] = 1
         return _object(properties)
+
+    def _problems(self) -> dict:
+        if self.type is Task:
+            return {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "The ids of the quality and conflict problems to fix, such as 12.3, or an "
+                    "empty list. The factory copies each problem completely into the task."
+                ),
+            }
+        return {
+            "type": "array",
+            "items": self._remark(),
+            "description": "What is wrong and has to change; an empty list when nothing is.",
+        }
 
     def _remark(self) -> dict:
         properties = {
@@ -75,13 +93,20 @@ class MessageTool:
             properties["for"]["enum"] = list(self.receivers)
         return _object(properties)
 
-    def content(self, given: dict, step: int) -> dict:
+    def content(self, given: dict, request: AgentSend) -> dict:
         """The message without its header."""
         content = {**given, **self.fixed}
-        if "problems" in self.fields and isinstance(given.get("problems"), list):
+        problems = given.get("problems")
+        if self.type is Task:
+            asked = request.open_question
+            answers = asked is not None and asked.from_ == given.get("to")
+            content["answers"] = asked.step if answers else None
+            if isinstance(problems, list) and problems:
+                content["problems"] = _copied(problems, given.get("to"), request)
+        elif "problems" in self.fields and isinstance(problems, list):
             content["problems"] = [
-                self._completed(remark, f"{step}.{number}")
-                for number, remark in enumerate(given["problems"], start=1)
+                self._completed(remark, f"{request.step}.{number}")
+                for number, remark in enumerate(problems, start=1)
             ]
         return content
 
@@ -90,6 +115,45 @@ class MessageTool:
             return remark  # the check of the message says what is wrong
         receiver = {"for": self.receivers[0]} if len(self.receivers) == 1 else {}
         return {**remark, **receiver, "kind": "remark", "id": number}
+
+
+def _factory_findings(request: AgentSend) -> dict[str, Finding]:
+    """The problems the factory itself found, by their ids."""
+    return {
+        problem.id: problem
+        for message in request.received.values()
+        if isinstance(message, Result) and message.from_ == "factory"
+        for problem in message.problems
+        if isinstance(problem, QualityProblem | ConflictProblem)
+    }
+
+
+def _copied(ids: list, receiver: object, request: AgentSend) -> list[dict]:
+    """The problems with these ids, as the factory found them.
+
+    The factory's own findings alone are facts that can be passed on as they
+    are. Everything else could tell a delegate what it must not know, and so
+    could a problem in a file outside its view.
+    """
+    known = _factory_findings(request)
+    try:
+        view = role_view(str(receiver), parse_layout(request.workspace))
+    except LayoutError as exc:
+        # Nobody's view is known until the manifest is repaired, by a task without ids.
+        raise InvalidMessage([f"problems: {exc}"]) from exc
+    errors = []
+    for index, given in enumerate(ids):
+        problem = known.get(str(given))
+        if problem is None:
+            errors.append(
+                f"problems[{index}]: {given!r} is not the id of a quality or conflict problem "
+                "in a result of this step"
+            )
+        elif not view.owns(problem.file):
+            errors.append(f"problems[{index}]: {problem.file} is not in the {receiver}'s view")
+    if errors:
+        raise InvalidMessage(errors)
+    return [known[given].model_dump(mode="json", by_alias=True) for given in dict.fromkeys(ids)]
 
 
 def _object(properties: dict) -> dict:
@@ -181,8 +245,7 @@ MESSAGE_TOOLS: dict[AgentRole, tuple[MessageTool, ...]] = {
             name="send_task",
             description="Give the tester or the implementer its next task. This ends your step.",
             type=Task,
-            fields=("to", "goal", "context", "requirements", "interfaces"),
-            fixed={"problems": []},
+            fields=("to", "goal", "context", "requirements", "interfaces", "problems"),
         ),
         MessageTool(
             name="send_commit",
@@ -217,22 +280,14 @@ MESSAGE_TOOLS: dict[AgentRole, tuple[MessageTool, ...]] = {
 }
 
 
-def complete(
-    role: AgentRole, name: str, given: dict, *, step: int, asked: Question | None = None
-) -> Message:
-    """The message an agent handed in; `InvalidMessage` when it is not valid.
-
-    `asked` is the open question that a task to its sender answers.
-    """
+def complete(role: AgentRole, name: str, given: dict, request: AgentSend) -> Message:
+    """The message an agent handed in for `request`; `InvalidMessage` when it is not valid."""
     tools = {tool.name: tool for tool in MESSAGE_TOOLS[role]}
     if name not in tools:
         raise InvalidMessage([f"tool: must be one of {', '.join(tools)}"])
     tool = tools[name]
-    content = tool.content(given, step)
-    if tool.type is Task:
-        answers = asked is not None and asked.from_ == given.get("to")
-        content["answers"] = asked.step if answers else None
-    header = {"type": tool.type.model_fields["type"].annotation.__args__[0], "step": step}
+    content = tool.content(given, request)
+    header = {"type": tool.type.model_fields["type"].annotation.__args__[0], "step": request.step}
     header |= {"from": str(role), "time": utcnow().isoformat()}
     message = read_message(json.dumps({**content, **header}))
     if isinstance(message, Result):

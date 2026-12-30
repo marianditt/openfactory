@@ -149,7 +149,7 @@ def test_the_orchestrator_knows_that_tests_and_source_are_judged_apart() -> None
     assert "The gate runs twice" in skill
     assert "never propose a library, helper, or constant shared between tests and source" in skill
     assert "between two services or two layers, is a good fix" in skill
-    assert "by its full path from the workspace root" in skill
+    assert "Name the ids of a role's own problems" in skill
 
 
 def test_defects_are_never_out_of_scope_and_features_never_grow() -> None:

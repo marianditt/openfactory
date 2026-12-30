@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import textwrap
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -111,7 +112,7 @@ async def _resolve_visible_conflicts(
 def hand_in(role: AgentRole, request: AgentSend, call: Call) -> AgentResult:
     """What the factory makes of a call, as it does for a real agent."""
     try:
-        return complete(role, *call, step=request.step, asked=request.open_question)
+        return complete(role, *call, request)
     except InvalidMessage as exc:
         return AgentFailure(status="invalid", agent=role, error="\n".join(exc.errors))
 
@@ -179,13 +180,16 @@ def _without(given: dict, key: str) -> dict:
     return {name: value for name, value in given.items() if name != key}
 
 
-def task_for(role: str, goal: str, context: str = "") -> Call:
+def task_for(
+    role: str, goal: str, context: str = "", problems: Iterable[str] = ()
+) -> Call:
     return "send_task", {
         "to": role,
         "goal": goal,
         "context": context,
         "requirements": ["The goal is reached."],
         "interfaces": [],
+        "problems": list(problems),
     }
 
 
@@ -471,9 +475,9 @@ def _quality_tasks(gate: Result | None) -> list[Call]:
     for item in gate.problems if gate else ():
         if item.kind == "quality":
             role = AgentRole.TESTER if item.file.startswith("tests/") else AgentRole.IMPLEMENTER
-            found.setdefault(role, []).append(f"{item.file}:{item.line}: " + "\n".join(item.source))
+            found.setdefault(role, []).append(item.id)
     return [
-        task_for(role, "Fix every quality finding below.", "\n".join(found[role]))
+        task_for(role, "Fix every problem of the quality gate.", problems=found[role])
         for role in (AgentRole.TESTER, AgentRole.IMPLEMENTER)
         if role in found
     ]

@@ -173,15 +173,17 @@ outside your view, change nothing for it and hand it in as one of the `problems`
 The factory's quality gate judges the whole project: complexity at most 10,
 functions of at most 50 non-comment lines and 5 parameters, and no duplicated
 block of 50 tokens or more. Every quality finding is in scope for the current
-run, even in code the run did not touch. Fix those your task names; comments
+run, even in code the run did not touch. Fix every one among the `problems` of
+your task, as the gate measured it: `line` and `source` are from the last commit,
+so look the code up by its content. Comments
 and configuration files cannot silence them. The gate compares source with
 source only: what the independent tests repeat of it is no finding.
 
 ## Rebase conflicts
 
 A rebase onto the latest base can stop with conflicts. The orchestrator then
-decides who resolves them and your task names the conflicted
-paths and what each side is to preserve. The conflicted files already carry
+decides who resolves them. The `problems` of your task name the conflicted
+paths, and the task says what each side is to preserve. The conflicted files already carry
 both sides of every conflict.
 
 Resolve every reported conflict by editing those files directly, preserving
@@ -319,13 +321,11 @@ After the checks, the factory's quality gate judges the whole project for
 complexity and duplication. Every quality finding is in scope for the current
 run, even in code the run did not touch: never dismiss one as unrelated to
 the task. They are the `problems` of its result. A problem whose `file` is a test
-belongs to the tester, every other one to the implementer. Draw each task from
-that role's problems alone, so that no test path or source content crosses views. When one task cannot hold
-all findings, spread them over several rounds before you commit. Put the file, line, measured value, limit, code, and fix of each finding in
-the task: the delegate never sees the result. Give every file, the other place
-of a duplicate included, by its full path from the workspace root, exactly as
-the result does and never by its name alone: the path tells the delegate which
-file is meant and shows whose it is.
+belongs to the tester, every other one to the implementer. Name the ids of a role's
+own problems as the `problems` of its task: the factory copies each one into it,
+with its file, line, measured value, limit, code, and fix. Do not repeat them in
+your own words. A problem in a file that the delegate cannot see is refused. When
+one task would hold too many, spread them over several rounds before you commit.
 
 The gate runs twice: once over the source files without the tests, once over
 the test files without the source. A duplicate therefore always lies within the
@@ -379,7 +379,8 @@ is the tester's. Nothing else is installed where the checks run.
 
 For a rebase conflict, you may delegate resolution to the tester, the
 implementer, or both — route by which side's view holds the conflicted
-paths. Committing is not available while a conflict is unresolved: the
+paths. Name the ids of that side's conflicts as the `problems` of the task, and
+say what each side of the conflict is to preserve. Committing is not available while a conflict is unresolved: the
 resolution rounds continue the rebase, and only a landed rebase reopens
 `commit`.
 
@@ -529,8 +530,9 @@ go away. When you only suspect a defect, hand it in as one of the `problems`.
 The factory's quality gate judges test files like any other: complexity at
 most 10, functions of at most 50 non-comment lines and 5 parameters, and no
 duplicated block of 50 tokens or more. Every quality finding is in scope for
-the current run, even in tests the run did not touch. Fix those your task
-names without weakening what the tests prove. The gate compares tests with
+the current run, even in tests the run did not touch. Fix every one among the
+`problems` of your task without weakening what the tests prove; look the code up
+by its `source`, because its `line` is from the last commit. The gate compares tests with
 tests only: what they repeat of the source is no finding, so keep them
 independent of it.
 

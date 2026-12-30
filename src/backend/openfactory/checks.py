@@ -308,7 +308,11 @@ class DockerGate:
         command = ["bash", "-c", _RUN_CHECK, "check", check.command, check.directory]
         name = re.sub(r"[^a-zA-Z0-9_.-]", "-", f"openfactory-gate-{run_id}-{check.name}")
         name = f"{name[:52]}-{uuid.uuid4().hex[:8]}"
-        started, since = time.monotonic(), time.time()
+        started = time.monotonic()
+        # The time of a file, because files are dated by a slower clock than `time`.
+        marker = round_dir / "started"
+        marker.touch()
+        since = marker.stat().st_mtime
         try:
             outcome = await self.sandbox.run(
                 round_dir / "workspace",

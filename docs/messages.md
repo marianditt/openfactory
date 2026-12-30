@@ -35,7 +35,7 @@ From you, or from the orchestrator to the tester or the implementer.
 | `goal`, `context` | what to reach, and what helps to understand it |
 | `requirements` | what has to be true in the end; at least one from the orchestrator |
 | `interfaces` | what the tests use and the source provides: `name`, `location` (the exact import), `signature`, and what it `needs` around it |
-| `problems` | [problems](#problems) to fix |
+| `problems` | the `quality` and `conflict` [problems](#problems) to fix. The orchestrator names their ids, and the factory copies them unchanged from the result that found them, only for files the receiver may see |
 | `answers` | the step whose question this task answers, or `null` |
 
 ```json

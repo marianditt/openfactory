@@ -161,6 +161,9 @@ Problem = Annotated[
     Field(discriminator="kind"),
 ]
 
+# What the factory itself found: the only problems that are passed on as they are.
+Finding = Annotated[QualityProblem | ConflictProblem, Field(discriminator="kind")]
+
 
 # ── parts of messages ───────────────────────────────────────────────────────
 
@@ -274,7 +277,8 @@ class Task(_Message):
     interfaces: list[Interface] = Field(
         description="What the tests use and the source provides; the same words for both."
     )
-    problems: list[Problem]
+    # What the factory found and the receiver has to fix, as it found it.
+    problems: list[Finding]
     # The step whose question this task answers.
     answers: StepNumber | None
 
@@ -540,7 +544,18 @@ def _task_parts(task: Task) -> list[str]:
         _joined(task.context),
         _bullets([_joined(item) for item in task.requirements]),
         _bullets(interfaces),
+        _bullets([_found(problem) for problem in task.problems]),
     ]
+
+
+def _found(problem: Finding) -> str:
+    """A problem that the factory found, in short."""
+    if isinstance(problem, QualityProblem):
+        return (
+            f"{problem.file}:{problem.line}: {problem.metric} {problem.measured}, "
+            f"allowed {problem.limit}"
+        )
+    return f"{problem.file}: {_joined(problem.message)}"
 
 
 def _question_parts(question: Question) -> list[str]:
