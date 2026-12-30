@@ -184,7 +184,8 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    relay's completion signal, carrying the structured `CommitDecision` (commit
    message, `patch`/`minor`/`major` version impact, merge-request title and
    description) that the automation, never an agent, applies. The orchestrator
-   routes and relays only — it never authors architecture, acceptance criteria,
+   routes and relays only — apart from the interface between the delegates (ADR 0045), it never
+   authors architecture, acceptance criteria,
    code, or tests. An unshaped decision gets one correction round in that role's
    own session, then escalates to the human rather than failing the run — no
    decision is ever guessed from a malformed line. A brief may name

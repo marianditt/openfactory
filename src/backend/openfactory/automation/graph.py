@@ -18,8 +18,8 @@ initial task or issue, implementation reviewer feedback, failed checks/tests, re
 conflicts, and every delegate's report-back all arrive here. It runs the
 read-only orchestrator, which routes and relays only: its briefs organize,
 extract, and sharpen what the prompt, the reports, and the implementation reviewer's
-sections already say — requirements, design, code, or tests are never
-the hub's to invent. A done round carries a
+sections already say — requirements, implementation, or tests are never the
+hub's to invent; only the interface both delegates build on is. A done round carries a
 validated `DelegateDecision` naming one of three routings: a delegate round
 for the `tester` or the `implementer` (with the non-empty brief that is
 that role's whole round-specific input), or `commit` — the relay's

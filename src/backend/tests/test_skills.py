@@ -83,9 +83,9 @@ def test_the_relay_skills_set_their_role_contracts() -> None:
 
     assert "route and relay only" in orchestrator.lower()
     # The provenance rule: briefs pass along and sharpen what already
-    # exists — requirements, design, code, and tests are never the hub's
+    # exists — requirements, implementation, and tests are never the hub's
     # to invent.
-    assert "it never adds requirements, design, code, or tests of your own" in orchestrator.lower()
+    assert "it never adds requirements, implementation, or tests of your own" in orchestrator
     assert "organize, extract, and sharpen" in orchestrator.lower()
     assert "delegate" in orchestrator.lower()
     assert "one question per round" in orchestrator
@@ -147,6 +147,23 @@ def test_no_skill_names_a_harness_provider_or_model() -> None:
     names = r"opencode|claude|anthropic|openai|\bgo\b plan|big.pickle|opus|sonnet|haiku|gpt"
     for role, skill in AGENT_SKILLS.items():
         assert not re.search(names, skill + AGENT_DESCRIPTIONS[role], re.IGNORECASE)
+
+
+def test_the_orchestrator_decides_the_interface_between_the_delegates() -> None:
+    skills = {role: " ".join(AGENT_SKILLS[role].split()) for role in AGENT_SKILLS}
+    orchestrator = skills[AgentRole.ORCHESTRATOR]
+
+    # Whole, also for code that does not exist yet, and the same for both.
+    assert "its complete signature" in orchestrator
+    assert "For what does not exist yet, you decide the names, locations, and signatures" in orchestrator
+    assert "Give the implementer the same interface in the same words" in orchestrator
+    # The barrier holds: no source for the tester but its own helpers, and the
+    # implementer never learns what an interface is for.
+    assert "never paste source content into its brief" in orchestrator
+    assert "a helper that nothing but tests uses" in orchestrator
+    assert "never say that tests need it" in orchestrator
+    assert "build it exactly" in skills[AgentRole.IMPLEMENTER]
+    assert "never guess an import, a name, or a signature" in skills[AgentRole.TESTER]
 
 
 def test_each_delegate_manages_its_own_tools_and_accepts_no_license() -> None:

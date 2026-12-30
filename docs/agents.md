@@ -122,7 +122,8 @@ the exact `OPENFACTORY_RESULT:` shapes last. Concretely:
   question per round, only when the answer would change what it does, and never
   forces a solution to something it cannot solve. **The delegates ask the
   orchestrator, never the human**: it knows the code and answers with the asker's
-  next brief (ADR 0045). The orchestrator asks the human only what the repository
+  next brief (ADR 0045). To make most questions unnecessary, its briefs give both delegates the same
+  interface: where it is, its complete signature, and its types. The orchestrator asks the human only what the repository
   and the prompt cannot settle. A rebase-conflict
   round is delegated by the orchestrator; the human is asked only when the delegation
   is unclear, and committing is not an option while the conflict is unresolved — a

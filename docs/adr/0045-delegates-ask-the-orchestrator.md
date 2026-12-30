@@ -11,6 +11,9 @@ about names, signatures, or files, which the human does not know and the orchest
 "Ask the orchestrator" was no help: the reply went back to the asker, and the orchestrator never
 saw the question.
 
+Many of these questions had one cause. The orchestrator had to name the functions a test calls, but
+its contract also forbade it to add any design. So briefs left names and signatures open.
+
 ## Decision
 
 - **A delegate's question goes to the orchestrator**, with who asked, the exact text, and the files
@@ -24,6 +27,12 @@ saw the question.
   cannot keep asking each other forever.
 - The planner and the reviewers still ask the human: their questions are about what to build.
 - A delegate that no AI account can run still pauses the run for the human.
+
+- **The orchestrator decides the interface between the delegates**: location, export, complete
+  signature, and types, also for code that does not exist yet. Both get it in the same words. The
+  tester never gets the source behind it, and the implementer is not told that tests need it.
+- **The one exception is a helper that only tests use.** The tester may see it whole, writes its own
+  at a test path, and the implementer removes the original.
 
 ## Consequences
 

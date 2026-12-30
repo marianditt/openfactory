@@ -323,9 +323,9 @@ _CONFLICT_FRAMING = (
 _CHECKS_FRAMING = (
     "From: the {gate} gate. The {subject} failed on the rebased "
     "commit. Decide which delegate should fix the failure and write "
-    "its brief. Relay only what the chosen delegate needs. Never paste "
-    "source content into a tester brief, and describe a failing test "
-    "to the implementer only as behavior: expected and actual."
+    "its brief. Relay only what the chosen delegate needs. Give the "
+    "tester interfaces, never the source behind them, and describe a "
+    "failing test to the implementer only as behavior: expected and actual."
 )
 _REJECTION_FRAMING = (
     "From: the implementation reviewer's verdict: the change was rejected. "
