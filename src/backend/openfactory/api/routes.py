@@ -605,28 +605,21 @@ def _check_choice(interrupt: Interrupt, response: str) -> None:
     )
 
 
-def _escalation_note(interrupt: Interrupt, payload: InterruptResponse) -> str | None:
-    """The optional note, which is the escalation's alone.
+def _answer_of(interrupt: Interrupt, payload: InterruptResponse) -> tuple[str, str | None]:
+    """The answer to store, and the human's remark beside a decision's choice.
 
-    It is delivered to the orchestrator's next round when the choice is
-    Continue. No other decision kind accepts one — its answer must stay a pure
-    action.
+    A question takes free text anyway, so a remark there is part of the answer.
     """
-    prompt = (payload.prompt or "").strip() or None
-    if prompt is not None and interrupt.kind is not InterruptKind.ESCALATION:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Only an escalation decision carries an optional note for the orchestrator.",
-        )
-    return prompt
+    remark = (payload.prompt or "").strip() or None
+    if remark is None or interrupt.kind in _DECISION_KINDS:
+        return payload.response, remark
+    return f"{payload.response}\n\n{remark}", None
 
 
 def _check_grant(interrupt: Interrupt, payload: InterruptResponse) -> None:
     """A `ValueError` unless this answer may grant exactly these exceptions."""
     if interrupt.kind is not InterruptKind.ESCALATION or payload.response != GATE_CONTINUE:
         raise ValueError("exceptions are granted by continuing a quality escalation")
-    if (payload.prompt or "").strip():
-        raise ValueError("a grant takes no note: no agent round follows it")
     offered = {
         (item["rule"], item["file"], item["fingerprint"])
         for item in interrupt.payload.get("findings") or []
@@ -637,7 +630,7 @@ def _check_grant(interrupt: Interrupt, payload: InterruptResponse) -> None:
 
 
 async def _grant_exceptions(
-    store, interrupt: Interrupt, payload: InterruptResponse
+    store, interrupt: Interrupt, payload: InterruptResponse, remark: str | None
 ) -> Interrupt | None:
     _check_grant(interrupt, payload)
     grant = payload.exceptions
@@ -652,7 +645,7 @@ async def _grant_exceptions(
         for finding in grant.findings
     ]
     return await store.grant_quality_exceptions(
-        interrupt.run_id, interrupt.id, run.repo or "", items
+        interrupt, run.repo or "", items, prompt=remark
     )
 
 
@@ -667,14 +660,14 @@ async def respond(
     if interrupt is None or interrupt.run_id != run_id:
         raise HTTPException(status_code=404, detail="interrupt not found")
     _check_choice(interrupt, payload.response)
-    prompt = _escalation_note(interrupt, payload)
+    answer, remark = _answer_of(interrupt, payload)
     try:
         if payload.exceptions is None:
             answered = await state.store.answer_interrupt(
-                run_id, interrupt_id, payload.response, prompt=prompt
+                run_id, interrupt_id, answer, prompt=remark
             )
         else:
-            answered = await _grant_exceptions(state.store, interrupt, payload)
+            answered = await _grant_exceptions(state.store, interrupt, payload, remark)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if answered is None:
@@ -682,8 +675,12 @@ async def respond(
     await state.recorder.emit(
         run_id,
         "interrupt.answered",
-        message=payload.response,
-        data={"interrupt_id": interrupt_id, "response": payload.response},
+        message=answer,
+        data={
+            "interrupt_id": interrupt_id,
+            "response": answer,
+            **({"remark": remark} if remark else {}),
+        },
     )
     state.worker.wake()
     return answered
@@ -763,7 +760,7 @@ async def close_pull_request(run_id: str, request: Request) -> Run:
     While the PR review is still pending, rejection *is* the review decision:
     the pending `pr_review` interrupt is answered so the graph itself closes
     the PR on resume. Otherwise the PR is closed directly — for a run that
-    ended with the PR left open.
+    failed after it opened the PR.
     """
     state = _state(request)
     run = await _run_with_pull_request(run_id, request)

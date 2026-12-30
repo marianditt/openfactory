@@ -1,5 +1,5 @@
 """The pull-request review flow: only the defined choices act on the PR —
-an approval merges, a rejection closes, and prose leaves it open.
+an approval merges, a rejection closes, a remark is posted on it, and prose touches nothing.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from openfactory.automation.runner import GraphRunner
 from openfactory.config import Settings
-from openfactory.connectors.github import PullRequest
+from openfactory.connectors.github import GitHubError, PullRequest
 from openfactory.connectors.repos import register_repo_provider
 from openfactory.events import EventBus, EventRecorder
 from openfactory.models import (
@@ -118,10 +118,10 @@ async def given_a_run_awaiting_pr_review(
 
 
 async def when_the_review_is_answered(
-    settings: Settings, store: Store, checkpointer: object, review: Interrupt, answer: str
+    settings: Settings, store: Store, checkpointer: object, review: Interrupt, *answer: str
 ) -> Run:
-    """The user answers the review, and the resumed run runs to its end."""
-    await store.answer_interrupt(review.run_id, review.id, answer)
+    """The user answers the review, perhaps with a remark, and the resumed run runs to its end."""
+    await store.answer_interrupt(review.run_id, review.id, *answer)
     resumed = await store.claim_next()
     assert resumed is not None
     await the_runner(settings, store, checkpointer).execute(resumed)
@@ -232,30 +232,47 @@ async def test_a_rejection_closes_the_pull_request(pr_review_settings: Settings)
     assert merge_events[-1].data.get("merged") is False
 
 
-async def test_free_text_leaves_the_pull_request_open(
-    pr_review_settings: Settings,
-) -> None:
-    """Only the defined choices decide a review — never free text.
-
-    The old behavior matched answer prefixes ("lgtm", "reject", …) to merge or
-    close the PR; free text is now reserved for agents, so prose falls through
-    to the non-destructive branch and the PR is left open.
-    """
-    # given a run holding PR #9 up for review, whose destructive choice is
-    # marked in the payload (the cockpit styles exactly these as danger
-    # buttons instead of guessing from the label)
+async def test_prose_neither_merges_nor_closes(pr_review_settings: Settings) -> None:
+    """The API refuses anything but the choices; a tampered row touches nothing."""
     async with a_review(pr_review_settings) as (store, checkpointer, review):
+        assert review.payload["choices"] == ["Approve and merge", "Reject and close"]
         assert review.payload["destructive"] == ["Reject and close"]
 
-        # when the implementation reviewer answers with prose that used to read as
-        # "approve" via prefix matching
         finished = await when_the_review_is_answered(
             pr_review_settings, store, checkpointer, review, "lgtm, ship it please"
         )
 
-    # then the run took the non-destructive branch: no merge, no close —
-    # the PR is simply left open.
-    assert finished.status is RunStatus.SUCCEEDED
+    assert finished.status is RunStatus.FAILED
+    assert "no decision about a pull request" in (finished.error or "")
     assert finished.pr_state == "open"
     assert finished.merged_sha is None
-    assert "left open" in (finished.summary or "")
+
+
+@pytest.mark.parametrize(
+    ("choice", "state"), [("Approve and merge", "merged"), ("Reject and close", "closed")]
+)
+@pytest.mark.parametrize("refused", [False, True])
+async def test_a_remark_is_posted_on_the_pull_request(
+    pr_review_settings: Settings, monkeypatch, choice: str, state: str, refused: bool
+) -> None:
+    """A comment GitHub refuses is logged, and the decision still counts."""
+    posted: list[tuple[str | None, int, str]] = []
+
+    async def comment(self, repo_ref, number, text) -> None:  # noqa: ARG001
+        if refused:
+            raise GitHubError("no permission to comment")
+        posted.append((repo_ref, number, text))
+
+    monkeypatch.setattr(FakePRProvider, "comment_on_pull_request", comment)
+    async with a_review(pr_review_settings) as (store, checkpointer, review):
+        finished = await when_the_review_is_answered(
+            pr_review_settings, store, checkpointer, review, choice, "Rename it next time."
+        )
+        logged = [event for event in await store.list_events(finished.id) if event.type == "log"]
+
+    assert finished.status is RunStatus.SUCCEEDED
+    assert finished.pr_state == state
+    assert posted == ([] if refused else [("owner/name", 9, "Rename it next time.")])
+    (entry,) = [event for event in logged if "your remark" in (event.message or "")]
+    assert entry.data["remark"] == "Rename it next time."
+    assert entry.data.get("reason") == ("no permission to comment" if refused else None)

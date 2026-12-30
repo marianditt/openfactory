@@ -276,7 +276,7 @@ class LogBuilder {
     ["run.pr", (event, message) => this.pullRequest(event, message)],
     ["issue.created", (event, message) => this.issueCreated(event, message)],
     ["interrupt.created", (event, message) => this.interrupted(event, message)],
-    ["interrupt.answered", (event, message) => void this.add(event, { title: `Answer: ${message}` })],
+    ["interrupt.answered", (event, message) => this.answered(event, message)],
   ]);
 
   constructor(events: RunEvent[]) {
@@ -459,6 +459,12 @@ class LogBuilder {
     const issue = record(event.data.issue);
     const entry = this.add(event, { title: message });
     if (typeof issue?.url === "string") addDetail(entry, "url", issue.url);
+  }
+
+  private answered(event: RunEvent, message: string) {
+    const entry = this.add(event, { title: `Answer: ${message}` });
+    const { remark } = event.data;
+    if (typeof remark === "string") addDetail(entry, "remark", remark);
   }
 
   private interrupted(event: RunEvent, message: string) {

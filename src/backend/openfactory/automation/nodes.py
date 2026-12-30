@@ -14,6 +14,22 @@ class RunCancelled(Exception):
     """Raised on node entry (or at escalation) when the user cancels a run."""
 
 
+def choice_and_remark(answer: object) -> tuple[str, str | None]:
+    """A decision's answer: its choice, and the human's remark beside it.
+
+    The runner resumes with the bare choice, or with a dict carrying both. The
+    choice is only ever compared with the listed ones, never parsed as prose.
+    """
+    if not isinstance(answer, dict):
+        return str(answer), None
+    return str(answer.get("choice") or ""), str(answer.get("prompt") or "").strip() or None
+
+
+def joined_remarks(*remarks: str | None) -> str | None:
+    """What the human said and no agent has read yet, oldest first."""
+    return "\n\n".join(remark for remark in remarks if remark) or None
+
+
 def guarded(store: Store, name: str, fn):
     """Check cancellation on entry to every node, without a guard phase."""
 

@@ -9,16 +9,35 @@ import { Textarea } from "./ui/input";
 import { stringField, stringsOf } from "./interruptFields";
 import { SubmitTextarea } from "./SubmitTextarea";
 
-export function NoteField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+/** Where the remark beside a decision goes. */
+const REMARK_HINTS: Partial<Record<Interrupt["kind"], string>> = {
+  pr_review:
+    "Posted as a comment on the pull request. It does not change the code: approving merges it right away.",
+  plan_confirm: "Added to every issue you file, or used as your feedback when you keep refining.",
+  escalation: "Goes to the next agent that decides how the run continues.",
+  blocked: "Goes to the next agent that decides how the run continues.",
+};
+
+export function RemarkField({
+  kind,
+  value,
+  onChange,
+}: {
+  kind: Interrupt["kind"];
+  value: string;
+  onChange: (value: string) => void;
+}) {
   return (
     <div className="mt-2.5">
       <Textarea
         value={value}
         onChange={(event) => onChange(event.target.value)}
         rows={2}
-        placeholder="Optional note for the agents, sent with Continue…"
+        aria-label="Remark"
+        placeholder="Add a remark (optional)…"
         className="border-midnight-600/60 bg-midnight-950/70 text-xs"
       />
+      <p className="mt-1 text-xs leading-relaxed text-ink-faint">{REMARK_HINTS[kind]}</p>
     </div>
   );
 }

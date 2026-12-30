@@ -94,6 +94,18 @@ async def start(settings: Settings, role: AgentRole, agent, checkpointer):
     return store, runner, run
 
 
+def _note_who_hears(agent, role: AgentRole, remark: str, heard: list[AgentRole]) -> None:
+    """Add the role to `heard` for each round whose request carries the remark."""
+    send = agent.send
+
+    async def noting(*, request, emit):
+        if request.answer == remark:
+            heard.append(role)
+        return await send(request=request, emit=emit)
+
+    agent.send = noting
+
+
 async def proceed(store: Store, runner: GraphRunner, run_id: str):
     """Execute until the next pause; return the pending decision, if any."""
     await runner.execute(await store.claim_next())
@@ -124,6 +136,27 @@ async def test_every_agent_waits_and_repeats_its_round(settings: Settings, role:
         state = await runner.graph.aget_state({"configurable": {"thread_id": run.id}})
         assert not state.values.get("attempts")
         assert state.values["blocked"] is None
+
+
+@pytest.mark.parametrize("role", list(AgentRole))
+async def test_a_remark_waits_for_the_next_agent_that_decides(
+    settings: Settings, role: AgentRole
+) -> None:
+    """The tester and the implementer hear it through the orchestrator only."""
+    agent = blocked_once(role, settings)
+    delegate = role in (AgentRole.TESTER, AgentRole.IMPLEMENTER)
+    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
+        store, runner, run = await start(settings, role, agent, checkpointer)
+        waiting = await proceed(store, runner, run.id)
+        heard: list[AgentRole] = []
+        for name in (AgentRole.ORCHESTRATOR, AgentRole.TESTER, AgentRole.IMPLEMENTER, role):
+            runs_it = runner.agent if name is AgentRole.IMPLEMENTER else getattr(runner, name)
+            _note_who_hears(runs_it, name, "Mind the names.", heard)
+
+        await store.answer_interrupt(run.id, waiting.id, "Continue", prompt="Mind the names.")
+        await proceed(store, runner, run.id)
+
+        assert set(heard) == {AgentRole.ORCHESTRATOR if delegate else role}
 
 
 async def test_the_wait_can_be_cancelled(settings: Settings) -> None:

@@ -188,8 +188,6 @@ export function useCreateRun() {
 }
 
 export function useRespond(runId: string | null) {
-  // The note is passed only when there is one, so a plain choice stays a
-  // three-argument call — the escalation's optional guidance is additive.
   return useRefreshingMutation(
     decisionKeys(runId),
     (input: {
@@ -197,13 +195,8 @@ export function useRespond(runId: string | null) {
       response: string;
       prompt?: string;
       exceptions?: QualityGrant;
-    }) => {
-      const { interruptId, response, prompt, exceptions } = input;
-      if (exceptions) return api.respond(runId!, interruptId, response, undefined, exceptions);
-      return prompt
-        ? api.respond(runId!, interruptId, response, prompt)
-        : api.respond(runId!, interruptId, response);
-    },
+    }) =>
+      api.respond(runId!, input.interruptId, input.response, input.prompt, input.exceptions),
   );
 }
 

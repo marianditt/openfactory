@@ -50,8 +50,8 @@ cockpit — so you stay in control without babysitting a terminal.
    proposes a plan — a labeled group of issues, one per step — and files them only
    after you confirm it.
 3. **You review the result** — inspect the diff, answer any agent's question (the
-   card says who asked, and your answer returns to that agent), and approve, reject,
-   or leave the pull request open; or read the issues the planner filed and follow
+   card says who asked, and your answer returns to that agent), and approve or
+   reject the pull request; or read the issues the planner filed and follow
    their links.
 
 OpenFactory works in an isolated workspace, with the AI accounts you connect.

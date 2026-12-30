@@ -65,7 +65,14 @@ from .graph import (
     validated_decision,
     wait_until_unblocked,
 )
-from .nodes import RunCancelled, finish_prepare, guarded, prepare_workspace
+from .nodes import (
+    RunCancelled,
+    choice_and_remark,
+    finish_prepare,
+    guarded,
+    joined_remarks,
+    prepare_workspace,
+)
 from .state import RunState
 
 # Choices offered by the `confirm` decision. The human answers with one of
@@ -76,6 +83,9 @@ PLAN_FILE = "File the issues"
 PLAN_REVISE = "Keep refining"
 PLAN_CHOICES = [PLAN_FILE, PLAN_REVISE]
 PLAN_DESTRUCTIVE: list[str] = []
+
+# How the planner hears what the human said about its proposal.
+_FEEDBACK = "The human reviewed the proposed plan and said: "
 
 # How much of each contribution the confirm question carries.
 _BODY_IN_QUESTION = 400
@@ -154,20 +164,29 @@ def _escalation_case(state: RunState) -> tuple[EscalationOrigin, str, str, str]:
     )
 
 
-def _choice_and_note(answer: object) -> tuple[object, str | None]:
-    """A note beside the choice arrives as a dict; see the graph runner."""
-    if not isinstance(answer, dict):
-        return answer, None
-    return answer.get("choice"), str(answer.get("prompt") or "").strip() or None
+def _logged(state: RunState, entry: str) -> list[str]:
+    """The interview so far with one more entry, for the plan reviewer."""
+    return [*(state.get("interview_log") or []), entry]
+
+
+def _heard(state: RunState, remark: str | None) -> RunState:
+    """A remark beside a decision: for the next agent, and for the plan reviewer."""
+    if remark is None:
+        return {}
+    return {
+        "answer": joined_remarks(state.get("answer"), remark),
+        "interview_log": _logged(state, f"Remark: {remark}"),
+    }
 
 
 class _Filing:
     """The issues of one confirmed plan, as they get filed."""
 
-    def __init__(self, tracker, repo: str | None, proposal, label: str | None) -> None:
+    def __init__(self, tracker, state: RunState, label: str | None) -> None:
         self.tracker = tracker
-        self.repo = repo
-        self.proposal = proposal
+        self.repo = state.get("repo")
+        self.proposal = state.get("plan_proposal")
+        self.remark = state.get("plan_remark")
         self.label = label
         self.links: list[IssueLink] = []
         self.failures: list[str] = []
@@ -184,7 +203,7 @@ class _Filing:
             created = await self.tracker.create_issue(
                 self.repo,
                 title=title,
-                body=issue_body(self.proposal, step, item),
+                body=issue_body(self.proposal, step, item, self.remark),
                 label=self.label,
             )
         except IssueTrackerError as exc:
@@ -391,7 +410,8 @@ class _PlanNodes:
         asker = str(state.get("question_agent") or AgentRole.PLANNER)
         await self.emit(run_id, "phase.started", "Interview question", {"phase": "clarify"})
         if blocked := state.get("blocked"):
-            return await wait_until_unblocked(self.store, run_id, asker, question, blocked)
+            remark = await wait_until_unblocked(self.store, state, blocked)
+            return {"question": None, **_heard(state, remark)}
         answer = interrupt(
             {
                 "kind": "agent_question",
@@ -402,10 +422,7 @@ class _PlanNodes:
         await self.emit(run_id, "phase.finished", "Answered", {"phase": "clarify"})
         return {
             "answer": str(answer),
-            "interview_log": [
-                *(state.get("interview_log") or []),
-                f"Question: {question}\nAnswer: {answer}",
-            ],
+            "interview_log": _logged(state, f"Question: {question}\nAnswer: {answer}"),
         }
 
     async def escalation(self, state: RunState) -> RunState:
@@ -431,8 +448,8 @@ class _PlanNodes:
                 "prompt": True,
             }
         )
-        answer, note = _choice_and_note(answer)
-        if str(answer) == GATE_CANCEL:
+        choice, remark = choice_and_remark(answer)
+        if choice == GATE_CANCEL:
             raise RunCancelled(
                 f"cancelled by user at the {origin} escalation: {cancel_detail}"
             )
@@ -440,16 +457,20 @@ class _PlanNodes:
             run_id,
             "phase.finished",
             "Continuing",
-            {"phase": "escalation", "decision": str(answer), "origin": str(origin)},
+            {"phase": "escalation", "decision": choice, "origin": str(origin)},
         )
         if breach is not None:
             return {
                 "protocol_breach": None,
                 "escalation_return": "plan_reviewer",
-                "answer": note,
+                **_heard(state, remark),
             }
         # Continue buys a full cycle; the feedback stays for the planner.
-        return {"plan_rejections": 0, "escalation_return": "interview", "answer": note}
+        return {
+            "plan_rejections": 0,
+            "escalation_return": "interview",
+            **_heard(state, remark),
+        }
 
     async def confirm(self, state: RunState) -> RunState:
         """Both sides agree there is nothing more to refine — or not yet."""
@@ -479,13 +500,26 @@ class _PlanNodes:
                 "destructive": list(PLAN_DESTRUCTIVE),
             }
         )
+        choice, remark = choice_and_remark(answer)
+        files = choice == PLAN_FILE
         await self.emit(
             run_id,
             "phase.finished",
-            "Confirmed" if str(answer) == PLAN_FILE else "Refining further",
-            {"phase": "confirm", "decision": str(answer)},
+            "Confirmed" if files else "Refining further",
+            {"phase": "confirm", "decision": choice},
         )
-        return {"plan_decision": str(answer)}
+        updates: RunState = {"plan_decision": choice, "plan_remark": remark if files else None}
+        if remark and not files:
+            updates |= self._feedback(state, remark)
+        return updates
+
+    @staticmethod
+    def _feedback(state: RunState, feedback: str) -> RunState:
+        """What should change about the plan, for the planner and its reviewer."""
+        return {
+            "answer": f"{_FEEDBACK}{feedback}",
+            "interview_log": _logged(state, f"Feedback on a proposed plan: {feedback}"),
+        }
 
     async def revise(self, state: RunState) -> RunState:
         """The human wants changes: collect the feedback, re-enter the interview."""
@@ -505,13 +539,7 @@ class _PlanNodes:
             }
         )
         await self.emit(run_id, "phase.finished", "Revision received", {"phase": "clarify"})
-        return {
-            "answer": f"The human reviewed the proposed plan and said: {feedback}",
-            "interview_log": [
-                *(state.get("interview_log") or []),
-                f"Feedback on a proposed plan: {feedback}",
-            ],
-        }
+        return self._feedback(state, str(feedback))
 
     async def file(self, state: RunState) -> RunState:
         """File the confirmed plan on the work tracker, once: one issue per
@@ -526,7 +554,7 @@ class _PlanNodes:
             f"Filing {len(items)} issue(s)",
             {"phase": "file"},
         )
-        filing = _Filing(get_issue_tracker(self.settings), state.get("repo"), proposal, label)
+        filing = _Filing(get_issue_tracker(self.settings), state, label)
         for step, item in enumerate(items, start=1):
             if link := await filing.file(step, item):
                 await _emit_filed(self.emit, run_id, link, filing.warning)
@@ -587,7 +615,10 @@ class _PlanNodes:
         # An unrecognized value (tampered or legacy state only) falls through
         # to the non-destructive branch: nothing is filed, the human is asked
         # what to change instead.
-        return "file" if decision == PLAN_FILE else "revise"
+        if decision == PLAN_FILE:
+            return "file"
+        # A remark beside "Keep refining" already says what should change.
+        return "interview" if state.get("answer") else "revise"
 
 
 def build_plan_graph(deps: PlanGraphDeps, checkpointer):
@@ -641,7 +672,7 @@ def _add_plan_edges(graph: StateGraph, nodes: _PlanNodes) -> None:
     graph.add_conditional_edges(
         "confirm",
         nodes.after_confirm,
-        {"revise": "revise", "file": "file"},
+        {"revise": "revise", "interview": "interview", "file": "file"},
     )
     # The revision feedback goes back into the same planner session.
     graph.add_edge("revise", "interview")

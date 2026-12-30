@@ -89,12 +89,11 @@ graph mid-phase and stops its sandbox — the status flips to `cancelled` within
 seconds. The run list marks such runs with a `cancelling` chip.
 
 A `pr_review` interrupt shows the PR link and the choices **Approve and merge** /
-**Reject and close** / **Leave open** as buttons — no free-text field, because a review
-is a deterministic action answered only with its defined choices (the API refuses
-anything else). The payload's `destructive` list marks which choices render as danger
+**Reject and close** as buttons (the API refuses anything else). A remark beside them is
+posted as a comment on the pull request; the field says that it does not change the code. The payload's `destructive` list marks which choices render as danger
 buttons. The card's **Sync** button refreshes PR state from GitHub without resuming
 the run, and its **Reject** button closes the PR without merging — through the pending
-review when there is one, or directly when the run already ended with the PR left open.
+review when there is one, or directly when the run already ended with the PR still open.
 
 The stream and diff live in a bounded, internally scrolling region so the page keeps
 its place on mobile.
@@ -175,10 +174,8 @@ Rules:
   review. A `blocked` card says when a used-up account works again and links to AI accounts;
   inbox cards link back to their run. The plan workflow's confirm decision rides
   the same choice-buttons card (`File the issues` / `Keep refining`), and the
-  escalation decision's `Continue` / `Cancel` names the failing loop's `origin`, offers
-  the human's optional note for the orchestrator (sent with the choice, delivered to
-  the orchestrator's next round on `Continue`), and
-  the plan workflow's confirm decision is its own `plan_confirm` kind.
+  escalation decision's `Continue` / `Cancel` names the failing loop's `origin`. Every decision has an optional
+  **remark** field that says where the remark goes.
 - `setup/` — `AccountList`, `RepositoryForm`, `ChecksCard`, and `QualityPicker`, shared by Setup and
   the settings pages.
 - `ModelList` — one agent's models in order: move, remove, add, save.

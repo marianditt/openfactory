@@ -43,11 +43,13 @@ describe("InterruptPanel quality exceptions", () => {
 
     select(/src\/second\.py/);
     giveReason("False positive.");
+    fireEvent.change(screen.getByRole("textbox", { name: "Remark" }), { target: { value: "Split it later." } });
     fireEvent.click(grantButton());
 
     await waitFor(() => expect(posted()).toHaveLength(1));
     expect(posted()[0]).toMatchObject({
       response: "Continue",
+      prompt: "Split it later.",
       exceptions: {
         findings: [{ rule: "complexity", file: "src/second.py", fingerprint: "print-1" }],
         reason: "False positive.",

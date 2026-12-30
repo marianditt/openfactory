@@ -6,6 +6,8 @@
 - Amended by [ADR 0030](0030-breaking-cleanup-typed-state-and-one-vocabulary.md): the
   button-only decisions are the distinct `escalation`, `plan_confirm`, and
   `pr_review` kinds — never one `graph_decision`.
+- Amended by [ADR 0046](0046-every-decision-takes-a-remark.md): every decision takes an optional
+  remark beside its choice, and `Leave open` is gone.
 
 ## Context
 

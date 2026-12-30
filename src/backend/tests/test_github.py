@@ -328,6 +328,7 @@ class FakeGitHub:
         self.merged = False
         self.closed = False
         self.last_pull: dict = {}
+        self.comments: list[dict] = []
         self.last_issue: dict = {}
         self.last_issues_params: dict = {}
         self.next_issue_number = 41
@@ -362,7 +363,12 @@ class FakeGitHub:
             ("GET", "/pulls/7"): self._get_pull,
             ("PUT", "/pulls/7/merge"): self._merge_pull,
             ("PATCH", "/pulls/7"): self._close_pull,
+            ("POST", "/issues/7/comments"): self._comment,
         }
+
+    def _comment(self, request: httpx.Request) -> httpx.Response:
+        self.comments.append(json.loads(request.content))
+        return httpx.Response(201, json={"id": 1})
 
     def _get_repository(self, request: httpx.Request) -> httpx.Response:  # noqa: ARG002
         return httpx.Response(200, json={"default_branch": "main"})
@@ -592,6 +598,16 @@ async def test_github_provider_reject_closes_pull_request(settings: Settings) ->
     state = await provider.sync_pull_request("owner/name", 7)
     assert state.state == "closed"
     assert state.merged is False
+
+
+async def test_github_provider_comments_on_a_pull_request(settings: Settings) -> None:
+    fake = FakeGitHub()
+    client = GitHubClient(settings, transport=httpx.MockTransport(fake.handler))
+    provider = GitHubRepoProvider(settings, client=client)
+
+    await provider.comment_on_pull_request("owner/name", 7, "Mind the *names*.")
+
+    assert fake.comments == [{"body": "Mind the *names*."}]
 
 
 async def test_github_provider_rebase_moves_committed_and_dirty_work(

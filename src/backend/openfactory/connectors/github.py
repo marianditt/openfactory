@@ -371,6 +371,12 @@ class GitHubClient:
         )
         return _pull_request(payload)
 
+    async def comment_on_pull_request(self, ref: RepoRef, number: int, text: str) -> None:
+        # GitHub keeps a pull request's conversation under its issue number.
+        await self._request(
+            "POST", ref.api_path(f"/issues/{number}/comments"), json={"body": text}
+        )
+
 
 def _pull_request(payload: dict[str, Any]) -> PullRequest:
     number = int(payload.get("number") or 0)

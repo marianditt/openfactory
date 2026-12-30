@@ -42,9 +42,9 @@ function aPrReview(overrides: Partial<Interrupt> = {}): Interrupt {
     id: "int_review",
     kind: "pr_review",
     title: "Review pull request #9",
-    body: "Approve, reject, or leave open.",
+    body: "Approve or reject.",
     payload: {
-      choices: ["Approve and merge", "Reject and close", "Leave open"],
+      choices: ["Approve and merge", "Reject and close"],
       destructive: ["Reject and close"],
       pr_url: "https://example.test/pull/9",
       pr_number: 9,
@@ -77,14 +77,14 @@ function aPlanConfirm(issues: { title: string; body: string }[]): Interrupt {
   });
 }
 
-/** A failing gate's decision, offering the optional note. */
+/** A failing gate's decision. */
 function anEscalation(): Interrupt {
   return anInterrupt({
     id: "int_escalation",
     kind: "escalation",
     title: "QA gate keeps failing",
     body: "The agent did not make the checks gate pass 2 attempt(s).",
-    payload: { origin: "checks", choices: ["Continue", "Cancel"], destructive: ["Cancel"], prompt: true },
+    payload: { origin: "checks", choices: ["Continue", "Cancel"], destructive: ["Cancel"] },
   });
 }
 
@@ -143,7 +143,7 @@ describe("InterruptPanel", () => {
 
     // then the answer is posted to the run's interrupt
     await waitFor(() =>
-      expect(respond).toHaveBeenCalledWith("run_1", "int_1", "Yes — write it to stdout."),
+      expect(respond).toHaveBeenCalledWith("run_1", "int_1", "Yes — write it to stdout.", undefined, undefined),
     );
   });
 
@@ -178,7 +178,7 @@ describe("InterruptPanel", () => {
 
     // then the free-text answer is posted to the run's interrupt
     await waitFor(() =>
-      expect(respond).toHaveBeenCalledWith("run_1", "int_clarify", "Target the demo module."),
+      expect(respond).toHaveBeenCalledWith("run_1", "int_clarify", "Target the demo module.", undefined, undefined),
     );
   });
 
@@ -186,10 +186,9 @@ describe("InterruptPanel", () => {
     // given a pending PR review
     renderPanel([aPrReview()]);
 
-    // then every offered choice is a button, and no free text is offered
+    // then every offered choice is a button, and no answer box is offered
     expect(screen.getByRole("button", { name: "Approve and merge" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Reject and close" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Leave open" })).toBeTruthy();
     expect(screen.queryByPlaceholderText("Answer the agent…")).toBeNull();
 
     // and the backend's destructive marking is what styles the danger button
@@ -203,20 +202,18 @@ describe("InterruptPanel", () => {
 
     // then the exact choice is posted, never free text
     await waitFor(() =>
-      expect(respond).toHaveBeenCalledWith("run_1", "int_review", "Approve and merge"),
+      expect(respond).toHaveBeenCalledWith("run_1", "int_review", "Approve and merge", undefined, undefined),
     );
   });
 
-  it("carries the escalation's optional note beside the choice", async () => {
+  it("carries the escalation's remark beside the choice", async () => {
     // given a pending escalation that advertises the note field
     renderPanel([anEscalation()]);
 
-    // then the choice buttons are offered beside the optional note field
+    // then the choice buttons are offered beside the remark field
     expect(screen.getByRole("button", { name: "Continue" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
-    const note = screen.getByPlaceholderText(
-      "Optional note for the agents, sent with Continue…",
-    );
+    const note = screen.getByRole("textbox", { name: "Remark" });
 
     // when the human continues with a note
     fireEvent.change(note, { target: { value: "Delegate the fix to the tester." } });
@@ -229,8 +226,34 @@ describe("InterruptPanel", () => {
         "int_escalation",
         "Continue",
         "Delegate the fix to the tester.",
+        undefined,
       ),
     );
+  });
+
+  it.each([
+    [aPrReview(), "Approve and merge", /comment on the pull request.*does not change the code/],
+    [aPlanConfirm([]), "File the issues", /every issue you file/],
+    [
+      anInterrupt({ kind: "blocked", payload: { agent: "tester", retry_at: null, choices: ["Continue", "Cancel"], destructive: ["Cancel"] } }),
+      "Cancel",
+      /next agent/,
+    ],
+  ])("takes a remark beside every decision and says where it goes (%#)", async (interrupt, choice, hint) => {
+    renderPanel([interrupt]);
+
+    expect(screen.getByText(hint)).toBeTruthy();
+    fireEvent.change(screen.getByRole("textbox", { name: "Remark" }), { target: { value: " Watch the names. " } });
+    fireEvent.click(screen.getByRole("button", { name: choice }));
+
+    await waitFor(() =>
+      expect(respond).toHaveBeenCalledWith("run_1", interrupt.id, choice, "Watch the names.", undefined),
+    );
+  });
+
+  it("offers no separate remark where the answer is free text", () => {
+    renderPanel([anInterrupt()]);
+    expect(screen.queryByRole("textbox", { name: "Remark" })).toBeNull();
   });
 
   it("posts an escalation choice without a note as a plain choice", async () => {
@@ -241,7 +264,7 @@ describe("InterruptPanel", () => {
 
     // then the call carries no note argument at all
     await waitFor(() =>
-      expect(respond).toHaveBeenCalledWith("run_1", "int_escalation", "Continue"),
+      expect(respond).toHaveBeenCalledWith("run_1", "int_escalation", "Continue", undefined, undefined),
     );
   });
 
@@ -351,7 +374,7 @@ describe("InterruptPanel", () => {
     renderPanel([aPrReview()]);
 
     // when the reviewer picks a choice anyway
-    fireEvent.click(screen.getByRole("button", { name: "Leave open" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reject and close" }));
 
     // then the refusal reaches the user instead of failing silently
     await waitFor(() =>
@@ -372,7 +395,7 @@ describe("InterruptPanel", () => {
     expect(screen.getByText(/It works again (at|on) /)).toBeTruthy();
     expect(screen.getByRole("link", { name: "Connect another AI account" }).getAttribute("href")).toBe("/settings/accounts");
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    await waitFor(() => expect(respond).toHaveBeenCalledWith("run_1", "int_1", "Continue"));
+    await waitFor(() => expect(respond).toHaveBeenCalledWith("run_1", "int_1", "Continue", undefined, undefined));
   });
 
   it("sends the user to the accounts when only a new sign-in helps", () => {

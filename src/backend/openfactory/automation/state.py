@@ -49,8 +49,9 @@ class RunState(TypedDict, total=False):
     # the asking role's own session — the same `send`, the same
     # conversation — so the checkpoint carries the routing across the pause.
     # `question_agent` is both the role and the node: every agent node is
-    # named for the role that runs it. The escalation's optional note rides
-    # the same channel into the orchestrator's next round.
+    # named for the role that runs it. A remark beside a decision rides the
+    # same channel to the next agent that decides something; the delegates
+    # never read it.
     question: str | None
     answer: str | None
     question_agent: str | None
@@ -94,6 +95,8 @@ class RunState(TypedDict, total=False):
     pr_state: str | None
     merged_sha: str | None
     review_decision: str | None
+    # The human's remark beside it, posted as a comment on the pull request.
+    review_remark: str | None
     error: str | None
     # Why the current round is paused without the agent having asked anything:
     # no account can run it. The round's inputs stay in state meanwhile.
@@ -174,6 +177,8 @@ class RunState(TypedDict, total=False):
     issue_links: list[IssueLink] | None
     # The human's confirmation of the proposed plan (a PLAN choice).
     plan_decision: str | None
+    # The human's remark beside it, added to every filed issue.
+    plan_remark: str | None
     # The plan reviewer's feedback, waiting for the planner's next round.
     plan_feedback: str | None
     # Plan reviewer rejections since the run began or the human last chose

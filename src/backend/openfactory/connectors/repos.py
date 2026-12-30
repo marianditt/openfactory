@@ -372,6 +372,11 @@ class RepoProvider(Protocol):
     async def close_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
         """Close a pull request without merging; return the updated pull request."""
 
+    async def comment_on_pull_request(
+        self, repo_ref: str | None, number: int, text: str
+    ) -> None:
+        """Add a comment to a pull request, whatever its state."""
+
     async def sync_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
         """Read the current state of a pull request from the provider."""
 
@@ -538,6 +543,11 @@ class DirectoryRepoProvider:
         raise GitError("this provider does not support pull requests")
 
     async def close_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:  # noqa: ARG002 - interface signature
+        raise GitError("this provider does not support pull requests")
+
+    async def comment_on_pull_request(
+        self, repo_ref: str | None, number: int, text: str  # noqa: ARG002 - interface signature
+    ) -> None:
         raise GitError("this provider does not support pull requests")
 
     async def sync_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:  # noqa: ARG002 - interface signature
@@ -1219,6 +1229,11 @@ class GitHubRepoProvider:
     async def close_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
         ref = self._ref(repo_ref)
         return await self.github.close_pull_request(ref, number)
+
+    async def comment_on_pull_request(
+        self, repo_ref: str | None, number: int, text: str
+    ) -> None:
+        await self.github.comment_on_pull_request(self._ref(repo_ref), number, text)
 
     async def sync_pull_request(self, repo_ref: str | None, number: int) -> PullRequest:
         ref = self._ref(repo_ref)

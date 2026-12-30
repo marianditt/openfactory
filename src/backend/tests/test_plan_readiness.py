@@ -141,8 +141,9 @@ async def _proceed(store: Store, runner: GraphRunner, run_id: str):
     return pending[0] if pending else None
 
 
-async def _answer(store, runner, run_id: str, interrupt, response: str):
-    await store.answer_interrupt(run_id, interrupt.id, response)
+async def _answer(store, runner, run_id: str, interrupt, *answer: str):
+    """Give the choice or text, and optionally a remark beside it."""
+    await store.answer_interrupt(run_id, interrupt.id, *answer)
     return await _proceed(store, runner, run_id)
 
 
@@ -342,6 +343,42 @@ async def test_only_the_file_choice_files_and_refining_returns_to_the_planner(
 
     assert await _answer(store, runner, run.id, again, "File the issues") is None
     assert len(FakeIssueTracker.filed) == 2
+
+
+async def test_a_remark_with_keep_refining_is_the_feedback(settings, store, checkpointer) -> None:
+    planner = RecordingPlanner(settings)
+    reviewer = PlanReviewer(settings)
+    runner = _runner(settings, store, checkpointer, planner, reviewer)
+    run = await new_plan_run(store)
+    confirm = await _proceed(store, runner, run.id)
+
+    again = await _answer(
+        store, runner, run.id, confirm, "Keep refining", "Split the second step"
+    )
+
+    assert again.kind is InterruptKind.PLAN_CONFIRM, "it asked for the feedback again"
+    assert planner.answers[-1] == (
+        "The human reviewed the proposed plan and said: Split the second step"
+    )
+    # Filing without a remark does not repeat the one that was feedback.
+    await _answer(store, runner, run.id, again, "File the issues")
+    assert not any("## Remark" in issue["body"] for issue in FakeIssueTracker.filed)
+
+
+async def test_a_remark_with_the_confirmation_is_on_every_issue(
+    settings, store, checkpointer
+) -> None:
+    runner = _runner(
+        settings, store, checkpointer, RecordingPlanner(settings), PlanReviewer(settings)
+    )
+    run = await new_plan_run(store)
+    confirm = await _proceed(store, runner, run.id)
+
+    await _answer(store, runner, run.id, confirm, "File the issues", "Use the *short* names")
+
+    assert len(FakeIssueTracker.filed) == 2
+    for issue in FakeIssueTracker.filed:
+        assert _section(issue["body"], "Remark").strip().endswith("Use the *short* names")
 
 
 # ── the issue body ──────────────────────────────────────────────────────────

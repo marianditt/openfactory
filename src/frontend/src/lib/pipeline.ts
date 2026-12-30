@@ -134,12 +134,12 @@ const IMPLEMENT: PipelineSpec = {
     {
       id: "pr_review",
       label: "Your review",
-      hint: "you approve, reject, or leave it open",
+      hint: "you approve or reject",
     },
     {
       id: "merge",
       label: "Merge",
-      hint: "merged, closed, or left open — per your review",
+      hint: "merged or closed, as you decided",
     },
     { id: "done", label: "Done", hint: "run complete" },
   ],
@@ -543,6 +543,13 @@ const PLAN: PipelineSpec = {
       condition: "keep refining",
       labeled: true,
     },
+    {
+      id: "confirm-interview",
+      from: "confirm",
+      to: "interview",
+      kind: "curve",
+      condition: "keep refining, with a remark",
+    },
   ],
 };
 
@@ -624,7 +631,7 @@ const WAITING_TARGETS = new Map<string, { id: string; meta: string }>([
   ["clarify", { id: "clarify", meta: "waiting for your answer" }],
   ["agent_question", { id: "clarify", meta: "waiting for your answer" }],
   ["blocked", { id: "clarify", meta: "waiting for an AI account" }],
-  ["pr_review", { id: "pr_review", meta: "approve · reject · leave open" }],
+  ["pr_review", { id: "pr_review", meta: "approve · reject" }],
   ["escalation", { id: "escalation", meta: "waiting for your decision" }],
   ["plan_confirm", { id: "confirm", meta: "file the issues or refine" }],
 ]);

@@ -1711,12 +1711,11 @@ async def test_an_escalation_note_reaches_the_orchestrator(
     gate = FakeGate(settings, fail_times=99)
     note = "Delegate this fix to the tester; the source is already right."
 
-    # Two failures reach the bound; the decision offers the note field.
+    # Two failures reach the bound; the human decides.
     async with _paused(
         settings, agent, "Carry a note", orchestrator=orchestrator, gate=gate
     ) as (store, runner, run):
         pending = await _escalation(store, run.id)
-        assert pending.payload.get("prompt") is True
 
         # The human continues, with a note.
         answered = await store.answer_interrupt(
@@ -3215,7 +3214,6 @@ async def test_a_protocol_breach_escalation_continue_is_surgical(
         settings, agent, implementation_reviewer=implementation_reviewer
     ) as (store, runner, run):
         pending = await _escalation(store, run.id, "protocol_breach")
-        assert pending.payload.get("prompt") is True
         values = await _state(runner, run.id)
         assert values.get("protocol_breach") is not None
         assert values.get("attempts", 0) == 0

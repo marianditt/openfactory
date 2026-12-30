@@ -279,7 +279,7 @@ Answer a pending interrupt. Re-queues the run for resume.
 Request:
 ```jsonc
 { "response": "Yes — add tests too." }
-// An escalation may also carry the human's optional note:
+// A decision may also carry the human's remark:
 { "response": "Continue", "prompt": "Delegate the fix to the tester." }
 ```
 Response: `200` + updated `Interrupt`. `409` if not pending.
@@ -292,11 +292,11 @@ Decision interrupts (`pr_review`, `escalation`, `plan_confirm`, `blocked`) take 
 `choices`** (exactly, e.g. `"Reject and close"`, the escalation's `"Continue"` /
 `"Cancel"` (`"Try again"` / `"Cancel"` when its `origin` is `unavailable`), or the plan confirm's `"File the issues"` /
 `"Keep refining"`); anything else is refused with `409` and the interrupt stays pending.
-Free text is never parsed into a merge, close, fail, or file action. The one
-optional companion is `prompt` — the note an `escalation` may carry beside its
-choice (other kinds refuse it with `409`): recorded on the interrupt and
-delivered to the orchestrator's next round when the choice is `Continue`, as the
-human's guidance for how the relay should proceed.
+Free text is never parsed into a merge, close, fail, or file action. Every decision takes
+`prompt`, the human's optional remark, beside its choice, also when quality exceptions are granted.
+It is saved on the interrupt, is `remark` in the event `interrupt.answered`, and
+[always reaches someone](architecture.md#6-human-in-the-loop-protocol). Beside the answer to a
+question it is appended to that answer.
 
 ### `GET /api/runs/{run_id}/diff`
 Unified diff + changed file list for the run's workspace, computed from `base_sha` to the run's
@@ -365,7 +365,7 @@ file does not exist.
 Reject the run's pull request: close it without merging. While a `pr_review` interrupt is
 pending, rejection is the review decision — the interrupt is answered with
 `Reject and close` and the graph closes the PR when the run resumes. Otherwise the PR is
-closed directly (e.g. a run that ended with the PR left open). Response: `200` + `Run`.
+closed directly (e.g. a run that failed after it opened the PR). Response: `200` + `Run`.
 `404` unknown run; `409` no PR, already merged, or no pull-request support; `502` if GitHub
 rejects the call.
 

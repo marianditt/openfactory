@@ -8,8 +8,8 @@ whose decision could not satisfy its closed result protocol — carrying that
 loop's failure feedback. That is deliberately nothing like a clarify's routing:
 an escalation parks the whole run on one decision, never one role's session.
 The answer is one of the listed choices (buttons in the cockpit; the respond
-API refuses anything else), optionally beside a free-text note — the human's
-guidance, delivered to the next round when the choice is Continue.
+API refuses anything else), optionally beside a remark, which reaches the next
+agent that decides something.
 
 Continue behaves as if the human were not in the loop: every counter — the
 shared attempts and the per-role delegate rounds — resets and `orchestrator`
@@ -43,6 +43,7 @@ from ..models import (
     ProtocolBreach,
     ViewViolation,
 )
+from .nodes import joined_remarks
 from .state import RunState
 
 # How much of a report an event or a question carries.
@@ -68,8 +69,6 @@ def escalation_payload(state: RunState, case: EscalationCase) -> dict:
         "kind": "escalation",
         "choices": list(GATE_CHOICES),
         "destructive": list(GATE_DESTRUCTIVE),
-        # The escalation alone may carry the human's optional note.
-        "prompt": True,
         "title": case.title,
         "question": case.question,
         **case.overrides,
@@ -83,22 +82,33 @@ def escalation_payload(state: RunState, case: EscalationCase) -> dict:
 def continue_updates(
     state: RunState, origin: EscalationOrigin, answer: object, note: str | None
 ) -> RunState:
-    """The state changes of a Continue (or Retry) answer."""
+    """The state changes of a Continue (or Retry) answer.
+
+    The gates may run again before any agent does, so the remark waits in
+    `answer`, beside one from an earlier decision that no agent has read yet.
+    """
+    return {
+        "answer": joined_remarks(state.get("answer"), note),
+        **_after_continue(state, origin, answer),
+    }
+
+
+def _after_continue(state: RunState, origin: EscalationOrigin, answer: object) -> RunState:
     if origin is EscalationOrigin.PROTOCOL_BREACH:
         # Surgical: return to the role whose decision breached the contract,
-        # with the human's optional note in `<latest_answer>`. Nothing is
-        # counted and no decision is synthesized.
+        # with the human's remark. Nothing is counted and no decision is
+        # synthesized.
         breach = state.get("protocol_breach")
         assert breach is not None
-        return {"protocol_breach": None, "escalation_return": breach.role, "answer": note}
+        return {"protocol_breach": None, "escalation_return": breach.role}
     if origin is EscalationOrigin.CONFLICT_IGNORED:
         # Surgical: only the violation flag clears (the conflict stays for
         # the orchestrator to delegate).
-        return {"conflict_ignored": False, "escalation_return": None, "answer": note}
+        return {"conflict_ignored": False, "escalation_return": None}
     if origin is EscalationOrigin.VIEW_VIOLATION:
         # Surgical: the offending files stay in the workspace for the
         # orchestrator to direct away, and nothing is counted.
-        return {"view_violation": None, "escalation_return": None, "answer": note}
+        return {"view_violation": None, "escalation_return": None}
     if origin is EscalationOrigin.QUALITY and isinstance(answer, dict) and answer.get("granted"):
         # The human excepted findings: run the gates again, with no agent
         # round and the attempts as they were.
@@ -124,7 +134,6 @@ def continue_updates(
         "tester_rounds": 0,
         "implementer_rounds": 0,
         "escalation_return": None,
-        "answer": note,
     }
 
 
@@ -305,8 +314,7 @@ def _unavailable_case(report: GateRound, detail: str) -> EscalationCase:
             f"{detail}"
         ),
         cancel_detail=f"the checks could not start:\n{detail}",
-        # Only agents could read a note, and trying again asks none.
-        overrides={"choices": [GATE_RETRY, GATE_CANCEL], "prompt": False},
+        overrides={"choices": [GATE_RETRY, GATE_CANCEL]},
     )
 
 

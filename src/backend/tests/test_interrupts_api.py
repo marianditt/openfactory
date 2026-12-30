@@ -4,6 +4,8 @@ choices only, while agent questions keep free text.
 
 from __future__ import annotations
 
+import pytest
+
 from openfactory.automation.graph import PR_REVIEW_CHOICES
 from openfactory.models import (
     InterruptKind,
@@ -22,7 +24,7 @@ async def given_a_review_and_a_question(store: Store, run_id: str) -> tuple[str,
         run_id,
         InterruptKind.PR_REVIEW,
         "Review pull request #9",
-        body="Approve, reject, or leave open.",
+        body="Approve or reject.",
         payload={
             "choices": list(PR_REVIEW_CHOICES),
             "destructive": ["Reject and close"],
@@ -83,14 +85,14 @@ async def test_a_decision_interrupt_refuses_free_text(
     # when the exact choice answers it instead
     accepted = await api_client.post(
         f"/api/runs/{run.id}/interrupts/{review_id}/respond",
-        json={"response": "Leave open"},
+        json={"response": "Reject and close"},
     )
 
     # then it is recorded on the interrupt
     assert accepted.status_code == 200
     answered = await store.get_interrupt(review_id)
     assert answered is not None
-    assert answered.response == "Leave open"
+    assert answered.response == "Reject and close"
 
     # and agent questions keep free text
     free = await api_client.post(
@@ -123,52 +125,52 @@ async def test_a_clarify_keeps_free_text(api_stack, api_client) -> None:
     assert clarify.response == "Target the demo module."
 
 
-async def test_an_escalation_accepts_a_note_beside_the_choice(
-    api_stack, api_client
+@pytest.mark.parametrize(
+    ("kind", "choices"),
+    [
+        (InterruptKind.ESCALATION, ["Continue", "Cancel"]),
+        (InterruptKind.ESCALATION, ["Try again", "Cancel"]),
+        (InterruptKind.BLOCKED, ["Continue", "Cancel"]),
+        (InterruptKind.PLAN_CONFIRM, ["File the issues", "Keep refining"]),
+        (InterruptKind.PR_REVIEW, PR_REVIEW_CHOICES),
+    ],
+)
+async def test_every_decision_takes_a_remark_beside_its_choice(
+    api_stack, api_client, kind: InterruptKind, choices: list[str]
 ) -> None:
-    """The escalation alone may carry the human's optional note.
-
-    The note is recorded beside the exact choice and delivered to the
-    orchestrator's next round on Continue. No other decision kind accepts
-    one — a PR review's answer must stay a pure action — and the note
-    never substitutes for the choice itself.
-    """
+    """The remark is saved and logged; it never replaces the choice."""
     store = api_stack.store
     run = await store.create_run(RunCreate(task="Add pagination"))
-    review_id, _ = await given_a_review_and_a_question(store, run.id)
-    escalation = await store.create_interrupt(
-        run.id,
-        InterruptKind.ESCALATION,
-        "QA gate keeps failing",
-        body="The agent did not make the checks gate pass 2 attempt(s).",
-        payload={"choices": ["Continue", "Cancel"], "prompt": True},
+    for choice in choices:
+        decision = await store.create_interrupt(
+            run.id, kind, "Decide", body="What now?", payload={"choices": choices}
+        )
+        url = f"/api/runs/{run.id}/interrupts/{decision.id}/respond"
+        refused = await api_client.post(url, json={"response": "go", "prompt": "Mind the names"})
+        assert refused.status_code == 409
+        assert "defined choices" in refused.json()["detail"]
+
+        accepted = await api_client.post(
+            url, json={"response": choice, "prompt": "  Mind the names "}
+        )
+        assert accepted.status_code == 200
+        answered = await store.get_interrupt(decision.id)
+        assert (answered.response, answered.prompt) == (choice, "Mind the names")
+        logged = (await store.list_events(run.id))[-1]
+        assert logged.type == "interrupt.answered"
+        assert logged.data["response"] == choice
+        assert logged.data["remark"] == "Mind the names"
+
+
+async def test_a_remark_beside_a_free_text_answer_is_part_of_it(api_stack, api_client) -> None:
+    store = api_stack.store
+    run = await store.create_run(RunCreate(task="Add pagination"))
+    clarify_id = await given_a_pending_clarify(store, run.id)
+
+    await api_client.post(
+        f"/api/runs/{run.id}/interrupts/{clarify_id}/respond",
+        json={"response": "The demo module.", "prompt": "Keep it small."},
     )
 
-    # A note without a valid choice is still refused: the choice is the
-    # action, the note only guides the orchestrator.
-    refused = await api_client.post(
-        f"/api/runs/{run.id}/interrupts/{escalation.id}/respond",
-        json={"response": "just keep going", "prompt": "Fix the lint first"},
-    )
-    assert refused.status_code == 409
-    assert "defined choices" in refused.json()["detail"]
-
-    # The escalation accepts the note beside the exact choice.
-    accepted = await api_client.post(
-        f"/api/runs/{run.id}/interrupts/{escalation.id}/respond",
-        json={"response": "Continue", "prompt": "Delegate the fix to the tester."},
-    )
-    assert accepted.status_code == 200
-    answered = await store.get_interrupt(escalation.id)
-    assert answered is not None
-    assert answered.status is InterruptStatus.ANSWERED
-    assert answered.response == "Continue"
-    assert answered.prompt == "Delegate the fix to the tester."
-
-    # No other decision kind accepts one: the PR review refuses the note.
-    refused_note = await api_client.post(
-        f"/api/runs/{run.id}/interrupts/{review_id}/respond",
-        json={"response": "Leave open", "prompt": "and check the diff"},
-    )
-    assert refused_note.status_code == 409
-    assert "Only an escalation" in refused_note.json()["detail"]
+    clarify = await store.get_interrupt(clarify_id)
+    assert (clarify.response, clarify.prompt) == ("The demo module.\n\nKeep it small.", None)

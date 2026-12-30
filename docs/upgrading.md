@@ -38,6 +38,10 @@ the diagnostics entry `backend.upgrade_cleanup`.
 The tester and the implementer now ask the orchestrator instead of you. See
 [ADR 0045](adr/0045-delegates-ask-the-orchestrator.md).
 
+Every decision now takes a remark, also the pull request review, where it becomes a comment on
+GitHub. **Leave open** is gone: approve or reject the pull request, or let the run wait. See
+[ADR 0046](adr/0046-every-decision-takes-a-remark.md).
+
 **What you do**
 
 - Finish or cancel running work before you upgrade.

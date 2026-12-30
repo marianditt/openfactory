@@ -105,8 +105,13 @@ def _nested(markdown: str) -> str:
     return "\n".join(lines)
 
 
-def issue_body(proposal: PlanProposal, step: int, item: PlanItem) -> str:
-    """The tracker body of the issue that delivers `step` (1-based) of the plan."""
+def issue_body(
+    proposal: PlanProposal, step: int, item: PlanItem, remark: str | None = None
+) -> str:
+    """The tracker body of the issue that delivers `step` (1-based) of the plan.
+
+    `remark` is what the human added when confirming the plan.
+    """
     contribution = parse_contribution(item.contribution)
     others = [
         other.title.strip()
@@ -125,6 +130,13 @@ def issue_body(proposal: PlanProposal, step: int, item: PlanItem) -> str:
         parts.append(_nested(contribution.scope))
     parts.append("Acceptance criteria:")
     parts.append(_nested(contribution.criteria) if contribution.criteria else "None stated.")
+    if remark:
+        parts.append("## Remark")
+        parts.append(
+            "The human added this when confirming the plan. Where it differs from the "
+            "rest of this issue, it wins."
+        )
+        parts.append(_nested(remark))
     parts.append("## Out of scope")
     if others:
         parts.append(

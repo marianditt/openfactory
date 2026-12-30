@@ -625,23 +625,24 @@ class Store:
 
     async def grant_quality_exceptions(
         self,
-        run_id: str,
-        interrupt_id: str,
+        escalation: Interrupt,
         repo: str,
         items: list[QualityExceptionCreate],
+        prompt: str | None = None,
     ) -> Interrupt | None:
         """Answer a pending escalation with Continue and store its grant, all or none."""
         async with self._write_lock, connect(self.db_path) as conn:
             cursor = await conn.execute(
-                "UPDATE interrupts SET status = ?, response = ?, answered_at = ?, "
+                "UPDATE interrupts SET status = ?, response = ?, prompt = ?, answered_at = ?, "
                 "payload = json_set(payload, '$.granted', json('true')) "
                 "WHERE id = ? AND run_id = ? AND status = ?",
                 (
                     InterruptStatus.ANSWERED.value,
                     GATE_CONTINUE,
+                    prompt,
                     _iso(utcnow()),
-                    interrupt_id,
-                    run_id,
+                    escalation.id,
+                    escalation.run_id,
                     InterruptStatus.PENDING.value,
                 ),
             )
@@ -649,8 +650,8 @@ class Store:
                 raise ValueError("interrupt is not pending")
             await _insert_exceptions(conn, repo, items)
             await conn.commit()
-        await self.requeue_for_resume(run_id, interrupt_id)
-        return await self.get_interrupt(interrupt_id)
+        await self.requeue_for_resume(escalation.run_id, escalation.id)
+        return await self.get_interrupt(escalation.id)
 
     # ── process diagnostics ─────────────────────────────────────────────────
     # Factory-wide and best effort: callers must never let a telemetry write
@@ -785,9 +786,8 @@ class Store:
                 return None
             if row["status"] != InterruptStatus.PENDING.value:
                 raise ValueError("interrupt is not pending")
-            # The optional note rides beside the choice (escalations only —
-            # the respond route enforces the kind); a database without the
-            # column yet simply keeps None.
+            # The optional remark rides beside the choice; a database without
+            # the column yet simply keeps None.
             if "prompt" in row.keys():
                 await conn.execute(
                     "UPDATE interrupts SET status = ?, response = ?, prompt = ?, "

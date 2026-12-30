@@ -35,14 +35,12 @@ logger = logging.getLogger(__name__)
 
 def _resume_value(interrupt: Interrupt) -> str | dict:
     """What the paused node receives for the human's answer."""
-    if interrupt.kind is InterruptKind.ESCALATION:
-        # The escalation node unpacks what rides beside the choice: a grant of
-        # quality exceptions, or a note for the orchestrator's next round.
-        if interrupt.payload.get("granted"):
-            return {"choice": interrupt.response, "granted": True}
-        if interrupt.prompt:
-            return {"choice": interrupt.response, "prompt": interrupt.prompt}
-    return interrupt.response
+    beside: dict = {}
+    if interrupt.payload.get("granted"):
+        beside["granted"] = True
+    if interrupt.prompt:
+        beside["prompt"] = interrupt.prompt
+    return {"choice": interrupt.response, **beside} if beside else interrupt.response
 
 
 def _thread(run_id: str) -> dict:

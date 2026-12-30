@@ -430,10 +430,7 @@ class Interrupt(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
     status: InterruptStatus = InterruptStatus.PENDING
     response: str | None = None
-    # The optional note the human attached to an escalation decision. It is
-    # delivered to the orchestrator's next round when the choice is
-    # Continue — the human's guidance for how the relay should proceed —
-    # and recorded (unused) on Cancel. No other interrupt kind carries one.
+    # The remark the human added beside a decision's choice, if any.
     prompt: str | None = None
     created_at: datetime
     answered_at: datetime | None = None
@@ -502,9 +499,10 @@ class InterruptResponse(BaseModel):
     """One answer to an interrupt.
 
     `response` is the answer itself: free text for the question kinds, one
-    of the listed choices for the decision kinds. `prompt` is the optional
-    note an escalation may carry beside its choice — accepted only for
-    `escalation` interrupts, delivered to the orchestrator on Continue.
+    of the listed choices for the decision kinds. `prompt` is the human's
+    optional remark beside it. It never changes what the choice does, and
+    always reaches someone: the next agent that decides something, the filed
+    issues, or the pull request.
     """
 
     response: str = Field(min_length=1, max_length=20_000)

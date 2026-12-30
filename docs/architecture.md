@@ -271,8 +271,8 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       `escalation` node — a real phase with its own events — raises an interrupt carrying the loop's `origin` —
       `checks`, `quality`, `tests`, `implementation_reviewer`, `conflicts`, `delegates`, `conflict_ignored`,
       `view_violation`, or `protocol_breach` — and that loop's failure feedback,
-      offering **Continue** or **Cancel**, optionally beside the human's free-text note (recorded
-      on the interrupt, delivered to the next round on Continue). Every automatic loop-back counts: a failed gate,
+      offering **Continue** or **Cancel**, optionally beside the human's remark (see
+      [section 6](#6-human-in-the-loop-protocol)). Every automatic loop-back counts: a failed gate,
       an implementation reviewer rejection, or a stopped rebase; a clarifying question never does. The relay
       itself is bounded the same way: each completed tester / implementer round increments its
       role's counter, and more calls to either delegate than the bound without a commit
@@ -450,27 +450,34 @@ All human input is an interrupt with a `kind`:
 | --- | --- | --- | --- |
 | `clarify` | the orchestrator or the implementation reviewer, via the `clarify` node | question, `agent` (who asked), `return_to` (the asking role's node) | free-text answer, returned to the asking agent's own session |
 | `agent_question` | the planner (plan workflow's interview) | question text | free-text answer (consumed by the agent) |
-| `escalation` | the implement workflow's `escalation` node | the failing loop's `origin` (`checks`, `tests`, `unavailable`, `implementation_reviewer`, `conflicts`, `delegates`, `conflict_ignored`, `view_violation`, or `protocol_breach`) with its failure feedback, and the optional-note flag | choice buttons + optional note (none for `unavailable`) |
-| `plan_confirm` | the plan workflow's `confirm` node | the proposed plan, rendered as the question | choice buttons only |
-| `blocked` | any agent whose models are all at their limit, or whose account needs a sign-in | `agent`, `retry_at` (the earliest reset, or null) | continue / cancel buttons, the reset time, a link to AI accounts |
-| `pr_review` | the `pr_review` node | PR link/number, summary, branch + choices | approve+merge / reject+close / leave open buttons |
+| `escalation` | the implement workflow's `escalation` node | the failing loop's `origin` (`checks`, `tests`, `unavailable`, `implementation_reviewer`, `conflicts`, `delegates`, `conflict_ignored`, `view_violation`, or `protocol_breach`) with its failure feedback | choice buttons + remark |
+| `plan_confirm` | the plan workflow's `confirm` node | the proposed plan, rendered as the question | choice buttons + remark |
+| `blocked` | any agent whose models are all at their limit, or whose account needs a sign-in | `agent`, `retry_at` (the earliest reset, or null) | continue / cancel buttons + remark, the reset time, a link to AI accounts |
+| `pr_review` | the `pr_review` node | PR link/number, summary, branch + choices | approve+merge / reject+close buttons + remark |
 
 Deterministic actions are answered **only** with the interrupt's defined `choices` — rendered as
 buttons in the cockpit and enforced by the respond API, which refuses any other answer. The graph
-compares choices by equality; an unrecognized value takes the non-destructive branch (leave the
-PR open, continue at escalation) rather than parsing prose into a merge, close, or cancel. Free text is
-reserved for the question kinds — `clarify` and `agent_question` — where the answer is consumed by
-the asking agent and never matched into an action.
+compares choices by equality; an unrecognized value never merges, closes, or cancels anything: a
+pull request stays untouched and the run fails, and an escalation continues. A question —
+`clarify` or `agent_question` — is answered with free text, which only the asking agent reads.
+
+Every decision takes an optional **remark** beside its choice (ADR 0046). It never changes what the
+choice does, is saved on the interrupt, and is shown in the run's log. Where it goes:
+
+| Decision | The remark |
+| --- | --- |
+| `escalation`, `blocked`: go on | waits for the next orchestrator, planner, or reviewer round, also when the gates run first. The tester and the implementer get it only through the orchestrator's brief. The implementation reviewer reads all of them |
+| `plan_confirm`: File the issues | is added to every filed issue, as the section **Remark** |
+| `plan_confirm`: Keep refining | is the feedback for the planner, so nothing more is asked |
+| `pr_review` | is posted as a comment on the pull request before it is merged or closed. If GitHub refuses the comment, the log says so and the decision still counts |
+| Cancel | is kept with the run |
 
 The escalation decision is the one place the implement workflow hands the loop to the human.
 Failed gates, implementation reviewer rejections, and stopped rebases all spend one attempt on the same counter;
 when it reaches `OPENFACTORY_ATTEMPTS` (default 5), the `escalation` node raises an `escalation`
 whose payload names the loop's `origin` — `checks`, `tests`, `implementation_reviewer`, `conflicts`,
 `delegates`, `conflict_ignored`, `view_violation`, or `protocol_breach` — and offers **Continue**
-or **Cancel** (Cancel is the destructive choice), optionally beside the human's free-text note:
-the note is recorded on the interrupt and delivered to the next round when the choice is
-Continue — the human's guidance for how the role should proceed, never a substitute for the
-choice itself. A clarify never counts.
+or **Cancel** (Cancel is the destructive choice). A clarify never counts.
 Checks that Docker cannot run raise the same decision with the origin `unavailable`, at once and
 uncounted, with the choices **Try again** and **Cancel** (see [agents.md](agents.md#the-checks-gate)).
 The relay carries its own bound on the same threshold: each delegate role counts
@@ -484,7 +491,7 @@ A delegate whose derived changes cross its role view is never accepted either: t
 violation escalates at once with origin `view_violation`, uncounted, with the same surgical
 Continue. A role whose decision still fails its closed contract after one in-session
 correction escalates with origin `protocol_breach`, also uncounted, and its Continue returns
-to that role with the human's note.
+to that role with the human's remark.
 Continue behaves as if the human
 were not in the loop: every counter resets and the relay re-runs, then the amended commit moves
 through rebase → checks → tests → implementation_reviewer again — the same cycle with the same rules, so

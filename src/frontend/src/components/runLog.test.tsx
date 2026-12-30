@@ -245,6 +245,10 @@ function statusTitleTests() {
   });
 
   it("titles an answer with the response", () => {
+    const [decided] = build([
+      anEvent("interrupt.answered", "Approve and merge", { response: "Approve and merge", remark: "Watch the names." }),
+    ]);
+    expect(decided.details).toMatchObject([{ label: "remark", content: "Watch the names." }]);
     expect(titles([anEvent("interrupt.answered", "Yes, add a test")])).toEqual([
       "Answer: Yes, add a test",
     ]);

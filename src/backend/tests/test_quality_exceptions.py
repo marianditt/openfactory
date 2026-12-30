@@ -538,7 +538,7 @@ class _Escalated:
     async def start(self) -> None:
         self.run_id = (await _start(self.stack, self.runner, ALPHA)).id
 
-    async def grant(self, files: list[str], reason: str):
+    async def grant(self, files: list[str], reason: str, remark: str | None = None):
         item = await _pending(self.stack, self.run_id)
         selected = [
             {key: finding[key] for key in ("rule", "file", "fingerprint")}
@@ -550,6 +550,7 @@ class _Escalated:
             f"/api/runs/{self.run_id}/interrupts/{item.id}/respond",
             json={
                 "response": "Continue",
+                "prompt": remark,
                 "exceptions": {"findings": selected, "reason": reason, "expires_on": None},
             },
         )
@@ -600,6 +601,27 @@ async def test_granting_only_the_selected_finding_keeps_the_other(escalated) -> 
     assert "first_offender" not in report
     assert len(await _listed(escalated.client)) == 1
     assert await escalated.attempts() <= attempts
+
+
+async def test_a_remark_beside_a_grant_waits_for_the_orchestrator(escalated) -> None:
+    """The gate runs again first; what the human says next is added to it."""
+    response = await escalated.grant(["src/first.py"], REASON, "Split it next time.")
+    assert response.status_code == 200, response.text
+    assert response.json()["prompt"] == "Split it next time."
+    heard = len(escalated.orchestrator.sent_answers)
+    await _execute_next(escalated.stack, escalated.runner)
+    assert len(escalated.orchestrator.sent_answers) == heard
+
+    item = await _pending(escalated.stack, escalated.run_id)
+    await escalated.stack.store.answer_interrupt(
+        escalated.run_id, item.id, "Continue", prompt="Start with the second."
+    )
+    await _execute_next(escalated.stack, escalated.runner)
+
+    assert (
+        escalated.orchestrator.sent_answers[heard]
+        == "Split it next time.\n\nStart with the second."
+    )
 
 
 @pytest.mark.parametrize("reason", ["", "   "])

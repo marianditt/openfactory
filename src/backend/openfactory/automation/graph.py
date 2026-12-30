@@ -158,8 +158,8 @@ from ..agents.base import (
 from ..agents.dossier import append_outbox_facts
 from ..checks import PRECOMMIT, PREPUSH, SETUP, GateOutcome, GateRunner
 from ..config import Settings
-from ..connectors.github import issue_number
-from ..connectors.repos import RebaseResult, RepoProvider, get_repo_provider
+from ..connectors.github import GitHubError, issue_number
+from ..connectors.repos import GitError, RebaseResult, RepoProvider, get_repo_provider
 from ..events import EventRecorder
 from ..gate_reports import count_problems, save_round
 from ..languages import project_checks, unknown_apps
@@ -184,7 +184,14 @@ from ..views import (
     role_view,
 )
 from .escalation import continue_updates, escalation_case, escalation_payload
-from .nodes import RunCancelled, finish_prepare, guarded, prepare_workspace
+from .nodes import (
+    RunCancelled,
+    choice_and_remark,
+    finish_prepare,
+    guarded,
+    joined_remarks,
+    prepare_workspace,
+)
 from .state import RunState
 
 # Choices offered by the `pr_review` interrupt. Decisions are deterministic
@@ -193,8 +200,7 @@ from .state import RunState
 # compares them by equality; free text is never parsed into an action.
 PR_REVIEW_APPROVE = "Approve and merge"
 PR_REVIEW_REJECT = "Reject and close"
-PR_REVIEW_LEAVE_OPEN = "Leave open"
-PR_REVIEW_CHOICES = [PR_REVIEW_APPROVE, PR_REVIEW_REJECT, PR_REVIEW_LEAVE_OPEN]
+PR_REVIEW_CHOICES = [PR_REVIEW_APPROVE, PR_REVIEW_REJECT]
 
 # Which listed choices perform a destructive action. The cockpit styles
 # exactly these as danger buttons — it never guesses from the label text.
@@ -326,7 +332,7 @@ async def send_validated_round(
             "the human one focused question with a valid question line."
         )
         # The correction rides the next inbox as its own section — never
-        # in the human's voice — while a human note riding in the answer
+        # in the human's voice — while a human remark riding in the answer
         # (a surgical Continue) stays beside it, never replaced.
         retried = await runner.send(
             request=request.model_copy(update={"correction": correction}), emit=emit_fn
@@ -377,14 +383,16 @@ async def _log_layout(emit, run_id: str, layout) -> None:
     )
 
 
-# What an orchestrator round that routes nowhere leaves in state.
-_UNROUTED: RunState = {
-    "answer": None,
+# What a delegate's round leaves in state. `answer` is not its to read: what the
+# human said waits there for the orchestrator.
+_DELIVERED: RunState = {
     "question": None,
     "question_agent": None,
     "delegate": None,
     "brief": None,
 }
+# What an orchestrator round that routes nowhere leaves in state.
+_UNROUTED: RunState = {"answer": None, **_DELIVERED}
 
 
 def _judge_routing(state: RunState) -> Callable[[AgentDone], object]:
@@ -516,7 +524,7 @@ async def _refuse_outside_view(
         {"phase": str(role), "status": "view_violation", "offenders": offenders},
     )
     return {
-        **_UNROUTED,
+        **_DELIVERED,
         "view_violation": ViewViolation(
             role=str(role), offenders=offenders, bounds=list(bounds)
         ),
@@ -560,7 +568,7 @@ async def _delegate_asked(
     asked = DelegateQuestion(
         role=result.agent, question=result.question, changed_files=changed
     )
-    return {**_UNROUTED, "open_question": asked, **_counted(state, result.agent)}
+    return {**_DELIVERED, "open_question": asked, **_counted(state, result.agent)}
 
 
 async def _tests_ready(
@@ -578,7 +586,7 @@ async def _tests_ready(
         },
     )
     summary = done.summary or "the tests are ready"
-    return {**_UNROUTED, **_delegate_report(state, AgentRole.TESTER, summary, changed)}
+    return {**_DELIVERED, **_delegate_report(state, AgentRole.TESTER, summary, changed)}
 
 
 async def _implemented(
@@ -590,7 +598,7 @@ async def _implemented(
     await emit(state["run_id"], "phase.finished", "Implementation ready", data)
     summary = done.summary or "the change is implemented"
     return {
-        **_UNROUTED,
+        **_DELIVERED,
         **_delegate_report(state, AgentRole.IMPLEMENTER, summary, changed),
         "summary": done.summary or state.get("summary") or "Change implemented",
     }
@@ -713,25 +721,28 @@ def _round_start(state: RunState, workspace: Path) -> dict[str, str]:
     return (blocked.baseline if blocked else None) or inventory(workspace)
 
 
-async def wait_until_unblocked(
-    store: Store, run_id: str, agent: str, reason: str, blocked: Blocked
-) -> RunState:
-    """Park the run until the user continues it; the round then repeats."""
+async def wait_until_unblocked(store: Store, state: RunState, blocked: Blocked) -> str | None:
+    """Park the run until the user continues it; the round then repeats.
+
+    Returns the remark the user added.
+    """
+    run_id = state["run_id"]
     decision = interrupt(
         {
             "kind": "blocked",
             "title": "Waiting for an AI account",
-            "question": reason,
-            "agent": agent,
+            "question": state["question"],
+            "agent": state["question_agent"],
             "retry_at": blocked.retry_at.isoformat() if blocked.retry_at else None,
             "choices": [GATE_CONTINUE, GATE_CANCEL],
             "destructive": [GATE_CANCEL],
         }
     )
-    if decision == GATE_CANCEL:
+    choice, remark = choice_and_remark(decision)
+    if choice == GATE_CANCEL:
         await store.request_cancel(run_id)
         raise RunCancelled("cancelled by user while waiting for an AI account")
-    return {"question": None}
+    return remark
 
 
 def _view_offenders(
@@ -748,23 +759,6 @@ def _view_offenders(
     offenders = [path for path in changed if view.owns(path) is None]
     bounds = view.include if role == AgentRole.TESTER else view.deny
     return offenders, bounds
-
-
-def _escalation_answer(answer: object) -> tuple[str, str | None]:
-    """The escalation's answer: its choice, and the optional note beside it.
-
-    The runner resumes with the bare choice string, or — when the human
-    attached a note for the orchestrator — a small dict carrying both.
-    Anything unrecognized keeps the non-destructive branch, exactly as
-    prose at the decision always has: free text is never parsed into a
-    cancel.
-    """
-    if isinstance(answer, dict):
-        choice = str(answer.get("choice") or "")
-        prompt = answer.get("prompt")
-        note = str(prompt).strip() if prompt is not None else ""
-        return choice, (note or None)
-    return str(answer), None
 
 
 def _pr_body(state: RunState) -> str:
@@ -793,14 +787,14 @@ def _pr_body(state: RunState) -> str:
 async def _human_answers(store: Store, run_id: str) -> list[HumanAnswer]:
     """Everything the human told this run's agents, oldest first.
 
-    That is every answered clarification and every note beside an escalation
-    decision: both can decide what the change has to do.
+    That is every answered clarification and every remark beside a
+    decision an agent works on after: both can decide what the change has to do.
     """
     answers = []
     for item in reversed(await store.list_interrupts(run_id, InterruptStatus.ANSWERED)):
         if item.kind is InterruptKind.CLARIFY:
             asker, answer = AgentRole(item.payload["agent"]).label, item.response
-        elif item.kind is InterruptKind.ESCALATION:
+        elif item.kind in (InterruptKind.ESCALATION, InterruptKind.BLOCKED):
             asker, answer = "factory", item.prompt
         else:
             continue
@@ -1005,7 +999,8 @@ class _Nodes:
         run_id = state["run_id"]
         asker = str(state.get("question_agent") or AgentRole.IMPLEMENTER)
         if blocked := state.get("blocked"):
-            return await wait_until_unblocked(self.store, run_id, asker, question, blocked)
+            remark = await wait_until_unblocked(self.store, state, blocked)
+            return {"question": None, "answer": joined_remarks(state.get("answer"), remark)}
         await self.emit(run_id, "phase.started", "Clarification needed", {"phase": "clarify"})
         answer = interrupt(
             {
@@ -1466,7 +1461,7 @@ class _Nodes:
             {"phase": "escalation", "origin": origin},
         )
         answer = interrupt(escalation_payload(state, case))
-        choice, human_prompt = _escalation_answer(answer)
+        choice, remark = choice_and_remark(answer)
         if choice == GATE_CANCEL:
             raise RunCancelled(
                 f"cancelled by user at the {origin} escalation: {case.cancel_detail}"
@@ -1479,10 +1474,9 @@ class _Nodes:
                 "phase": "escalation",
                 "decision": choice,
                 "origin": origin,
-                **({"prompt": True} if human_prompt else {}),
             },
         )
-        return continue_updates(state, case.origin, answer, human_prompt)
+        return continue_updates(state, case.origin, answer, remark)
 
     async def commit(self, state: RunState) -> RunState:
         """Commit the relay's work — the tester's and the implementer's files.
@@ -1598,7 +1592,7 @@ class _Nodes:
                 "title": f"Review pull request #{state['pr_number']}",
                 "question": (
                     f"PR #{state['pr_number']} is ready for review. Approve to merge "
-                    "it, reject to close it, or leave it open for changes."
+                    "it, or reject to close it."
                 ),
                 "pr_url": state.get("pr_url"),
                 "pr_number": state.get("pr_number"),
@@ -1612,20 +1606,42 @@ class _Nodes:
         await self.emit(
             run_id, "phase.finished", "Review received", {"phase": "pr_review"}
         )
-        return {"review_decision": str(answer)}
+        choice, remark = choice_and_remark(answer)
+        return {"review_decision": choice, "review_remark": remark}
 
     async def merge(self, state: RunState) -> RunState:
         number = state.get("pr_number")
         if not number:
             return {}
-        run_id = state["run_id"]
         provider = self.provider_for(state)
         decision = str(state.get("review_decision") or "")
+        if decision not in PR_REVIEW_CHOICES:
+            # Only a tampered or outdated run gets here: touch nothing.
+            raise RuntimeError(f"{decision!r} is no decision about a pull request")
+        # First, so that a refused merge does not lose the remark.
+        await self._post_remark(state, provider, number)
         if decision == PR_REVIEW_REJECT:
             return await self._close_pr(state, provider, number)
-        if decision != PR_REVIEW_APPROVE:
-            return await self._leave_pr_open(state, number)
+        return await self._merge_pr(state, provider, number)
 
+    async def _post_remark(self, state: RunState, provider: RepoProvider, number) -> None:
+        """The human's remark as a comment: no agent follows that could read it."""
+        remark = state.get("review_remark")
+        if not remark:
+            return
+        message, reason = f"Posted your remark on PR #{number}", None
+        try:
+            await provider.comment_on_pull_request(state.get("repo"), int(number), remark)
+        except (GitError, GitHubError) as exc:
+            # A missing comment does not hold up the decision.
+            message, reason = f"Could not post your remark on PR #{number}", str(exc)
+        data = {"stream": "system", "phase": "merge", "remark": remark}
+        if reason:
+            data["reason"] = reason
+        await self.emit(state["run_id"], "log", message, data)
+
+    async def _merge_pr(self, state: RunState, provider: RepoProvider, number) -> RunState:
+        run_id = state["run_id"]
         await self.emit(run_id, "phase.started", f"Merging PR #{number}", {"phase": "merge"})
         merged_sha = await provider.merge_pull_request(
             state.get("repo"), int(number), title=state["task"].splitlines()[0][:72]
@@ -1659,18 +1675,6 @@ class _Nodes:
             "pr_state": pr.state or "closed",
             "summary": f"{summary} (PR #{number} rejected and closed)",
         }
-
-    async def _leave_pr_open(self, state: RunState, number) -> RunState:
-        run_id = state["run_id"]
-        summary = state.get("summary") or "Change implemented"
-        await self.store.update_run(run_id, pr_state="open")
-        await self.emit(
-            run_id,
-            "phase.finished",
-            f"PR #{number} left open",
-            {"phase": "merge", "merged": False, "pr_number": number},
-        )
-        return {"summary": f"{summary} (PR #{number} left open)"}
 
     async def done(self, state: RunState) -> RunState:
         run_id = state["run_id"]

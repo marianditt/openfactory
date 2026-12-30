@@ -282,8 +282,8 @@ is reached, the `escalation` node pauses on an `escalation` interrupt whose payl
 the failing loop's `origin` — `checks`, `tests`, `unavailable`, `implementation_reviewer`, `conflicts`, `delegates`,
 `conflict_ignored`, `view_violation`, or `protocol_breach` — and offers
 **Continue** (resetting every counter and re-entering `orchestrator` with the same failure
-context) or **Cancel** (which ends the run as `cancelled`), optionally beside the human's
-free-text note: recorded on the interrupt and delivered to the next round on Continue. Rebase conflicts go to
+context) or **Cancel** (which ends the run as `cancelled`), optionally beside the
+human's remark for the next round. Rebase conflicts go to
 `orchestrator` like any other failure loop, so they can escalate too. The relay itself is
 bounded the same way: more calls to either delegate than the bound without a commit decision
 escalates with origin `delegates`. And a `commit` decision that ignores an unresolved
@@ -294,7 +294,7 @@ view escalates the same way, at once and uncounted, with origin `view_violation`
 Continue clears only the violation flag with the offending files still in place. A role
 that still cannot produce a valid decision after its in-session correction escalates with
 origin `protocol_breach`, also uncounted; its Continue clears only the breach flag and
-returns to that role (`orchestrator` or `implementation_reviewer`) with the human's note.
+returns to that role (`orchestrator` or `implementation_reviewer`) with the human's remark.
 
 ### The project's tools
 
