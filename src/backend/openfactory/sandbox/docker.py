@@ -473,12 +473,12 @@ class DockerSandbox:
                 "OpenFactory checkout to rebuild it."
             )
         logger.info("rebuilding sandbox image %s from %s", image, context)
-        arguments = [str(context)]
-        if role == "quality":
-            # Its Dockerfile copies the scanner out of the backend's sources.
-            sources = context.parent.parent / "src" / "backend"
-            arguments = ["-f", str(context / "Dockerfile"), str(sources)]
-        await self.build_image(image, arguments)
+        # Two images hold programs whose sources lie in the checkout. A context
+        # that the user configured elsewhere has everything it needs.
+        name = {"agent": "agent-tools", "quality": "backend"}.get(role)
+        sources = context.parent.parent / "src" / name if name else context
+        root = sources if sources.is_dir() else context
+        await self.build_image(image, ["-f", str(context / "Dockerfile"), str(root)])
 
     async def build_image(
         self, image: str, arguments: list[str], *, dockerfile: str | None = None

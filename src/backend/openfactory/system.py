@@ -251,7 +251,7 @@ def _installation() -> tuple[str, str, str]:
     if not image or not compose_file:
         raise UpgradeError(
             "stack upgrades need an installed OpenFactory release. In a source "
-            "checkout, rebuild with `openfactory up` (or make up) instead."
+            "checkout, rebuild with `openfactory up` instead."
         )
     docker = shutil.which("docker")
     if docker is None:

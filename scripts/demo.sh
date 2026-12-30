@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Dispatch a demo run against a locally running backend and follow it.
 #
-#   make demo
-#   OPENFACTORY_DEMO_ANSWER="Yes, add a test" make demo   # answer automatically
+#   ./scripts/demo.sh
+#   OPENFACTORY_DEMO_ANSWER="Yes, add a test" ./scripts/demo.sh   # answer automatically
 #
 set -euo pipefail
 

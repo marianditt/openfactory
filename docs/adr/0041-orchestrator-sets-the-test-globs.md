@@ -32,5 +32,5 @@ create a new app under `src/`, but nobody could register it, so the next run was
 - The change is part of the run's commit, and the human sees it in the pull request.
 - Moving tests takes three steps: add the new glob, move the files, remove the old glob.
 - The rules for globs exist in Go and in Python. Both test suites run the cases in
-  `docker/agent/tools/testdata/globs.json`.
+  `src/agent-tools/testdata/globs.json`.
 - A repository without `openfactory.yaml` still needs the human to add one.

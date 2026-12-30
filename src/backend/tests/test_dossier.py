@@ -306,8 +306,8 @@ def test_who_learns_about_tools_and_checks(tmp_path: Path) -> None:
             encoding="utf-8"
         )
 
-    assert "`make test`" in views[AgentRole.ORCHESTRATOR]
-    assert "`make test`" in views[AgentRole.TESTER]
+    assert "- unit (in `.`): `make test`" in views[AgentRole.ORCHESTRATOR]
+    assert "- unit (in `.`): `make test`" in views[AgentRole.TESTER]
     assert "- node 24\n- rust 1.90" in views[AgentRole.TESTER]
     assert "make test" not in views[AgentRole.IMPLEMENTER]
     assert "mise.test.toml" not in views[AgentRole.IMPLEMENTER]

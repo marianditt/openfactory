@@ -13,7 +13,6 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, Field, model_validator
 
-from .models import CheckSpec
 from .paths import (  # noqa: F401 - re-exported for callers of this module
     COMPOSE_NAME,
     COMPOSE_PATH,
@@ -96,18 +95,6 @@ class SandboxConfig(BaseModel):
         return upgraded
 
 
-class ChecksConfig(BaseModel):
-    """Static checks the gate container runs before committing and pushing.
-
-    `checks` are named commands with a stage; the human's entries override
-    auto-discovered ones by name. With nothing configured, no checks run.
-    """
-
-    auto: bool = False
-    attempts: int = Field(default=3, ge=1)
-    checks: list[CheckSpec] = Field(default_factory=list)
-
-
 class AgentConfig(BaseModel):
     """Subsettings for one agent the factory runs.
 
@@ -128,7 +115,6 @@ class Manifest(BaseModel):
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     repository: RepositoryConfig = Field(default_factory=RepositoryConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
-    checks: ChecksConfig = Field(default_factory=ChecksConfig)
     # One subsetting per agent. The implementer of the coding workflow, the
     # planner of the plan workflow, and the implement workflow's three relay
     # agents — the orchestrator, the tester, and the implementation reviewer — each keep

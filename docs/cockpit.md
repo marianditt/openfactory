@@ -41,10 +41,9 @@ banner lead to **Setup**, which opens one step after the other:
 The same parts make up the settings pages, so every step can be repeated at any time. While setup
 is incomplete, `POST /api/runs` returns guidance instead of creating a run.
 
-**Checks** belong to the repository. *Find checks* proposes the commands the repository defines
-itself; they can be edited, and an optional preparation command installs dependencies before them.
-The agents list the languages and tools a project needs in the project, so there is nothing to
-set up for them.
+There is nothing to set up for checks and tests: OpenFactory reads the project's own files.
+The agents list the languages and tools a project needs in the project, so there is
+nothing to set up for them either.
 
 Disconnecting, starting a run from an issue, and replacing your own model choices ask first.
 

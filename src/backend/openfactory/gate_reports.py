@@ -38,9 +38,17 @@ def _readable(output: str) -> str:
 
 
 def save_round(
-    workspace: Path, gate: str, steps: list[tuple[GateStep, str]], *, unavailable: bool = False
+    workspace: Path,
+    gate: str,
+    steps: list[tuple[GateStep, str]],
+    *,
+    unavailable: bool = False,
+    junit: dict[str, str] | None = None,
 ) -> GateRound:
-    """Keep one gate round: each step's record with its complete output."""
+    """Keep one gate round: each step's record with its complete output.
+
+    ``junit`` has the results of the steps that ran tests, by step name.
+    """
     number = max((_number(entry.name) for entry in _entries(workspace)), default=0) + 1
     directory = workspace / GATES_DIR / f"{number:04d}-{gate}"
     directory.mkdir(parents=True)
@@ -50,7 +58,11 @@ def save_round(
         name = f"{position:02d}-{step.name}.log"
         text = _readable(output)
         (directory / name).write_text(text, encoding="utf-8")
-        saved.append(step.model_copy(update={"output": name, "lines": text.count("\n")}))
+        files = {"output": name, "lines": text.count("\n")}
+        if (junit or {}).get(step.name):
+            files["results"] = f"{position:02d}-{step.name}.xml"
+            (directory / files["results"]).write_text(junit[step.name], encoding="utf-8")
+        saved.append(step.model_copy(update=files))
     record = GateRound(
         id=directory.name,
         gate=gate,
@@ -87,16 +99,41 @@ def load_round(workspace: Path, round_id: str) -> GateRound:
     return GateRound.model_validate_json(record.read_text(encoding="utf-8"))
 
 
+def count_problems(gate_round: GateRound) -> int:
+    """How far a failed round is from passing: failed tests, findings, or failed steps."""
+    return sum(
+        step.findings or (step.tests.failed if step.tests else 0) or 1
+        for step in gate_round.steps
+        if not step.passed
+    )
+
+
 def read_output(workspace: Path, gate_round: GateRound, step: GateStep) -> str:
     return (workspace / GATES_DIR / gate_round.id / step.output).read_text(encoding="utf-8")
+
+
+def read_report(workspace: Path, round_id: str, name: str) -> str | None:
+    """One file of a round; None unless the round's record names it."""
+    known = {
+        (gate_round.id, file)
+        for gate_round in list_rounds(workspace)
+        for step in gate_round.steps
+        for file in (step.output, step.results)
+        if file
+    }
+    if (round_id, name) not in known:
+        return None
+    return (workspace / GATES_DIR / round_id / name).read_text(encoding="utf-8")
 
 
 def step_result(step: GateStep) -> str:
     """How one step ended, in a few words."""
     if step.passed:
-        return "passed"
+        return f"passed, {step.tests.total} test(s)" if step.tests else "passed"
     if step.findings:
         return f"{step.findings} finding(s)"
+    if step.tests and step.tests.failed:
+        return f"{step.tests.failed} of {step.tests.total} test(s) failed"
     if step.exit_code is not None:
         return f"failed with exit code {step.exit_code}"
     return "failed" if step.seconds is None else f"stopped after {step.seconds:.0f} s"
@@ -104,9 +141,10 @@ def step_result(step: GateStep) -> str:
 
 def describe_round(gate_round: GateRound) -> str:
     """Where to find what: every step's result, and the file with its output."""
+    directory = f"{GATES_DIR}/{gate_round.id}"
     steps = "\n".join(
-        f"- {step.name}: {step_result(step)}, "
-        f"`{GATES_DIR}/{gate_round.id}/{step.output}` ({step.lines} lines)"
+        f"- {step.name}: {step_result(step)}, `{directory}/{step.output}` ({step.lines} lines)"
+        + (f", each test's result as JUnit in `{directory}/{step.results}`" if step.results else "")
         for step in sorted(gate_round.steps, key=lambda step: step.passed)
     )
     return f"Gate: {gate_round.gate}\n\n{steps}"

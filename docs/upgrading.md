@@ -33,6 +33,27 @@ OpenFactory's own repositories.
 Nothing is removed by force. A removal that Docker refuses is listed, with everything removed, in
 the diagnostics entry `backend.upgrade_cleanup`.
 
+## To the release that knows languages
+
+OpenFactory chooses the commands for checks and tests itself. See
+[where the checks come from](agents.md#where-the-checks-come-from).
+
+**What you do**
+
+1. Finish or cancel running work before you upgrade.
+2. Remove `checks:` from `openfactory.yaml` and `OPENFACTORY_CHECKS` from `.env`, if you use them.
+3. Make sure each app has the project file of its language, such as `pyproject.toml` or
+   `package.json`, and that linters and type checkers are declared in it.
+
+**What changes**
+
+- The saved checks, the preparation command, and **Find checks** are gone. Saved checks stay in the
+  database but are no longer used.
+- Steps that only a Makefile knows no longer run. Make them tests of the project.
+- The reports page shows how many tests ran and offers their results as JUnit XML.
+- A run asks you after rounds without progress, not after a fixed number of failed rounds.
+- A repository provider plugin no longer needs `root_files`.
+
 ## When the cockpit cannot upgrade ("Read-only file system")
 
 Up to version 5.0.0, an upgrade from the cockpit made the next one fail. Upgrade once in a

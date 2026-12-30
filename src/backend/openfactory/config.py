@@ -13,7 +13,6 @@ from typing import Any
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from .models import CheckSpec
 from .paths import ENV_NAME, ENV_PATH, STATE_DIR
 
 _OUR_SANDBOX_IMAGE = re.compile(
@@ -142,18 +141,14 @@ class Settings(BaseSettings):
     # GitHub is the only built-in tracker; plugins can register Jira/Azure
     # style connectors under their own name and select them here.
     issue_tracker: str = "github"
-    # Named checks for multi-language repos (lint, format, typecheck, tests…).
-    # Per-repository saved checks (the cockpit) take precedence; with none
-    # saved, these entries are the whole gate.
-    checks: list[CheckSpec] = Field(default_factory=list)
     # Bound on automatic retry attempts before the human is asked to continue
-    # or cancel. Every automatic loop-back counts: a failed checks gate, a
-    # failed tests gate, an implementation reviewer rejection, or a rebase that stops with
-    # conflicts N times. The same bound also limits the relay itself — more
-    # than N calls to either delegate (the tester, the implementer) without
-    # a commit escalates. A clarifying question never counts and never
-    # escalates. The default of 5 lets the factory retry four times, then
-    # asks on the fifth attempt; each human Continue resets the count.
+    # or cancel. An implementation reviewer rejection and a rebase that stops
+    # with conflicts always count, a failed gate only when it made no progress.
+    # The same bound also limits the relay itself — more than N calls to either
+    # delegate (the tester, the implementer) without a commit escalates. A
+    # clarifying question never counts and never escalates. The default of 5
+    # lets the factory retry four times, then asks on the fifth attempt; each
+    # human Continue resets the count.
     attempts: int = Field(default=5, ge=1)
     # Pre-commit safety limits. The gate runs on a throwaway workspace copy,
     # so these catch what the implementing agent itself leaves behind: a

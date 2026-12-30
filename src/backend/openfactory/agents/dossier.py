@@ -224,7 +224,7 @@ def view_listing(workspace: Path, role: str, checks: list[CheckSpec]) -> str:
         body = repo_listing(workspace)
     if checks:
         body += "\n\nChecks the change has to pass:\n" + "\n".join(
-            f"- {check.name}: `{check.command}`" for check in checks
+            f"- {check.name} (in `{check.directory}`): `{check.command}`" for check in checks
         )
     return body
 

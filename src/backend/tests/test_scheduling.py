@@ -23,7 +23,7 @@ from openfactory.models import InterruptStatus, RunStatus
 
 
 @pytest.fixture
-def settings(demo_settings) -> Settings:
+def settings(demo_settings, gate_checks) -> Settings:  # noqa: ARG001 - patches what the gates find
     built = demo_settings(repo_connector="fixture", issue_tracker="fake")
     # Cancellation is then honored at step boundaries, not by the mid-step watcher.
     built.cancel_poll_seconds = 3600

@@ -149,12 +149,13 @@ from ..agents.base import (
     HumanAnswer,
 )
 from ..agents.dossier import append_outbox_facts
-from ..checks import PRECOMMIT, PREPUSH, GateOutcome, GateRunner, resolve_checks
+from ..checks import PRECOMMIT, PREPUSH, SETUP, GateOutcome, GateRunner
 from ..config import Settings
 from ..connectors.github import issue_number
 from ..connectors.repos import RebaseResult, RepoProvider, get_repo_provider
 from ..events import EventRecorder
-from ..gate_reports import save_round
+from ..gate_reports import count_problems, save_round
+from ..languages import project_checks, unknown_apps
 from ..layout import load_layout, parse_layout
 from ..models import (
     GATE_CANCEL,
@@ -589,6 +590,35 @@ def _save_quality(workspace: Path, outcome: QualityOutcome) -> GateRound:
     return save_round(workspace, "quality", steps)
 
 
+def _count_round(state: RunState, report: GateRound) -> RunState:
+    """Count a failed gate round as an attempt, unless it made progress.
+
+    Progress is fewer problems than this gate has ever had in this run, so it
+    ends by itself: at some point nothing is left, or nothing gets better.
+    """
+    fewest = state.get("fewest_problems") or {}
+    problems = count_problems(report)
+    progress = problems < fewest.get(report.gate, 0)
+    attempts = state.get("attempts") or 0
+    return {
+        "attempts": attempts if progress or state.get("gate_rerun") else attempts + 1,
+        "fewest_problems": {
+            **fewest,
+            report.gate: min(problems, fewest.get(report.gate, problems)),
+        },
+    }
+
+
+def _save_checks(workspace: Path, phase: str, outcome: GateOutcome) -> GateRound:
+    return save_round(
+        workspace,
+        phase,
+        _check_steps(outcome),
+        unavailable=outcome.unavailable,
+        junit={result.name: result.junit for result in outcome.results},
+    )
+
+
 def _check_steps(outcome: GateOutcome) -> list[tuple[GateStep, str]]:
     return [
         (
@@ -598,6 +628,7 @@ def _check_steps(outcome: GateOutcome) -> list[tuple[GateStep, str]]:
                 passed=result.passed,
                 exit_code=result.exit_code,
                 seconds=result.seconds,
+                tests=result.tests,
             ),
             result.output,
         )
@@ -732,28 +763,6 @@ async def _human_answers(store: Store, run_id: str) -> list[HumanAnswer]:
     return answers
 
 
-async def _load_repo_checks(
-    store: Store, repo_ref: str | None
-) -> tuple[list[CheckSpec] | None, str]:
-    """Load a repo's saved checks and its optional gate setup command.
-
-    `None` checks means there is no saved config, so the settings fallback
-    applies. An explicit (possibly empty) saved config wins. Setup is
-    shared by both gate stages and by the rebase that precedes them.
-    """
-    if not repo_ref:
-        return None, ""
-    stored = await store.list_repo_checks(repo_ref)
-    configured = await store.get_factory_setting(f"repo_checks_configured:{repo_ref}")
-    if not (stored or configured == "1"):
-        return None, ""
-    checks = [
-        CheckSpec(**{k: v for k, v in item.items() if k in ("name", "command", "stage")})
-        for item in stored
-    ]
-    return checks, await store.get_repo_checks_setup(repo_ref)
-
-
 def _agent_round(fn):
     """A round that ends without pausing leaves no pause behind."""
 
@@ -781,16 +790,6 @@ class _Nodes:
 
     def provider_for(self, state: RunState) -> RepoProvider:
         return get_repo_provider(self.settings, state.get("repo"))
-
-    async def every_check(self, state: RunState) -> list[CheckSpec]:
-        """The commands of both gate stages, setup first, in running order."""
-        repo_checks, setup_command = await _load_repo_checks(self.store, state.get("repo"))
-        setup = [CheckSpec(name="setup", command=setup_command)] if setup_command else []
-        return setup + [
-            spec
-            for stage in (PRECOMMIT, PREPUSH)
-            for spec in resolve_checks(self.settings, stage, repo_checks)
-        ]
 
     async def prepare(self, state: RunState) -> RunState:
         run_id = state["run_id"]
@@ -853,7 +852,7 @@ class _Nodes:
             self.deps.orchestrator,
             functools.partial(self.emit, run_id),
             phase="orchestrator",
-            request=_orchestrator_request(state, await self.every_check(state)),
+            request=_orchestrator_request(state, project_checks(Path(state["workspace"]))),
         )
         if breach is not None:
             # Neither round produced a decision from the closed set. No
@@ -930,7 +929,7 @@ class _Nodes:
         workspace = Path(state["workspace"])
         before = _round_start(state, workspace)
         result = await self.deps.tester.send(
-            request=_delegate_request(state, before, await self.every_check(state)),
+            request=_delegate_request(state, before, project_checks(workspace)),
             emit=functools.partial(self.emit, run_id),
         )
         if isinstance(result, AgentFailure):
@@ -1042,7 +1041,7 @@ class _Nodes:
         """Move the one run commit onto the latest base before the gates.
 
         Runs immediately after `commit`, always: the quality gate judges every
-        project, with or without configured checks. A stopped rebase hands
+        project, with or without checks. A stopped rebase hands
         its typed conflict report to `orchestrator`, which delegates resolution to the tester, the implementer, or both;
         each resolution round returns here to continue the rebase. A conflict
         is one automatic attempt on the shared `attempts` counter.
@@ -1198,9 +1197,8 @@ class _Nodes:
         self, state: RunState, outcome: QualityOutcome, report: GateRound
     ) -> RunState:
         run_id = state["run_id"]
-        attempts = state.get("attempts") or 0
-        if not outcome.unavailable:
-            attempts += not state.get("gate_rerun")
+        counted = {} if outcome.unavailable else _count_round(state, report)
+        attempts = counted.get("attempts", state.get("attempts") or 0)
         await self.emit(
             run_id,
             "phase.finished",
@@ -1219,7 +1217,7 @@ class _Nodes:
             "check_report": report.id,
             "check_stage": "quality",
             "checks_unavailable": outcome.unavailable,
-            "attempts": attempts,
+            **counted,
             "quality_findings": _finding_refs(outcome.findings),
         }
 
@@ -1228,15 +1226,17 @@ class _Nodes:
 
         Both gates run after the single post-commit rebase, so the work has
         already moved onto the latest base before any check executes. Stages
-        with no checks stay skipped. A failed round increments the count; only
-        the human's Continue resets it. Checks that Docker cannot run are not
-        the agents' failure: they go to the human, uncounted.
+        with no checks stay skipped. A failed round without progress increments
+        the count; only the human's Continue resets it. Checks that Docker
+        cannot run are not the agents' failure: they go to the human, uncounted.
         """
         run_id = state["run_id"]
         workspace = Path(state["workspace"])
-        repo_checks, setup_command = await _load_repo_checks(self.store, state.get("repo"))
-        specs = resolve_checks(self.settings, stage, repo_checks)
-        if not specs:
+        if stage == PRECOMMIT:
+            await self._warn_of_unknown_apps(run_id, workspace)
+        found = project_checks(workspace)
+        names = [spec.name for spec in found if spec.stage == stage]
+        if not names:
             return await self._no_checks(run_id, phase)
 
         if not await self._repo_touched(state, self.provider_for(state)):
@@ -1252,20 +1252,17 @@ class _Nodes:
         await self.emit(
             run_id,
             "phase.started",
-            f"Running {label} ({len(specs)})",
-            {"phase": phase, "checks": [spec.name for spec in specs], "stage": stage},
+            f"Running {label} ({len(names)})",
+            {"phase": phase, "checks": names, "stage": stage},
         )
 
         outcome = await self.deps.gate.run(
             workspace,
-            specs,
+            [spec for spec in found if spec.stage in (SETUP, stage)],
             run_id=run_id,
             emit=functools.partial(self.emit, run_id),
-            setup_command=setup_command,
         )
-        report = save_round(
-            workspace, phase, _check_steps(outcome), unavailable=outcome.unavailable
-        )
+        report = _save_checks(workspace, phase, outcome)
         if outcome.passed:
             await self.emit(
                 run_id,
@@ -1276,6 +1273,16 @@ class _Nodes:
             return _gate_passed()
         return await self._gate_failed(state, stage, outcome, report)
 
+    async def _warn_of_unknown_apps(self, run_id: str, workspace: Path) -> None:
+        """Say which apps nothing can check, instead of passing them in silence."""
+        for app in unknown_apps(workspace):
+            await self.emit(
+                run_id,
+                "log",
+                f"No checks for {app}: OpenFactory found no project file it knows",
+                {"stream": "system", "phase": "checks", "app": app},
+            )
+
     async def _no_checks(self, run_id: str, phase: str) -> RunState:
         await self.emit(
             run_id, "phase.started", "Checks skipped", {"phase": phase, "skipped": True}
@@ -1283,7 +1290,7 @@ class _Nodes:
         await self.emit(
             run_id,
             "phase.finished",
-            "No checks configured",
+            "No checks found",
             {"phase": phase, "skipped": True},
         )
         return _gate_passed()
@@ -1293,9 +1300,8 @@ class _Nodes:
     ) -> RunState:
         run_id = state["run_id"]
         failed = [result.name for result in outcome.failures]
-        attempts = state.get("attempts") or 0
-        if not outcome.unavailable:
-            attempts += not state.get("gate_rerun")
+        counted = {} if outcome.unavailable else _count_round(state, report)
+        attempts = counted.get("attempts", state.get("attempts") or 0)
         await self.emit(
             run_id,
             "phase.finished",
@@ -1316,7 +1322,7 @@ class _Nodes:
             # failing gate in its origin.
             "check_stage": stage,
             "checks_unavailable": outcome.unavailable,
-            "attempts": attempts,
+            **counted,
         }
 
     async def checks(self, state: RunState) -> RunState:
@@ -1392,7 +1398,7 @@ class _Nodes:
                 human_answers=await _human_answers(self.store, run_id),
                 workspace=Path(state["workspace"]),
                 run_id=run_id,
-                checks=await self.every_check(state),
+                checks=project_checks(Path(state["workspace"])),
             ),
         )
 

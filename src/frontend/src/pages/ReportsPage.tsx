@@ -20,11 +20,35 @@ const STEP_NAMES: Record<string, string> = {
   analyzers: "Analyzers",
 };
 
+/** "7 passed, 2 skipped" or "1 of 4 failed"; empty when the tests do not explain how it ended. */
+function testOutcome({ passed, tests }: GateStep): string {
+  if (!tests || tests.total === 0 || (tests.failed === 0 && !passed)) return "";
+  const { total, failed, skipped } = tests;
+  const ran = failed > 0 ? `${failed} of ${total} failed` : `${total - skipped} passed`;
+  return skipped > 0 ? `${ran}, ${skipped} skipped` : ran;
+}
+
 function outcome(step: GateStep): string {
+  const tests = testOutcome(step);
+  if (tests) return tests;
   if (step.passed) return "Passed";
   if (step.findings > 0) return `${step.findings} ${step.findings === 1 ? "finding" : "findings"}`;
   // Without an exit code, a step that ran was stopped for taking too long.
   return step.exit_code === null && step.seconds !== null ? "Took too long" : "Failed";
+}
+
+function ReportLink({ href, name, label, text }: { href: string; name: string; label: string; text: string }) {
+  return (
+    <a
+      href={href}
+      download={name}
+      aria-label={label}
+      className="flex shrink-0 items-center gap-1.5 rounded-lg border border-midnight-700/60 px-3 py-2 text-xs font-medium text-ink-muted transition hover:text-ink"
+    >
+      <Download className="h-3.5 w-3.5" />
+      {text}
+    </a>
+  );
 }
 
 function Round({ runId, round }: { runId: string; round: GateRound }) {
@@ -57,15 +81,20 @@ function Round({ runId, round }: { runId: string; round: GateRound }) {
                   {step.seconds !== null && ` · ${duration(step.seconds)}`}
                 </p>
               </div>
-              <a
+              {step.results && (
+                <ReportLink
+                  href={reportUrl(runId, round.id, step.results)}
+                  name={`${round.id}-${step.results}`}
+                  label={`Download ${title} results: ${name}`}
+                  text="Results"
+                />
+              )}
+              <ReportLink
                 href={reportUrl(runId, round.id, step.output)}
-                download={`${round.id}-${step.output}`}
-                aria-label={`Download ${title} report: ${name}`}
-                className="flex shrink-0 items-center gap-1.5 rounded-lg border border-midnight-700/60 px-3 py-2 text-xs font-medium text-ink-muted transition hover:text-ink"
-              >
-                <Download className="h-3.5 w-3.5" />
-                Download
-              </a>
+                name={`${round.id}-${step.output}`}
+                label={`Download ${title} report: ${name}`}
+                text="Download"
+              />
             </li>
           );
         })}

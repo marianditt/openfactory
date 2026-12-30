@@ -67,7 +67,8 @@ src/frontend/      React + TypeScript cockpit (pnpm project)
     components/     nav, composer, phase graph, log stream, diff, interrupts, PR card
     hooks/          TanStack Query + SSE
     lib/            API client, types, pipeline specs, formatting
-docker/agent/         the minimal agent sandbox image and the factory tools in it
+src/agent-tools/      the factory tools inside the agent image (Go)
+docker/agent/         the minimal agent sandbox image
 docker/checks/        the checks (gate) sandbox image, without any language
 fixtures/           Fixture repo used only by the test factory
 docs/               Architecture, API, agents, AI accounts, cockpit, ADRs
@@ -76,7 +77,8 @@ scripts/            Installer, demo, smoke test, sandbox verification
 
 The root `openfactory.yaml` is the workspace layout manifest: its `apps:` registry declares
 each app's source directory and test files — the backend (`src/backend`, tests
-`src/backend/tests/**`), the CLI (`src/cli`, tests `src/cli/**/*_test.go`), and the
+`src/backend/tests/**`), the CLI (`src/cli`, tests `src/cli/**/*_test.go`), the
+agents' tools (`src/agent-tools`, tests `src/agent-tools/**/*_test.go`), and the
 cockpit (`src/frontend`, tests `src/frontend/src/**/*.test.{ts,tsx}`) — the same contract
 OpenFactory enforces on the repositories it runs (see `fixtures/demo-repo/openfactory.yaml`
 for the schema).
@@ -86,13 +88,13 @@ for the schema).
 ```bash
 git clone https://github.com/marianditt/openfactory.git
 cd openfactory
-make install          # uv sync --all-packages --all-extras + pnpm install
-make cli              # builds ./bin/openfactory from src/cli/
+uv sync --all-packages --all-extras                                # backend
+(cd src/frontend && pnpm install)                                  # cockpit
+(cd src/cli && go build -o ../../bin/openfactory ./cmd/openfactory)  # CLI
 ```
 
-`make install` installs the backend workspace and cockpit dependencies; `make cli` builds the
-lifecycle CLI. The cockpit's dev-only test toolchain (vitest, jsdom, Testing Library) installs the
-same way; the first `pnpm install` after a cockpit dependency change refreshes
+The cockpit's dev-only test toolchain (vitest, jsdom, Testing Library) installs with the
+cockpit; the first `pnpm install` after a cockpit dependency change refreshes
 `src/frontend/pnpm-lock.yaml`, so commit the refreshed lockfile alongside `package.json` to keep image
 and CI installs pinned. A local env file is optional for test-factory work; copy `.env.example` to
 `.openfactory/.env` (or a root `.env` for quick overrides) when you need non-default settings.
@@ -101,7 +103,7 @@ all lives under `.openfactory/` when you work in the checkout (dev mode); delete
 `./bin/openfactory reset`. Check your setup with:
 
 ```bash
-make doctor
+./bin/openfactory doctor
 ```
 
 ## Run locally with hot reload
@@ -111,41 +113,37 @@ either, run the explicit test factory:
 
 ```bash
 # terminal 1: deterministic agent + fixture repository
-OPENFACTORY_TESTING=1 OPENFACTORY_REPO_CONNECTOR=fixture make dev-backend
+OPENFACTORY_TESTING=1 OPENFACTORY_REPO_CONNECTOR=fixture \
+  uv run uvicorn openfactory.api.app:app --reload --port 8000
 
 # terminal 2
-make dev-cockpit      # → http://localhost:5173
+cd src/frontend && pnpm dev      # → http://localhost:5173
 ```
 
 Dispatch a run and follow it from the terminal:
 
 ```bash
-make demo
-OPENFACTORY_DEMO_ANSWER="Yes, add a test" make demo   # answer the clarify interrupt automatically
+./scripts/demo.sh
+OPENFACTORY_DEMO_ANSWER="Yes, add a test" ./scripts/demo.sh   # answer the clarify interrupt automatically
 ```
 
-Without `OPENFACTORY_TESTING=1`, `make dev-backend` runs real agents. You then connect an
-AI account in the cockpit and need the sandbox images
-(`make sandbox-images` — the minimal agent image and the gate's toolchain image).
+Without `OPENFACTORY_TESTING=1`, the backend runs real agents. You then connect an AI account in
+the cockpit and need the sandbox images. `./bin/openfactory up` builds them and starts the full
+stack from the checkout.
 
 ## Tests and checks
 
 See [`docs/testing.md`](docs/testing.md) for the production/test-factory split and the unit,
 component, integration, acceptance, and end-to-end tiers.
 
-Run these before opening a pull request:
-
-```bash
-make test             # pytest src/backend/tests + cockpit UI tests + go test ./... (src/cli)
-make lint             # strict ruff + go vet/staticcheck + eslint + tsc --noEmit
-cd src/frontend && pnpm build   # production build
-```
+Before opening a pull request, run the commands in
+[Running the suite](docs/testing.md#running-the-suite).
 
 End-to-end and sandbox checks (need a running stack/Docker):
 
 ```bash
-make smoke            # create → interrupt → answer → diff against a running backend
-make sandbox-check    # verify that agents reach their AI providers only
+uv run python scripts/smoke_backend.py   # create → interrupt → answer → diff against a running backend
+./scripts/verify_sandbox.sh              # verify that agents reach their AI providers only
 ```
 
 Guidelines:
@@ -199,12 +197,12 @@ decisions, and review steps must surface there as interrupts.
 
 - **Python** — extremely strict `ruff` (`select = ["ALL"]`, line length 100); unused imports,
   variables, arguments, and dead code are errors. Type hints and `async`/`await` throughout the
-  backend. Run `make lint`.
-- **Go** — stdlib only in `src/cli/`; `gofmt` clean, `go vet` plus pinned `staticcheck -checks=all`
-  (including unused declarations) are part of `make lint`.
+  backend.
+- **Go** — stdlib only in `src/cli/`, apart from the linter; `gofmt` clean, `go vet` plus
+  `go tool staticcheck` with all its checks (including unused declarations).
 - **TypeScript** — strict mode with `noUnusedLocals`/`noUnusedParameters`, plus extremely strict
   `eslint` (`@eslint/js` recommended, `typescript-eslint` strictTypeChecked, React Hooks rules);
-  unused code is an error. Run `make lint`.
+  unused code is an error.
 - **Security boundaries** — the sandbox is untrusted. Keep mounts workspace-only (each
   role mounts exactly its own session directory), never hand a sandbox a GitHub token,
   and never read, log, or copy the login in an account's volume. Keep the role
@@ -218,12 +216,11 @@ decisions, and review steps must surface there as interrupts.
 
 1. Branch from `main`.
 2. Keep commits small and focused; write clear messages (Conventional Commits drive release bumps).
-3. Run `make test` and `make lint` (plus `pnpm build` for cockpit changes).
+3. Run the [suite](docs/testing.md#running-the-suite).
 4. Update docs and add an ADR when behavior or architecture changes.
 5. Open a pull request describing the change and how you verified it; link related issues.
 
-CI runs the test suite and publishes releases from `main`; the same checks run locally through
-`make test` and `make lint`.
+CI runs the test suite and publishes releases from `main`; the same checks run locally.
 
 ## Reporting issues and security
 

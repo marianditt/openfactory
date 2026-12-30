@@ -13,7 +13,6 @@ import type {
   QualityException,
   QualityExceptionInput,
   QualityGrant,
-  RepoChecksConfig,
   Run,
   RunEvent,
   RunWorkflow,
@@ -69,17 +68,6 @@ export const api = {
     }),
   setQuality: (quality: Quality) =>
     request<AgentInfo[]>("/quality", { method: "PUT", body: JSON.stringify({ quality }) }),
-  repoChecks: (repo?: string | null) =>
-    request<RepoChecksConfig>(`/repo-checks${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`),
-  saveRepoChecks: (config: RepoChecksConfig, repo?: string | null) =>
-    request<RepoChecksConfig>(`/repo-checks${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`, {
-      method: "PUT",
-      body: JSON.stringify(config),
-    }),
-  discoverRepoChecks: (repo?: string | null) =>
-    request<RepoChecksConfig>(`/repo-checks/discover${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`, {
-      method: "POST",
-    }),
   runs: () => request<Run[]>("/runs"),
   run: (id: string) => request<Run>(`/runs/${id}`),
   // The issue entry point's picker list: the connected repository's open
@@ -146,8 +134,8 @@ export const api = {
     }),
 };
 
-export function reportUrl(id: string, round: string, output: string): string {
-  return `${BASE}/runs/${id}/reports/${round}/${encodeURIComponent(output)}`;
+export function reportUrl(id: string, round: string, name: string): string {
+  return `${BASE}/runs/${id}/reports/${round}/${encodeURIComponent(name)}`;
 }
 
 export function runEventUrl(id: string, after = 0): string {

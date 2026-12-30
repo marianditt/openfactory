@@ -1,5 +1,4 @@
 import { GitBranch } from "lucide-react";
-import { ChecksCard } from "../components/setup/ChecksCard";
 import { QualityExceptionsCard } from "../components/setup/QualityExceptionsCard";
 import { RepositoryForm } from "../components/setup/RepositoryForm";
 import { PageHeader, Section } from "../components/ui/section";
@@ -12,12 +11,11 @@ export default function RepositoryPage() {
       <PageHeader
         icon={GitBranch}
         title="Repository"
-        description="What the factory works on, and the checks a change must pass."
+        description="What the factory works on, and its quality exceptions."
       />
       <Section icon={GitBranch} title="Repository">
         <RepositoryForm />
       </Section>
-      {config?.repo_connected && <ChecksCard repo={config.repo_default} />}
       {config?.repo_connected && config.repo_default && (
         <QualityExceptionsCard repo={config.repo_default} />
       )}

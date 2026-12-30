@@ -8,11 +8,7 @@ import pytest
 
 from openfactory.checks import (
     _RUN_CHECK,
-    PRECOMMIT,
-    PREPUSH,
     DockerGate,
-    discover_checks,
-    resolve_checks,
 )
 from openfactory.config import Settings
 from openfactory.models import CheckSpec
@@ -31,79 +27,6 @@ def _settings(tmp_path: Path, **overrides) -> Settings:
     )
     values.update(overrides)
     return Settings(**values)
-
-
-def test_discovery_proposes_the_commands_a_project_names_itself() -> None:
-    specs = discover_checks(
-        {
-            "Makefile": "lint:\n\ttrue\n\ntest: lint\n\ttrue\n\ndeploy:\n\ttrue\n",
-            "package.json": '{"scripts": {"lint": "x", "typecheck": "y", "start": "z"}}',
-            "mise.toml": '[tasks.test]\nrun = "x"\n',
-        }
-    )
-
-    assert [(spec.command, spec.stage) for spec in specs] == [
-        ("make lint", PRECOMMIT),
-        ("make test", PREPUSH),
-        ("npm run lint", PRECOMMIT),
-        ("npm run typecheck", PRECOMMIT),
-        ("mise run test", PREPUSH),
-    ]
-
-
-def test_discovery_guesses_no_tool_and_survives_broken_files() -> None:
-    assert discover_checks({}) == []
-    assert discover_checks({"package.json": "[1]", "mise.toml": "x = [", "Makefile": ""}) == []
-
-
-def test_no_checks_configured_means_no_gate(tmp_path: Path) -> None:
-    settings = _settings(tmp_path)
-    assert resolve_checks(settings, PRECOMMIT) == []
-    assert resolve_checks(settings, PREPUSH) == []
-
-
-def test_saved_repo_checks_are_the_whole_gate(tmp_path: Path) -> None:
-    """A repository's saved checks win over the settings entries entirely."""
-    settings = _settings(
-        tmp_path,
-        checks=[CheckSpec(name="lint", command="ruff check .")],
-    )
-    repo_checks = [CheckSpec(name="saved", command="make lint")]
-    specs = resolve_checks(settings, PRECOMMIT, repo_checks=repo_checks)
-    assert [spec.name for spec in specs] == ["saved"]
-    # An explicitly empty saved list is an explicit choice: nothing runs.
-    assert resolve_checks(settings, PRECOMMIT, repo_checks=[]) == []
-
-
-def test_manifest_checks_run_without_saved_repo_checks(tmp_path: Path) -> None:
-    """With no saved repository config, the manifest entries are the gate."""
-    settings = _settings(
-        tmp_path,
-        checks=[
-            CheckSpec(name="lint", command="ruff check ."),
-            CheckSpec(name="tests", command="pytest -q", stage=PREPUSH),
-        ],
-    )
-    assert [spec.name for spec in resolve_checks(settings, PRECOMMIT)] == [
-        "lint"
-    ]
-    assert [spec.name for spec in resolve_checks(settings, PREPUSH)] == [
-        "tests"
-    ]
-
-
-def test_stage_split_keeps_heavy_checks_off_every_round(tmp_path: Path) -> None:
-    settings = _settings(
-        tmp_path,
-        checks=[
-            CheckSpec(name="lint", command="ruff check ."),
-            CheckSpec(name="tests", command="python3 -m pytest -q", stage=PREPUSH),
-        ],
-    )
-    precommit = resolve_checks(settings, PRECOMMIT)
-    prepush = resolve_checks(settings, PREPUSH)
-    assert [spec.name for spec in precommit] == ["lint"]
-    assert [spec.name for spec in prepush] == ["tests"]
 
 
 @dataclass
@@ -222,10 +145,11 @@ def _workspace(tmp_path: Path) -> Path:
     return workspace
 
 
-async def _run_gate(gate, workspace: Path, emit=_noop_emit, command: str = "x", **options):
+async def _run_gate(gate, workspace: Path, emit=_noop_emit, command: str = "x", setup: str = ""):
     """One gate round with a single `lint` check."""
-    checks = [CheckSpec(name="lint", command=command)]
-    return await gate.run(workspace, checks, run_id="run_x", emit=emit, **options)
+    checks = [CheckSpec(name="setup", command=setup, stage="setup")] if setup else []
+    checks.append(CheckSpec(name="lint", command=command))
+    return await gate.run(workspace, checks, run_id="run_x", emit=emit)
 
 
 async def test_docker_gate_runs_all_checks_and_keeps_their_output(tmp_path: Path) -> None:
@@ -262,7 +186,7 @@ async def test_docker_gate_runs_all_checks_and_keeps_their_output(tmp_path: Path
     assert any("E501 line too long" in str(item) for item in emitted)
 
     call = sandbox.calls[0]
-    assert call["command"] == ["bash", "-c", _RUN_CHECK, "check", "ruff format --check ."]
+    assert call["command"] == ["bash", "-c", _RUN_CHECK, "check", "ruff format --check .", "."]
     # The gate gets no model key; it is not an agent container.
     assert call["labels"] == {"openfactory.role": "gate"}
     assert call["name"].startswith("openfactory-gate-run_x-format-")
@@ -363,12 +287,12 @@ async def test_docker_gate_runs_setup_once_before_checks(tmp_path: Path) -> None
     outcome = await gate.run(
         tmp_path / "ws",
         [
+            CheckSpec(name="setup", command="make install", stage="setup"),
             CheckSpec(name="lint", command="ruff check ."),
-            CheckSpec(name="test", command="pytest"),
+            CheckSpec(name="test", command="pytest", directory="src/app"),
         ],
         run_id="run_x",
         emit=emitted.emit,
-        setup_command="make install",
     )
 
     assert outcome.passed is True
@@ -377,9 +301,9 @@ async def test_docker_gate_runs_setup_once_before_checks(tmp_path: Path) -> None
     # checks: installed files are visible to this round's checks (and are
     # thrown away with the copy afterwards).
     assert [call["command"] for call in sandbox.calls] == [
-        ["bash", "-c", _RUN_CHECK, "check", "make install"],
-        ["bash", "-c", _RUN_CHECK, "check", "ruff check ."],
-        ["bash", "-c", _RUN_CHECK, "check", "pytest"],
+        ["bash", "-c", _RUN_CHECK, "check", "make install", "."],
+        ["bash", "-c", _RUN_CHECK, "check", "ruff check .", "."],
+        ["bash", "-c", _RUN_CHECK, "check", "pytest", "src/app"],
     ]
     # They also share one home, where package managers put the runtimes they
     # download, and it is gone after the round.
@@ -403,9 +327,7 @@ async def test_docker_gate_setup_failure_skips_checks(tmp_path: Path) -> None:
     workspace = _workspace(tmp_path)
     emitted = _Emitted()
 
-    outcome = await _run_gate(
-        gate, workspace, emitted.emit, "ruff check .", setup_command="make install"
-    )
+    outcome = await _run_gate(gate, workspace, emitted.emit, "ruff check .", "make install")
 
     assert outcome.passed is False
     assert outcome.unavailable is False
@@ -413,7 +335,7 @@ async def test_docker_gate_setup_failure_skips_checks(tmp_path: Path) -> None:
     assert "uv: not found" in outcome.results[0].output
     # The check never ran.
     assert [call["command"] for call in sandbox.calls] == [
-        ["bash", "-c", _RUN_CHECK, "check", "make install"],
+        ["bash", "-c", _RUN_CHECK, "check", "make install", "."],
     ]
     messages = [_message(item) for item in emitted]
     assert "Check failed: setup" in messages
@@ -643,10 +565,12 @@ async def test_gate_runs_checks_against_the_dind_sidecar(tmp_path: Path) -> None
 
     outcome = await gate.run(
         workspace,
-        [CheckSpec(name="e2e", command="docker version")],
+        [
+            CheckSpec(name="setup", command="make install", stage="setup"),
+            CheckSpec(name="e2e", command="docker version"),
+        ],
         run_id="run_dind",
         emit=_noop_emit,
-        setup_command="make install",
     )
 
     assert outcome.passed is True
@@ -695,7 +619,7 @@ def test_a_check_never_ends_with_dockers_own_exit_code(
     mise.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
     mise.chmod(0o755)
     result = subprocess.run(
-        ["bash", "-c", _RUN_CHECK, "check", f"exit {code}"],
+        ["bash", "-c", _RUN_CHECK, "check", f"exit {code}", "."],
         env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
         check=False,
     )
@@ -707,10 +631,35 @@ def test_a_checks_errors_stay_next_to_what_led_to_them(tmp_path: Path) -> None:
     mise.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
     mise.chmod(0o755)
     result = subprocess.run(
-        ["bash", "-c", _RUN_CHECK, "check", "echo one; echo two >&2; echo three"],
+        ["bash", "-c", _RUN_CHECK, "check", "echo one; echo two >&2; echo three", "."],
         env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
         capture_output=True,
         text=True,
         check=False,
     )
     assert (result.stdout, result.stderr) == ("one\ntwo\nthree\n", "")
+
+
+async def test_the_results_of_a_checks_tests_are_kept(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+
+    class Sandbox(_RecordingSandbox):
+        async def run(self, workspace, command, **kwargs):
+            (workspace / "app" / "results.xml").write_text(
+                '<testsuite><testcase name="a"/><testcase name="b"><failure/></testcase></testsuite>',
+                encoding="utf-8",
+            )
+            return await super().run(workspace, command, **kwargs)
+
+    workspace = _workspace(tmp_path)
+    (workspace / "app").mkdir()
+    check = CheckSpec(name="tests", command="x", directory="app", results=["results.xml"])
+    sandbox = Sandbox(settings, [SandboxResult(1, "", "", [])])
+
+    outcome = await DockerGate(settings, sandbox=sandbox).run(
+        workspace, [check], run_id="run_x", emit=_noop_emit
+    )
+
+    (result,) = outcome.results
+    assert (result.tests.total, result.tests.failed) == (2, 1)
+    assert '<testcase name="b">' in result.junit

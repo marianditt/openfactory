@@ -1,6 +1,6 @@
 """The project's tools: declared in the repository, installed once.
 
-OpenFactory knows no language. A project names the tools and system packages
+The checks image contains no language. A project names the tools and system packages
 it needs in ``mise.toml``, and those only its tests need in ``mise.test.toml``
 (see ``openfactory.paths`` for who owns which). This module turns the two
 files into an image derived from the checks image, and the gate runs setup and

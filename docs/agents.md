@@ -60,7 +60,7 @@ stays unavailable. They are defense in depth: what a role must not see is absent
 container.
 
 Three roles have one factory tool each. Both tools come from a small MCP server
-(`docker/agent/tools/`) in the agent image, the same for every program.
+(`src/agent-tools/`) in the agent image, the same for every program.
 
 The implementer and the tester have `bulk_files`, to move, copy, rename, and delete many files at
 once. It accepts paths relative to the workspace only, refuses links, follows the role's
@@ -234,8 +234,8 @@ crash left behind and keeps the conversations of runs that can still continue.
 
 ## The checks gate
 
-After the run's single commit is rebased onto the latest base, the graph runs the configured
-**static checks** in containers of their own: with a copy of the workspace, but no login and no
+After the run's single commit is rebased onto the latest base, the graph runs the project's
+**checks** in containers of their own: with a copy of the workspace, but no login and no
 conversation. Every gate round also gets a throwaway privileged `docker:dind` sidecar, so e2e
 suites can build images and run containers via `DOCKER_HOST` without the gate ever touching the
 host daemon.
@@ -246,29 +246,31 @@ host daemon.
 A round has three steps:
 
 1. **Tools.** What the project declares is installed, once per list ([below](#the-projects-tools)).
-2. **Setup.** An optional per-repo `setup_command` runs once, usually to install dependencies.
+2. **Install.** Each project's dependencies are installed once.
 3. **Checks.** Each check runs in a container of its own.
 
 The containers of one round share the staged workspace copy and a home directory; both start
 fresh and are discarded with the round. What setup installs in either place is visible to the
 checks. The root filesystem is read-only.
 
-Tools that cannot be installed and a setup that fails are failed gates like any other: the agents
+Tools or dependencies that cannot be installed are failed gates like any other: the agents
 own the files behind both. Only when Docker itself cannot run the checks are they not at fault.
 The run then asks the user at once (`origin` `unavailable`), and no attempt is counted. **Try
 again** goes back through the rebase.
 
 A failed gate loops back to `orchestrator`. Its inbox lists every step, how it ended, and the file
 with its complete output, under `orchestrator/gates/`; no other role's view contains these files,
-and the human finds them on the run's reports page. The orchestrator relays a fresh brief to the
+and the human finds them on the run's reports page. A test step also leaves its results as JUnit
+XML, and the round counts them. The orchestrator relays a fresh brief to the
 delegate that should fix it, and the rounds amend the single run commit, re-rebase and
 re-run both gates. Every check runs (no early exit), and the
 human's escalation decision names the failed ones. Raw output and file content never
 reach a delegate — only the orchestrator's brief does. It describes a failed test to the
 implementer as behavior, expected and actual, and never names the test.
 
-Failed gates, implementation reviewer rejections, and stopped rebases all spend one attempt on the shared
-`OPENFACTORY_ATTEMPTS` counter (default 5); a clarifying question never does. When the bound
+Implementation reviewer rejections and stopped rebases spend one attempt on the shared
+`OPENFACTORY_ATTEMPTS` counter (default 5). A failed gate does too, unless it made progress: fewer
+problems than this gate ever had in the run. A clarifying question never counts. When the bound
 is reached, the `escalation` node pauses on an `escalation` interrupt whose payload names
 the failing loop's `origin` — `checks`, `tests`, `unavailable`, `implementation_reviewer`, `conflicts`, `delegates`,
 `conflict_ignored`, `view_violation`, or `protocol_breach` — and offers
@@ -289,8 +291,7 @@ returns to that role (`orchestrator` or `implementation_reviewer`) with the huma
 
 ### The project's tools
 
-OpenFactory knows no language. The image of the checks (`docker/checks`) has only what every
-project needs: Ubuntu 24.04 with Git, make, a C and C++ compiler, curl, the Docker client, and
+The image of the checks (`docker/checks`) contains no language, only what every project needs: Ubuntu 24.04 with Git, make, a C and C++ compiler, curl, the Docker client, and
 [mise](https://mise.jdx.dev), which installs the rest. A project declares its tools and system
 packages in two files at its root:
 
@@ -330,20 +331,28 @@ Each role knows what it needs, and no more:
 | Implementer | changes | hidden | hidden |
 | Tester | names and versions only | changes | sees |
 
-The check commands and the setup command are the user's. No agent can change them.
+Nobody sets a check command; OpenFactory builds them.
 
 ### Where the checks come from
 
-The repository's saved config comes first:
+`openfactory.yaml` names the apps. For each one, the closest project file at or above its path says
+which language builds it, and OpenFactory runs that language's commands
+(`src/backend/openfactory/languages/`):
 
-1. The repository's saved checks (edited or discovered in the cockpit).
-2. `checks:` in `openfactory.yaml` (or `OPENFACTORY_CHECKS`) — named entries with a stage, for
-   multi-language repos; with no saved repository config these are the whole gate.
-3. **Find checks** in the cockpit proposes the `lint`, `typecheck`, and `test` commands that the
-   repository's base branch defines itself: `Makefile` targets, `package.json` scripts, and
-   `mise.toml` tasks. `test` runs at prepush.
+| Language | Recognized by | Checks | Tests |
+| --- | --- | --- | --- |
+| Python | `pyproject.toml` | ruff, mypy, pyright, if declared | pytest |
+| Go | `go.mod` | `go vet`; staticcheck, golangci-lint, if a `tool` in `go.mod` | `go test`, through gotestsum |
+| JavaScript, TypeScript | `package.json` | the scripts `lint` and `typecheck`, else ESLint, Biome, `tsc`, if declared | Vitest, Jest, else the script `test` |
+| Rust | `Cargo.toml` | clippy | cargo-nextest, documentation tests |
+| Java, Kotlin | `pom.xml`, `build.gradle(.kts)` | compilation; Gradle's `check` without the tests | `mvn verify`, `gradle test` |
+| .NET | solution or project file | build | `dotnet test` |
+| C, C++ | `CMakeLists.txt` | build; clang-tidy, if configured | CTest |
+| ROS 2 | `package.xml` | `colcon build` | `colcon test` |
 
-Nothing configured — the default — means no checks are executed.
+Nothing is stored or configured: the commands are read from the commit that is checked. An app in no
+known language is not checked, and the run says so. See
+[ADR 0044](adr/0044-the-factory-knows-languages.md).
 
 ## The agent container
 

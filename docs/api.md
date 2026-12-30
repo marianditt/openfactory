@@ -112,13 +112,11 @@ Non-secret information for the cockpit.
 
 `agents` is the roster's names only; `/api/agents` has the rest. `quality` is `economical`,
 `balanced`, `best`, or `null` once the user chose models of their own.
-`attempts` is the `OPENFACTORY_ATTEMPTS` bound: every automatic loop-back (failed checks,
-failed tests, implementation reviewer rejection, stopped rebase) spends one attempt and the `escalation`
+`attempts` is the `OPENFACTORY_ATTEMPTS` bound: every automatic loop-back (a failed gate
+without progress, implementation reviewer rejection, stopped rebase) spends one attempt and the `escalation`
 interrupt asks the human once it is reached; the same bound also limits the relay — more
 calls to either delegate than this without a commit decision escalates; a clarifying
 question never counts.
-Static checks are configured per repository via `/api/repo-checks` (discover/edit/save); with
-no saved config, the manifest's `checks:` entries are the whole gate.
 `ready` is true only when a repository and an AI account are both connected; `missing` names what
 is not (`ai_account`, `repository`).
 
@@ -307,36 +305,7 @@ commit.
 { "diff": "diff --git …", "files": ["src/…"] }
 ```
 
-## Repository static checks
-
-Static checks are defined per repository. The gate runs a repo's configured checks after rebase and only when the repo is touched (static diff against the recorded base / uncommitted changes is non-empty).
-
-All three endpoints read/write `{ "checks": [...], "setup_command": "..." }` (defaults to the configured default repo when `repo` is omitted). `setup_command` is an optional shell command that runs once per round, in its own container, before the checks (a `cd` in it does not move their working directory) — use it to install dependencies (e.g. `make install`); the project declares its tools itself ([agents.md](agents.md#the-projects-tools)). It works on the round's throwaway copy, so nothing it installs reaches the commit.
-
-### `GET /api/repo-checks?repo=owner/name`
-Returns the saved configuration for the repository.
-```json
-{
-  "checks": [
-    { "name": "make-test", "command": "make test", "stage": "prepush", "source": "discovered" }
-  ],
-  "setup_command": ""
-}
-```
-
-### `PUT /api/repo-checks?repo=owner/name`
-Replaces the saved checks and setup command for the repository.
-```json
-{
-  "checks": [ { "name": "tests", "command": "make test", "stage": "prepush", "source": "manual" } ],
-  "setup_command": "make install"
-}
-```
-
-### `POST /api/repo-checks/discover?repo=owner/name`
-Finds the `lint`, `typecheck`, and `test` commands that the repository's base branch defines itself (Makefile targets, npm scripts, mise tasks), merges them with existing manual checks, persists, and returns the result. The saved `setup_command` is preserved. `409` if the repository cannot be read.
-
-### Quality exceptions
+## Quality exceptions
 Findings a human excepts from the quality gate, stored per repository in the factory database.
 `Run.excepted_findings` counts those excepted in the run's latest quality round.
 
@@ -368,13 +337,15 @@ Every finished round of the checks, quality, and tests gates, oldest first. `404
     "steps": [
       {
         "name": "unit",
-        "command": "npm test",
+        "command": "gotestsum … ./...",
         "passed": false,
         "exit_code": 1,
         "seconds": 308.8,
         "findings": 0,
         "output": "01-unit.log",
-        "lines": 8431
+        "lines": 8431,
+        "tests": { "total": 412, "failed": 2, "skipped": 0 },
+        "results": "01-unit.xml"
       }
     ]
   }
@@ -382,10 +353,11 @@ Every finished round of the checks, quality, and tests gates, oldest first. `404
 ```
 
 `exit_code` is `null` for a step that was stopped or never started. `findings` counts what the
-quality gate found.
+quality gate found. `tests` is `null` and `results` empty when the step left no test results.
 
-### `GET /api/runs/{run_id}/reports/{round_id}/{output}`
-The complete output of one step, as a plain text download. `404` when the run, the round, or the
+### `GET /api/runs/{run_id}/reports/{round_id}/{name}`
+One file of a step as a download: `output`, its complete output as plain text, or `results`, its test
+results as JUnit XML. `404` when the run, the round, or the
 file does not exist.
 
 ### `POST /api/runs/{run_id}/pull-request/close`

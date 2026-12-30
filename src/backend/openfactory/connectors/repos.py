@@ -340,9 +340,6 @@ class RepoProvider(Protocol):
     async def diff(self, workspace: Path, base_sha: str | None = None) -> tuple[str, list[str]]:
         """Return `(unified diff, changed file paths)` for the whole run."""
 
-    async def root_files(self, repo_ref: str | None, names: tuple[str, ...]) -> dict[str, str]:
-        """Those of the named files that the base branch has at its root."""
-
     async def has_uncommitted_changes(self, workspace: Path) -> bool:
         """Whether the workspace has uncommitted/staged/untracked changes."""
 
@@ -510,13 +507,6 @@ class DirectoryRepoProvider:
         )
         files = [line for line in names.splitlines() if line.strip()]
         return diff, files
-
-    async def root_files(self, repo_ref: str | None, names: tuple[str, ...]) -> dict[str, str]:  # noqa: ARG002 - interface signature
-        return {
-            name: (self.source / name).read_text(encoding="utf-8", errors="replace")
-            for name in names
-            if (self.source / name).is_file()
-        }
 
     async def has_uncommitted_changes(self, workspace: Path) -> bool:
         home = self.settings.workspaces_dir / ".git-home"
@@ -1130,17 +1120,6 @@ class GitHubRepoProvider:
         diff = await self._wgit(workspace, "diff", "--no-color", base, "HEAD")
         names = await self._wgit(workspace, "diff", "--name-only", base, "HEAD")
         return diff, [line for line in names.splitlines() if line.strip()]
-
-    async def root_files(self, repo_ref: str | None, names: tuple[str, ...]) -> dict[str, str]:
-        mirror = await self._ensure_mirror(self._ref(repo_ref))
-        branch = self.settings.repo_default_branch or await self._default_branch(mirror)
-        listed = await _git(
-            mirror, "ls-tree", "--name-only", branch, *names, home=self._mirror_home
-        )
-        return {
-            name: await _git(mirror, "show", f"{branch}:{name}", home=self._mirror_home)
-            for name in listed.splitlines()
-        }
 
     async def has_uncommitted_changes(self, workspace: Path) -> bool:
         status = await self._wgit(workspace, "status", "--porcelain")

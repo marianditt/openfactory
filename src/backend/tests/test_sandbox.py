@@ -190,6 +190,8 @@ async def test_a_pruned_image_is_rebuilt_and_the_run_retries(
     # fails because its image was pruned
     checkout = tmp_path / "openfactory" / "docker" / "agent"
     checkout.mkdir(parents=True)
+    sources = tmp_path / "openfactory" / "src" / "agent-tools"
+    sources.mkdir(parents=True)
     (checkout / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
     settings = sandbox_settings(tmp_path, project_dir=tmp_path)
     monkeypatch.setattr(DockerSandbox, "_binary", lambda self: "/usr/bin/docker")  # noqa: ARG005
@@ -248,7 +250,8 @@ async def test_a_pruned_image_is_rebuilt_and_the_run_retries(
     builds = [call for call in calls if call[1] == "build"]
     assert len(builds) == 1
     assert "-t" in builds[0] and "openfactory-agent:dev" in builds[0]
-    assert builds[0][-1] == str(checkout)
+    assert builds[0][builds[0].index("-f") + 1] == str(checkout / "Dockerfile")
+    assert builds[0][-1] == str(sources)
     assert sum(call[1] == "run" for call in calls) == 2
 
 

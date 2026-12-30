@@ -1201,18 +1201,6 @@ async def test_fixture_provider_rebase_is_an_explicit_noop(tmp_path: Path) -> No
 
 
 @pytest.mark.usefixtures("upstream")
-async def test_providers_read_root_files_of_the_base_branch(tmp_path: Path) -> None:
-    """Without a run: a check can be proposed before any work exists."""
-    settings = _run_settings(tmp_path, testing=True)
-    settings.ensure_dirs()
-
-    for provider in (FixtureRepoProvider(settings), GitHubRepoProvider(settings)):
-        found = await provider.root_files("owner/name", ("README.md", "absent"))
-        assert set(found) == {"README.md"}
-        assert found["README.md"].startswith("# ")
-
-
-@pytest.mark.usefixtures("upstream")
 async def test_github_provider_has_uncommitted_changes(tmp_path: Path) -> None:
     settings = _run_settings(tmp_path)
     settings.ensure_dirs()

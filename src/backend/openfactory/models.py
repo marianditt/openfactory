@@ -518,8 +518,19 @@ class DiffResponse(BaseModel):
     files: list[str] = Field(default_factory=list)
 
 
+class TestCounts(BaseModel):
+    """How many tests ran, and how they ended."""
+
+    # Not a test class, whatever pytest makes of the name.
+    __test__ = False
+
+    total: int
+    failed: int
+    skipped: int
+
+
 class GateStep(BaseModel):
-    """How one step of a gate round ended, and the file that holds its output."""
+    """How one step of a gate round ended, and the files that hold what it said."""
 
     name: str
     command: str = ""
@@ -530,6 +541,9 @@ class GateStep(BaseModel):
     findings: int = 0
     output: str = ""
     lines: int = 0
+    # Known when the step's tests wrote their results; `results` is their file.
+    tests: TestCounts | None = None
+    results: str = ""
 
 
 class GateRound(BaseModel):
@@ -545,32 +559,20 @@ class GateRound(BaseModel):
 
 
 class CheckSpec(BaseModel):
-    """One static check the gate container runs against the workspace.
+    """One command the gate runs, as a language built it for a project.
 
-    `precommit` checks gate every commit (fast feedback while the agent fixes
-    findings); `prepush` checks gate the push/PR and run once per run at the
-    end, so heavyweight suites do not slow every fix round.
+    `setup` commands install what the others need and come first in both gates.
+    `precommit` commands judge the code without running it, `prepush` ones test
+    it: heavyweight suites do not slow every fix round.
     """
 
-    name: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
-    command: str = Field(min_length=1, max_length=2000)
-    stage: Literal["precommit", "prepush"] = "precommit"
-
-class RepoCheck(CheckSpec):
-    """A static check configured for a specific repository."""
-    source: Literal["manual", "discovered"] = "manual"
-
-
-class RepoChecksUpdate(BaseModel):
-    checks: list[RepoCheck] = Field(default_factory=list)
-    # Shell command run in the gate container before each check, e.g. to
-    # install dependencies. Empty means the checks run against the bare
-    # workspace. Kept per repository because toolchains differ by project.
-    setup_command: str = Field(default="", max_length=4000)
-
-
-class RepoChecksConfig(RepoChecksUpdate):
-    """The complete saved checks configuration for one repository."""
+    name: str
+    command: str
+    stage: Literal["setup", "precommit", "prepush"] = "precommit"
+    # Where the command runs, relative to the repository's root.
+    directory: str = "."
+    # Globs, relative to the directory, of the files with the tests' results.
+    results: list[str] = Field(default_factory=list)
 
 
 class ModelChoice(BaseModel):

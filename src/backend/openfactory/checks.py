@@ -1,12 +1,12 @@
 """The static checks gate.
 
-The gate runs named shell commands in a short-lived container (the toolchain
-checks image, no model access) before the graph commits and before
-it pushes:
+The gate runs shell commands in a short-lived container (the checks image, no
+model access). `openfactory.languages` builds them from the project's own files:
 
-- `precommit` checks run after every coding round — lint, format, typecheck.
+- `setup` commands install the project's dependencies, before either gate.
+- `precommit` checks run after every coding round — lint, compile, typecheck.
   Failures go back into the persistent agent session as a report to fix.
-- `prepush` checks run once before the push/PR — heavyweight suites that
+- `prepush` checks run once before the push/PR — the test suites, which
   should not slow every fix round.
 
 Checks never touch the run's real workspace: every gate round copies the
@@ -18,21 +18,11 @@ plus a reason for down. The output is kept whole, in the order it was written
 agent made, so the commit guard (see `connectors/repos.py`) faces only the
 agent's own edits.
 
-Checks come from two places:
-
-1. The repository's saved configuration (edited or discovered in the
-   cockpit, stored per repo) — an explicit, possibly empty list always
-   wins.
-2. `checks:` in the manifest / `OPENFACTORY_CHECKS` — named entries with
-   a stage, for multi-language repos. With no saved repository config,
-   these are the whole gate.
-
 The project's tools come first: what `mise.toml` and `mise.test.toml` declare
 is installed once into an image (see `openfactory.toolchain`), and everything
-else runs in it. An optional per-repository setup command can then install
-dependencies. Setup and each check run in separate containers, but one round's
-containers share the staged copy and a home directory, so whatever setup
-downloads is visible to the round's checks, and only to them. Tools that
+else runs in it. Setup and each check run in separate containers, but one
+round's containers share the staged copy and a home directory, so whatever
+setup downloads is visible to the round's checks, and only to them. Tools that
 cannot be installed and a setup that fails are failed checks: the agents own
 the files behind both. With Docker-in-docker enabled, every gate round
 also gets a throwaway privileged `docker:dind` sidecar, so e2e suites can
@@ -42,12 +32,10 @@ run containers without the gate ever reaching the host daemon.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 import shutil
 import time
-import tomllib
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -55,14 +43,15 @@ from pathlib import Path
 from typing import Protocol
 
 from .config import Settings
-from .models import CheckSpec
-from .paths import SOURCE_TOOLS
+from .models import CheckSpec, TestCounts
 from .sandbox import DindSidecar, DockerSandbox, SandboxError, SandboxTimeout
 from .sandbox.docker import docker_failed
+from .test_results import read_results
 from .toolchain import ToolsError, tools_image
 
 logger = logging.getLogger(__name__)
 
+SETUP = "setup"
 PRECOMMIT = "precommit"
 PREPUSH = "prepush"
 
@@ -82,6 +71,9 @@ class CheckResult:
     # Neither is known for a step that never came to run.
     exit_code: int | None = None
     seconds: float | None = None
+    # What its tests found, and the same as JUnit; None and '' without results.
+    tests: TestCounts | None = None
+    junit: str = ""
 
 
 @dataclass
@@ -106,7 +98,6 @@ class GateOptions:
 
     run_id: str
     emit: Callable
-    setup_command: str = ""
 
 
 class GateRunner(Protocol):
@@ -115,71 +106,10 @@ class GateRunner(Protocol):
     ) -> GateOutcome:
         """Run every check; collect per-check results without early exit.
 
-        Keyword options: `run_id`, `emit`, and `setup_command` (default "").
-        The project's tools are installed first, then `setup_command` (when
-        set) runs once. When either fails, no check runs.
+        Keyword options: `run_id` and `emit`. The project's tools are
+        installed first, then every `setup` command runs. When either fails,
+        no check runs.
         """
-
-
-# ── discovery ────────────────────────────────────────────────────────────────
-
-# Where a project names its own commands, whatever its language.
-COMMAND_FILES = ("Makefile", "package.json", SOURCE_TOOLS)
-# The names every ecosystem uses for them, and when the gate runs each.
-_CONVENTIONS = {"lint": PRECOMMIT, "typecheck": PRECOMMIT, "test": PREPUSH}
-
-
-def _make_targets(text: str) -> set[str]:
-    return set(re.findall(r"^([a-zA-Z0-9_.-]+):", text, re.MULTILINE))
-
-
-def _npm_scripts(text: str) -> set[str]:
-    return set(json.loads(text).get("scripts") or {})
-
-
-def _mise_tasks(text: str) -> set[str]:
-    return set(tomllib.loads(text).get("tasks") or {})
-
-
-def discover_checks(files: dict[str, str]) -> list[CheckSpec]:
-    """The checks a project already names itself, from its `COMMAND_FILES`.
-
-    Only commands the project defines are proposed, never a tool it might
-    use: OpenFactory does not know what a project is built with.
-    """
-    specs: list[CheckSpec] = []
-    for file, runner, commands in (
-        ("Makefile", "make", _make_targets),
-        ("package.json", "npm run", _npm_scripts),
-        (SOURCE_TOOLS, "mise run", _mise_tasks),
-    ):
-        try:
-            defined = commands(files.get(file, ""))
-        except (AttributeError, TypeError, ValueError):
-            # Absent, or not the file its name promises.
-            continue
-        specs += [
-            CheckSpec(name=f"{runner.split()[0]}-{name}", command=f"{runner} {name}", stage=stage)
-            for name, stage in _CONVENTIONS.items()
-            if name in defined
-        ]
-    return specs
-
-
-def resolve_checks(
-    settings: Settings,
-    stage: str,
-    repo_checks: list[CheckSpec] | None = None,
-) -> list[CheckSpec]:
-    """The effective checks for one gate stage.
-
-    Per-repository checks (configured or discovered in the cockpit, stored
-    in DB) take precedence. With no saved repository config, the manifest's
-    `checks:` entries are the whole gate.
-    """
-    if repo_checks is not None:
-        return [spec for spec in repo_checks if spec.stage == stage]
-    return [spec for spec in settings.checks if spec.stage == stage]
 
 
 # ── gate runners ─────────────────────────────────────────────────────────────
@@ -189,7 +119,9 @@ def resolve_checks(
 # 125 is how Docker says that it could not start a container. A check can end
 # with it too, when it uses Docker itself, and must not be mistaken for that.
 # Both of a check's streams are one, so that errors stay next to what led to them.
-_RUN_CHECK = 'mise exec -- bash -c "$1" 2>&1; code=$?; exit $((code == 125 ? 1 : code))'
+_RUN_CHECK = (
+    'cd "$2" && mise exec -- bash -c "$1" 2>&1; code=$?; exit $((code == 125 ? 1 : code))'
+)
 
 
 @dataclass
@@ -313,16 +245,13 @@ class DockerGate:
             await self._remove_round(round_.directory)
 
     async def _run_steps(self, round_: _Round, checks: list[CheckSpec]) -> GateOutcome:
-        if round_.setup_command:
-            # Once per round, apart from the checks, so that setup noise
-            # never mixes into their output.
-            setup = CheckSpec(name="setup", command=round_.setup_command)
-            result = await self._run_step(round_, setup, 20)
-            round_.results.append(result)
-            if not result.passed:
-                return GateOutcome(results=round_.results)
-        for check in checks:
-            round_.results.append(await self._run_step(round_, check, 40))
+        setup = [check for check in checks if check.stage == SETUP]
+        for check in setup:
+            round_.results.append(await self._run_step(round_, check, 20))
+        if all(result.passed for result in round_.results):
+            for check in checks:
+                if check.stage != SETUP:
+                    round_.results.append(await self._run_step(round_, check, 40))
         return GateOutcome(results=round_.results)
 
     async def _run_step(self, round_: _Round, check: CheckSpec, lines: int) -> CheckResult:
@@ -372,10 +301,10 @@ class DockerGate:
 
     async def _run_one(self, round_: _Round, check: CheckSpec) -> CheckResult:
         round_dir, run_id = round_.directory, round_.run_id
-        command = ["bash", "-c", _RUN_CHECK, "check", check.command]
+        command = ["bash", "-c", _RUN_CHECK, "check", check.command, check.directory]
         name = re.sub(r"[^a-zA-Z0-9_.-]", "-", f"openfactory-gate-{run_id}-{check.name}")
         name = f"{name[:52]}-{uuid.uuid4().hex[:8]}"
-        started = time.monotonic()
+        started, since = time.monotonic(), time.time()
         try:
             outcome = await self.sandbox.run(
                 round_dir / "workspace",
@@ -399,6 +328,8 @@ class DockerGate:
         if docker_failed(outcome):
             raise SandboxError(outcome.stderr.strip())
         output = (outcome.stdout + outcome.stderr).strip()
+        found = read_results(round_dir / "workspace" / check.directory, check.results, since)
+        tests, junit = found or (None, "")
         return CheckResult(
             check.name,
             check.command,
@@ -406,6 +337,8 @@ class DockerGate:
             output=output,
             exit_code=outcome.returncode,
             seconds=time.monotonic() - started,
+            tests=tests,
+            junit=junit,
         )
 
 

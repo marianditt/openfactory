@@ -17,12 +17,11 @@ from ..agents.base import AgentRole
 from ..agents.skills import AGENT_DESCRIPTIONS, AGENT_SKILLS
 from ..automation.graph import PR_REVIEW_CHOICES, PR_REVIEW_REJECT
 from ..automation.plan import PLAN_CHOICES
-from ..checks import COMMAND_FILES, discover_checks
 from ..config import settings_for
 from ..connectors.github import issue_number
 from ..connectors.repos import GitError, get_repo_provider
 from ..diagnostics import record
-from ..gate_reports import list_rounds, read_output
+from ..gate_reports import list_rounds, read_report
 from ..harnesses import HARNESSES
 from ..models import (
     GATE_CHOICES,
@@ -47,9 +46,6 @@ from ..models import (
     QualityException,
     QualityExceptionCreate,
     QualityUpdate,
-    RepoCheck,
-    RepoChecksConfig,
-    RepoChecksUpdate,
     Run,
     RunCreate,
     RunStatus,
@@ -722,23 +718,18 @@ async def get_reports(run_id: str, request: Request) -> list[GateRound]:
     return list_rounds(await _run_workspace(run_id, request))
 
 
-@router.get("/runs/{run_id}/reports/{round_id}/{output}", response_class=PlainTextResponse)
-async def get_report_output(
-    run_id: str, round_id: str, output: str, request: Request
+@router.get("/runs/{run_id}/reports/{round_id}/{name}", response_class=PlainTextResponse)
+async def get_report_file(
+    run_id: str, round_id: str, name: str, request: Request
 ) -> PlainTextResponse:
-    """The complete output of one step of a gate round."""
-    workspace = await _run_workspace(run_id, request)
-    # Looked up among the recorded ones, so no name can lead anywhere else.
-    for gate_round in list_rounds(workspace):
-        for step in gate_round.steps:
-            if (gate_round.id, step.output) == (round_id, output):
-                return PlainTextResponse(
-                    read_output(workspace, gate_round, step),
-                    headers={
-                        "Content-Disposition": f'attachment; filename="{round_id}-{output}"'
-                    },
-                )
-    raise HTTPException(status_code=404, detail="report not found")
+    """One file of a gate round: a step's complete output, or its tests' results."""
+    content = read_report(await _run_workspace(run_id, request), round_id, name)
+    if content is None:
+        raise HTTPException(status_code=404, detail="report not found")
+    return PlainTextResponse(
+        content,
+        headers={"Content-Disposition": f'attachment; filename="{round_id}-{name}"'},
+    )
 
 
 @router.post("/runs/{run_id}/pull-request/sync", response_model=Run)
@@ -911,9 +902,6 @@ async def revoke_quality_exception(
         raise HTTPException(status_code=404, detail="quality exception not found")
 
 
-# ── repository static checks ───────────────────────────────────────────────
-
-
 async def _repo_ref(request: Request, repo: str | None) -> str:
     repo = (repo or (await settings_for(request)).repo_default or "").strip()
     if not repo:
@@ -924,65 +912,3 @@ async def _repo_ref(request: Request, repo: str | None) -> str:
     return repo
 
 
-def _repo_checks_config(rows: list[dict], setup_command: str) -> RepoChecksConfig:
-    return RepoChecksConfig(
-        checks=[RepoCheck(**row) for row in rows],
-        setup_command=setup_command,
-    )
-
-
-@router.get("/repo-checks", response_model=RepoChecksConfig)
-async def list_repo_checks(request: Request, repo: str | None = None) -> RepoChecksConfig:
-    state = _state(request)
-    repo_ref = await _repo_ref(request, repo)
-    rows = await state.store.list_repo_checks(repo_ref)
-    return _repo_checks_config(rows, await state.store.get_repo_checks_setup(repo_ref))
-
-
-@router.put("/repo-checks", response_model=RepoChecksConfig)
-async def update_repo_checks(
-    payload: RepoChecksUpdate, request: Request, repo: str | None = None
-) -> RepoChecksConfig:
-    state = _state(request)
-    repo_ref = await _repo_ref(request, repo)
-    by_name: dict[str, RepoCheck] = {}
-    for item in payload.checks:
-        by_name[item.name] = item
-    saved = await state.store.replace_repo_checks(
-        repo_ref,
-        [item.model_dump() for item in by_name.values()],
-        setup_command=payload.setup_command,
-    )
-    return _repo_checks_config(saved, await state.store.get_repo_checks_setup(repo_ref))
-
-
-@router.post("/repo-checks/discover", response_model=RepoChecksConfig)
-async def discover_repo_checks(request: Request, repo: str | None = None) -> RepoChecksConfig:
-    """Propose the lint, typecheck, and test commands the repository names itself.
-
-    They come from its base branch and are saved. Manual checks are preserved.
-    """
-    state = _state(request)
-    repo_ref = await _repo_ref(request, repo)
-    existing = await state.store.list_repo_checks(repo_ref)
-    manual = [RepoCheck(**row) for row in existing if row.get("source") == "manual"]
-    manual_names = {c.name for c in manual}
-
-    provider = get_repo_provider(await settings_for(request), repo_ref)
-    try:
-        files = await provider.root_files(repo_ref, COMMAND_FILES)
-    except GitError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    discovered = [
-        RepoCheck(name=spec.name, command=spec.command, stage=spec.stage, source="discovered")
-        for spec in discover_checks(files)
-    ]
-
-    merged = manual + [c for c in discovered if c.name not in manual_names]
-    saved = await state.store.replace_repo_checks(
-        repo_ref,
-        [c.model_dump() for c in merged],
-        # Discovery only changes checks; keep the operator's setup command.
-        setup_command=await state.store.get_repo_checks_setup(repo_ref),
-    )
-    return _repo_checks_config(saved, await state.store.get_repo_checks_setup(repo_ref))

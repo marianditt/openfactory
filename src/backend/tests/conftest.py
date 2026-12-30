@@ -48,6 +48,15 @@ class ApiStack:
 
 
 @pytest.fixture
+def gate_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gates run what a test puts into `support.GATE_CHECKS`, whatever the project holds."""
+    from support import GATE_CHECKS
+
+    GATE_CHECKS.clear()
+    monkeypatch.setattr("openfactory.automation.graph.project_checks", lambda _root: [*GATE_CHECKS])
+
+
+@pytest.fixture
 def demo_settings(tmp_path: Path) -> Callable[..., Settings]:
     """Test-mode settings over the demo fixture repository, with overrides."""
 

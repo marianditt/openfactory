@@ -13,9 +13,12 @@ from openfactory.config import Settings
 from openfactory.connectors.issues import register_issue_tracker
 from openfactory.connectors.repos import register_repo_provider
 from openfactory.events import EventBus, EventRecorder
-from openfactory.models import InterruptStatus, RunCreate, RunStatus, RunWorkflow
+from openfactory.models import CheckSpec, InterruptStatus, RunCreate, RunStatus, RunWorkflow
 from openfactory.store import Store
 from openfactory.testing import FakeAgent, FakeIssueTracker, FixtureRepoProvider
+
+# What the gates find to run in a workspace, where the `gate_checks` fixture is used.
+GATE_CHECKS: list[CheckSpec] = []
 
 
 def register_fakes() -> None:

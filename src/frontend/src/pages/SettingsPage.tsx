@@ -221,7 +221,7 @@ export default function SettingsPage() {
           to="/settings/repository"
           icon={GitBranch}
           title="Repository"
-          description="What the factory works on, and the checks a change must pass."
+          description="What the factory works on, and its quality exceptions."
           meta={data?.repo_default ?? undefined}
         />
         <CardLink

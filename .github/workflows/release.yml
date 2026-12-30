@@ -36,16 +36,15 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: src/cli/go.mod
-          # The CLI module is stdlib-only: no go.sum, nothing to cache.
-          cache: false
-      - run: go vet ./... && go run honnef.co/go/tools/cmd/staticcheck@v0.6.1 -checks=all ./...
+          cache-dependency-path: src/*/go.sum
+      - run: go vet ./... && go tool staticcheck ./...
         working-directory: src/cli
       - run: go test ./...
         working-directory: src/cli
-      - run: go vet ./... && go run honnef.co/go/tools/cmd/staticcheck@v0.6.1 -checks=all ./...
-        working-directory: docker/agent/tools
+      - run: go vet ./... && go tool staticcheck ./...
+        working-directory: src/agent-tools
       - run: go test ./...
-        working-directory: docker/agent/tools
+        working-directory: src/agent-tools
 
       - uses: actions/setup-node@v4
         with:
@@ -143,7 +142,7 @@ jobs:
           }
           build_and_push backend ./src/backend --build-arg "OPENFACTORY_VERSION=$VERSION"
           build_and_push cockpit ./src/frontend
-          build_and_push agent ./docker/agent
+          build_and_push agent ./src/agent-tools -f docker/agent/Dockerfile
           build_and_push gate ./docker/checks
           build_and_push quality ./src/backend -f docker/quality/Dockerfile
 

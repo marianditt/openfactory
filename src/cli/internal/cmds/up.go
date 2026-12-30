@@ -81,13 +81,13 @@ func ensureSandboxImages(resolved statedir.Resolved, images sandboxImages) error
 		pullMissing(images.agent, images.gate, images.quality)
 		return nil
 	}
-	if err := ensureDevSandboxImage(resolved, "agent", images.agent); err != nil {
+	if err := ensureDevSandboxImage(resolved, "agent", "src/agent-tools", images.agent); err != nil {
 		return err
 	}
-	if err := ensureDevSandboxImage(resolved, "checks", images.gate); err != nil {
+	if err := ensureDevSandboxImage(resolved, "checks", "docker/checks", images.gate); err != nil {
 		return err
 	}
-	return ensureDevQualityImage(resolved, images.quality)
+	return ensureDevSandboxImage(resolved, "quality", "src/backend", images.quality)
 }
 
 func pullMissing(images ...string) {
@@ -186,37 +186,18 @@ func activationHint(firstBoot bool) string {
 	return "Existing factory setup and run state were preserved."
 }
 
-// ensureDevQualityImage builds the quality analyzer image from the checkout.
-// Its context is the backend's sources, which hold the scanner.
-func ensureDevQualityImage(resolved statedir.Resolved, image string) error {
-	dockerfile := filepath.Join(resolved.Checkout, "docker", "quality", "Dockerfile")
+// ensureDevSandboxImage builds one role's sandbox image from the checkout so
+// dev runs the current toolchain. The Dockerfile is docker/<role>/Dockerfile;
+// sources is the directory, relative to the checkout, whose files it copies.
+func ensureDevSandboxImage(resolved statedir.Resolved, role, sources, image string) error {
+	dockerfile := filepath.Join(resolved.Checkout, "docker", role, "Dockerfile")
 	if _, err := os.Stat(dockerfile); err != nil {
 		if !dockerx.ImageExists(image) {
-			ui.Warn("image %s is missing and the checkout has no docker/quality/Dockerfile", image)
+			ui.Warn("image %s is missing and the checkout has no docker/%s/Dockerfile", image, role)
 		}
-		return nil
-	}
-	ui.Step("ensuring quality image %s", image)
-	context := filepath.Join(resolved.Checkout, "src", "backend")
-	_, err := dockerx.Run("build", "-t", image, "-f", dockerfile, context)
-	return err
-}
-
-// ensureDevSandboxImage builds one role's sandbox image from the checkout so
-// dev runs the current toolchain: docker/agent (the agents' minimal image)
-// or docker/checks (the checks' language-neutral image).
-func ensureDevSandboxImage(resolved statedir.Resolved, role, image string) error {
-	context := filepath.Join(resolved.Checkout, "docker", role)
-	if _, err := os.Stat(filepath.Join(context, "Dockerfile")); err != nil {
-		if dockerx.ImageExists(image) {
-			return nil
-		}
-		ui.Warn("sandbox image %s is missing and the checkout has no docker/%s/Dockerfile", image, role)
 		return nil
 	}
 	ui.Step("ensuring sandbox image %s", image)
-	if _, err := dockerx.Run("build", "-t", image, context); err != nil {
-		return err
-	}
-	return nil
+	_, err := dockerx.Run("build", "-t", image, "-f", dockerfile, filepath.Join(resolved.Checkout, sources))
+	return err
 }

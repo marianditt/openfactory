@@ -134,8 +134,11 @@ class RunState(TypedDict, total=False):
     # Automatic loop-backs since the run began or the human last chose
     # Continue: failed checks, failed tests, implementation reviewer rejections, and stopped
     # rebases all count. Reaching `attempts` asks the human. A clarifying
-    # question never touches this counter.
+    # question never touches this counter, and neither does a gate round that
+    # made progress: one with fewer problems than its gate ever had.
     attempts: int
+    # The fewest problems each gate has found so far, by its name.
+    fewest_problems: dict[str, int]
     # Delegate rounds per role since the orchestrator last chose commit (or
     # the human last chose Continue at an escalation): each completed
     # tester / implementer round increments its role's counter. Passing the

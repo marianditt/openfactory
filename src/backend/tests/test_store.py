@@ -185,8 +185,8 @@ async def test_garbage_rows_decode_to_defaults(tmp_path: Path) -> None:
 
 async def test_factory_setting_round_trip(store: Store) -> None:
     assert await store.get_factory_setting("missing") is None
-    await store.set_factory_settings({"repo_checks_configured:owner/name": "1", "x": "y"})
-    assert await store.get_factory_setting("repo_checks_configured:owner/name") == "1"
+    await store.set_factory_settings({"a_key:owner/name": "1", "x": "y"})
+    assert await store.get_factory_setting("a_key:owner/name") == "1"
     assert await store.get_factory_setting("x") == "y"
     # plural API still works
     assert (await store.get_factory_settings())["x"] == "y"
@@ -280,20 +280,6 @@ async def test_stale_recovery_reports_affected_run_ids(store: Store) -> None:
     assert refreshed.error == "backend restarted while the run was executing"
     # All stale runs were terminalized; a second boot finds nothing.
     assert await store.fail_stale_running() == 0
-
-
-async def test_repo_checks_setup_command_round_trip(store: Store) -> None:
-    assert await store.get_repo_checks_setup("owner/repo") == ""
-
-    await store.replace_repo_checks("owner/repo", [], setup_command="  uv sync --all-extras  ")
-    assert await store.get_repo_checks_setup("owner/repo") == "uv sync --all-extras"
-
-    # Replacing checks without the argument leaves the setup command untouched.
-    await store.replace_repo_checks("owner/repo", [])
-    assert await store.get_repo_checks_setup("owner/repo") == "uv sync --all-extras"
-
-    await store.set_repo_checks_setup("owner/repo", "make install")
-    assert await store.get_repo_checks_setup("owner/repo") == "make install"
 
 
 async def _old_install(path: Path, settings: dict[str, str], chosen: dict[str, str]) -> None:

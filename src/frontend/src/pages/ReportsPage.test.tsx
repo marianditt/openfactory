@@ -28,6 +28,8 @@ function aStep(overrides: Partial<GateStep> = {}): GateStep {
     findings: 0,
     output: "01-unit.log",
     lines: 10,
+    tests: null,
+    results: "",
     ...overrides,
   };
 }
@@ -120,6 +122,30 @@ describe("the reports page", () => {
     expect(screen.getByText("Took too long · 1h 0m")).toBeTruthy();
     const checks = screen.getByRole("heading", { name: "Checks" }).closest("section")!;
     expect(within(checks).getByText("Could not run")).toBeTruthy();
+  });
+
+  it("counts the tests and offers their results", async () => {
+    api.reports.mockResolvedValue([
+      aRound({
+        steps: [
+          aStep({ tests: { total: 9, failed: 0, skipped: 2 }, results: "01-unit.xml" }),
+          aStep({
+            name: "e2e",
+            output: "02-e2e.log",
+            passed: false,
+            exit_code: 1,
+            tests: { total: 4, failed: 1, skipped: 0 },
+          }),
+        ],
+      }),
+    ]);
+    open("/runs/run_1/reports");
+
+    expect(await screen.findByText("7 passed, 2 skipped · 5m 9s")).toBeTruthy();
+    expect(screen.getByText("1 of 4 failed · 5m 9s")).toBeTruthy();
+    const results = screen.getByRole("link", { name: "Download Tests results: unit" });
+    expect(results.getAttribute("href")).toBe("/api/runs/run_1/reports/0001-tests/01-unit.xml");
+    expect(screen.queryByRole("link", { name: "Download Tests results: e2e" })).toBeNull();
   });
 
   it("says when nothing has been checked", async () => {

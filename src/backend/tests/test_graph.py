@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-from support import new_store, status_of
+from support import GATE_CHECKS, new_store, status_of
 
 from openfactory.agents.base import (
     AgentDone,
@@ -27,6 +27,7 @@ from openfactory.connectors.repos import (
 )
 from openfactory.events import EventBus, EventRecorder
 from openfactory.gate_reports import list_rounds, load_round, read_output
+from openfactory.languages import project_checks
 from openfactory.models import (
     CheckSpec,
     CommitDecision,
@@ -35,6 +36,7 @@ from openfactory.models import (
     InterruptStatus,
     RunCreate,
     RunStatus,
+    TestCounts,
 )
 from openfactory.quality import Finding, QualityOutcome
 from openfactory.store import Store
@@ -55,7 +57,7 @@ register_repo_provider("fixture", FixtureRepoProvider)
 
 
 @pytest.fixture
-def settings(demo_settings) -> Settings:
+def settings(demo_settings, gate_checks) -> Settings:  # noqa: ARG001 - patches what the gates find
     return demo_settings(repo_connector="fixture")
 
 
@@ -275,7 +277,7 @@ async def _rejected_once(settings: Settings, feedback: dict):
 @asynccontextmanager
 async def _unfixable(settings: Settings):
     """A run paused on a lint gate that never passes, after one failed round."""
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 1
     agent = FakeAgent(settings, ask=False)
     gate = FakeGate(settings, fail_times=99)
@@ -468,7 +470,7 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
 async def test_phases_are_announced_in_consistent_wording(
     settings: Settings, expected: str
 ) -> None:
-    settings.checks = [
+    GATE_CHECKS[:] = [
         CheckSpec(name="static", command="make lint"),
         CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush"),
     ]
@@ -594,7 +596,7 @@ async def test_the_implementer_never_sees_a_test_path(settings: Settings) -> Non
     The gates still run and pass, and both test files sit in the
     workspace, exactly as their authors left them.
     """
-    settings.checks = [CheckSpec(name="static", command="make lint")]  # the gates really run
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]  # the gates really run
     orchestrator = FakeOrchestratorAgent(settings)
     agent = FakeAgent(settings, ask=False)
     gate = FakeGate(settings)
@@ -1100,7 +1102,7 @@ async def test_a_commit_decision_during_an_unresolved_conflict_escalates(
     Continue returns the orchestrator to the conflict (a repeat violation
     escalates again, immediately), Cancel ends the run.
     """
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 3  # the conflict itself stays below the gate bound
     provider = _scripted(settings)
     provider.rebases = [_conflict_step]
@@ -1199,7 +1201,7 @@ async def test_prepare_enforces_the_layout_contract(settings: Settings) -> None:
 async def test_checks_failure_feeds_report_back_to_the_orchestrator(
     settings: Settings,
 ) -> None:
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 2  # authorize one relay round before escalating
     agent = FakeAgent(settings, ask=False)
     orchestrator = FakeOrchestratorAgent(settings)
@@ -1267,7 +1269,7 @@ def _failed_checks(events) -> list:
 
 async def test_fix_rounds_amend_the_single_run_commit(settings: Settings) -> None:
     """A fix round amends the run commit instead of stacking another one."""
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 2
     agent = FakeAgent(settings, ask=False)
     gate = FakeGate(settings, fail_times=1)
@@ -1285,7 +1287,7 @@ async def test_fix_rounds_amend_the_single_run_commit(settings: Settings) -> Non
 
 
 async def test_checks_test_stage_relays_before_publish(settings: Settings) -> None:
-    settings.checks = [CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")]
+    GATE_CHECKS[:] = [CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")]
     settings.attempts = 2  # authorize one relay round before escalating
     agent = FakeAgent(settings, ask=False)
     orchestrator = FakeOrchestratorAgent(settings)
@@ -1341,7 +1343,7 @@ async def test_five_unresolved_gate_failures_reach_the_default_bound(
     failing gate round below the bound must not escalate — only the fifth
     unresolved failure pauses the run for a Continue/Cancel decision.
     """
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     # attempts stays unset — the default is the value under test.
     assert settings.attempts == 5
     agent = FakeAgent(settings, ask=False)
@@ -1420,7 +1422,7 @@ async def test_the_relay_that_never_commits_escalates_at_the_delegate_bound(
 
 async def test_continue_resets_the_attempt_count(settings: Settings) -> None:
     """Continue grants a fresh batch of attempts before asking again."""
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 2
     agent = FakeAgent(settings, ask=False)
     gate = FakeGate(settings, fail_times=3)
@@ -1443,7 +1445,7 @@ async def test_cancelled_escalation_can_resume_verification(settings: Settings) 
     The run must rebase and run checks/tests again, then pass and publish
     without returning to the implementer and without resetting the attempt count.
     """
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 1
     agent = FakeAgent(settings, ask=False)
     gate = FakeGate(settings, fail_times=1)  # fail once -> escalate
@@ -1477,7 +1479,7 @@ async def test_cancelled_escalation_can_resume_verification(settings: Settings) 
 
 async def test_resume_verification_failure_escalates_immediately(settings: Settings) -> None:
     """A gate failure after verification resume escalates directly (no count reset)."""
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 1
     agent = FakeAgent(settings, ask=False)
     gate = FakeGate(settings, fail_times=99)
@@ -1527,7 +1529,7 @@ async def test_gate_escalation_continue_re_enters_the_orchestrator(
     which relays its own brief. The failed-round count restarts from zero,
     so the next pause needs a full fresh batch of failures.
     """
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 2
     agent = FakeAgent(settings, ask=False)
     orchestrator = FakeOrchestratorAgent(settings)
@@ -1591,7 +1593,7 @@ async def test_an_escalation_note_reaches_the_orchestrator(
     delegate's session, and it is spent once the orchestrator round
     consumes it.
     """
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 2
     agent = FakeAgent(settings, ask=False)
     orchestrator = FakeOrchestratorAgent(settings)
@@ -1753,7 +1755,7 @@ async def test_verification_resume_implementation_reviewer_rejection_escalates_i
     arrives without any agent round is the run's next failed round past
     the threshold: it lands on the implementation reviewer's own escalation at once.
     """
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 1
     agent = FakeAgent(settings, ask=False)
     gate = FakeGate(settings, fail_times=1)  # fail once -> escalate
@@ -1977,7 +1979,7 @@ class _QualityGate:
 async def test_quality_runs_after_the_rebase_and_before_tests(
     settings: Settings, checks: list, expected: list
 ) -> None:
-    settings.checks = checks
+    GATE_CHECKS[:] = checks
     store = await new_store(settings)
     provider = _scripted(settings)
     gate = RecordingGate(settings, provider.order)
@@ -2075,7 +2077,7 @@ async def test_a_failed_quality_gate_is_counted_and_escalates_at_the_limit(
 async def test_quality_and_checks_share_the_attempt_counter(settings: Settings) -> None:
     failed = QualityOutcome([_quality_finding("app.py", "too_complex")])
     order: list[str] = []
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 2
     store = await new_store(settings)
 
@@ -2097,7 +2099,7 @@ async def test_a_passing_quality_gate_reaches_tests_and_counts_nothing(
     settings: Settings,
 ) -> None:
     order: list[str] = []
-    settings.checks = [
+    GATE_CHECKS[:] = [
         CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")
     ]
     settings.attempts = 2
@@ -2121,7 +2123,7 @@ async def test_verification_resume_runs_quality_before_tests(settings: Settings)
     order: list[str] = []
     quality = _QualityGate(order, [QualityOutcome([_quality_finding("app.py", "too_complex")])])
     agent = FakeAgent(settings, ask=False)
-    settings.checks = [
+    GATE_CHECKS[:] = [
         CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")
     ]
     settings.attempts = 1
@@ -2148,7 +2150,7 @@ async def test_every_gate_round_is_kept_and_state_only_names_it(settings: Settin
     failed = QualityOutcome(
         [_quality_finding("app.py", f"marker_{i}_", line=i + 1) for i in range(2000)]
     )
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 1
     agent = FakeAgent(settings, ask=False)
     quality = _QualityGate([], [failed])
@@ -2202,7 +2204,7 @@ async def test_rebase_runs_before_both_gates_on_every_round(
     including fix rounds: both gates judge the same rebased commit, and no
     check ever runs while a move is unfinished.
     """
-    settings.checks = [
+    GATE_CHECKS[:] = [
         CheckSpec(name="static", command="make lint"),
         CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush"),
     ]
@@ -2239,7 +2241,7 @@ async def test_rebase_conflict_in_a_fix_round_resolves_before_checks(
     files in its view, and the continued rebase must land before the checks
     judge anything. No human is asked anything on the way.
     """
-    settings.checks = [
+    GATE_CHECKS[:] = [
         CheckSpec(name="static", command="make lint"),
         CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush"),
     ]
@@ -2305,7 +2307,7 @@ async def test_test_stage_rebase_conflict_resolves_before_push(
     settings: Settings,
 ) -> None:
     """A conflict at the single post-commit move resolves before the tests."""
-    settings.checks = [CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")]
+    GATE_CHECKS[:] = [CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")]
     # Only the test stage has checks, so it is the gate that actually runs.
     ran = await _drive_scripted(
         settings,
@@ -2328,7 +2330,7 @@ async def test_a_resolved_conflict_uses_one_attempt_on_the_shared_counter(
     settings: Settings,
 ) -> None:
     """A conflict spends one attempt; one gate failure plus one conflict stays below 3."""
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 3
     ran = await _drive_scripted(
         settings,
@@ -2355,7 +2357,7 @@ async def test_unresolved_rebase_conflicts_escalate(
     failing outright or looping forever. No check ever runs against the
     half-moved workspace, and neither delegate sees a conflict report.
     """
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 2
     ran = await _drive_scripted(settings, rebases=[_conflict_step], continues=[_UNRESOLVED])
     store, run_id, provider, gate = ran.store, ran.run_id, ran.provider, ran.gate
@@ -2388,7 +2390,7 @@ async def test_rebase_conflict_orchestrator_question_returns_to_orchestrator(
     orchestrator's own session, and no delegate sees the question, the
     answer, or the raw conflict report.
     """
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     provider = _scripted(settings)
     provider.rebases = [_conflict_step]
     provider.continues = [RebaseResult(status="complete", base_branch="main")]
@@ -2448,7 +2450,7 @@ async def test_mixed_rebase_conflicts_go_to_both_delegates_in_sequence(
     def _source_conflict(workspace: Path) -> RebaseResult:  # noqa: ARG001
         return _UNRESOLVED
 
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 3  # two sequential conflict delegations
     store = await new_store(settings)
     provider = _scripted(settings)
@@ -2489,7 +2491,7 @@ async def test_rebase_failure_fails_the_run(settings: Settings) -> None:
     def _failing(workspace: Path) -> RebaseResult:  # noqa: ARG001
         raise GitError("the base branch 'gone' does not exist on the upstream mirror")
 
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     ran = await _drive_scripted(settings, rebases=[_failing])
     store, run_id, provider, agent = ran.store, ran.run_id, ran.provider, ran.agent
 
@@ -2524,7 +2526,7 @@ async def test_checks_stage_rebase_move_is_reflected_in_the_diff(
     not part of the run's change.
     """
 
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     ran = await _drive_scripted(settings, rebases=[_upstream_lands])
     store, run_id = ran.store, ran.run_id
 
@@ -2578,7 +2580,7 @@ async def test_test_rebase_rewrite_refreshes_the_commit(
         saw.update(base=moved.base_sha, head=moved.head_sha)
         return moved
 
-    settings.checks = [CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")]
+    GATE_CHECKS[:] = [CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush")]
     ran = await _drive_scripted(settings, rebases=[_upstream_replay])
     store, run_id = ran.store, ran.run_id
 
@@ -2614,23 +2616,55 @@ async def test_test_rebase_rewrite_refreshes_the_commit(
     assert "src/demo/factory_report.py" in artifacts[0].data["files"]
 
 
-async def test_repo_checks_setup_command_reaches_the_gate(settings: Settings) -> None:
-    store = await new_store(settings)
-    await store.replace_repo_checks(
-        "owner/repo",
-        [CheckSpec(name="lint", command="echo check").model_dump()],
-        setup_command="echo install",
-    )
-    agent = FakeAgent(settings, ask=False)
-    gate = FakeGate(settings)
+@pytest.mark.parametrize("failing", ["precommit", "prepush"])
+async def test_a_round_with_fewer_problems_is_no_attempt(
+    settings: Settings, failing: str
+) -> None:
+    """Three attempts are allowed; the seven failed rounds hold only two."""
+    GATE_CHECKS[:] = [CheckSpec(name="tests", command="pytest", stage=failing)]
+    settings.attempts = 3
+    gate = _ShrinkingGate([9, 5, 4, 2, 2, 1])
 
-    async with _graph(settings, store, agent, gate=gate) as runner:
-        run = await store.create_run(RunCreate(task="Add a helper", repo="owner/repo"))
-        await _execute_next(store, runner)
+    async with _started(
+        settings, FakeAgent(settings, ask=False), "Get better", gate=gate
+    ) as (store, runner, run):
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
+        state = await _state(runner, run.id)
+        assert state["attempts"] == 2
+        assert state["fewest_problems"] == {_PHASES[failing]: 1}
 
-    await status_of(store, run.id, RunStatus.SUCCEEDED)
-    assert gate.calls
-    assert gate.last_setup_command == "echo install"
+
+class _ShrinkingGate:
+    """Fails with the given numbers of failed tests, one round after the other."""
+
+    def __init__(self, failed: list[int]) -> None:
+        self.failed = failed
+
+    async def run(self, workspace: Path, checks: list[CheckSpec], **options) -> GateOutcome:  # noqa: ARG002
+        failed = self.failed.pop(0) if self.failed else 0
+        counts = TestCounts(total=20, failed=failed, skipped=0)
+        return GateOutcome(
+            [CheckResult(checks[0].name, "pytest", passed=not failed, output="", tests=counts)]
+        )
+
+
+_PHASES = {"precommit": "checks", "prepush": "tests"}
+
+
+async def test_the_projects_own_files_decide_what_the_gates_run(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("openfactory.automation.graph.project_checks", project_checks)
+    async with _started(
+        settings, FakeAgent(settings, ask=False), "Add a helper", gate=FakeGate(settings)
+    ) as (store, _runner, run):
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
+        started = [
+            event.data["checks"]
+            for event in await store.list_events(run.id)
+            if event.type == "phase.started" and event.data.get("checks")
+        ]
+        assert started == [["demo-ruff"], ["demo-pytest"]]
 
 
 class _DockerDownGate:
@@ -2647,7 +2681,7 @@ class _DockerDownGate:
 
 
 async def _until_paused(settings: Settings, gate, orchestrator, checkpointer):
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     store = await new_store(settings)
     runner = GraphRunner(
         settings,

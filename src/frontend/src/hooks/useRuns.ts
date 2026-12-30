@@ -12,7 +12,6 @@ import type {
   Quality,
   QualityExceptionInput,
   QualityGrant,
-  RepoChecksConfig,
   Run,
   RunWorkflow,
 } from "../lib/types";
@@ -59,7 +58,7 @@ export function useConfig() {
 export function useRefreshSetup() {
   const queryClient = useQueryClient();
   return () => {
-    for (const key of ["config", "accounts", "account-models", "agents", "repo-checks", "issues"]) {
+    for (const key of ["config", "accounts", "account-models", "agents", "issues"]) {
       void queryClient.invalidateQueries({ queryKey: [key] });
     }
   };
@@ -210,26 +209,6 @@ export function useRespond(runId: string | null) {
 
 export function useAgents() {
   return useQuery({ queryKey: ["agents"], queryFn: api.agents, staleTime: 30_000 });
-}
-
-export function useRepoChecks(repo?: string | null) {
-  return useQuery({
-    queryKey: ["repo-checks", repo ?? ""],
-    queryFn: () => api.repoChecks(repo ?? undefined),
-    staleTime: 10_000,
-  });
-}
-
-export function useSaveRepoChecks(repo?: string | null) {
-  return useRefreshingMutation([["repo-checks", repo ?? ""]], (config: RepoChecksConfig) =>
-    api.saveRepoChecks(config, repo ?? undefined),
-  );
-}
-
-export function useDiscoverRepoChecks(repo?: string | null) {
-  return useRefreshingMutation([["repo-checks", repo ?? ""]], () =>
-    api.discoverRepoChecks(repo ?? undefined),
-  );
 }
 
 export function useQualityExceptions(repo: string) {

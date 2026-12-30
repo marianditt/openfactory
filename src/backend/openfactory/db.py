@@ -141,15 +141,6 @@ CREATE TABLE IF NOT EXISTS factory_settings (
     updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS repo_checks (
-    repo       TEXT NOT NULL,
-    name       TEXT NOT NULL,
-    command    TEXT NOT NULL,
-    stage      TEXT NOT NULL DEFAULT 'precommit',
-    source     TEXT NOT NULL DEFAULT 'manual',
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (repo, name)
-);
 """
 
 

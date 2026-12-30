@@ -699,7 +699,7 @@ def test_classify_prefers_a_test_glob_over_the_app_path() -> None:
 
 def test_globs_mean_what_the_orchestrators_tool_reads() -> None:
     """The tool that changes the globs is written in Go and runs the same table."""
-    path = REPO_ROOT / "docker" / "agent" / "tools" / "testdata" / "globs.json"
+    path = REPO_ROOT / "src" / "agent-tools" / "testdata" / "globs.json"
     table = json.loads(path.read_text(encoding="utf-8"))
     checks = {"matches": glob_matches, "overlaps": _globs_overlap, "reaches": _can_claim_under}
     assert set(table) == set(checks)

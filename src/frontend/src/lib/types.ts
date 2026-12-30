@@ -206,7 +206,14 @@ export interface DiffResponse {
   files: string[];
 }
 
-/** How one step of a gate round ended, and the file with its complete output. */
+/** How many tests ran, and how they ended. */
+export interface TestCounts {
+  total: number;
+  failed: number;
+  skipped: number;
+}
+
+/** How one step of a gate round ended, and the files with what it said. */
 export interface GateStep {
   name: string;
   command: string;
@@ -216,6 +223,9 @@ export interface GateStep {
   findings: number;
   output: string;
   lines: number;
+  // Known when the tests wrote their results; `results` is their file.
+  tests: TestCounts | null;
+  results: string;
 }
 
 /** One round of the checks, quality, or tests gate. */
@@ -292,18 +302,6 @@ export interface SystemVersion {
 export interface SystemUpgrade {
   status: string;
   target: string | null;
-}
-
-export interface RepoCheck {
-  name: string;
-  command: string;
-  stage: "precommit" | "prepush";
-  source: "manual" | "discovered";
-}
-
-export interface RepoChecksConfig {
-  checks: RepoCheck[];
-  setup_command: string;
 }
 
 export interface PublicConfig extends FactoryReadiness {

@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import SetupPage from "../../pages/SetupPage";
 import { aConfig, anAccount, renderApp } from "../../test/data";
 import { AccountList } from "./AccountList";
-import { ChecksCard } from "./ChecksCard";
 import { QualityPicker } from "./QualityPicker";
 import { RepositoryForm } from "./RepositoryForm";
 
@@ -14,8 +13,6 @@ const api = vi.hoisted(() => ({
   setQuality: vi.fn(),
   connectRepository: vi.fn(),
   disconnectRepository: vi.fn(),
-  repoChecks: vi.fn(),
-  saveRepoChecks: vi.fn(),
 }));
 vi.mock("../../lib/api", () => ({ api }));
 
@@ -124,24 +121,6 @@ describe("RepositoryForm", () => {
     expect(api.disconnectRepository).not.toHaveBeenCalled();
     fireEvent.click(screen.getAllByRole("button", { name: "Disconnect" })[1]);
     await waitFor(() => expect(api.disconnectRepository).toHaveBeenCalled());
-  });
-});
-
-describe("ChecksCard", () => {
-  it("saves an edited check and keeps where it came from", async () => {
-    const check = { name: "lint", command: "make lint", stage: "precommit", source: "discovered" };
-    api.repoChecks.mockResolvedValue({ checks: [check], setup_command: "" });
-    api.saveRepoChecks.mockResolvedValue({ checks: [], setup_command: "" });
-    renderApp(<ChecksCard repo="acme/widgets" />);
-
-    fireEvent.change(await screen.findByDisplayValue("make lint"), { target: { value: "make check" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() =>
-      expect(api.saveRepoChecks).toHaveBeenCalledWith(
-        { checks: [{ ...check, command: "make check" }], setup_command: "" },
-        "acme/widgets",
-      ),
-    );
   });
 });
 

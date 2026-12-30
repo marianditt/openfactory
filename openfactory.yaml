@@ -15,6 +15,11 @@
 # `src/backend/openfactory/layout.py` for the rules.
 apiVersion: openfactory/v1
 apps:
+  agent-tools:
+    path: src/agent-tools
+    tests:
+      - src/agent-tools/**/*_test.go
+      - src/agent-tools/testdata/**
   backend:
     path: src/backend
     tests:

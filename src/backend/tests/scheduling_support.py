@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-from support import graph_runner, new_store, register_fakes
+from support import GATE_CHECKS, graph_runner, new_store, register_fakes
 
 from openfactory.checks import CheckResult, GateOutcome
 from openfactory.config import Settings
@@ -220,7 +220,7 @@ class Factory:
             tester=tester,
             planner=self.planner,
             plan_reviewer=self.plan_reviewer,
-            **({"gate": self.gate} if settings.checks else {}),
+            **({"gate": self.gate} if GATE_CHECKS else {}),
         )
         self.runner = runner
         readiness = RuntimeReadiness(settings, self.store, probe=always_ready(), settle_seconds=0)
@@ -302,7 +302,7 @@ async def factory(settings: Settings, stage: Stage | None = None, *, ask: bool =
 
 
 def with_checks(settings: Settings, attempts: int) -> None:
-    settings.checks = [CheckSpec(name="static", command="make lint")]
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     settings.attempts = attempts
 
 

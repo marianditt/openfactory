@@ -12,9 +12,13 @@
 # backend builds it on the user's machine, on top of this one's files (see
 # openfactory/harnesses/claude_code.py).
 
+# Built with the factory tools' sources as its context:
+#
+#   docker build -f docker/agent/Dockerfile src/agent-tools
+
 FROM golang:1.25-bookworm AS tools
 WORKDIR /src
-COPY tools/ ./
+COPY . ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /factory-tools .
 
 # Build stage pulls the pinned CLI through npm (the postinstall selects the
@@ -45,7 +49,14 @@ RUN set -eux; \
     echo "${RIPGREP_SHA256}  /tmp/rg.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/rg.tar.gz -C /tmp; \
     cp /tmp/ripgrep-16.0.0-x86_64-unknown-linux-musl/rg /rg; \
-    mkdir /account
+    mkdir /account; \
+    # The backend launches with --user 1000:1000 (sandbox_uid/gid), and
+    # distroless has no name for that uid.
+    cp /etc/passwd /etc/group /; \
+    sed -i -e '/^root:/!d' -e 's,/bin/bash,/sbin/nologin,' /passwd /group; \
+    echo 'nonroot:x:65532:65532:nonroot:/home/nonroot:/sbin/nologin' >> /passwd; \
+    echo 'agent:x:1000:1000:agent:/home/agent:/sbin/nologin' >> /passwd; \
+    printf 'nonroot:x:65532:\nagent:x:1000:\n' >> /group
 
 FROM gcr.io/distroless/base-debian12
 
@@ -53,10 +64,7 @@ FROM gcr.io/distroless/base-debian12
 # Compose stack (and therefore its image list) is already gone.
 LABEL openfactory.managed=true
 
-# distroless has no user at uid 1000; the backend launches with
-# --user 1000:1000 (sandbox_uid/gid), so give the uid a name.
-COPY passwd /etc/passwd
-COPY group /etc/group
+COPY --from=fetch /passwd /group /etc/
 COPY --from=fetch /opencode /usr/local/bin/opencode
 COPY --from=fetch /rg /usr/local/bin/rg
 COPY --from=tools /factory-tools /usr/local/bin/factory-tools

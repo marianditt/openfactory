@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """End-to-end smoke test against a running backend in test-factory mode.
 
-    OPENFACTORY_TESTING=1 OPENFACTORY_REPO_CONNECTOR=fixture make dev-backend
+    OPENFACTORY_TESTING=1 OPENFACTORY_REPO_CONNECTOR=fixture \\
+      uv run uvicorn openfactory.api.app:app --port 8000
     uv run python scripts/smoke_backend.py
 """
 
