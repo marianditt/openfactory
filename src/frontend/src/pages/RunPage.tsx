@@ -5,7 +5,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   ClipboardCopy,
-  Download,
+  FileText,
   GitBranch,
   GitCompareArrows,
   Hash,
@@ -22,13 +22,13 @@ import {
   useCancel,
   useCanResumeVerification,
   useDiff,
+  useReports,
   useResumeVerification,
   useRetry,
   useRun,
   useRunInterrupts,
 } from "../hooks/useRuns";
 import { useRunEvents } from "../hooks/useRunEvents";
-import { qualityReportUrl } from "../lib/api";
 import { relativeTime, shortId, shortSha } from "../lib/format";
 import { cn } from "../lib/cn";
 import type { Run, RunEvent } from "../lib/types";
@@ -274,17 +274,6 @@ function ConnectionStatus({ connection }: { connection: Connection }) {
   );
 }
 
-// A report exists once the quality gate has found something, and stays.
-function hasQualityReport(events: RunEvent[]): boolean {
-  return events.some(
-    (event) =>
-      event.type === "phase.finished" &&
-      event.data.phase === "quality" &&
-      event.data.passed === false &&
-      event.data.unavailable !== true,
-  );
-}
-
 function PipelineCard({
   runId,
   run,
@@ -296,6 +285,9 @@ function PipelineCard({
   events: RunEvent[];
   connection: Connection;
 }) {
+  const finishedGates = events.filter((event) => event.data.report).length;
+  const reports = useReports(runId, finishedGates);
+
   return (
     <div className="surface shrink-0 px-3 py-3">
       <div className="mb-2 flex items-center gap-2 px-1">
@@ -305,15 +297,14 @@ function PipelineCard({
         <ConnectionStatus connection={connection} />
       </div>
       <PhaseGraph events={events} run={run} />
-      {hasQualityReport(events) && (
-        <a
-          href={qualityReportUrl(runId)}
-          download={`quality-report-${shortId(runId)}.txt`}
+      {Boolean(reports.data?.length) && (
+        <Link
+          to={`/runs/${runId}/reports`}
           className="mt-2 flex w-fit items-center gap-1.5 rounded-lg border border-midnight-700/60 px-3 py-2 text-xs font-medium text-ink-muted transition hover:text-ink"
         >
-          <Download className="h-3.5 w-3.5" />
-          Download quality report
-        </a>
+          <FileText className="h-3.5 w-3.5" />
+          Reports
+        </Link>
       )}
     </div>
   );

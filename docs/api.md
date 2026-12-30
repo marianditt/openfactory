@@ -354,6 +354,40 @@ It excepts those findings and runs the gates again without an agent round or a c
 Refresh `pr_state`/`merged_sha` from the repository provider (GitHub). Response: `200` + `Run`.
 `409` if the run has no PR or the provider has no pull requests; `502` if GitHub rejects the call.
 
+### `GET /api/runs/{run_id}/reports`
+Every finished round of the checks, quality, and tests gates, oldest first. `404` unknown run.
+
+```json
+[
+  {
+    "id": "0003-tests",
+    "gate": "tests",
+    "passed": false,
+    "unavailable": false,
+    "finished_at": "2026-12-30T10:37:00Z",
+    "steps": [
+      {
+        "name": "unit",
+        "command": "npm test",
+        "passed": false,
+        "exit_code": 1,
+        "seconds": 308.8,
+        "findings": 0,
+        "output": "01-unit.log",
+        "lines": 8431
+      }
+    ]
+  }
+]
+```
+
+`exit_code` is `null` for a step that was stopped or never started. `findings` counts what the
+quality gate found.
+
+### `GET /api/runs/{run_id}/reports/{round_id}/{output}`
+The complete output of one step, as a plain text download. `404` when the run, the round, or the
+file does not exist.
+
 ### `POST /api/runs/{run_id}/pull-request/close`
 Reject the run's pull request: close it without merging. While a `pr_review` interrupt is
 pending, rejection is the review decision — the interrupt is answered with

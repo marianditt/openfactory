@@ -166,3 +166,22 @@ def test_the_orchestrator_knows_that_tests_and_source_are_judged_apart() -> None
     assert "never propose a library, helper, or constant shared between tests and source" in skill
     assert "between two services or two layers, is a good fix" in skill
     assert "by its full path from the workspace root" in skill
+
+
+def test_defects_are_never_out_of_scope_and_features_never_grow() -> None:
+    for role in (
+        AgentRole.IMPLEMENTER,
+        AgentRole.ORCHESTRATOR,
+        AgentRole.TESTER,
+        AgentRole.IMPLEMENTATION_REVIEWER,
+    ):
+        skill = " ".join(AGENT_SKILLS[role].split())
+        assert "**Defects: nothing is out of scope.**" in skill
+        assert "**Features: only what was asked.**" in skill
+        assert "small, focused changes" not in skill
+
+
+def test_the_orchestrator_reads_the_files_instead_of_asking_for_output() -> None:
+    skill = " ".join(AGENT_SKILLS[AgentRole.ORCHESTRATOR].split())
+    assert "never ask the human for output" in skill
+    assert "`orchestrator/gates/`" in skill

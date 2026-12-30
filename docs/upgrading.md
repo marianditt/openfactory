@@ -44,6 +44,24 @@ cd ~ && openfactory upgrade
 
 Upgrades from the cockpit work from then on. Settings, accounts, and runs are kept.
 
+## To the release with the reports page
+
+Agents now get the complete output of every check and test, and each run has a **Reports** page.
+See [ADR 0043](adr/0043-gate-results-as-files.md).
+
+**What you do**
+
+- Finish or cancel running work first. A run that waits at a failed gate cannot continue after the
+  upgrade.
+- If a script of yours reads `GET /api/runs/{run_id}/quality-report`, use
+  `GET /api/runs/{run_id}/reports` instead.
+
+**What changes**
+
+- Agents fix every definite defect they find, whoever caused it. The first runs on an existing
+  project can change more than their task.
+- Reports are kept from this release on. Earlier runs show none.
+
 ## To the release where the orchestrator sets the test globs
 
 Upgrade as usual. Only if you use your own image in `OPENFACTORY_AGENT_IMAGE`, rebuild it from the

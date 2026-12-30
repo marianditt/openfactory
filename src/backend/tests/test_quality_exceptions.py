@@ -14,6 +14,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from openfactory.automation.runner import GraphRunner
 from openfactory.connectors.repos import register_repo_provider
+from openfactory.gate_reports import list_rounds, read_output
 from openfactory.models import InterruptStatus, RunCreate, RunStatus
 from openfactory.quality import Finding, QualityOutcome, scan
 from openfactory.testing import (
@@ -140,10 +141,18 @@ async def _pending(stack, run_id: str):
     return item
 
 
+def _findings(stack, run_id: str) -> str:
+    """What the latest quality round of a run reported."""
+    workspace = stack.settings.workspaces_dir / run_id
+    latest = list_rounds(workspace)[-1]
+    assert latest.gate == "quality"
+    return "".join(read_output(workspace, latest, step) for step in latest.steps)
+
+
 async def _gated(stack, gate, repo: str = ALPHA) -> tuple[str, int]:
     """One run through the gate: what stays reported, and the excepted count.
 
-    The report is empty when the run passed, else the escalation's body.
+    The report is empty when the run passed, else what its files say.
     """
     path = str(stack.settings.checkpoints_db)
     async with AsyncSqliteSaver.from_conn_string(path) as checkpointer:
@@ -151,7 +160,7 @@ async def _gated(stack, gate, repo: str = ALPHA) -> tuple[str, int]:
     if run.status is RunStatus.SUCCEEDED:
         return "", run.excepted_findings
     assert run.status is RunStatus.NEEDS_INPUT
-    return (await _pending(stack, run.id)).body, run.excepted_findings
+    return _findings(stack, run.id), run.excepted_findings
 
 
 async def _report(stack, tmp_path: Path, files: dict[str, str], repo: str = ALPHA) -> str:
@@ -586,9 +595,9 @@ async def test_granting_only_the_selected_finding_keeps_the_other(escalated) -> 
 
     assert run.status is RunStatus.NEEDS_INPUT
     assert run.excepted_findings == 1
-    body = (await _pending(escalated.stack, run.id)).body
-    assert "second_offender" in body
-    assert "first_offender" not in body
+    report = _findings(escalated.stack, run.id)
+    assert "second_offender" in report
+    assert "first_offender" not in report
     assert len(await _listed(escalated.client)) == 1
     assert await escalated.attempts() <= attempts
 

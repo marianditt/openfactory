@@ -7,6 +7,7 @@ import AccountsPage from "./pages/AccountsPage";
 import AgentsPage from "./pages/AgentsPage";
 import InboxPage from "./pages/InboxPage";
 import RepositoryPage from "./pages/RepositoryPage";
+import ReportsPage from "./pages/ReportsPage";
 import RunPage from "./pages/RunPage";
 import RunsPage from "./pages/RunsPage";
 import SettingsPage from "./pages/SettingsPage";
@@ -54,6 +55,7 @@ export default function App() {
           <Routes>
             <Route path="/" element={<RunsPage />} />
             <Route path="/runs/:runId" element={<RunPage />} />
+            <Route path="/runs/:runId/reports" element={<ReportsPage />} />
             <Route path="/inbox" element={<InboxPage />} />
             <Route path="/settings" element={<SettingsPage />} />
             <Route path="/settings/accounts" element={<AccountsPage />} />

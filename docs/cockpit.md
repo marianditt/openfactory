@@ -159,6 +159,8 @@ Rules:
   change until the reader scrolls manually (wheel, touch, or a navigation key);
   from then on a compact sticky bar shows the current phase with
   `Jump to current`, which hands control back to the run.
+- `ReportsPage` — behind the run page's one **Reports** button: every round of the checks,
+  quality, and tests, newest first, each step with its result and a download of its output.
 - `PullRequestCard` — PR number/state/branch/merged sha, an external link, a destructive
   reject action (close without merging), and a state sync action. Implement runs only.
 - `IssuesCard` — the issues a plan run filed: tracker number, title, the plan's

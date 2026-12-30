@@ -518,6 +518,32 @@ class DiffResponse(BaseModel):
     files: list[str] = Field(default_factory=list)
 
 
+class GateStep(BaseModel):
+    """How one step of a gate round ended, and the file that holds its output."""
+
+    name: str
+    command: str = ""
+    passed: bool
+    exit_code: int | None = None
+    seconds: float | None = None
+    # The quality gate's steps count what they found.
+    findings: int = 0
+    output: str = ""
+    lines: int = 0
+
+
+class GateRound(BaseModel):
+    """One round of the checks, quality, or tests gate."""
+
+    id: str
+    gate: str
+    passed: bool
+    # The gate could not judge the change, so nothing in it has failed.
+    unavailable: bool = False
+    finished_at: datetime
+    steps: list[GateStep]
+
+
 class CheckSpec(BaseModel):
     """One static check the gate container runs against the workspace.
 

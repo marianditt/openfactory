@@ -25,8 +25,9 @@ from ..agents.base import (
     EmitFn,
     HumanAnswer,
 )
-from ..agents.dossier import QUALITY_SECTION, view_listing
+from ..agents.dossier import view_listing
 from ..config import Settings
+from ..gate_reports import load_round, read_output
 from ..models import (
     CommitDecision,
     DelegateDecision,
@@ -431,16 +432,26 @@ def _conflict_role(report: ConflictReport, round_number: int) -> str:
     return AgentRole.TESTER if round_number % 2 == 1 else AgentRole.IMPLEMENTER
 
 
-def _quality_briefs(report: str) -> list[tuple[str, str]]:
-    """One brief per role section of a quality report, in the report's order."""
-    briefs = []
-    for part in report.split(f"### {QUALITY_SECTION} ")[1:]:
-        role, _, body = part.partition(" ")
-        findings = body.partition("\n")[2].strip()
-        brief = f"Fix every quality finding below.\n\n{findings}"
-        limit = DelegateDecision.model_fields["brief"].metadata[0].max_length
-        briefs.append((role, brief[:limit]))
-    return briefs
+def _gate_output(request: AgentSend) -> dict[str, str]:
+    """What the orchestrator finds in the files of its failed gate round."""
+    if request.check_report is None:
+        return {}
+    gate = load_round(request.workspace, request.check_report)
+    return {
+        step.name: read_output(request.workspace, gate, step)
+        for step in gate.steps
+        if not step.passed
+    }
+
+
+def _quality_briefs(output: dict[str, str]) -> list[tuple[str, str]]:
+    """One brief per role with findings: the tester first."""
+    limit = DelegateDecision.model_fields["brief"].metadata[0].max_length
+    roles = {"test-files": AgentRole.TESTER, "source-files": AgentRole.IMPLEMENTER}
+    return [
+        (roles[name], f"Fix every quality finding below.\n\n{findings}"[:limit])
+        for name, findings in output.items()
+    ]
 
 
 def _view_of(role: str) -> str:
@@ -545,7 +556,8 @@ class FakeOrchestratorAgent(_FakeRole):
         self.conflict_roles = list(script.conflict_roles or [])
         self.sent_tasks: list[str] = []
         self.sent_views: list[str] = []
-        self.sent_reports: list[str | None] = []
+        # What it read about each failed gate, by step; empty without one.
+        self.sent_reports: list[dict[str, str]] = []
         self.sent_conflicts: list[ConflictReport | None] = []
         self.sent_feedback: list[str | None] = []
         self.sent_delegate_results: list[DelegateResult | None] = []
@@ -558,7 +570,7 @@ class FakeOrchestratorAgent(_FakeRole):
         super()._record(inp)
         self.sent_tasks.append(inp.task)
         self.sent_views.append(view_listing(inp.workspace, self.agent, inp.checks))
-        self.sent_reports.append(inp.check_report)
+        self.sent_reports.append(_gate_output(inp))
         self.sent_conflicts.append(inp.conflict_report)
         self.sent_feedback.append(inp.review_feedback)
         self.sent_delegate_results.append(inp.delegate_result)
@@ -583,7 +595,7 @@ class FakeOrchestratorAgent(_FakeRole):
         if self.delegate is not None:
             return await self._injected(emit)
 
-        decision = self._decide(inp)
+        decision = self._decide(inp, self.sent_reports[-1])
         self.decisions.append(decision.model_dump())
         await self._log(emit, f"Delegating to the {decision.role}.")
         return self._delegated(decision, f"Delegated the round to the {decision.role}")
@@ -605,12 +617,12 @@ class FakeOrchestratorAgent(_FakeRole):
             )
         return self._delegated(decision, "Delegated the round")
 
-    def _decide(self, inp: AgentSend) -> DelegateDecision:
+    def _decide(self, inp: AgentSend, gate_output: dict[str, str]) -> DelegateDecision:
         if inp.conflict_report:
             return self._conflict_decision(inp.conflict_report)
-        if inp.check_report and inp.check_stage == "quality":
-            # One brief per section: the tester first, then the implementer.
-            (role, brief), *self.pending_quality = _quality_briefs(inp.check_report)
+        if {"test-files", "source-files"} & gate_output.keys():
+            # One brief per file: the tester first, then the implementer.
+            (role, brief), *self.pending_quality = _quality_briefs(gate_output)
             return DelegateDecision(role=role, brief=brief)
         if self.pending_quality and inp.delegate_result is not None:
             role, brief = self.pending_quality.pop(0)

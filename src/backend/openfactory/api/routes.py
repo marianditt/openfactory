@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, status
@@ -21,6 +22,7 @@ from ..config import settings_for
 from ..connectors.github import issue_number
 from ..connectors.repos import GitError, get_repo_provider
 from ..diagnostics import record
+from ..gate_reports import list_rounds, read_output
 from ..harnesses import HARNESSES
 from ..models import (
     GATE_CHOICES,
@@ -33,6 +35,7 @@ from ..models import (
     DiffResponse,
     Event,
     FactoryReadiness,
+    GateRound,
     HealthResponse,
     Interrupt,
     InterruptKind,
@@ -707,16 +710,35 @@ async def get_diff(run_id: str, request: Request) -> DiffResponse:
     return DiffResponse(diff=diff, files=files)
 
 
-@router.get("/runs/{run_id}/quality-report", response_class=PlainTextResponse)
-async def get_quality_report(run_id: str, request: Request) -> PlainTextResponse:
-    """The complete report of the run's last failed quality gate."""
-    report = await _state(request).store.get_quality_report(run_id)
-    if report is None:
-        raise HTTPException(status_code=404, detail="this run has no quality report")
-    return PlainTextResponse(
-        report,
-        headers={"Content-Disposition": 'attachment; filename="quality-report.txt"'},
-    )
+async def _run_workspace(run_id: str, request: Request) -> Path:
+    if await _state(request).store.get_run(run_id) is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    return (await settings_for(request)).workspaces_dir / run_id
+
+
+@router.get("/runs/{run_id}/reports", response_model=list[GateRound])
+async def get_reports(run_id: str, request: Request) -> list[GateRound]:
+    """Every gate round of the run, oldest first."""
+    return list_rounds(await _run_workspace(run_id, request))
+
+
+@router.get("/runs/{run_id}/reports/{round_id}/{output}", response_class=PlainTextResponse)
+async def get_report_output(
+    run_id: str, round_id: str, output: str, request: Request
+) -> PlainTextResponse:
+    """The complete output of one step of a gate round."""
+    workspace = await _run_workspace(run_id, request)
+    # Looked up among the recorded ones, so no name can lead anywhere else.
+    for gate_round in list_rounds(workspace):
+        for step in gate_round.steps:
+            if (gate_round.id, step.output) == (round_id, output):
+                return PlainTextResponse(
+                    read_output(workspace, gate_round, step),
+                    headers={
+                        "Content-Disposition": f'attachment; filename="{round_id}-{output}"'
+                    },
+                )
+    raise HTTPException(status_code=404, detail="report not found")
 
 
 @router.post("/runs/{run_id}/pull-request/sync", response_model=Run)

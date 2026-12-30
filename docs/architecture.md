@@ -102,8 +102,10 @@ time, this is simple and adequate.
   the containerized gate runner. Plan runs skip it entirely.
 - `quality` / `quality_scan` — the factory's quality gate (ADR 0039): the scanner that runs Lizard
   and jscpd in the `openfactory-quality` image without network, and the gate that stages one
-  copy per role view (tests and source apart) and reports the findings. Full reports are kept in the `quality_reports` table and served by
-  `GET /api/runs/{run_id}/quality-report`.
+  copy per role view (tests and source apart) and reports the findings.
+- `gate_reports` — every gate round as files in the orchestrator's part of the run dossier: the
+  complete output of each step and a record of how it ended (ADR 0043). State, events, and inboxes
+  only name the round.
 - `toolchain` — the project's own tools, installed once per list into an image for the checks.
 - `testing` — test-only FakeAgent, FakePlannerAgent, FakeOrchestratorAgent, FakeTesterAgent,
   FakeImplementationReviewerAgent, FakeGate, fixture repo
@@ -260,8 +262,8 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       The repo's saved checks for the stage run in the gate container. Failures increment the
       shared `attempts` counter (since the run began or the human last chose Continue). A failing
       report loops back to `orchestrator` alone, which reads it and delegates the next round
-      with a fresh brief. Raw output never reaches a delegate; it stays with the orchestrator,
-      the human's decision, and the event stream.
+      with a fresh brief. The complete output is kept as files that only the orchestrator's view
+      contains; the human finds the same files on the run's reports page.
     - When the shared `attempts` counter reaches `OPENFACTORY_ATTEMPTS` (default 5), an
       `escalation` node — a real phase with its own events — raises an interrupt carrying the loop's `origin` —
       `checks`, `quality`, `tests`, `implementation_reviewer`, `conflicts`, `delegates`, `conflict_ignored`,

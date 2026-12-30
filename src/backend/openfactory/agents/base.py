@@ -130,9 +130,8 @@ class AgentSend(BaseModel):
 
     task: str
     answer: str | None = None
+    # The failed gate round to act on; its report stays in files (`gate_reports`).
     check_report: str | None = None
-    # The gate that wrote `check_report`.
-    check_stage: str | None = None
     conflict_report: ConflictReport | None = None
     brief: str | None = None
     review_feedback: str | None = None

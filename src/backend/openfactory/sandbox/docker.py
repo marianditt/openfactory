@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import logging
 import os
 import re
 import shutil
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +26,11 @@ class SandboxError(RuntimeError):
 
 class SandboxTimeout(SandboxError):
     """The command ran longer than its container may live."""
+
+    def __init__(self, message: str, output: str = "") -> None:
+        super().__init__(message)
+        # What the command had written until then.
+        self.output = output
 
 
 @dataclass
@@ -45,13 +52,68 @@ RUN_LABEL = "openfactory.run"
 # arrives; the pump splits lines itself, so a line may be any length.
 _READ_CHUNK = 64 * 1024
 
+# How much output of a project's command is kept, in characters. Only a command
+# that never stops writing gets there, and it must not fill the memory.
+CHECK_OUTPUT_LIMIT = 20_000_000
+
+
+@dataclass(frozen=True)
+class Bounds:
+    """What one container may use up before it is stopped or cut."""
+
+    seconds: int
+    output: int | None = None
+
+
+class Transcript:
+    """One output stream. Past ``limit``, its beginning and its end are kept."""
+
+    def __init__(self, limit: int | None = None) -> None:
+        self._limit = limit
+        self._half = (limit or 0) // 2
+        self._head: list[str] = []
+        self._head_size = 0
+        self._tail: deque[str] = deque()
+        self._tail_size = 0
+        self._dropped = 0
+
+    def append(self, text: str) -> None:
+        if self._limit is None:
+            self._head.append(text)
+            return
+        room = self._half - self._head_size
+        if room > 0:
+            self._head.append(text[:room])
+            self._head_size += len(self._head[-1])
+            text = text[room:]
+        if not text:
+            return
+        self._tail.append(text)
+        self._tail_size += len(text)
+        while self._tail_size - len(self._tail[0]) >= self._half:
+            oldest = len(self._tail.popleft())
+            self._tail_size -= oldest
+            self._dropped += oldest
+
+    def text(self) -> str:
+        head, tail = "".join(self._head), "".join(self._tail)
+        if not self._dropped:
+            return head + tail
+        return (
+            f"{head}\n[OpenFactory left out {self._dropped} characters here: "
+            f"the output is longer than {self._limit}]\n{tail}"
+        )
+
 
 async def _pump_stream(
     stream: asyncio.StreamReader | None,
-    sink: list[str],
+    sink: Transcript | list[str],
     on_line: Callable[[str], Awaitable[None]] | None,
 ) -> None:
-    """Sink a subprocess stream line by line without a line-length limit.
+    """Sink a subprocess stream without a line-length limit.
+
+    Without ``on_line`` nobody needs whole lines, so the output is kept as it
+    comes, and nothing is lost when the wait ends in the middle of a line.
 
     ``StreamReader.readline`` raises once a single line crosses the stream
     limit (64 KiB by default) — and a sandboxed agent emits NDJSON events
@@ -61,6 +123,12 @@ async def _pump_stream(
     ``on_line``.
     """
     assert stream is not None
+    if on_line is None:
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        while chunk := await stream.read(_READ_CHUNK):
+            sink.append(decoder.decode(chunk))
+        sink.append(decoder.decode(b"", final=True))
+        return
     pending = b""
     while True:
         chunk = await stream.read(_READ_CHUNK)
@@ -76,13 +144,11 @@ async def _pump_stream(
             pending = rest
             line = raw.decode(errors="replace") + "\n"
             sink.append(line)
-            if on_line is not None:
-                await on_line(line.rstrip("\n"))
+            await on_line(line.rstrip("\n"))
     if pending:
         line = pending.decode(errors="replace") + "\n"
         sink.append(line)
-        if on_line is not None:
-            await on_line(line.rstrip("\n"))
+        await on_line(line.rstrip("\n"))
 
 
 def _safe_name(value: str) -> str:
@@ -331,7 +397,7 @@ class DockerSandbox:
         argv: list[str],
         name: str,
         on_line,
-        timeout: int,
+        bounds: Bounds,
     ) -> SandboxResult:
         """Start one sandbox container and stream it to completion."""
         process = await asyncio.create_subprocess_exec(
@@ -340,23 +406,24 @@ class DockerSandbox:
             stderr=asyncio.subprocess.PIPE,
         )
 
-        stdout_parts: list[str] = []
-        stderr_parts: list[str] = []
+        stdout, stderr = Transcript(bounds.output), Transcript(bounds.output)
 
         try:
             await asyncio.wait_for(
                 asyncio.gather(
-                    _pump_stream(process.stdout, stdout_parts, on_line),
-                    _pump_stream(process.stderr, stderr_parts, None),
+                    _pump_stream(process.stdout, stdout, on_line),
+                    _pump_stream(process.stderr, stderr, None),
                     process.wait(),
                 ),
-                timeout=timeout,
+                timeout=bounds.seconds,
             )
         except TimeoutError:
             process.kill()
             await process.wait()
             await self._force_remove(name)
-            raise SandboxTimeout(f"job exceeded the {timeout}s sandbox timeout") from None
+            raise SandboxTimeout(
+                f"job exceeded the {bounds.seconds}s sandbox timeout", stdout.text() + stderr.text()
+            ) from None
         except asyncio.CancelledError:
             # The caller stopped waiting — a user cancellation or a backend
             # shutdown. No sandbox may outlive the run it belongs to, so stop
@@ -366,8 +433,8 @@ class DockerSandbox:
 
         return SandboxResult(
             returncode=process.returncode or 0,
-            stdout="".join(stdout_parts),
-            stderr="".join(stderr_parts),
+            stdout=stdout.text(),
+            stderr=stderr.text(),
             command=argv,
         )
 
@@ -509,7 +576,8 @@ class DockerSandbox:
         name = _safe_name(f"openfactory-tools-{run_id}-{uuid.uuid4().hex[:8]}")
         argv = [*self._derive_prefix(name, files, run_id), self.settings.checks_image, *command]
         try:
-            result = await self._execute(argv, name, None, self.settings.checks_timeout)
+            bounds = Bounds(self.settings.checks_timeout, CHECK_OUTPUT_LIMIT)
+            result = await self._execute(argv, name, None, bounds)
             if docker_failed(result):
                 raise SandboxError(result.stderr.strip())
             if result.returncode == 0:
@@ -559,14 +627,15 @@ class DockerSandbox:
         )
         gate = role in ("checks", "quality")
         timeout = self.settings.checks_timeout if gate else self.settings.agent_timeout
+        bounds = Bounds(timeout, CHECK_OUTPUT_LIMIT if role == "checks" else None)
 
-        result = await self._execute(argv, name, job.on_line, timeout)
+        result = await self._execute(argv, name, job.on_line, bounds)
         ours = image in (None, self._default_image(role))
         if ours and result.returncode == 125 and _image_missing(result.stderr):
             # The image is local-only: Docker's pull error is a symptom, not a
             # real registry problem. Rebuild once from the checkout and retry.
             await self._rebuild_image(role)
-            result = await self._execute(argv, name, job.on_line, timeout)
+            result = await self._execute(argv, name, job.on_line, bounds)
         return result
 
 

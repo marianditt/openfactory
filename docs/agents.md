@@ -258,11 +258,12 @@ own the files behind both. Only when Docker itself cannot run the checks are the
 The run then asks the user at once (`origin` `unavailable`), and no attempt is counted. **Try
 again** goes back through the rebase.
 
-A failed gate loops back to `orchestrator`: the raw report reaches only the orchestrator,
-the human's decision, and the event stream. The orchestrator relays a fresh brief to the
+A failed gate loops back to `orchestrator`. Its inbox lists every step, how it ended, and the file
+with its complete output, under `orchestrator/gates/`; no other role's view contains these files,
+and the human finds them on the run's reports page. The orchestrator relays a fresh brief to the
 delegate that should fix it, and the rounds amend the single run commit, re-rebase and
-re-run both gates. Every check runs (no early exit); failures are aggregated into a short
-report for the human's escalation decision. Raw output and file content never
+re-run both gates. Every check runs (no early exit), and the
+human's escalation decision names the failed ones. Raw output and file content never
 reach a delegate — only the orchestrator's brief does. It describes a failed test to the
 implementer as behavior, expected and actual, and never names the test.
 

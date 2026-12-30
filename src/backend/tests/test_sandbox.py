@@ -13,7 +13,14 @@ from pathlib import Path
 import pytest
 
 from openfactory.config import Settings
-from openfactory.sandbox.docker import DockerSandbox, SandboxError, _pump_stream
+from openfactory.sandbox.docker import (
+    Bounds,
+    DockerSandbox,
+    SandboxError,
+    SandboxTimeout,
+    Transcript,
+    _pump_stream,
+)
 
 
 def sandbox_settings(tmp_path: Path, **overrides: object) -> Settings:
@@ -117,7 +124,7 @@ async def test_the_pump_sinks_without_forwarding() -> None:
 
     # then nothing is forwarded and the sink saw every byte
     assert forwarded == []
-    assert sink == ["stderr noise\n", "more\n"]
+    assert "".join(sink) == "stderr noise\nmore\n"
 
 
 async def test_a_cancelled_wait_stops_its_container(
@@ -312,3 +319,46 @@ async def test_only_the_newest_tool_images_are_kept(
     await DockerSandbox(sandbox_settings(tmp_path)).keep_newest_images("t", 2)
 
     assert log.read_text(encoding="utf-8").splitlines()[1:] == ["image rm t:1"]
+
+
+async def test_the_pump_keeps_a_character_torn_between_chunks() -> None:
+    sink: list[str] = []
+    await _pump_stream(ChunkedStream(["é".encode()[:1], "é".encode()[1:]]), sink, None)
+    assert "".join(sink) == "é"
+
+
+def test_a_transcript_past_its_limit_keeps_both_ends_and_says_what_is_missing() -> None:
+    transcript = Transcript(limit=100)
+    for number in range(100):
+        transcript.append(f"{number:09d}\n")
+
+    text = transcript.text()
+
+    assert text.startswith("000000000\n000000001\n")
+    assert text.endswith("000000098\n000000099\n")
+    assert "OpenFactory left out 900 characters here" in text
+
+
+@pytest.mark.parametrize("sizes", [[100], [50, 50], [30, 70], [99, 1]])
+def test_a_transcript_within_its_limit_is_exact(sizes: list[int]) -> None:
+    transcript = Transcript(limit=100)
+    parts = [chr(ord("a") + index) * size for index, size in enumerate(sizes)]
+    for part in parts:
+        transcript.append(part)
+    assert transcript.text() == "".join(parts)
+
+
+async def test_a_timeout_keeps_what_was_written(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sandbox = DockerSandbox(sandbox_settings(tmp_path))
+
+    async def removed(name: str) -> None:
+        pass
+
+    monkeypatch.setattr(sandbox, "_force_remove", removed)
+    with pytest.raises(SandboxTimeout) as caught:
+        await sandbox._execute(
+            ["bash", "-c", "echo collected; printf 'test_a '; exec sleep 30"], "job", None, Bounds(1)
+        )
+    assert caught.value.output == "collected\ntest_a "

@@ -13,7 +13,8 @@ Checks never touch the run's real workspace: every gate round copies the
 workspace to a throwaway directory and mounts the copy, so installers,
 caches, build outputs, and anything else a check writes dies with the copy.
 A check's only contract is its exit code and output — thumbs up or down,
-plus a reason for down. The original stays exactly what the implementing
+plus a reason for down. The output is kept whole, in the order it was written
+(see `openfactory.gate_reports`). The original stays exactly what the implementing
 agent made, so the commit guard (see `connectors/repos.py`) faces only the
 agent's own edits.
 
@@ -45,6 +46,7 @@ import json
 import logging
 import re
 import shutil
+import time
 import tomllib
 import uuid
 from collections.abc import Callable
@@ -70,10 +72,6 @@ PREPUSH = "prepush"
 # bind mounts.
 GATE_STAGE_DIR = ".gate"
 
-# Keep reports small enough for events, interrupts, and fix prompts.
-_CHECK_OUTPUT_LIMIT = 2000
-_REPORT_LIMIT = 6000
-
 
 @dataclass
 class CheckResult:
@@ -81,6 +79,9 @@ class CheckResult:
     command: str
     passed: bool
     output: str
+    # Neither is known for a step that never came to run.
+    exit_code: int | None = None
+    seconds: float | None = None
 
 
 @dataclass
@@ -97,22 +98,6 @@ class GateOutcome:
     @property
     def failures(self) -> list[CheckResult]:
         return [result for result in self.results if not result.passed]
-
-    @property
-    def report(self) -> str:
-        """A short human-readable failure report ('' when everything passed)."""
-        if self.passed:
-            return ""
-        parts = []
-        for result in self.failures:
-            output = result.output.strip()
-            if len(output) > _CHECK_OUTPUT_LIMIT:
-                output = "…" + output[-_CHECK_OUTPUT_LIMIT:]
-            parts.append(f'Check "{result.name}" failed:\n{output or "(no output)"}')
-        report = "\n\n".join(parts)
-        if len(report) > _REPORT_LIMIT:
-            report = "…" + report[-_REPORT_LIMIT:]
-        return report
 
 
 @dataclass
@@ -203,7 +188,8 @@ def resolve_checks(
 # `mise exec` puts the declared tools and their environment in reach. Exit code
 # 125 is how Docker says that it could not start a container. A check can end
 # with it too, when it uses Docker itself, and must not be mistaken for that.
-_RUN_CHECK = 'mise exec -- bash -c "$1"; code=$?; exit $((code == 125 ? 1 : code))'
+# Both of a check's streams are one, so that errors stay next to what led to them.
+_RUN_CHECK = 'mise exec -- bash -c "$1" 2>&1; code=$?; exit $((code == 125 ? 1 : code))'
 
 
 @dataclass
@@ -332,8 +318,9 @@ class DockerGate:
             # never mixes into their output.
             setup = CheckSpec(name="setup", command=round_.setup_command)
             result = await self._run_step(round_, setup, 20)
+            round_.results.append(result)
             if not result.passed:
-                return GateOutcome(results=[result])
+                return GateOutcome(results=round_.results)
         for check in checks:
             round_.results.append(await self._run_step(round_, check, 40))
         return GateOutcome(results=round_.results)
@@ -359,7 +346,7 @@ class DockerGate:
                 self.sandbox, round_dir / "workspace", round_dir / "tools", run_id
             )
         except SandboxTimeout as exc:
-            raise ToolsError(str(exc)) from exc
+            raise ToolsError(f"{exc.output}\n{exc}".strip()) from exc
         await self._emit_state(emit, "tools", "passed")
         return image
 
@@ -388,6 +375,7 @@ class DockerGate:
         command = ["bash", "-c", _RUN_CHECK, "check", check.command]
         name = re.sub(r"[^a-zA-Z0-9_.-]", "-", f"openfactory-gate-{run_id}-{check.name}")
         name = f"{name[:52]}-{uuid.uuid4().hex[:8]}"
+        started = time.monotonic()
         try:
             outcome = await self.sandbox.run(
                 round_dir / "workspace",
@@ -401,12 +389,23 @@ class DockerGate:
                 extra_env=round_.env,
             )
         except SandboxTimeout as exc:
-            return CheckResult(check.name, check.command, passed=False, output=str(exc))
+            return CheckResult(
+                check.name,
+                check.command,
+                passed=False,
+                output=f"{exc.output}\n{exc}".strip(),
+                seconds=time.monotonic() - started,
+            )
         if docker_failed(outcome):
             raise SandboxError(outcome.stderr.strip())
         output = (outcome.stdout + outcome.stderr).strip()
         return CheckResult(
-            check.name, check.command, passed=outcome.returncode == 0, output=output
+            check.name,
+            check.command,
+            passed=outcome.returncode == 0,
+            output=output,
+            exit_code=outcome.returncode,
+            seconds=time.monotonic() - started,
         )
 
 

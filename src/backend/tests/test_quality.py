@@ -223,26 +223,16 @@ def _listed(report: str) -> list[int]:
     return list(dict.fromkeys(int(n) for n in re.findall(r"marker_(\d+)_", report)))
 
 
-def test_a_large_report_is_bounded_counts_everything_and_keeps_the_whole() -> None:
+def test_a_large_report_counts_and_lists_everything() -> None:
     findings = [_finding("lib/alpha.py", i) for i in range(1203)]
     findings += [_finding("lib/beta.py", i) for i in range(1203, 2000)]
 
     outcome = QualityOutcome(findings)
 
-    report = outcome.report
-    listed = len(_listed(report))
-    omitted = 2000 - listed
     assert outcome.passed is False
-    assert 0 < listed < 2000
-    # The checks report's 2000 and 6000 character limits do not apply.
-    assert len(report) > 6000
-    assert re.search(r"\b2000\b", report)
-    for file, count in (("lib/alpha.py", 1203), ("lib/beta.py", 797)):
-        assert re.search(rf"{re.escape(file)}[^\n]*\b{count}\b|\b{count}\b[^\n]*{file}", report)
-    assert re.search(
-        rf"\b{omitted}\b[^\n]*omitted|omitted[^\n]*\b{omitted}\b", report, re.IGNORECASE
-    )
-    assert _listed(outcome.full_report) == list(range(2000))
+    assert "2000 finding(s) in 2 file(s)" in outcome.report
+    assert "- lib/alpha.py: 1203\n- lib/beta.py: 797\n" in outcome.report
+    assert _listed(outcome.report) == list(range(2000))
 
 
 def test_the_report_groups_findings_by_file() -> None:
@@ -392,7 +382,7 @@ async def _judge(
 async def test_a_test_may_repeat_the_source(tmp_path: Path) -> None:
     outcome = await _judge(tmp_path, ["cart.js", "cart.test.js"])
 
-    assert outcome.passed, outcome.full_report
+    assert outcome.passed, outcome.report
 
 
 @pytest.mark.parametrize(
@@ -424,9 +414,7 @@ async def test_files_of_one_name_are_told_apart_by_their_full_paths(tmp_path: Pa
 
     places = {"src/shop/cart/index.js", "src/shop/order/index.js"}
     assert {finding.file for finding in outcome.findings} == places
-    for report in (outcome.report, outcome.full_report):
-        named = re.findall(r"\S*index\.js", report)
-        assert set(named) == places
+    assert set(re.findall(r"\S*index\.js", outcome.report)) == places
 
 
 @pytest.mark.parametrize("file", ["index.js", "/workspace/src/shop/index.js", "./src/shop/index.js"])

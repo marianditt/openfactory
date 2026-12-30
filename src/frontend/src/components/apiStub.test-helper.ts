@@ -60,11 +60,6 @@ class SilentStream {
   close(): void {}
 }
 
-function notFound(): Response {
-  const headers = { "Content-Type": "application/json" };
-  return new Response(JSON.stringify({ detail: "Not found" }), { status: 404, headers });
-}
-
 /** The API behind one run's page; every other collection is empty. */
 export function stubRun(run: { id: string }): Call[] {
   vi.stubGlobal("EventSource", SilentStream);
@@ -76,8 +71,6 @@ export function stubRun(run: { id: string }): Call[] {
     if (method === "POST" && /\/(cancel|retry|resume-verification)$/.test(path)) return run;
     if (/^\/api\/runs\/[^/]+\/diff$/.test(path)) return { diff: "", files: [] };
     if (path.endsWith("/resume-verification")) return { eligible: false };
-    // A run the quality gate reported nothing on has no report.
-    if (path.endsWith("/quality-report")) return notFound();
     return [];
   });
 }

@@ -28,15 +28,18 @@ escalation, which keeps it eligible to resume later for verification only.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from ..agents.base import AgentRole, ConflictReport
 from ..checks import PRECOMMIT, PREPUSH
+from ..gate_reports import failed_steps, load_round, read_output
 from ..models import (
     GATE_CANCEL,
     GATE_CHOICES,
     GATE_DESTRUCTIVE,
     GATE_RETRY,
     EscalationOrigin,
+    GateRound,
     ProtocolBreach,
     ViewViolation,
 )
@@ -145,10 +148,22 @@ def _loop_case(state: RunState, bound: int) -> EscalationCase:
     relay = _relay_case(state, bound)
     if relay is not None:
         return relay
-    report = state.get("check_report") or ""
+    report = _failed_round(state)
     if state.get("checks_unavailable"):
-        return _unavailable_case(state.get("check_stage"), report)
+        assert report is not None
+        return _unavailable_case(report, _last_output(state, report))
     return _judged_case(state, report)
+
+
+def _failed_round(state: RunState) -> GateRound | None:
+    round_id = state.get("check_report")
+    return load_round(Path(state["workspace"]), round_id) if round_id else None
+
+
+def _last_output(state: RunState, report: GateRound) -> str:
+    """The end of the round's last output, where the reason comes last."""
+    output = read_output(Path(state["workspace"]), report, report.steps[-1])
+    return output.strip()[-REPORT_IN_EVENT:]
 
 
 def _relay_case(state: RunState, bound: int) -> EscalationCase | None:
@@ -167,7 +182,7 @@ def _relay_case(state: RunState, bound: int) -> EscalationCase | None:
     return None
 
 
-def _judged_case(state: RunState, report: str) -> EscalationCase:
+def _judged_case(state: RunState, report: GateRound | None) -> EscalationCase:
     """The gate or the implementation reviewer that keeps failing."""
     stage = state.get("check_stage")
     feedback = state.get("review_feedback")
@@ -276,14 +291,13 @@ def _delegates_case(tester: int, implementer: int, bound: int) -> EscalationCase
     )
 
 
-def _unavailable_case(stage: str | None, report: str) -> EscalationCase:
-    subject = "quality gate" if stage == "quality" else "checks"
-    detail = report.strip()[:REPORT_IN_EVENT]
+def _unavailable_case(report: GateRound, detail: str) -> EscalationCase:
+    """Whoever runs the machine needs the reason itself, not only where it is."""
+    quality = report.gate == "quality"
+    subject = "quality gate" if quality else "checks"
     return EscalationCase(
         origin=EscalationOrigin.UNAVAILABLE,
-        title=(
-            "The quality gate can't run" if stage == "quality" else "The checks can't start"
-        ),
+        title="The quality gate can't run" if quality else "The checks can't start",
         question=(
             f"Docker could not run the {subject}. The change is safe, and no "
             "attempt was counted. Solve the problem below on the machine "
@@ -296,12 +310,12 @@ def _unavailable_case(stage: str | None, report: str) -> EscalationCase:
     )
 
 
-def _gate_case(stage: str, report: str, attempts: int) -> EscalationCase:
+def _gate_case(stage: str, report: GateRound | None, attempts: int) -> EscalationCase:
     origin = {
         PREPUSH: EscalationOrigin.TESTS,
         "quality": EscalationOrigin.QUALITY,
     }.get(stage, EscalationOrigin.CHECKS)
-    detail = report.strip()[:REPORT_IN_EVENT]
+    detail = failed_steps(report) if report else ""
     return EscalationCase(
         origin=origin,
         title="QA gate keeps failing",
@@ -309,7 +323,7 @@ def _gate_case(stage: str, report: str, attempts: int) -> EscalationCase:
             f"The agent did not make the {origin} gate pass "
             f"{attempts} attempt(s). Continue with the "
             "orchestrator, or cancel the run?\n\n"
-            f"{detail}"
+            f"{detail}\n\nThe run's reports have the complete output."
         ),
         cancel_detail=f"the gate failed {attempts} time(s):\n{detail}",
     )

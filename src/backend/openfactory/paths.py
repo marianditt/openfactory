@@ -31,6 +31,8 @@ def project_root() -> Path:
 
 
 STATE_DIR = project_root() / STATE_DIR_NAME
+# Everything a run and its agents tell each other, inside the run's workspace.
+DOSSIER_DIR = ".openfactory/run"
 MANIFEST_NAME = "openfactory.yaml"
 # Where a repository declares the tools and system packages it needs. The
 # first file is the implementer's; the second, for what only the tests need,

@@ -595,23 +595,6 @@ class Store:
         )
         return [_event_from_row(row) for row in rows]
 
-    # ── quality reports ─────────────────────────────────────────────────────
-
-    async def save_quality_report(self, run_id: str, report: str) -> None:
-        """Keep the run's latest failing report; a later pass leaves it."""
-        async with self._write_lock, connect(self.db_path) as conn:
-            await conn.execute(
-                "INSERT OR REPLACE INTO quality_reports VALUES (?, ?, ?)",
-                (run_id, report, _iso(utcnow())),
-            )
-            await conn.commit()
-
-    async def get_quality_report(self, run_id: str) -> str | None:
-        row = await self._read_one(
-            "SELECT report FROM quality_reports WHERE run_id = ?", (run_id,)
-        )
-        return row["report"] if row else None
-
     # ── quality exceptions ──────────────────────────────────────────────────
     # Written only on a human's request: no run or agent output reaches these.
 

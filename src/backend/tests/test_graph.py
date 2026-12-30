@@ -5,10 +5,9 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-import httpx
 import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-from support import client_for, new_store, status_of, wire_app
+from support import new_store, status_of
 
 from openfactory.agents.base import (
     AgentDone,
@@ -27,6 +26,7 @@ from openfactory.connectors.repos import (
     register_repo_provider,
 )
 from openfactory.events import EventBus, EventRecorder
+from openfactory.gate_reports import list_rounds, load_round, read_output
 from openfactory.models import (
     CheckSpec,
     CommitDecision,
@@ -1221,8 +1221,7 @@ async def test_checks_failure_feeds_report_back_to_the_orchestrator(
         # orchestrator's brief instead, never the report.
         reports = [report for report in orchestrator.sent_reports if report]
         assert len(reports) == 1
-        assert 'Check "static" failed:' in reports[0]
-        assert "fake failure #1" in reports[0]
+        assert reports[0] == {"static": "fake failure #1\n"}
         assert agent.sent_reports == [None, None]
         assert tester.sent_briefs == [DEFAULT_FAKE_BRIEF]
         assert agent.sent_briefs == [
@@ -1235,7 +1234,9 @@ async def test_checks_failure_feeds_report_back_to_the_orchestrator(
         events = await store.list_events(run.id)
         published = _failed_checks(events)
         assert published
-        assert "fake failure #1" in published[0].data["report"]
+        workspace = settings.workspaces_dir / run.id
+        gate_round = load_round(workspace, published[0].data["report"])
+        assert read_output(workspace, gate_round, gate_round.steps[0]) == "fake failure #1\n"
         # The failed gate looped back through orchestrator → implementer →
         # orchestrator → commit, reattaching each role's own session; the
         # tester's initial round was spent.
@@ -1301,8 +1302,7 @@ async def test_checks_test_stage_relays_before_publish(settings: Settings) -> No
         assert len(_gate_events(await store.list_events(run.id), "tests")) == 2
         reports = [report for report in orchestrator.sent_reports if report]
         assert len(reports) == 1
-        assert 'Check "tests" failed:' in reports[0]
-        assert "fake failure #1" in reports[0]
+        assert reports[0] == {"tests": "fake failure #1\n"}
         assert agent.sent_reports == [None, None]
         assert orchestrator.decisions[-2]["role"] == "implementer"
         assert orchestrator.decisions[-1]["role"] == "commit"
@@ -1317,7 +1317,7 @@ async def test_checks_exhaustion_escalates_then_cancel_cancels(settings: Setting
         # The destructive choice is marked in the payload; the cockpit styles
         # exactly these as danger buttons instead of guessing from the label.
         assert pending.payload["destructive"] == ["Cancel"]
-        assert "fake failure" in (pending.body or "")
+        assert "- static: failed" in (pending.body or "")
         assert "checks" in (pending.body or "")
 
         # Continue gives the same agent another authorized round.
@@ -1363,8 +1363,7 @@ async def test_five_unresolved_gate_failures_reach_the_default_bound(
         reports = [report for report in orchestrator.sent_reports if report]
         assert len(reports) == 4
         for report in reports:
-            assert 'Check "static" failed:' in report
-            assert "fake failure" in report
+            assert "fake failure" in report["static"]
 
 
 async def test_the_relay_that_never_commits_escalates_at_the_delegate_bound(
@@ -1540,7 +1539,7 @@ async def test_gate_escalation_continue_re_enters_the_orchestrator(
     ) as (store, runner, run):
         # The decision names its origin — the failing gate's stage label.
         pending = await _escalation(store, run.id, "checks")
-        assert "fake failure" in (pending.body or "")
+        assert "- static: failed" in (pending.body or "")
 
         await _answer(store, runner, run.id, "Continue")
 
@@ -1548,7 +1547,7 @@ async def test_gate_escalation_continue_re_enters_the_orchestrator(
         # orchestrator raw; no gate report ever reached the implementer.
         reports = [report for report in orchestrator.sent_reports if report]
         assert len(reports) == 3
-        assert all("fake failure" in report for report in reports)
+        assert all("fake failure" in report["static"] for report in reports)
         assert agent.sent_reports == [None, None, None, None]
         # The relay's decisions: TDD to the commit, then a fix round and a
         # commit per failure — the implementer's briefs are the delegate
@@ -1574,7 +1573,7 @@ async def test_gate_escalation_continue_re_enters_the_orchestrator(
         # fresh batch of failures, not on the very next one.
         assert gate.calls["precommit"] == 4
         pending = await _escalation(store, run.id, "checks")
-        assert "fake failure" in (pending.body or "")
+        assert "- static: failed" in (pending.body or "")
 
         # The run can leave the loop the same way it always could.
         await _cancel(store, runner, run.id)
@@ -2009,12 +2008,7 @@ def _quality_finding(file: str, marker: str, line: int = 1) -> Finding:
     )
 
 
-async def _quality_report(settings: Settings, store: Store, run_id: str) -> httpx.Response:
-    async with client_for(wire_app(settings, store)) as client:
-        return await client.get(f"/api/runs/{run_id}/quality-report")
-
-
-async def test_quality_findings_are_relayed_in_sections_by_role(settings: Settings) -> None:
+async def test_quality_findings_are_relayed_in_one_file_per_role(settings: Settings) -> None:
     findings = [
         _quality_finding("tests/test_greeting.py", "in_first_test"),
         _quality_finding("src/demo/greeting.py", "in_first_source"),
@@ -2036,12 +2030,7 @@ async def test_quality_findings_are_relayed_in_sections_by_role(settings: Settin
     )
 
     (report,) = [report for report in orchestrator.sent_reports if report]
-    titles = ("Findings for the tester", "Findings for the implementer")
-    starts = {title: report.index(title) for title in titles}
-    tester, implementer = (
-        report[start : min((s for s in starts.values() if s > start), default=len(report))]
-        for start in starts.values()
-    )
+    tester, implementer = report["test-files"], report["source-files"]
     for text in ("tests/test_greeting.py", "tests/test_other.py"):
         assert text in tester
         assert text not in implementer
@@ -2075,12 +2064,12 @@ async def test_a_failed_quality_gate_is_counted_and_escalates_at_the_limit(
     assert order == ["quality", "quality"]
     reports = [report for report in orchestrator.sent_reports if report]
     assert len(reports) == 1
-    assert "too_complex" in reports[0]
+    assert "too_complex" in reports[0]["source-files"]
     (pending,) = await store.list_interrupts(run_id, InterruptStatus.PENDING)
     assert pending.kind is InterruptKind.ESCALATION
     assert pending.payload["choices"] == ["Continue", "Cancel"]
     assert pending.payload["destructive"] == ["Cancel"]
-    assert "too_complex" in (pending.body or "")
+    assert "source-files: 1 finding(s)" in (pending.body or "")
 
 
 async def test_quality_and_checks_share_the_attempt_counter(settings: Settings) -> None:
@@ -2155,37 +2144,33 @@ async def test_verification_resume_runs_quality_before_tests(settings: Settings)
     await status_of(store, run.id, RunStatus.SUCCEEDED)
 
 
-async def test_the_complete_quality_report_is_kept_and_downloadable(
-    settings: Settings,
-) -> None:
+async def test_every_gate_round_is_kept_and_state_only_names_it(settings: Settings) -> None:
     failed = QualityOutcome(
         [_quality_finding("app.py", f"marker_{i}_", line=i + 1) for i in range(2000)]
     )
-    # The fixture is only meaningful if the bounded report really omits some.
-    assert not all(f"marker_{i}_" in failed.report for i in range(2000))
+    settings.checks = [CheckSpec(name="static", command="make lint")]
     settings.attempts = 1
     agent = FakeAgent(settings, ask=False)
     quality = _QualityGate([], [failed])
 
     async with _started(
-        settings, agent, "Keep the report", quality_gate=quality
+        settings, agent, "Keep the report", gate=FakeGate(settings), quality_gate=quality
     ) as (store, runner, run):
-        after_failure = await _quality_report(settings, store, run.id)
+        state = await _state(runner, run.id)
+        assert state["check_report"] == "0002-quality"
+        assert "marker_" not in repr({**state, "quality_findings": None})
         assert await _answer(store, runner, run.id, "Continue") is RunStatus.SUCCEEDED
 
-    after_pass = await _quality_report(settings, store, run.id)
-    for response in (after_failure, after_pass):
-        assert response.status_code == 200
-        assert all(f"marker_{i}_" in response.text for i in range(2000))
-
-
-async def test_a_run_without_a_quality_report_answers_404(settings: Settings) -> None:
-    store = await new_store(settings)
-    run = await store.create_run(RunCreate(task="Never gated"))
-
-    response = await _quality_report(settings, store, run.id)
-
-    assert response.status_code == 404
+    workspace = settings.workspaces_dir / run.id
+    rounds = list_rounds(workspace)
+    assert [(item.gate, item.passed) for item in rounds] == [
+        ("checks", True),
+        ("quality", False),
+        ("checks", True),
+        ("quality", True),
+    ]
+    text = "".join(read_output(workspace, rounds[1], step) for step in rounds[1].steps)
+    assert all(f"marker_{i}_" in text for i in range(2000))
 
 
 async def test_a_quality_gate_that_cannot_run_asks_the_user_uncounted(

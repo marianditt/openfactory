@@ -228,7 +228,7 @@ async def _run_gate(gate, workspace: Path, emit=_noop_emit, command: str = "x", 
     return await gate.run(workspace, checks, run_id="run_x", emit=emit, **options)
 
 
-async def test_docker_gate_runs_all_checks_and_builds_a_report(tmp_path: Path) -> None:
+async def test_docker_gate_runs_all_checks_and_keeps_their_output(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     workspace = _workspace(tmp_path)
     sandbox = _RecordingSandbox(
@@ -255,10 +255,9 @@ async def test_docker_gate_runs_all_checks_and_builds_a_report(tmp_path: Path) -
 
     assert outcome.passed is False
     assert [result.name for result in outcome.results] == ["format", "lint"]
-    report = outcome.report
-    assert 'Check "format" failed:' not in report
-    assert 'Check "lint" failed:' in report
-    assert 'Check "lint" failed:\n…' in report  # the long output is tail-trimmed
+    (failure,) = outcome.failures
+    assert (failure.name, failure.exit_code) == ("lint", 1)
+    assert failure.output == "E501 line too long\n" + "x" * 3000  # nothing is cut
     # Check output is streamed to the run's event log as well.
     assert any("E501 line too long" in str(item) for item in emitted)
 
@@ -282,18 +281,22 @@ async def test_a_docker_failure_is_never_the_projects(tmp_path: Path) -> None:
         outcome = await _run_gate(DockerGate(settings, sandbox=sandbox), workspace)
         assert outcome.unavailable is True
         assert outcome.passed is False
-        assert reason in outcome.report
+        assert reason in outcome.failures[-1].output
 
 
 async def test_a_check_that_runs_too_long_is_a_failed_check(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     workspace = _workspace(tmp_path)
-    sandbox = _RaisingSandbox(settings, SandboxTimeout("job exceeded the 5s sandbox timeout"))
+    timeout = SandboxTimeout("job exceeded the 5s sandbox timeout", "test_a passed\ntest_b ")
+    sandbox = _RaisingSandbox(settings, timeout)
 
     outcome = await _run_gate(DockerGate(settings, sandbox=sandbox), workspace)
 
     assert outcome.unavailable is False
-    assert [result.name for result in outcome.failures] == ["lint"]
+    (failure,) = outcome.failures
+    assert (failure.name, failure.exit_code) == ("lint", None)
+    # What it wrote until then shows where it hung.
+    assert failure.output == "test_a passed\ntest_b \njob exceeded the 5s sandbox timeout"
 
 
 async def test_checks_run_in_the_image_with_the_projects_tools(tmp_path: Path) -> None:
@@ -339,7 +342,7 @@ async def test_tools_that_cannot_be_installed_are_a_failed_check(tmp_path: Path)
 
     assert outcome.unavailable is False
     assert [result.name for result in outcome.results] == ["tools"]
-    assert "nope not found" in outcome.report
+    assert "nope not found" in outcome.results[0].output
     assert sandbox.calls == []
 
 
@@ -369,6 +372,7 @@ async def test_docker_gate_runs_setup_once_before_checks(tmp_path: Path) -> None
     )
 
     assert outcome.passed is True
+    assert [result.name for result in outcome.results] == ["setup", "lint", "test"]
     # Setup runs once in its own container, in the same staged copy as the
     # checks: installed files are visible to this round's checks (and are
     # thrown away with the copy afterwards).
@@ -406,7 +410,7 @@ async def test_docker_gate_setup_failure_skips_checks(tmp_path: Path) -> None:
     assert outcome.passed is False
     assert outcome.unavailable is False
     assert [result.name for result in outcome.results] == ["setup"]
-    assert "uv: not found" in outcome.report
+    assert "uv: not found" in outcome.results[0].output
     # The check never ran.
     assert [call["command"] for call in sandbox.calls] == [
         ["bash", "-c", _RUN_CHECK, "check", "make install"],
@@ -539,7 +543,7 @@ async def test_gate_removes_the_copy_when_the_sandbox_fails(tmp_path: Path) -> N
     )
 
     assert outcome.passed is False
-    assert "docker was not found" in outcome.report
+    assert "docker was not found" in outcome.failures[-1].output
     assert not sandbox.mounts[0].exists()
     assert sorted(path.name for path in workspace.iterdir()) == ["app.py"]
 
@@ -696,3 +700,17 @@ def test_a_check_never_ends_with_dockers_own_exit_code(
         check=False,
     )
     assert result.returncode == seen
+
+
+def test_a_checks_errors_stay_next_to_what_led_to_them(tmp_path: Path) -> None:
+    mise = tmp_path / "mise"
+    mise.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+    mise.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", _RUN_CHECK, "check", "echo one; echo two >&2; echo three"],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (result.stdout, result.stderr) == ("one\ntwo\nthree\n", "")

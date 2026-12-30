@@ -93,9 +93,9 @@ class RunState(TypedDict, total=False):
     # Why the current round is paused without the agent having asked anything:
     # no account can run it. The round's inputs stay in state meanwhile.
     blocked: Blocked | None
-    # A failing gate report waiting for the orchestrator, and which stage
-    # ("precommit" | "prepush") produced it. Only the orchestrator, the
-    # human's escalation decision, and the event stream see this raw report.
+    # The failed gate round waiting for the orchestrator, by its id, and which
+    # stage ("precommit" | "quality" | "prepush") it judged. What the gate
+    # found stays in the round's files (`gate_reports`).
     check_report: str | None
     check_stage: str | None
     # Docker could not run the checks: the report goes to the human instead

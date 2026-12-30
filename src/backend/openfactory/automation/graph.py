@@ -148,17 +148,20 @@ from ..agents.base import (
     DelegateResult,
     HumanAnswer,
 )
-from ..agents.dossier import QUALITY_SECTION, append_outbox_facts
+from ..agents.dossier import append_outbox_facts
 from ..checks import PRECOMMIT, PREPUSH, GateOutcome, GateRunner, resolve_checks
 from ..config import Settings
 from ..connectors.github import issue_number
 from ..connectors.repos import RebaseResult, RepoProvider, get_repo_provider
 from ..events import EventRecorder
+from ..gate_reports import save_round
 from ..layout import load_layout, parse_layout
 from ..models import (
     GATE_CANCEL,
     GATE_CONTINUE,
     CheckSpec,
+    GateRound,
+    GateStep,
     InterruptKind,
     InterruptStatus,
     ProtocolBreach,
@@ -172,7 +175,6 @@ from ..views import (
     inventory_changes,
     role_view,
 )
-from .escalation import REPORT_IN_EVENT as _REPORT_IN_EVENT
 from .escalation import continue_updates, escalation_case, escalation_payload
 from .nodes import RunCancelled, finish_prepare, guarded, prepare_workspace
 from .state import RunState
@@ -381,7 +383,6 @@ def _orchestrator_request(state: RunState, checks: list[CheckSpec]) -> AgentSend
         task=state.get("issue_text") or state["task"],
         answer=state.get("answer"),
         check_report=state.get("check_report"),
-        check_stage=state.get("check_stage"),
         conflict_report=state.get("conflict_report"),
         delegate_result=state.get("delegate_result"),
         review_feedback=feedback.render() if feedback else None,
@@ -570,24 +571,38 @@ class GraphDeps:
     quality_gate: QualityGate | None = None
 
 
-def _quality_report(workspace: Path, outcome: QualityOutcome) -> str:
-    """The quality report, split by the role whose view holds each file.
+def _save_quality(workspace: Path, outcome: QualityOutcome) -> GateRound:
+    """Keep the quality findings, split by the role whose view holds each file.
 
-    The orchestrator briefs one role from one section, so neither a test path
+    The orchestrator briefs one role from one file, so neither a test path
     nor its content reaches the implementer, and no source reaches the tester.
     """
+    if outcome.unavailable:
+        step = GateStep(name="analyzers", passed=False)
+        return save_round(workspace, "quality", [(step, outcome.report)], unavailable=True)
     view = role_view(AgentRole.TESTER, parse_layout(workspace))
-    sections = []
-    for role, title, owned in (
-        (AgentRole.TESTER, "test files", True),
-        (AgentRole.IMPLEMENTER, "source files", False),
-    ):
+    steps = []
+    for name, owned in (("test-files", True), ("source-files", False)):
         findings = [f for f in outcome.findings if (view.owns(f.file) is not None) is owned]
-        if findings:
-            sections.append(
-                f"### {QUALITY_SECTION} {role} ({title})\n\n{QualityOutcome(findings).report}"
-            )
-    return "\n\n".join(sections)
+        step = GateStep(name=name, passed=not findings, findings=len(findings))
+        steps.append((step, QualityOutcome(findings).report or "No findings."))
+    return save_round(workspace, "quality", steps)
+
+
+def _check_steps(outcome: GateOutcome) -> list[tuple[GateStep, str]]:
+    return [
+        (
+            GateStep(
+                name=result.name,
+                command=result.command,
+                passed=result.passed,
+                exit_code=result.exit_code,
+                seconds=result.seconds,
+            ),
+            result.output,
+        )
+        for result in outcome.results
+    ]
 
 
 async def _apply_exceptions(
@@ -1168,26 +1183,24 @@ class _Nodes:
             workspace, run_id=run_id, emit=functools.partial(self.emit, run_id)
         )
         outcome = await _apply_exceptions(self.store, state, outcome)
+        report = _save_quality(workspace, outcome)
         if outcome.passed:
             await self.emit(
                 run_id,
                 "phase.finished",
                 "Quality passed",
-                {"phase": "quality", "passed": True, "failed": []},
+                {"phase": "quality", "passed": True, "failed": [], "report": report.id},
             )
             return _gate_passed()
-        return await self._quality_failed(state, outcome)
+        return await self._quality_failed(state, outcome, report)
 
-    async def _quality_failed(self, state: RunState, outcome: QualityOutcome) -> RunState:
+    async def _quality_failed(
+        self, state: RunState, outcome: QualityOutcome, report: GateRound
+    ) -> RunState:
         run_id = state["run_id"]
-        workspace = Path(state["workspace"])
         attempts = state.get("attempts") or 0
-        if outcome.unavailable:
-            report = outcome.report
-        else:
+        if not outcome.unavailable:
             attempts += not state.get("gate_rerun")
-            report = _quality_report(workspace, outcome)
-            await self.store.save_quality_report(run_id, outcome.full_report)
         await self.emit(
             run_id,
             "phase.finished",
@@ -1197,13 +1210,13 @@ class _Nodes:
                 "passed": False,
                 "failed": ["quality"],
                 "attempts": attempts,
-                "report": report[:_REPORT_IN_EVENT],
+                "report": report.id,
                 "findings": len(outcome.findings),
                 "unavailable": outcome.unavailable,
             },
         )
         return {
-            "check_report": report,
+            "check_report": report.id,
             "check_stage": "quality",
             "checks_unavailable": outcome.unavailable,
             "attempts": attempts,
@@ -1250,15 +1263,18 @@ class _Nodes:
             emit=functools.partial(self.emit, run_id),
             setup_command=setup_command,
         )
+        report = save_round(
+            workspace, phase, _check_steps(outcome), unavailable=outcome.unavailable
+        )
         if outcome.passed:
             await self.emit(
                 run_id,
                 "phase.finished",
                 "Checks passed",
-                {"phase": phase, "passed": True, "failed": []},
+                {"phase": phase, "passed": True, "failed": [], "report": report.id},
             )
             return _gate_passed()
-        return await self._gate_failed(state, phase, stage, outcome)
+        return await self._gate_failed(state, stage, outcome, report)
 
     async def _no_checks(self, run_id: str, phase: str) -> RunState:
         await self.emit(
@@ -1273,10 +1289,9 @@ class _Nodes:
         return _gate_passed()
 
     async def _gate_failed(
-        self, state: RunState, phase: str, stage: str, outcome: GateOutcome
+        self, state: RunState, stage: str, outcome: GateOutcome, report: GateRound
     ) -> RunState:
         run_id = state["run_id"]
-        report = outcome.report
         failed = [result.name for result in outcome.failures]
         attempts = state.get("attempts") or 0
         if not outcome.unavailable:
@@ -1286,18 +1301,17 @@ class _Nodes:
             "phase.finished",
             "Checks could not start" if outcome.unavailable else "Checks failed",
             {
-                "phase": phase,
+                "phase": report.gate,
                 "passed": False,
                 "failed": failed,
                 "attempts": attempts,
-                "report": report[:_REPORT_IN_EVENT],
+                "report": report.id,
             },
         )
-        # A failing gate loops back to the orchestrator with its raw report;
-        # only the orchestrator, the human's escalation decision, and the
-        # event stream see it. No synthesized feedback or static relay.
+        # A failing gate loops back to the orchestrator, which reads the round's
+        # files. State names the round and never carries its content.
         return {
-            "check_report": report,
+            "check_report": report.id,
             # The stage, not the phase name: escalation uses it to name the
             # failing gate in its origin.
             "check_stage": stage,

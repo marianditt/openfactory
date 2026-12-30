@@ -60,13 +60,6 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_run_id
     ON events (run_id, id);
 
--- The full report of the run's last failed quality gate.
-CREATE TABLE IF NOT EXISTS quality_reports (
-    run_id     TEXT PRIMARY KEY,
-    report     TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-
 -- Quality findings a human excepted, per repository ('' for runs without one).
 CREATE TABLE IF NOT EXISTS quality_exceptions (
     id          TEXT PRIMARY KEY,

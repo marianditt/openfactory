@@ -31,11 +31,6 @@ from .views import all_files, role_view
 
 __all__ = ["Finding", "QualityGate", "QualityOutcome", "scan"]
 
-# Keeps a prompt usable and leaves room within a delegate's brief (20,000
-# characters) for what surrounds it; the full report has no limit.
-REPORT_LIMIT = 16_000
-_LISTED_FILES = 100
-_CODE_LIMIT = 2000
 # The roles whose views divide the project's files between them.
 _SCANNED_ROLES = (AgentRole.TESTER, AgentRole.IMPLEMENTER)
 _COMMAND = ["python3", "-I", "/opt/quality/quality_scan.py", "/workspace"]
@@ -54,68 +49,32 @@ class QualityOutcome:
 
     @property
     def report(self) -> str:
-        """The report bounded to what a prompt can carry ('' when passed)."""
-        return self._render(REPORT_LIMIT)
-
-    @property
-    def full_report(self) -> str:
-        return self._render(None)
-
-    def _render(self, limit: int | None) -> str:
+        """Every finding, or why there is no answer ('' when passed)."""
         if self.passed:
             return ""
         if self.unavailable:
-            error = self.error if limit is None else self.error[-limit // 2 :]
-            return f"The quality gate could not run:\n{error or '(no output)'}"
+            return f"The quality gate could not run:\n{self.error or '(no output)'}"
         findings = sorted(self.findings, key=lambda item: (item.file, item.line, item.rule))
-        entries = [_entry(finding, bounded=limit is not None) for finding in findings]
         counts = sorted(Counter(finding.file for finding in findings).items())
-        head = _head(counts, len(findings), limit)
-        size = sum(len(line) + 1 for line in head)
-        room = None if limit is None else limit - size
-        body = _body(list(zip(findings, entries, strict=True)), room)
-        return "\n".join([*head, *body])
+        lines = [
+            f"Quality gate: {len(findings)} finding(s) in {len(counts)} file(s). "
+            "Every path is the full path from the workspace root.",
+            *(f"- {file}: {count}" for file, count in counts),
+        ]
+        current = None
+        for finding in findings:
+            if finding.file != current:
+                current = finding.file
+                lines.append(f"\n== {current} ==")
+            lines.append(_entry(finding))
+        return "\n".join(lines)
 
 
-def _head(counts: list[tuple[str, int]], total: int, limit: int | None) -> list[str]:
-    """The totals and the findings per file."""
-    listed = counts if limit is None else counts[:_LISTED_FILES]
-    head = [
-        f"Quality gate: {total} finding(s) in {len(counts)} file(s). "
-        "Every path is the full path from the workspace root."
-    ]
-    head += [f"- {file}: {count}" for file, count in listed]
-    if len(listed) < len(counts):
-        head.append(f"- and {len(counts) - len(listed)} more file(s)")
-    return head
-
-
-def _body(entries: list[tuple[Finding, str]], room: int | None) -> list[str]:
-    """The findings grouped by file, as many as `room` characters hold."""
-    body: list[str] = []
-    size = 0
-    current = None
-    for finding, entry in entries:
-        block = entry if finding.file == current else f"\n== {finding.file} ==\n{entry}"
-        # The first finding is always listed, so the report stays actionable.
-        if room is not None and body and size + len(block) > room:
-            break
-        size += len(block) + 1
-        current = finding.file
-        body.append(block)
-    if len(body) < len(entries):
-        body.append(f"\n{len(entries) - len(body)} finding(s) omitted from this report.")
-    return body
-
-
-def _entry(finding: Finding, *, bounded: bool) -> str:
-    code = finding.code
-    if bounded and len(code) > _CODE_LIMIT:
-        code = code[:_CODE_LIMIT] + "…"
+def _entry(finding: Finding) -> str:
     return (
         f"{finding.file}:{finding.line} [{finding.analyzer}/{finding.rule}] "
         f"measured {finding.measured}, limit {finding.required}\n"
-        f"Fix: {finding.fix}\n```\n{code}\n```"
+        f"Fix: {finding.fix}\n```\n{finding.code}\n```"
     )
 
 
@@ -196,7 +155,7 @@ class QualityGate:
             labels={"openfactory.role": "gate"},
         )
         if result.returncode != 0:
-            detail = (result.stderr or result.stdout).strip()[-4000:]
+            detail = (result.stderr or result.stdout).strip()
             error = f"the analyzers exited with code {result.returncode}: {detail}"
             return QualityOutcome(findings=[], unavailable=True, error=error)
         try:
@@ -235,7 +194,7 @@ class QualityGate:
         )
         stdout, stderr = await process.communicate()
         if process.returncode != 0:
-            detail = stderr.decode(errors="replace").strip()[-2000:]
+            detail = stderr.decode(errors="replace").strip()
             raise SandboxError(f"could not list the files to scan: {detail}")
         names = {os.fsdecode(name) for name in stdout.split(b"\0") if name}
         return sorted(name for name in names if not name.startswith(".openfactory/"))

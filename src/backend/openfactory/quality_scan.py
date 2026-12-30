@@ -49,8 +49,6 @@ _LIZARD_COLUMNS = 11
 _SNIPPET_LINES = 20
 _SNIPPET_LINE_LENGTH = 200
 _TIMEOUT = 1800
-# How much of each output stream an error about an analyzer quotes.
-_CONSOLE_TAIL = 1500
 _LISTED_ENTRIES = 10
 # What jscpd prints once its detection has run to the end.
 _DETECTION_FINISHED = "Detection time"
@@ -120,11 +118,11 @@ def _copy_tree(root: Path, copy: Path) -> list[str]:
 
 
 def _console(done: subprocess.CompletedProcess[str]) -> str:
-    """What an analyzer call ended with, short enough for an error message."""
+    """What an analyzer call ended with, for an error message."""
     return (
         f"exit code {done.returncode}\n"
-        f"stdout: {done.stdout.strip()[-_CONSOLE_TAIL:] or '(empty)'}\n"
-        f"stderr: {done.stderr.strip()[-_CONSOLE_TAIL:] or '(empty)'}"
+        f"stdout: {done.stdout.strip() or '(empty)'}\n"
+        f"stderr: {done.stderr.strip() or '(empty)'}"
     )
 
 
@@ -161,7 +159,7 @@ def _run(program: str, arguments: list[str], work: Path) -> subprocess.Completed
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise AnalyzerError(f"{program} could not run: {exc}") from exc
     if done.returncode != 0:
-        detail = (done.stderr or done.stdout).strip()[-2000:]
+        detail = (done.stderr or done.stdout).strip()
         raise AnalyzerError(f"{program} failed with exit code {done.returncode}: {detail}")
     return done
 

@@ -26,8 +26,9 @@ from openfactory.agents.base import (
     HumanAnswer,
 )
 from openfactory.agents.skills import AGENT_SKILLS
+from openfactory.gate_reports import save_round
 from openfactory.layout import LayoutError
-from openfactory.models import CheckSpec, DelegateDecision
+from openfactory.models import CheckSpec, DelegateDecision, GateStep
 from openfactory.views import is_factory_path, repo_listing
 
 
@@ -487,12 +488,14 @@ def test_orchestrator_inboxes_carry_the_routing_contract(tmp_path: Path) -> None
     assert "A reporting feature" in body
     assert "delegate to the tester or the implementer" in " ".join(body.split()).lower()
 
+    lint = GateStep(name="lint", passed=False, exit_code=1)
+    gate = save_round(tmp_path, "checks", [(lint, "E501")])
     check = dossier.write_inbox(
-        tmp_path, "orchestrator", 2, _request(tmp_path, check_report='Check "lint" failed:\nE501')
+        tmp_path, "orchestrator", 2, _request(tmp_path, check_report=gate.id)
     )
     body = check.read_text(encoding="utf-8")
     assert "## Check report" in body
-    assert "E501" in body
+    assert "lint: failed with exit code 1" in body
     assert "static checks failed" in body.lower()
     assert "only as behavior" in " ".join(body.split())
 

@@ -206,6 +206,28 @@ export interface DiffResponse {
   files: string[];
 }
 
+/** How one step of a gate round ended, and the file with its complete output. */
+export interface GateStep {
+  name: string;
+  command: string;
+  passed: boolean;
+  exit_code: number | null;
+  seconds: number | null;
+  findings: number;
+  output: string;
+  lines: number;
+}
+
+/** One round of the checks, quality, or tests gate. */
+export interface GateRound {
+  id: string;
+  gate: "checks" | "quality" | "tests";
+  passed: boolean;
+  unavailable: boolean;
+  finished_at: string;
+  steps: GateStep[];
+}
+
 /** One model of one AI account. */
 export interface ModelChoice {
   account: string;

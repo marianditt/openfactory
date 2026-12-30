@@ -4,6 +4,7 @@ import type {
   AgentInfo,
   DiffResponse,
   FactoryReadiness,
+  GateRound,
   Interrupt,
   IssueInfo,
   ModelChoice,
@@ -132,6 +133,7 @@ export const api = {
   resumeVerification: (id: string) =>
     request<Run>(`/runs/${id}/resume-verification`, { method: "POST" }),
   diff: (id: string) => request<DiffResponse>(`/runs/${id}/diff`),
+  reports: (id: string) => request<GateRound[]>(`/runs/${id}/reports`),
   syncPullRequest: (id: string) =>
     request<Run>(`/runs/${id}/pull-request/sync`, { method: "POST" }),
   closePullRequest: (id: string) =>
@@ -144,8 +146,8 @@ export const api = {
     }),
 };
 
-export function qualityReportUrl(id: string): string {
-  return `${BASE}/runs/${id}/quality-report`;
+export function reportUrl(id: string, round: string, output: string): string {
+  return `${BASE}/runs/${id}/reports/${round}/${encodeURIComponent(output)}`;
 }
 
 export function runEventUrl(id: string, after = 0): string {

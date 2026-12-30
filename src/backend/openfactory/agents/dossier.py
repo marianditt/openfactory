@@ -18,8 +18,8 @@ limit again. Everything else is files:
   file an agent may write. Each round's outbox archives the post-round
   snapshot, so a destructive rewrite is recoverable from the frames.
 - ``<role>/frames/<NNNN>-inbox.md`` — the round's whole input, written by
-  the factory before the send: the caller's payload (task, brief, check
-  report, rebase conflict, review sections, delegate report-back, diff),
+  the factory before the send: the caller's payload (task, brief, gate
+  results, rebase conflict, review sections, delegate report-back, diff),
   the human's reply, or a protocol correction. The round number in the
   filename is the only ordering mark; frames are immutable once written.
 - ``<role>/frames/<NNNN>-outbox.md`` — what the agent sent that round,
@@ -27,6 +27,9 @@ limit again. Everything else is files:
   canonical result line, the delivery target, the memory snapshot, and —
   appended by the graph where it derives them — the round's changed
   files. An agent never writes its own outbox.
+- ``orchestrator/gates/`` — every gate round's results: the complete output
+  of each step, one file each (``gate_reports``). Inboxes name these files
+  and never repeat their content.
 - ``orchestrator/peers/`` — the tester's and the implementer's own
   skills, verbatim, for the hub to read before relaying to them. The
   implementation reviewer is deliberately absent: how it judges is a black box in both
@@ -47,8 +50,10 @@ import json
 import shutil
 from pathlib import Path
 
+from ..gate_reports import describe_round, list_rounds, load_round
 from ..layout import parse_layout
-from ..models import CheckSpec
+from ..models import CheckSpec, GateRound
+from ..paths import DOSSIER_DIR
 from ..plan_issues import issue_body
 from ..views import repo_listing, role_view, tester_listing
 from .base import (
@@ -61,10 +66,7 @@ from .base import (
 )
 from .skills import AGENT_SKILLS
 
-DOSSIER_DIR = ".openfactory/run"
 SKILL_FILE = ".openfactory/skill.md"
-# Heads the part of a quality report that one delegate's brief may draw on.
-QUALITY_SECTION = "Findings for the"
 
 # The delegates whose contracts the orchestrator relays to. The implementation reviewer
 # is deliberately not among them: its judgment is a black box on purpose,
@@ -291,16 +293,10 @@ def _conflict_section(report) -> str:
 
 _QUALITY_FRAMING = (
     "From: the quality gate. It found the problems below in the rebased "
-    "commit. Every quality finding is in scope for this run, even in "
-    f"code the run did not touch. Brief the tester from the section "
-    f"'{QUALITY_SECTION} tester' alone and the implementer from the "
-    f"section '{QUALITY_SECTION} implementer' alone: no path or content "
-    "of one section goes into the other role's brief. Give every file "
-    "by its full path from the workspace root, exactly as the report "
-    "does, never by its name alone. The gate scanned the test files and "
-    "the source files in two separate runs, so every duplicate lies "
-    "within one section: never propose code shared between tests and "
-    "source. When both sections exist, delegate to both in sequence."
+    "commit. Brief the tester from the file of the test files alone and "
+    "the implementer from the file of the source files alone, as "
+    "'Quality findings' in your contract says. When both have findings, "
+    "delegate to both in sequence."
 )
 _CONFLICT_FRAMING = (
     "From: the rebase. The rebase onto the latest base stopped with "
@@ -311,7 +307,7 @@ _CONFLICT_FRAMING = (
     "resolved and the rebase has continued."
 )
 _CHECKS_FRAMING = (
-    "From: the checks gate. The static checks failed on the rebased "
+    "From: the {gate} gate. The {subject} failed on the rebased "
     "commit. Decide which delegate should fix the failure and write "
     "its brief. Relay only what the chosen delegate needs. Never paste "
     "source content into a tester brief, and describe a failing test "
@@ -333,17 +329,32 @@ _START_FRAMING = (
 )
 
 
+def _latest_gate_section(workspace: Path) -> list[str]:
+    """The failed gate round the current work is about, for every round after its own."""
+    latest = list_rounds(workspace)[-1:]
+    return [
+        _section("The latest gate round", describe_round(gate))
+        for gate in latest
+        if not gate.passed
+    ]
+
+
+def _gate_frame(gate: GateRound) -> tuple[str, list[str]]:
+    """The framing and the files of a failed gate round."""
+    if gate.gate == "quality":
+        return _QUALITY_FRAMING, [_section("Quality report", describe_round(gate))]
+    subject = "tests" if gate.gate == "tests" else "static checks"
+    framing = _CHECKS_FRAMING.format(gate=gate.gate, subject=subject)
+    return framing, [_section("Check report", describe_round(gate))]
+
+
 def _orchestrator_frame(request: AgentSend) -> tuple[str, list[str]]:
     """The orchestrator's framing line and payload sections, by round type."""
-    if request.check_report and request.check_stage == "quality":
-        framing = _QUALITY_FRAMING
-        sections = [_section("Quality report", request.check_report)]
+    if request.check_report:
+        framing, sections = _gate_frame(load_round(request.workspace, request.check_report))
     elif request.conflict_report:
         framing = _CONFLICT_FRAMING
         sections = [_conflict_section(request.conflict_report)]
-    elif request.check_report:
-        framing = _CHECKS_FRAMING
-        sections = [_section("Check report", request.check_report)]
     elif request.review_feedback:
         framing = _REJECTION_FRAMING
         sections = [_section("Review feedback", request.review_feedback)]
@@ -352,6 +363,8 @@ def _orchestrator_frame(request: AgentSend) -> tuple[str, list[str]]:
         sections = [_section("Task", request.task)]
     if request.delegate_result is not None:
         sections.append(_delegate_result_section(request.delegate_result))
+    if not request.check_report:
+        sections += _latest_gate_section(request.workspace)
     return framing, sections
 
 
