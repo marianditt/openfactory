@@ -36,6 +36,7 @@ from ..harnesses.base import (
 from ..layout import Layout, LayoutError, parse_layout
 from ..models import ModelChoice, UsageWindow
 from ..sandbox import SandboxError
+from ..steps import AttemptOutcome
 from ..store import Store
 from ..views import (
     READ_ONLY_ROLES,
@@ -74,6 +75,15 @@ class _Round:
     limit: Limit | None = None
 
 
+def _ending(attempt: _Round) -> AttemptOutcome:
+    if attempt.limit is not None:
+        return "limit"
+    if not isinstance(attempt.result, AgentFailure):
+        return "ok"
+    # Without a limit, only a missing sign-in blocks an attempt.
+    return "signed_out" if attempt.result.status == "blocked" else "crashed"
+
+
 class SandboxedAgent:
     def __init__(
         self,
@@ -103,7 +113,9 @@ class SandboxedAgent:
             choice, blocked = await self._choose(models)
             if choice is None:
                 return blocked
+            self.store.steps.begin_attempt(request.run_id, choice)
             outcome = await self._attempt(choice, request, emit)
+            self.store.steps.end_attempt(request.run_id, _ending(outcome))
             if outcome.limit is None:
                 return outcome.result
             wait = self._wait(outcome.limit, retries)

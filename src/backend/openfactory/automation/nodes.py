@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from langgraph.errors import GraphInterrupt
+
 from ..config import Settings
 from ..connectors.repos import RepoProvider
 from ..store import Store
@@ -31,12 +33,25 @@ def joined_remarks(*remarks: str | None) -> str | None:
 
 
 def guarded(store: Store, name: str, fn):
-    """Check cancellation on entry to every node, without a guard phase."""
+    """One step of the run: its folder, and no start after a cancellation.
+
+    A node that asks the human runs again from its beginning with the answer.
+    A node that raises leaves its step open: the run ends with it and closes it.
+    """
 
     async def node(state: RunState) -> RunState:
-        if await store.is_cancel_requested(state["run_id"]):
+        run_id = state["run_id"]
+        if await store.is_cancel_requested(run_id):
             raise RunCancelled(f"cancelled by user before {name}")
-        return await fn(state)
+        store.steps.begin(run_id, name)
+        try:
+            updates = await fn(state)
+        except GraphInterrupt:
+            store.steps.wait(run_id)
+            raise
+        # A blocked round did not get through; it is repeated in a later step.
+        store.steps.end(run_id, "failed" if updates.get("blocked") else "done")
+        return updates
 
     node.__name__ = name
     return node

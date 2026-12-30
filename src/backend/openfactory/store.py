@@ -39,6 +39,7 @@ from .models import (
     utcnow,
 )
 from .scheduling import StepClocks, catch_up, charge
+from .steps import StepFolders
 
 
 def _new_id(prefix: str) -> str:
@@ -230,6 +231,8 @@ class Store:
         self.db_path = db_path
         self._write_lock = asyncio.Lock()
         self._clocks = StepClocks()
+        # Here, because every way a run can end leads through the store.
+        self.steps = StepFolders(db_path.parent / "runs")
 
     async def init(self) -> None:
         await init_db(self.db_path)
@@ -469,6 +472,7 @@ class Store:
             value = getattr(result, key)
             if value is not None:
                 fields[key] = value
+        self.steps.end(run_id, "cancelled" if status is RunStatus.CANCELLED else "failed")
         return await self.update_run(run_id, **fields)
 
     async def request_cancel(self, run_id: str) -> Run | None:
@@ -506,6 +510,7 @@ class Store:
             )
             await conn.commit()
         if stopped:
+            self.steps.end(run_id, "cancelled")
             await self.cancel_pending_interrupts(run_id)
         return await self.get_run(run_id)
 
@@ -547,6 +552,8 @@ class Store:
                     ),
                 )
                 await conn.commit()
+        for run_id in ids:
+            self.steps.end(run_id, "failed")
         return count, ids
 
     # ── events ──────────────────────────────────────────────────────────────

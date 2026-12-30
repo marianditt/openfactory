@@ -442,6 +442,18 @@ interrupts(id, run_id, kind, title, body, payload, status, response, created_at,
   view, and its configuration. The graph's state holds none of it.
 - JSON payloads are stored as TEXT and (de)serialized at the repository boundary.
 
+### Step folders
+
+Beside the database, `runs/<run>/` has one folder for each step of a run, such as `0007-tester`
+([ADR 0048](adr/0048-one-folder-per-step.md)). A step is one visit to a state. Its `step.json` has:
+
+| Field | Meaning |
+| --- | --- |
+| `phase` | the state |
+| `status` | `running`, `waiting` for the human, `done`, `failed` (it did not get through), or `cancelled` |
+| `started_at`, `ended_at` | when; waiting counts, too |
+| `attempts` | for agents: each try with its `account`, `model`, times, and `outcome`: `ok`, `invalid_result`, `limit`, `signed_out`, `crashed`, or `interrupted` |
+
 ## 6. Human-in-the-loop protocol
 
 The format in which steps, agents, and people will pass everything on is in

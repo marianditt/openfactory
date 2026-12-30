@@ -110,6 +110,7 @@ class Fixture:
 
     async def start(self, *choices: ModelChoice, script=(), role=AgentRole.IMPLEMENTER) -> None:
         await self.store.init()
+        self.store.steps.begin("run_1", role)
         for name in ("opencode", "claude-code"):
             await self.store.set_login(name, f"login-{name}")
         await self.store.set_agent_models({role: list(choices)})
@@ -322,6 +323,22 @@ async def test_a_used_up_model_hands_the_round_to_the_next(factory: Fixture) -> 
     assert set(limits) == {FREE, GO}
     switches = [data for _, message, data in factory.events if "usage limit" in (message or "")]
     assert [data["model"] for data in switches] == [FREE.model, GO.model]
+
+
+async def test_the_step_records_every_attempt(factory: Fixture) -> None:
+    script = [limited(OPUS), answer(GO), (1, [])]
+    await factory.start(OPUS, GO, script=script)
+    await factory.send()
+    await factory.send()
+
+    (record,) = (factory.settings.db_path.parent / "runs" / "run_1").glob("*/step.json")
+    attempts = json.loads(record.read_text(encoding="utf-8"))["attempts"]
+    assert [(entry["account"], entry["outcome"]) for entry in attempts] == [
+        ("claude-code", "limit"),
+        ("opencode", "ok"),
+        ("opencode", "crashed"),
+    ]
+    assert all(entry["started_at"] <= entry["ended_at"] for entry in attempts)
 
 
 async def test_the_next_round_skips_a_used_up_model_until_it_is_back(factory: Fixture) -> None:

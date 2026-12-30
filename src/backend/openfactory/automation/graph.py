@@ -177,6 +177,7 @@ from ..models import (
 )
 from ..quality import Finding, QualityGate, QualityOutcome, get_quality_gate
 from ..quality_exceptions import remaining_findings
+from ..steps import StepFolders
 from ..store import Store
 from ..views import (
     inventory,
@@ -297,7 +298,7 @@ async def send_validated_round(
     runner: AgentRunner,
     emit_fn,
     *,
-    phase: str,
+    steps: StepFolders,
     request: AgentSend,
     judge: Callable[[AgentDone], object] = validated_decision,
 ) -> tuple[AgentResult, str | None]:
@@ -319,10 +320,11 @@ async def send_validated_round(
         return result, None
     except RuntimeError as exc:
         detail = str(exc)
+        steps.end_attempt(request.run_id, "invalid_result")
         await emit_fn(
             "log",
-            f"Invalid {AgentRole(phase).label} decision; requesting correction round",
-            {"stream": "system", "phase": phase},
+            f"Invalid {result.agent.label} decision; requesting correction round",
+            {"stream": "system", "phase": str(result.agent)},
         )
         correction = (
             f"{detail}\n\n"
@@ -342,6 +344,7 @@ async def send_validated_round(
         try:
             judge(retried)
         except RuntimeError as breach:
+            steps.end_attempt(request.run_id, "invalid_result")
             return retried, str(breach)
         return retried, None
 
@@ -893,7 +896,7 @@ class _Nodes:
         result, breach = await send_validated_round(
             self.deps.orchestrator,
             functools.partial(self.emit, run_id),
-            phase="orchestrator",
+            steps=self.store.steps,
             request=_orchestrator_request(state, project_checks(Path(state["workspace"]))),
             judge=_judge_routing(state),
         )
@@ -1411,7 +1414,7 @@ class _Nodes:
         return await send_validated_round(
             self.deps.implementation_reviewer,
             functools.partial(self.emit, run_id),
-            phase="implementation_reviewer",
+            steps=self.store.steps,
             request=AgentSend(
                 task=state.get("issue_text") or state["task"],
                 answer=state.get("answer"),

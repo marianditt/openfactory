@@ -335,7 +335,7 @@ class _PlanNodes:
         result, breach = await send_validated_round(
             self.deps.plan_reviewer,
             functools.partial(self.emit, run_id),
-            phase="plan_reviewer",
+            steps=self.store.steps,
             request=AgentSend(
                 task=state["task"],
                 answer=state.get("answer"),
