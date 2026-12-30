@@ -1,6 +1,8 @@
 """LangGraph state for a run.
 
-Every field is the domain model itself, never its dict shape: the
+What an agent handed in stays in its step's folder (`steps`), and state names
+the file, such as `0003-orchestrator/out/task.json`. Every other
+field is the domain model itself, never its dict shape: the
 checkpointer serializes Pydantic models natively, and a resumed thread
 reads exactly what the graph wrote. Runs checkpointed before a field became
 typed are not migrated — an upgrade cancels in-flight runs rather than
@@ -11,21 +13,8 @@ from __future__ import annotations
 
 from typing import TypedDict
 
-from ..agents.base import (
-    Blocked,
-    ConflictReport,
-    DelegateQuestion,
-    DelegateResult,
-)
-from ..models import (
-    CommitDecision,
-    DelegateDecision,
-    ImplementationReviewFeedback,
-    IssueLink,
-    PlanProposal,
-    ProtocolBreach,
-    ViewViolation,
-)
+from ..agents.base import Blocked, ConflictReport
+from ..models import IssueLink, ProtocolBreach, ViewViolation
 
 
 class RunState(TypedDict, total=False):
@@ -55,31 +44,26 @@ class RunState(TypedDict, total=False):
     question: str | None
     answer: str | None
     question_agent: str | None
-    # The orchestrator's validated delegate decision: which role runs next
-    # (`tester`, `implementer`, or `commit`) and the relayed brief that is a
-    # delegate's whole input — or, for `commit`, the structured commit
-    # instruction the automation applies. Validated whole by the
-    # `orchestrator` node; no plan or raw report rides the checkpoint into a
-    # delegate's session, and a commit decision never rides past an
-    # unresolved rebase conflict.
-    delegate: DelegateDecision | None
-    brief: str | None
-    # The structured commit instruction of the orchestrator's `commit`
-    # decision: the commit message, the version impact, and the merge
-    # request's title and description. Stashed by `orchestrator`, applied by
-    # `commit` (message) and `publish` (title/description/version).
-    commit_decision: CommitDecision | None
-    # The last completed delegate round's report-back — which role ran, the
-    # summary the agent authored (its context for the orchestrator and any
-    # follow-up round), and the changed paths the factory derived from the
-    # workspace diff, never reported by the agent. Set by `tester` /
-    # `implementer`, consumed and cleared by the next `orchestrator` round;
-    # no role other than the orchestrator ever receives it.
-    delegate_result: DelegateResult | None
-    # What a delegate asked the orchestrator. It stays until that delegate gets
-    # its next brief: through questions to the human, rounds of the other
-    # delegate, and escalations. No commit is accepted meanwhile.
-    open_question: DelegateQuestion | None
+    # What the orchestrator decided: which role runs next (`tester`,
+    # `implementer`), or `commit`.
+    delegate: str | None
+    # The file of the task that is the delegate's whole instruction.
+    delegate_task: str | None
+    # The file of the orchestrator's last commit message, applied by `commit`
+    # and, for the pull request, by `publish`.
+    commit_order: str | None
+    # The file of the last completed delegate round's result. Consumed and
+    # cleared by the next `orchestrator` round; no other role receives it.
+    delegate_result: str | None
+    # The file of what a delegate asked the orchestrator. It stays until that
+    # delegate gets its next task: through questions to the human, rounds of the
+    # other delegate, and escalations. No commit is accepted meanwhile.
+    open_question: str | None
+    # What that delegate had changed before it asked.
+    changed_before_asking: list[str]
+    # The workspace before a delegate's round that has to be repeated, as path
+    # to content hash: what it already changed still counts as its own.
+    round_baseline: dict[str, str] | None
     summary: str | None
     # Files the run changed, as of its latest commit. A gate rebase that
     # rewrites the run commit refreshes them against the moved base so the
@@ -129,15 +113,14 @@ class RunState(TypedDict, total=False):
     # escalation at once — nothing counted — and the human's Continue
     # clears only this flag with the offending files still in place.
     view_violation: ViewViolation | None
-    # A role's done payload could not satisfy its closed decision contract
-    # even after one in-session correction. Nothing is guessed and the run
-    # never fails: this record routes straight to the escalation — first
-    # violation, nothing counted — and the human's Continue clears only
+    # An agent handed in nothing valid, even with a second attempt. Nothing is
+    # guessed and the run never fails: this record routes straight to the
+    # escalation, nothing counted, and the human's Continue clears only
     # this flag, returning to the role that breached.
     protocol_breach: ProtocolBreach | None
     # Where a surgical escalation Continue returns: the role that breached
-    # the result protocol (`orchestrator` or `implementation_reviewer`), or `rebase` to try
-    # checks that could not start again. Otherwise it is the hub.
+    # the format, or `rebase` to try checks that could not start again.
+    # Otherwise it is the hub.
     escalation_return: str | None
     # Automatic loop-backs since the run began or the human last chose
     # Continue: failed checks, failed tests, implementation reviewer rejections, and stopped
@@ -160,27 +143,24 @@ class RunState(TypedDict, total=False):
     # true publishes, false re-enters the orchestrator. A question round
     # never touches it — asking is not a verdict.
     review_approved: bool
-    # A rejection's structured feedback: one actionable section per delegate
-    # role — `tester`, `implementer` — with the explicit word "none" where a
-    # role has nothing to address. It rides the checkpoint into the
-    # orchestrator's rejection round and is spent there, so no delegate ever
-    # re-consumes stale feedback.
-    review_feedback: ImplementationReviewFeedback | None
+    # The file of a rejecting verdict. The orchestrator's next round consumes
+    # it, so no stale verdict is worked on twice.
+    review_result: str | None
     # Set by the runner (with a `commit` checkpoint) when a run cancelled at
     # escalation is resumed for verification: the thread re-enters at `rebase`
     # and the attempt count is kept, so a failing gate escalates again
     # immediately instead of buying another fix round.
     resume_verify: bool
-    # Plan workflow: the validated proposal the planner returned and the
-    # links the issue tracker returned after filing one issue per item.
-    plan_proposal: PlanProposal | None
+    # Plan workflow: the file of the plan the planner handed in, and the
+    # links the issue tracker returned after filing one issue per task.
+    plan: str | None
     issue_links: list[IssueLink] | None
     # The human's confirmation of the proposed plan (a PLAN choice).
     plan_decision: str | None
     # The human's remark beside it, added to every filed issue.
     plan_remark: str | None
-    # The plan reviewer's feedback, waiting for the planner's next round.
-    plan_feedback: str | None
+    # The file of the plan reviewer's rejection, waiting for the planner.
+    plan_review: str | None
     # Plan reviewer rejections since the run began or the human last chose
     # Continue. Reaching `attempts` asks the human.
     plan_rejections: int

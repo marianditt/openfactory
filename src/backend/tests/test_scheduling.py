@@ -19,6 +19,7 @@ from scheduling_support import (
 )
 
 from openfactory.config import Settings
+from openfactory.messages import as_text
 from openfactory.models import InterruptStatus, RunStatus
 
 
@@ -360,9 +361,9 @@ async def test_an_answer_is_applied_once_across_yields(settings: Settings) -> No
 
         assert "run.yielded" in (await restarted.turns(run.id))[seen:]
         agent = restarted.implementer
-        sent = zip(agent.sent_runs, agent.sent_briefs, strict=True)
-        (brief,) = [brief for owner, brief in sent if owner == run.id]
-        assert "Yes, add a test" in brief
+        sent = zip(agent.sent_runs, agent.sent_orders, strict=True)
+        (task,) = [task for owner, task in sent if owner == run.id]
+        assert "Yes, add a test" in as_text(task)
         assert await restarted.store.list_interrupts(run.id, InterruptStatus.PENDING) == []
 
 

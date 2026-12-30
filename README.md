@@ -24,14 +24,14 @@ cockpit — so you stay in control without babysitting a terminal.
    - the **orchestrator** is the read-only hub of every round: it reads the
      task or issue, failed gate reports, implementation reviewer feedback, rebase-conflict
      reports, and each delegate's report-back, then routes one of three ways —
-     a brief to a delegate, or the commit decision once the relay's work is
+     a task for a delegate, or the commit once the relay's work is
      complete, carrying the commit message, the version impact, and the
      merge request's title and description (it never writes
      code, tests, or a plan);
-   - the **tester** writes, from the orchestrator's brief alone and before any code
+   - the **tester** writes, from the orchestrator's task alone and before any code
      exists, the tests that would falsify a buggy implementation — and never sees
      the source;
-   - the **implementer** codes from its own brief — and never sees a test path, so
+   - the **implementer** codes from its own task — and never sees a test path, so
      the tests that judge its work are written without it;
    - both delegates always report their results back to the orchestrator, which
      decides what happens next — including when the work is committed; the

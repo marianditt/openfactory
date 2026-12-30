@@ -14,28 +14,22 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..agents.base import (
-    AgentDone,
-    AgentQuestion,
+    AgentFailure,
     AgentResult,
-    AgentResultDone,
-    AgentRole,
     AgentSend,
     ConflictReport,
-    DelegateQuestion,
-    DelegateResult,
     EmitFn,
     HumanAnswer,
 )
 from ..agents.dossier import view_listing
+from ..agents.tools import complete
 from ..config import Settings
 from ..gate_reports import load_round, read_output
-from ..models import (
-    CommitDecision,
-    DelegateDecision,
-    ImplementationReviewFeedback,
-    PlanItem,
-    PlanProposal,
-)
+from ..messages import Commit, InvalidMessage, Plan, Question, Result, Task, remarks_by_receiver
+from ..models import AgentRole
+
+# What an agent hands in: the name of its tool, and the arguments of the call.
+Call = tuple[str, dict]
 
 # Seconds between two log lines, so a demo run can be watched.
 PACE = 0.12
@@ -86,8 +80,7 @@ def _conflicted_files(workspace: Path, *, tests: bool) -> list[str]:
 
 async def _resolve_visible_conflicts(
     workspace: Path, *, tests: bool, emit: EmitFn
-) -> AgentResult | None:
-
+) -> Call | None:
     """Resolve marked files in this role's view, the way a delegate round does."""
     paths = _conflicted_files(workspace, tests=tests)
     if not paths:
@@ -104,25 +97,71 @@ async def _resolve_visible_conflicts(
             resolved.append(path)
             await emit("log", f"Resolved the conflict in {path}", {"stream": "agent"})
     await emit("log", "Conflicts resolved; the rebase can continue.", {"stream": "agent"})
-    role = AgentRole.TESTER if tests else AgentRole.IMPLEMENTER
-    return AgentDone(
-        agent=role,
-        text="Resolved the rebase conflicts.",
-        payload=AgentResultDone(
-            agent=role,
-            summary=f"Resolved the rebase conflicts onto {base}",
-            changed_files=resolved,
-        ),
-    )
+    return finished(f"Resolved the rebase conflicts onto {base}")
+
+
+def hand_in(role: AgentRole, request: AgentSend, call: Call) -> AgentResult:
+    """What the factory makes of a call, as it does for a real agent."""
+    try:
+        return complete(role, *call, step=request.step, asked=request.open_question)
+    except InvalidMessage as exc:
+        return AgentFailure(status="invalid", agent=role, error="\n".join(exc.errors))
+
+
+def finished(summary: str) -> Call:
+    """A delegate's result."""
+    return "send_result", {"summary": summary, "problems": []}
+
+
+def question(text: str) -> Call:
+    """A delegate's question."""
+    return "ask", {"text": text, "reason": "It changes what I do."}
+
+
+def question_to_human(text: str) -> Call:
+    return "ask", {**question(text)[1], "options": [], "recommendation": None}
+
+
+def approval() -> Call:
+    return "send_result", {"status": "ok", "summary": "Ready", "problems": []}
+
+
+def rejection(feedback: dict[str, str]) -> Call:
+    """A reviewer's rejection with one problem for each receiver in `feedback`."""
+    problems = [
+        {"for": receiver, "file": None, "line": None, "problem": text, "expected": "It is fixed."}
+        for receiver, text in feedback.items()
+    ]
+    return "send_result", {"status": "failed", "summary": "Not ready", "problems": problems}
+
+
+def plan_rejection(text: str) -> Call:
+    """A plan reviewer's rejection, which is always for the planner."""
+    name, given = rejection({"planner": text})
+    return name, {**given, "problems": [_without(item, "for") for item in given["problems"]]}
+
+
+def _without(given: dict, key: str) -> dict:
+    return {name: value for name, value in given.items() if name != key}
+
+
+def task_for(role: str, goal: str, context: str = "") -> Call:
+    return "send_task", {
+        "to": role,
+        "goal": goal,
+        "context": context,
+        "requirements": ["The goal is reached."],
+        "interfaces": [],
+    }
 
 
 # How the fake orchestrator marks its answer to a delegate's question.
 _ANSWER_MARK = "Answer to your question: "
 
 
-def _answer_in(brief: str | None) -> str | None:
-    """The answer the orchestrator's brief carries, if a question preceded it."""
-    _, mark, answer = (brief or "").partition(_ANSWER_MARK)
+def _answer_in(task: Task | None) -> str | None:
+    """The answer the orchestrator's task carries, if a question preceded it."""
+    _, mark, answer = "\n".join(task.context if task else []).partition(_ANSWER_MARK)
     return answer if mark else None
 
 
@@ -193,14 +232,17 @@ class _FakeRole:
 
 
 def _assert_delegate_barrier(inp: AgentSend) -> None:
-    """Raw gate reports, conflict reports, implementation reviewer sections, and
+    """Raw gate reports, conflict reports, verdicts, and
     another delegate's result never reach a delegate's session."""
     assert inp.check_report is None
     assert inp.conflict_report is None
-    assert inp.review_feedback is None
-    assert inp.delegate_result is None
-    assert inp.open_question is None
+    assert all(isinstance(message, Task) for message in inp.received.values())
     assert inp.answer is None
+
+
+def _task_of(inp: AgentSend) -> Task | None:
+    message = inp.message_from(AgentRole.ORCHESTRATOR)
+    return message if isinstance(message, Task) else None
 
 
 class _FakeDelegate(_FakeRole):
@@ -212,27 +254,25 @@ class _FakeDelegate(_FakeRole):
         super().__init__(settings, agent)
         self.ask = ask
         self.rogue_files = list(rogue_files or [])
-        self.sent_briefs: list[str | None] = []
+        # The orchestrator's tasks, and the prompt behind the run.
+        self.sent_orders: list[Task | None] = []
         self.sent_tasks: list[str] = []
         self.sent_views: list[str] = []
         self.sent_conflicts: list[ConflictReport | None] = []
-        self.sent_feedback: list[str | None] = []
 
     def _record(self, inp: AgentSend) -> None:
         super()._record(inp)
-        self.sent_briefs.append(inp.brief)
+        self.sent_orders.append(_task_of(inp))
         self.sent_tasks.append(inp.task)
         self.sent_views.append(view_listing(inp.workspace, self.agent, inp.checks))
         self.sent_conflicts.append(inp.conflict_report)
-        self.sent_feedback.append(inp.review_feedback)
 
 
 class FakeAgent(_FakeDelegate):
     """Deterministic implementer for the test factory.
 
     Writes its change for real — the graph derives the round's changed
-    files from the workspace, never from the result payload — and never
-    reports changed files. `rogue_files` makes it write paths outside its
+    files from the workspace, never from what it hands in. `rogue_files` makes it write paths outside its
     view, so a test can drive the graph's view guard against actual file
     changes.
     """
@@ -256,8 +296,8 @@ class FakeAgent(_FakeDelegate):
     async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
         inp = request.for_role(self.agent)
         self._record(inp)
-        await self._log(emit, "Reading the repository and the brief…")
-        # A conflict round arrives as a brief asking to resolve the marked
+        await self._log(emit, "Reading the repository and the task…")
+        # A conflict round arrives as a task asking to resolve the marked
         # files in this role's view.
         _assert_delegate_barrier(inp)
 
@@ -265,15 +305,13 @@ class FakeAgent(_FakeDelegate):
             inp.workspace, tests=False, emit=emit
         )
         if resolution is not None:
-            return resolution
+            return hand_in(self.agent, inp, resolution)
 
-        answer = _answer_in(inp.brief)
+        answer = _answer_in(_task_of(inp))
         if self.ask and not answer:
             await self._log(emit, "I need one clarification before writing code.")
-            return AgentQuestion(
-                agent=self.agent,
-                question="Should I add a unit test for the new module?",
-                text="Question: Should I add a unit test for the new module?",
+            return hand_in(
+                self.agent, inp, question("Should I add a unit test for the new module?")
             )
 
         await self._log(emit, "Applying the change…")
@@ -285,64 +323,38 @@ class FakeAgent(_FakeDelegate):
         report = inp.workspace / "src" / "demo" / "factory_report.py"
         await self._log(emit, "Writing src/demo/factory_report.py")
         report.parent.mkdir(parents=True, exist_ok=True)
-        report.write_text(_report_module(inp.task, _answer_in(inp.brief)), encoding="utf-8")
+        report.write_text(_report_module(inp.task, _answer_in(_task_of(inp))), encoding="utf-8")
         await self._write_rogue(inp.workspace, self.rogue_files, emit)
         await self._log(emit, "Change ready.")
         summary = f"Added a generated report module for: {inp.task.strip()}"
-        return AgentDone(
-            agent=self.agent,
-            text="Implemented the requested change.",
-            # No changed_files: the factory derives them from the workspace.
-            payload=AgentResultDone(agent=self.agent, summary=summary),
-        )
+        return hand_in(self.agent, inp, finished(summary))
 
 
-def _demo_plan(agent: AgentRole, task: str) -> AgentDone:
-    """The fake planner's proposal for any idea."""
-    summary = f"Planned the idea: {task.strip()}"
-    return AgentDone(
-        agent=agent,
-        text=summary,
-        payload=AgentResultDone(
-            agent=agent,
-            summary=summary,
-            proposal=PlanProposal(
-                goal_title="Reporting for the demo app",
-                plan="1. Add the report module.\n2. Cover the report module with a test.",
-                items=_demo_items(),
-            ),
-        ),
-    )
-
-
-def _demo_items() -> list[PlanItem]:
-    return [
-        PlanItem(
-            title="Add the report module",
-            contribution=(
-                "Add `src/demo/factory_report.py` with a `describe()` "
-                "function.\n\nAcceptance criteria:\n"
-                "- `describe()` returns a short human-readable summary."
-            ),
-        ),
-        PlanItem(
-            title="Cover the report module with a test",
-            contribution=(
-                "Add `tests/test_factory_report.py`.\n\n"
-                "Acceptance criteria:\n"
-                "- The test asserts that `describe()` mentions OpenFactory.\n\n"
-                'Depends on "Add the report module"'
-            ),
-        ),
-    ]
+# The fake planner's plan for any idea.
+DEMO_PLAN = {
+    "goal": "Reporting for the demo app",
+    "outline": "1. Add the report module.\n2. Cover the report module with a test.",
+    "tasks": [
+        {
+            "goal": "Add the report module",
+            "context": "Add `src/demo/factory_report.py` with a `describe()` function.",
+            "requirements": ["`describe()` returns a short human-readable summary."],
+            "depends_on": [],
+        },
+        {
+            "goal": "Cover the report module with a test",
+            "context": "Add `tests/test_factory_report.py`.",
+            "requirements": ["The test asserts that `describe()` mentions OpenFactory."],
+            "depends_on": ["Add the report module"],
+        },
+    ],
+}
 
 
 class FakePlannerAgent(_FakeRole):
     """Deterministic planner for the test factory.
 
-    Follows the planner's result protocol: one interview question while no
-    answer has arrived, then a plan — a titled goal, a brief outline, and one
-    item per step. It never touches files — the plan workflow's job is to
+    One interview question while no answer has arrived, then a plan. It never touches files — the plan workflow's job is to
     file the issues, not to code.
     """
 
@@ -357,77 +369,45 @@ class FakePlannerAgent(_FakeRole):
         self._record(inp)
         await self._log(emit, "Reading the repository and the idea…")
 
-        if self.ask and not inp.answer and not inp.review_feedback:
+        if self.ask and not inp.answer and not inp.received:
             await self._log(emit, "One thing is unclear before I can plan this.")
-            return AgentQuestion(
-                agent=self.agent,
-                question="Which repository area should the issues target first?",
-                text="Question: Which repository area should the issues target first?",
+            return hand_in(
+                self.agent,
+                inp,
+                question_to_human("Which repository area should the issues target first?"),
             )
 
         if inp.answer:
             await self._log(emit, f"Using your answer: {inp.answer}")
 
         await self._log(emit, "Drafting the plan…")
-        return _demo_plan(self.agent, inp.task)
+        return hand_in(self.agent, inp, ("send_plan", DEMO_PLAN))
 
 
 class FakePlanReviewerAgent(_FakeRole):
     """Deterministic plan reviewer for the test factory.
 
-    Approves by default; `script` sets verdicts, one step per send, each
-    `{"approved": True}`, `{"approved": False, "feedback": {"planner": ...}}`,
-    or `{"question": "..."}`. An unshaped rejection is returned as malformed
-    wire data.
+    Approves by default; `script` sets what it hands in, one call per send.
     """
 
-    def __init__(self, settings: Settings, *, script: list[dict] | None = None) -> None:
+    def __init__(self, settings: Settings, *, script: list[Call] | None = None) -> None:
         super().__init__(settings, AgentRole.PLAN_REVIEWER)
         self.script = list(script or [])
-        self.sent_proposals: list[PlanProposal | None] = []
+        self.sent_plans: list[Plan] = []
 
     async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
         inp = request.for_role(self.agent)
         self._record(inp)
-        self.sent_proposals.append(inp.proposal)
+        self.sent_plans += [item for item in inp.received.values() if isinstance(item, Plan)]
         await emit("log", "Judging the plan's readiness…", {"stream": "agent"})
         await asyncio.sleep(PACE)
-
-        step = self.script.pop(0) if self.script else {"approved": True}
-        if step.get("question"):
-            question = str(step["question"])
-            return AgentQuestion(agent=self.agent, question=question, text=question)
-        approved = step.get("approved", True)
-        summary = "Approved the plan" if approved else "Rejected the plan"
-        data = {"summary": summary, "approved": approved}
-        if not approved:
-            data["feedback"] = step.get("feedback")
-        try:
-            payload = AgentResultDone(agent=self.agent, **data)
-        except ValueError:
-            return malformed_result(data, agent=self.agent, summary=summary)
-        return AgentDone(agent=self.agent, text=summary, payload=payload)
+        return hand_in(self.agent, inp, self.script.pop(0) if self.script else approval())
 
 
-# The brief the fake orchestrator relays by default: the demo app's report
+# The task the fake orchestrator sends by default: the demo app's report
 # module and its falsifying test, matching what the fake implementer and the
 # fake tester write and the fixture repository's layout.
-DEFAULT_FAKE_BRIEF = "Write the falsifying tests for the requested report module."
-
-
-def malformed_result(payload: dict, *, agent: AgentRole, summary: str = "") -> AgentDone:
-    """Simulate a model that emitted an unshaped `OPENFACTORY_RESULT` line.
-
-    The typed result normally refuses an unshaped done payload at
-    construction. Tests of the graph's loud-validation paths bypass that
-    constructor deliberately, so the node under test sees exactly the
-    malformed wire data a real model could emit.
-    """
-    return AgentDone.model_construct(
-        agent=agent,
-        text=summary,
-        payload={"agent": agent, **payload},
-    )
+DEFAULT_FAKE_GOAL = "Write the falsifying tests for the requested report module."
 
 
 def _conflict_role(report: ConflictReport, round_number: int) -> str:
@@ -458,12 +438,11 @@ def _gate_output(request: AgentSend) -> dict[str, str]:
     }
 
 
-def _quality_briefs(output: dict[str, str]) -> list[tuple[str, str]]:
-    """One brief per role with findings: the tester first."""
-    limit = DelegateDecision.model_fields["brief"].metadata[0].max_length
+def _quality_tasks(output: dict[str, str]) -> list[Call]:
+    """One task per role with findings: the tester first."""
     roles = {"test-files": AgentRole.TESTER, "source-files": AgentRole.IMPLEMENTER}
     return [
-        (roles[name], f"Fix every quality finding below.\n\n{findings}"[:limit])
+        task_for(roles[name], "Fix every quality finding below.", findings)
         for name, findings in output.items()
     ]
 
@@ -472,68 +451,56 @@ def _view_of(role: str) -> str:
     return "the declared test paths" if role == AgentRole.TESTER else "the source view"
 
 
-def _feedback_decision(feedback: str) -> DelegateDecision:
-    lowered = feedback.lower()
-    role = (
-        AgentRole.TESTER
-        if "tester:" in lowered and not lowered.startswith("tester: none")
-        else AgentRole.IMPLEMENTER
-    )
-    return DelegateDecision(
-        role=role,
-        brief=(
-            "Address the implementation reviewer's rejection in your view "
-            f"({_view_of(role)}), preserving the original task."
-        ),
+def _verdict_task(verdict: Result) -> Call:
+    """The rejected change goes to the tester first, when it has to act."""
+    tester = AgentRole.TESTER in remarks_by_receiver(verdict)
+    role = AgentRole.TESTER if tester else AgentRole.IMPLEMENTER
+    return task_for(
+        role,
+        "Address the implementation reviewer's rejection in your view "
+        f"({_view_of(role)}), preserving the original task.",
     )
 
 
-def _relay_decision(inp: AgentSend) -> DelegateDecision:
+def _relay(inp: AgentSend) -> Call:
     """The default chain: tests, then the implementation, then the commit."""
-    if inp.delegate_result is not None and inp.delegate_result.role == "tester":
+    if inp.message_from(AgentRole.TESTER):
         # TDD follow-through: the tester's round just changed the test suite,
         # so the implementation follows before anything is committed. (The
-        # brief words it without the declared literal — an implementer brief
+        # task words it without the declared literal — an implementer's task
         # may never name it.)
-        return DelegateDecision(
-            role=AgentRole.IMPLEMENTER,
-            brief=(
-                "The tester's round changed the suite that judges this "
-                "change: implement or adjust the change inside the "
-                "source view so it meets the new expectations; edit "
-                "only files inside your view."
-            ),
+        return task_for(
+            AgentRole.IMPLEMENTER,
+            "The tester's round changed the suite that judges this "
+            "change: implement or adjust the change inside the "
+            "source view so it meets the new expectations; edit "
+            "only files inside your view.",
         )
     if not (inp.workspace / "tests" / "test_factory_report.py").exists():
         # TDD: the tester writes the falsifying tests before any code.
-        return DelegateDecision(role=AgentRole.TESTER, brief=DEFAULT_FAKE_BRIEF)
+        return task_for(AgentRole.TESTER, DEFAULT_FAKE_GOAL)
     if not (inp.workspace / "src" / "demo" / "factory_report.py").exists():
-        return DelegateDecision(
-            role=AgentRole.IMPLEMENTER,
-            brief=(
-                "Implement the requested report module inside the source "
-                "view according to the declared acceptance behavior; "
-                "edit only files inside your view."
-            ),
+        return task_for(
+            AgentRole.IMPLEMENTER,
+            "Implement the requested report module inside the source "
+            "view according to the declared acceptance behavior; "
+            "edit only files inside your view.",
         )
-    return _commit_decision(inp.task)
+    return commit_call(inp.task)
 
 
-def _commit_decision(task: str) -> DelegateDecision:
+def commit_call(task: str) -> Call:
     """Both delegates have delivered their work: the relay is complete."""
     task_line = task.strip().splitlines()[0][:64] or "the requested change"
-    return DelegateDecision(
-        role="commit",
-        commit=CommitDecision(
-            message=f"Add the report module for: {task_line}",
-            version="minor",
-            mr_title=f"Add the report module: {task_line}"[:256],
-            mr_description=(
-                "Implements the requested report module with its "
-                "falsifying tests, as the relay prepared it."
-            ),
+    return "send_commit", {
+        "message": f"Add the report module for: {task_line}",
+        "version": "minor",
+        "title": f"Add the report module: {task_line}"[:256],
+        "description": (
+            "Implements the requested report module with its "
+            "falsifying tests, as the relay prepared it."
         ),
-    )
+    }
 
 
 @dataclass
@@ -541,7 +508,7 @@ class _OrchestratorScript:
     """The keyword options that steer a `FakeOrchestratorAgent`."""
 
     ask: bool = False
-    delegate: dict | None = None
+    call: Call | None = None
     role: str | None = None
     conflict_roles: list[str] | None = None
     agent: AgentRole = AgentRole.ORCHESTRATOR
@@ -550,24 +517,20 @@ class _OrchestratorScript:
 class FakeOrchestratorAgent(_FakeRole):
     """Deterministic orchestrator for the test factory.
 
-    Follows the orchestrator's result protocol: optionally one question while
-    no answer has arrived, then one validated routing decision — a delegate
-    round for the tester or the implementer, or the commit decision with its
-    structured commit instruction. It never writes a file. It passes a
+    Optionally one question while no answer has arrived, then a task for the
+    tester or the implementer, or the commit. It never writes a file. It passes a
     delegate's question on to the human, and the reply back in the asker's
-    next brief. Its default chain
+    next task. Its default chain
     is TDD then completion: the tester writes the tests, the implementer
     codes, and once both artifacts exist the relay commits. A test can
-    inject an unshaped `delegate` to exercise the orchestrator node's loud
-    validation failure, or a full `commit` decision to exercise the commit
-    path.
+    set the one `call` it makes every time, valid or not.
     """
 
     def __init__(self, settings: Settings, **options) -> None:
         script = _OrchestratorScript(**options)
         super().__init__(settings, script.agent)
         self.ask = script.ask
-        self.delegate = script.delegate
+        self.call = script.call
         self.role = script.role
         self.conflict_roles = list(script.conflict_roles or [])
         self.sent_tasks: list[str] = []
@@ -575,13 +538,14 @@ class FakeOrchestratorAgent(_FakeRole):
         # What it read about each failed gate, by step; empty without one.
         self.sent_reports: list[dict[str, str]] = []
         self.sent_conflicts: list[ConflictReport | None] = []
-        self.sent_feedback: list[str | None] = []
-        self.sent_delegate_results: list[DelegateResult | None] = []
-        self.sent_questions: list[DelegateQuestion | None] = []
-        self.decisions: list[dict] = []
+        # The other agents' messages it was given.
+        self.sent_verdicts: list[Result | None] = []
+        self.sent_results: list[Result | None] = []
+        self.sent_questions: list[Question | None] = []
+        self.decisions: list[Task | Commit] = []
         self.conflict_rounds = 0
         self.asked = False
-        self.pending_quality: list[tuple[str, str]] = []
+        self.pending_quality: list[Call] = []
 
     def _record(self, inp: AgentSend) -> None:
         super()._record(inp)
@@ -589,8 +553,13 @@ class FakeOrchestratorAgent(_FakeRole):
         self.sent_views.append(view_listing(inp.workspace, self.agent, inp.checks))
         self.sent_reports.append(_gate_output(inp))
         self.sent_conflicts.append(inp.conflict_report)
-        self.sent_feedback.append(inp.review_feedback)
-        self.sent_delegate_results.append(inp.delegate_result)
+        self.sent_verdicts.append(inp.message_from(AgentRole.IMPLEMENTATION_REVIEWER))
+        results = [
+            item
+            for item in inp.received.values()
+            if isinstance(item, Result) and item.from_ != AgentRole.IMPLEMENTATION_REVIEWER
+        ]
+        self.sent_results.append(results[0] if results else None)
         self.sent_questions.append(inp.open_question)
 
     async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
@@ -601,77 +570,57 @@ class FakeOrchestratorAgent(_FakeRole):
         if self.ask and not self.asked and not inp.answer:
             self.asked = True
             await self._log(emit, "One thing is unclear before I can delegate.")
-            return AgentQuestion(
-                agent=self.agent,
-                question="Which agent should resolve the rebase conflict?",
-                text="Question: Which agent should resolve the rebase conflict?",
+            return hand_in(
+                self.agent,
+                inp,
+                question_to_human("Which agent should resolve the rebase conflict?"),
             )
 
         if inp.answer:
             await self._log(emit, f"Using your answer: {inp.answer}")
 
-        if self.delegate is not None:
-            return await self._injected(emit)
+        if self.call is not None:
+            return hand_in(self.agent, inp, self.call)
 
         if inp.open_question and not inp.answer:
             await self._log(emit, "The repository does not settle the question.")
-            return AgentQuestion(agent=self.agent, question=inp.open_question.question)
+            asked = "\n".join(inp.open_question.text)
+            return hand_in(self.agent, inp, question_to_human(asked))
 
-        decision = self._decide(inp, self.sent_reports[-1])
-        self.decisions.append(decision.model_dump())
-        await self._log(emit, f"Delegating to the {decision.role}.")
-        return self._delegated(decision, f"Delegated the round to the {decision.role}")
+        message = hand_in(self.agent, inp, self._decide(inp, self.sent_reports[-1]))
+        assert isinstance(message, Task | Commit), message
+        self.decisions.append(message)
+        await self._log(emit, f"Sending a {message.type}.")
+        return message
 
-    def _delegated(self, decision: DelegateDecision, summary: str) -> AgentDone:
-        return AgentDone(
-            agent=self.agent,
-            text=f"Delegated to the {decision.role}.",
-            payload=AgentResultDone(agent=self.agent, summary=summary, delegate=decision),
-        )
-
-    async def _injected(self, emit: EmitFn) -> AgentResult:
-        await self._log(emit, "Returning the injected delegate decision.")
-        try:
-            decision = DelegateDecision.model_validate(self.delegate)
-        except ValueError:
-            return malformed_result(
-                self.delegate, agent=self.agent, summary="Delegated the round"
-            )
-        return self._delegated(decision, "Delegated the round")
-
-    def _decide(self, inp: AgentSend, gate_output: dict[str, str]) -> DelegateDecision:
+    def _decide(self, inp: AgentSend, gate_output: dict[str, str]) -> Call:
         if inp.open_question:
-            return DelegateDecision(
-                role=inp.open_question.role, brief=f"{_ANSWER_MARK}{inp.answer}"
+            return task_for(
+                inp.open_question.from_, "Go on with the answer.", f"{_ANSWER_MARK}{inp.answer}"
             )
         if inp.conflict_report:
-            return self._conflict_decision(inp.conflict_report)
+            return self._conflict_task(inp.conflict_report)
         if {"test-files", "source-files"} & gate_output.keys():
-            # One brief per file: the tester first, then the implementer.
-            (role, brief), *self.pending_quality = _quality_briefs(gate_output)
-            return DelegateDecision(role=role, brief=brief)
-        if self.pending_quality and inp.delegate_result is not None:
-            role, brief = self.pending_quality.pop(0)
-            return DelegateDecision(role=role, brief=brief)
+            # One task per file: the tester first, then the implementer.
+            first, *self.pending_quality = _quality_tasks(gate_output)
+            return first
+        if self.pending_quality and self.sent_results[-1] is not None:
+            return self.pending_quality.pop(0)
         if self.role:
-            return DelegateDecision(
-                role=self.role, brief=f"Do this round's work in {_view_of(self.role)} only."
-            )
+            return task_for(self.role, f"Do this round's work in {_view_of(self.role)} only.")
         if inp.check_report:
-            return DelegateDecision(
-                role=AgentRole.IMPLEMENTER,
-                brief=(
-                    "Fix the reported failing checks in the source view without "
-                    "breaking the task; leave declared test paths alone."
-                ),
+            return task_for(
+                AgentRole.IMPLEMENTER,
+                "Fix the reported failing checks in the source view without "
+                "breaking the task; leave declared test paths alone.",
             )
-        if inp.review_feedback is not None:
-            return _feedback_decision(inp.review_feedback)
-        return _relay_decision(inp)
+        if verdict := self.sent_verdicts[-1]:
+            return _verdict_task(verdict)
+        return _relay(inp)
 
-    def _conflict_decision(self, report: ConflictReport) -> DelegateDecision:
+    def _conflict_task(self, report: ConflictReport) -> Call:
         """A stopped rebase: delegate the resolution, never commit — the graph
-        rejects a commit decision while a conflict is unresolved, and the
+        rejects a commit while a conflict is unresolved, and the
         delegate's resolution round continues the rebase."""
         self.conflict_rounds += 1
         if self.conflict_roles:
@@ -679,13 +628,11 @@ class FakeOrchestratorAgent(_FakeRole):
             role = self.conflict_roles[index]
         else:
             role = self.role or _conflict_role(report, self.conflict_rounds)
-        return DelegateDecision(
-            role=role,
-            brief=(
-                "Resolve every reported rebase conflict in your view, "
-                f"editing {_view_of(role)} and preserving both sides; do not run "
-                "Git or checks."
-            ),
+        return task_for(
+            role,
+            "Resolve every reported rebase conflict in your view, "
+            f"editing {_view_of(role)} and preserving both sides; do not run "
+            "Git or checks.",
         )
 
 
@@ -693,7 +640,7 @@ _FALSIFYING_TEST = textwrap.dedent(
     '''\
     """The falsifying test the deterministic tester writes.
 
-    Written from the orchestrator's brief alone — no implementation
+    Written from the orchestrator's task alone — no implementation
     exists yet — it fails against any describe() that does not
     mention OpenFactory.
     """
@@ -702,7 +649,7 @@ _FALSIFYING_TEST = textwrap.dedent(
 
 
     def test_describe_mentions_openfactory() -> None:
-        """The behavior the brief calls out: describe() mentions OpenFactory."""
+        """The behavior the task calls out: describe() mentions OpenFactory."""
         assert "OpenFactory" in describe()
     '''
 )
@@ -711,9 +658,9 @@ _FALSIFYING_TEST = textwrap.dedent(
 class FakeTesterAgent(_FakeDelegate):
     """Deterministic tester for the test factory.
 
-    Follows the tester's result protocol: optionally one question until a
-    brief carries the answer, then the falsifying tests written from the
-    orchestrator's brief alone — before any implementation exists. The fake's
+    Optionally one question until a
+    task carries the answer, then the falsifying tests written from the
+    orchestrator's task alone — before any implementation exists. The fake's
     one test asserts ``describe()`` mentions OpenFactory, which a buggy
     implementation of the task fails. It writes its tests for real and never
     reports changed files — the factory derives them from the workspace. A
@@ -736,23 +683,20 @@ class FakeTesterAgent(_FakeDelegate):
     async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
         inp = request.for_role(self.agent)
         self._record(inp)
-        await self._log(emit, "Reading the declared test paths and the brief…")
+        await self._log(emit, "Reading the declared test paths and the task…")
         _assert_delegate_barrier(inp)
 
         resolution = await _resolve_visible_conflicts(
             inp.workspace, tests=True, emit=emit
         )
         if resolution is not None:
-            return resolution
+            return hand_in(self.agent, inp, resolution)
 
-        answer = _answer_in(inp.brief)
+        answer = _answer_in(_task_of(inp))
         if self.ask and not answer:
             await self._log(emit, "One thing is unclear before I can write the tests.")
-            return AgentQuestion(
-                agent=self.agent,
-                question="Should the tests import the module through its public package path?",
-                text="Question: Should the tests import the module through its public package path?",
-            )
+            text = "Should the tests import the module through its public package path?"
+            return hand_in(self.agent, inp, question(text))
 
         if answer:
             await self._log(emit, f"Using the answer: {answer}")
@@ -770,21 +714,13 @@ class FakeTesterAgent(_FakeDelegate):
         await self._write_rogue(inp.workspace, self.rogue_files, emit)
         await self._log(emit, "Tests ready.")
         summary = "Wrote the tests that falsify a buggy report module"
-        return AgentDone(
-            agent=self.agent,
-            text="Wrote the falsifying tests.",
-            # No changed_files: the factory derives them from the workspace.
-            payload=AgentResultDone(agent=self.agent, summary=summary),
-        )
+        return hand_in(self.agent, inp, finished(summary))
 
 
-# The rejection a scripted round-trip returns when a test scripts a
-# rejection without naming its feedback: the minimal valid shape, an
-# instruction for the implementer alone.
-DEFAULT_FAKE_FEEDBACK = {
-    "tester": "none",
-    "implementer": "Cover the report module's error behavior in the change.",
-}
+# The rejection a test uses when its content does not matter.
+DEFAULT_REJECTION = rejection(
+    {AgentRole.IMPLEMENTER: "Cover the report module's error behavior in the change."}
+)
 
 
 @dataclass
@@ -792,21 +728,18 @@ class _ReviewScript:
     """The keyword options that steer a `FakeImplementationReviewerAgent`."""
 
     ask: bool = False
-    script: list[dict] | None = None
-    feedback: dict | None = None
+    script: list[Call] | None = None
     agent: AgentRole = AgentRole.IMPLEMENTATION_REVIEWER
 
 
 class FakeImplementationReviewerAgent(_FakeRole):
     """Deterministic implementation reviewer for the test factory.
 
-    Follows the implementation reviewer's result protocol: optionally one question
-    while no answer has arrived, then the binary verdict. It approves by
-    default; a test scripts verdicts through `script` — one step per
-    send, each `{"approved": True}`, `{"approved": False, "feedback":
-    {...}}`, or `{"question": "..."}` — and approval takes over once
+    Optionally one question while no answer has arrived, then the binary
+    verdict. It approves by default; a test sets what it hands in through
+    `script` — one call per send — and approval takes over once
     the script runs out. It never touches a file: the verdict is its only
-    output, and the review node validates the whole rejection at once.
+    output.
     """
 
     def __init__(self, settings: Settings, **options) -> None:
@@ -814,9 +747,8 @@ class FakeImplementationReviewerAgent(_FakeRole):
         super().__init__(settings, steer.agent)
         self.ask = steer.ask
         self.script = list(steer.script or [])
-        self.feedback = steer.feedback
         self.sent_tasks: list[str] = []
-        self.sent_briefs: list[str | None] = []
+        self.sent_messages: list[dict] = []
         self.sent_diffs: list[str | None] = []
         self.sent_human_answers: list[list[HumanAnswer]] = []
         self.sent_views: list[str] = []
@@ -824,7 +756,7 @@ class FakeImplementationReviewerAgent(_FakeRole):
     def _record(self, inp: AgentSend) -> None:
         super()._record(inp)
         self.sent_tasks.append(inp.task)
-        self.sent_briefs.append(inp.brief)
+        self.sent_messages.append(inp.received)
         self.sent_diffs.append(inp.diff)
         self.sent_human_answers.append(inp.human_answers)
         self.sent_views.append(view_listing(inp.workspace, self.agent, inp.checks))
@@ -836,52 +768,13 @@ class FakeImplementationReviewerAgent(_FakeRole):
 
         assert inp.check_report is None
         assert inp.conflict_report is None
-        assert inp.review_feedback is None
-        assert inp.brief is None
+        assert not inp.received
 
         if self.ask and not inp.answer:
             await self._log(emit, "One thing is unclear before I can judge the change.")
-            return AgentQuestion(
-                agent=self.agent,
-                question="Should the verdict also weigh the fixture's own tests?",
-                text="Question: Should the verdict also weigh the fixture's own tests?",
-            )
+            text = "Should the verdict also weigh the fixture's own tests?"
+            return hand_in(self.agent, inp, question_to_human(text))
 
-        step = self.script.pop(0) if self.script else {"approved": True}
-        if step.get("question"):
-            question = str(step["question"])
-            await self._log(emit, f"Question: {question}")
-            return AgentQuestion(
-                agent=self.agent,
-                question=question,
-                text=f"Question: {question}",
-            )
-        if not step.get("approved", True):
-            return await self._reject(step, emit)
-        await self._log(emit, "Approving the change.")
-        summary = "Approved the change as production-ready"
-        return AgentDone(
-            agent=self.agent,
-            text="Approved the change.",
-            payload=AgentResultDone(agent=self.agent, summary=summary, approved=True),
-        )
-
-    async def _reject(self, step: dict, emit: EmitFn) -> AgentResult:
-        feedback = step.get("feedback") or self.feedback or DEFAULT_FAKE_FEEDBACK
-        summary = "Rejected the change with implementation reviewer feedback"
-        try:
-            sections = ImplementationReviewFeedback.model_validate(feedback)
-        except ValueError:
-            # Simulate a malformed wire rejection so the review node's loud
-            # validation can be tested end to end.
-            return malformed_result(
-                {"approved": False, "feedback": feedback}, agent=self.agent, summary=summary
-            )
-        await self._log(emit, "Rejecting the change with structured feedback.")
-        return AgentDone(
-            agent=self.agent,
-            text="Rejected the change.",
-            payload=AgentResultDone(
-                agent=self.agent, summary=summary, approved=False, feedback=sections
-            ),
-        )
+        call = self.script.pop(0) if self.script else approval()
+        await self._log(emit, "Handing in the verdict.")
+        return hand_in(self.agent, inp, call)

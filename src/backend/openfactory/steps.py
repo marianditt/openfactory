@@ -14,9 +14,11 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from .messages import Message, read_message, write_message
 from .models import ModelChoice, utcnow
 
 _RECORD = "step.json"
+_MEMORY = "memory.md"
 
 AttemptOutcome = Literal[
     "ok", "invalid_result", "limit", "signed_out", "crashed", "interrupted"
@@ -40,6 +42,8 @@ class Step(BaseModel):
     status: Literal["running", "waiting", "done", "failed", "cancelled"]
     started_at: datetime
     ended_at: datetime | None = None
+    # The files of earlier steps it was given, such as `0003-orchestrator/out/task.json`.
+    received: list[str] = []
     # Only agents have attempts.
     attempts: list[Attempt] = []
 
@@ -107,6 +111,42 @@ class StepFolders:
             attempt.outcome = outcome
         _write(folder, step)
 
+    def number(self, run_id: str) -> int:
+        """The number of the step that is going on."""
+        return _number(self._current(run_id))
+
+    def put(self, run_id: str, message: Message) -> str:
+        """Store what came out of the step; the file's place among the run's steps."""
+        folder = self._current(run_id)
+        target = folder / "out" / f"{message.type}.json"
+        target.parent.mkdir(exist_ok=True)
+        _replace(target, write_message(message))
+        return str(target.relative_to(folder.parent))
+
+    def message(self, run_id: str, file: str) -> Message:
+        return read_message((self.root / run_id / file).read_text(encoding="utf-8"))
+
+    def receive(self, run_id: str, files: list[str]) -> None:
+        """Note what the step was given; a repeated attempt is given the same."""
+        folder = self._current(run_id)
+        _write(folder, _read(folder).model_copy(update={"received": files}))
+
+    def remember(self, run_id: str, memory: str) -> None:
+        """Keep the agent's memory as this step left it."""
+        _replace(self._current(run_id) / _MEMORY, memory)
+
+    def seen_by(self, run_id: str, phase: str) -> dict[str, Path]:
+        """Every file an agent wrote or was given in its steps, by its place."""
+        directory = self.root / run_id
+        found: set[str] = set()
+        for folder in directory.glob(f"*-{phase}"):
+            if not (folder / _RECORD).is_file():
+                continue
+            found.update(_read(folder).received)
+            own = [folder / _MEMORY, *folder.glob("out/*.json")]
+            found.update(str(file.relative_to(directory)) for file in own if file.is_file())
+        return {name: directory / name for name in sorted(found)}
+
     def _last(self, run_id: str) -> Path | None:
         directory = self.root / run_id
         folders = directory.iterdir() if directory.is_dir() else ()
@@ -130,7 +170,11 @@ def _read(folder: Path) -> Step:
 
 
 def _write(folder: Path, step: Step) -> None:
-    """Replace the record at once, so that nobody ever reads half of it."""
-    draft = folder / f".{_RECORD}"
-    draft.write_text(step.model_dump_json(indent=2) + "\n", encoding="utf-8")
-    draft.replace(folder / _RECORD)
+    _replace(folder / _RECORD, step.model_dump_json(indent=2) + "\n")
+
+
+def _replace(target: Path, content: str) -> None:
+    """Write a file at once, so that nobody ever reads half of it."""
+    draft = target.with_name(f".{target.name}")
+    draft.write_text(content, encoding="utf-8")
+    draft.replace(target)

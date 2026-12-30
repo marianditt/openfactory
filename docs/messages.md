@@ -4,7 +4,10 @@ Agents, the factory, and you pass everything to each other as messages: one JSON
 There are six types ([ADR 0047](adr/0047-six-message-types.md)). `openfactory/messages.py` defines and
 checks them, and the tests read every example on this page.
 
-> Runs do not use these messages yet. The following releases move the steps to them.
+Agents hand their messages in [through tools](agents.md#handing-in-a-message). The files are in the
+folder of the step that wrote them, such as `0003-orchestrator/out/task.json`.
+
+> The steps of the factory and your own answers do not write messages yet. They follow.
 
 ## Rules
 

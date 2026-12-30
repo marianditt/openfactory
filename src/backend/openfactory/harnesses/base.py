@@ -24,16 +24,16 @@ WORKSPACE = "/workspace"
 FACTORY = "/factory"
 ACCOUNT = "/account"
 
-# The factory's own tools: every harness starts the same program with the one
-# tool the role has. The bulk tool's scope file lies beside the adapter's
-# configuration.
+# Where the factory's tools leave what the agent hands in. Only they write here:
+# the agent's own file tools end at the workspace.
+OUT = "/out"
+
+# The factory's own tools: every harness starts the same program, whose file
+# beside the adapter's configuration says what the role's tools are.
 BULK_TOOL = "bulk_files"
 LAYOUT_TOOL = "set_test_globs"
-SCOPE_FILE = "scope.json"
-TOOL_COMMANDS = {
-    BULK_TOOL: ("factory-tools", BULK_TOOL, f"{FACTORY}/{SCOPE_FILE}"),
-    LAYOUT_TOOL: ("factory-tools", LAYOUT_TOOL),
-}
+TOOLS_FILE = "tools.json"
+TOOLS_COMMAND = ("factory-tools", f"{FACTORY}/{TOOLS_FILE}")
 
 
 @dataclass(frozen=True)
@@ -46,8 +46,8 @@ class Access:
     hidden: tuple[str, ...]
     # The one dossier file every role writes, relative to the workspace.
     memory: str
-    # The factory tool it has, a key of `TOOL_COMMANDS`.
-    tool: str | None = None
+    # The names of the factory's tools it has.
+    tools: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -126,6 +126,9 @@ class Harness(Protocol):
 
     def files(self, access: Access) -> dict[str, str]:
         """The configuration files of one round, by name below FACTORY."""
+
+    def tool_name(self, tool: str) -> str:
+        """What the program calls one of the factory's tools."""
 
     def command(self, *, model: str, session: str, prompt: str) -> list[str]:
         """Run one round in a conversation, or in a new one when ``session`` is empty.

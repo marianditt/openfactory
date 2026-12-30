@@ -11,13 +11,35 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
-    field_validator,
     model_validator,
 )
 
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+class AgentRole(StrEnum):
+    """The agents the factory runs, one per workflow role.
+
+    The name is the key for the agent's model list (`agent_models` in the
+    database), for the built-in skill its view carries and the cockpit
+    displays read-only, for the run's per-(run, agent) session, and — since
+    every agent node in the graph is named for the role that runs it — for
+    the phase the run's event stream carries.
+    """
+
+    IMPLEMENTER = "implementer"
+    PLANNER = "planner"
+    ORCHESTRATOR = "orchestrator"
+    TESTER = "tester"
+    IMPLEMENTATION_REVIEWER = "implementation_reviewer"
+    PLAN_REVIEWER = "plan_reviewer"
+
+    @property
+    def label(self) -> str:
+        """The role as people read it, for every text a user or an agent sees."""
+        return self.value.replace("_", " ")
 
 
 class RunStatus(StrEnum):
@@ -179,150 +201,6 @@ class RunCreate(BaseModel):
     repo: str | None = None
     issue: str | None = None
     workflow: RunWorkflow = RunWorkflow.IMPLEMENT
-
-
-class PlanItem(BaseModel):
-    """One item the planner proposes: a titled contribution to the goal.
-
-    The planner emits items in its `OPENFACTORY_RESULT` line — one per plan
-    step, in plan order. `contribution` is what the item delivers toward the
-    goal, at the scope an implementer needs to start: target files or modules
-    and acceptance criteria, and nothing beyond the item's own step.
-    """
-
-    title: str = Field(min_length=1, max_length=256)
-    contribution: str = Field(min_length=1, max_length=20_000)
-
-
-class PlanProposal(BaseModel):
-    """The planner's structured result: a titled goal, its brief outline, and
-    the proposed items.
-
-    The plan workflow validates the whole proposal at once — the items are the
-    steps of one outline, so a malformed item must not silently drop a step —
-    and, once the human confirms, files one issue per item with the goal title
-    as the grouping label.
-    """
-
-    goal_title: str = Field(min_length=1, max_length=256)
-    plan: str = Field(min_length=1, max_length=20_000)
-    items: list[PlanItem] = Field(min_length=1)
-
-
-class CommitDecision(BaseModel):
-    """The orchestrator's structured commit instruction: what the run's single
-    commit says, the change's version impact, and the merge request's own
-    title and description.
-
-    `role: "commit"` in a `DelegateDecision` is the relay's completion
-    signal — the tester's and the implementer's work is committed as the
-    run's single commit — and this is the whole payload that decision
-    carries. The automation, never an agent, applies it: the commit message
-    rides the git commit, the title and description ride the pull request,
-    and the version impact is recorded in the event stream and the PR body
-    (the factory never bumps version files itself).
-    """
-
-    message: str = Field(min_length=1, max_length=20_000)
-    version: Literal["patch", "minor", "major"]
-    mr_title: str = Field(min_length=1, max_length=256)
-    mr_description: str = Field(min_length=1, max_length=20_000)
-
-    @field_validator("message", "mr_title", "mr_description")
-    @classmethod
-    def field_must_have_content(cls, value: str) -> str:
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("commit decision field must not be blank")
-        return stripped
-
-
-class DelegateDecision(BaseModel):
-    """The orchestrator's structured result: one routing and its payload.
-
-    The orchestrator routes and relays only: `role` is what happens next —
-    a delegate round for the `tester` or the `implementer`, or `commit` to
-    commit both delegates' work as the run's single commit. A delegate
-    round carries the complete `brief` that role receives; a commit
-    decision carries the structured `CommitDecision` the automation
-    applies. The orchestrator node validates the whole decision at once —
-    a missing role, an unknown role, a blank brief, a commit decision
-    without its payload, or a commit chosen while a rebase conflict is
-    unresolved fails the run loudly rather than routing without content.
-    """
-
-    role: Literal["tester", "implementer", "commit"]
-    brief: str | None = Field(default=None, max_length=20_000)
-    commit: CommitDecision | None = None
-
-    @field_validator("brief")
-    @classmethod
-    def brief_must_have_content(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("brief must not be blank")
-        return stripped
-
-    @model_validator(mode="after")
-    def payload_matches_role(self) -> DelegateDecision:
-        if self.role == "commit":
-            if self.commit is None:
-                raise ValueError("a commit decision requires its commit payload")
-            if self.brief is not None:
-                raise ValueError("a commit decision carries commit, not a brief")
-        else:
-            if not self.brief:
-                raise ValueError("a delegate decision requires a non-empty brief")
-            if self.commit is not None:
-                raise ValueError("a delegate decision carries a brief, not commit")
-        return self
-
-
-class PlanReviewFeedback(BaseModel):
-    """The plan reviewer's rejection: what the planner has to change."""
-
-    planner: str = Field(min_length=1, max_length=20_000)
-
-    @field_validator("planner")
-    @classmethod
-    def section_must_have_content(cls, value: str) -> str:
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("feedback section must not be blank")
-        return stripped
-
-
-class ImplementationReviewFeedback(BaseModel):
-    """The implementation reviewer's structured rejection: one section per delegate role.
-
-    Both sections are mandatory non-empty strings; the explicit word `none`
-    is how a role with nothing to address says so. An all-`none` rejection
-    fails the run loudly — a rejection that names nothing to change is a
-    loop without content.
-    """
-
-    tester: str = Field(min_length=1, max_length=20_000)
-    implementer: str = Field(min_length=1, max_length=20_000)
-
-    @field_validator("tester", "implementer")
-    @classmethod
-    def section_must_have_content(cls, value: str) -> str:
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("feedback section must not be blank")
-        return stripped
-
-    @model_validator(mode="after")
-    def at_least_one_actionable(self) -> ImplementationReviewFeedback:
-        if self.tester.lower() == "none" and self.implementer.lower() == "none":
-            raise ValueError("at least one feedback section must be actionable")
-        return self
-
-    def render(self) -> str:
-        """The plain-text sections sent to the orchestrator."""
-        return f"tester: {self.tester}\n\nimplementer: {self.implementer}"
 
 
 class IssueLink(BaseModel):

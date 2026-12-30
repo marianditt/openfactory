@@ -36,7 +36,7 @@ src/backend/       Python control plane
   openfactory/
     api/            FastAPI routes + SSE
     automation/     LangGraph graphs (implement relay, plan interview), runner, state
-    agents/         the agent runner, skills, run dossier, result protocol, conversations
+    agents/         the agent runner, skills, run dossier, message tools, conversations
     accounts.py     connected AI accounts: sign-in, models, quality levels
     harnesses/      one adapter per AI program
     presets.py      the default models of the quality levels
@@ -184,7 +184,7 @@ and models inside `harnesses/` and `presets.py`.
 
 Agents and skills are **factory-owned**: they are constants in
 `src/backend/openfactory/agents/skills.py`, shown read-only in the cockpit. A new role joins the
-relay's contracts (view, conversation, result protocol) and is a change to the factory. See
+relay's contracts (view, conversation, message tools) and is a change to the factory. See
 [`docs/agents.md`](docs/agents.md).
 
 ### Larger changes

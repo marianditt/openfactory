@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, ClassVar
 from .base import (
     ACCOUNT,
     FACTORY,
-    TOOL_COMMANDS,
+    TOOLS_COMMAND,
     Access,
     Event,
     Limit,
@@ -95,8 +95,7 @@ class OpenCode:
         allowed = ["read", "glob", "grep"]
         if access.writes:
             allowed.append("edit")
-        if access.tool:
-            allowed.append(f"factory_{access.tool}")
+        allowed += [self.tool_name(tool) for tool in access.tools]
         # Everything is denied, then the few tools a role needs are allowed:
         # new releases bring new tools, and a list of denies would hand each of
         # them to the agents until someone noticed. The last match wins.
@@ -120,10 +119,13 @@ class OpenCode:
                 for action, resource, effect in rules
             ],
         }
-        if access.tool:
-            command = list(TOOL_COMMANDS[access.tool])
-            config["mcp"] = {"servers": {"factory": {"type": "local", "command": command}}}
+        if access.tools:
+            server = {"type": "local", "command": list(TOOLS_COMMAND)}
+            config["mcp"] = {"servers": {"factory": server}}
         return {CONFIG: json.dumps(config, indent=2)}
+
+    def tool_name(self, tool: str) -> str:
+        return f"factory_{tool}"
 
     def command(self, *, model: str, session: str, prompt: str) -> list[str]:
         return [

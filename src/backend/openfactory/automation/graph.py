@@ -16,35 +16,29 @@ behavior the agent cannot decide away.
 `orchestrator` is the single entry point and the hub of the relay: the
 initial task or issue, implementation reviewer feedback, failed checks/tests, rebase
 conflicts, and every delegate's report-back all arrive here. It runs the
-read-only orchestrator, which routes and relays only: its briefs organize,
+read-only orchestrator, which routes and relays only: its tasks organize,
 extract, and sharpen what the prompt, the reports, and the implementation reviewer's
-sections already say — requirements, implementation, or tests are never the
-hub's to invent; only the interface both delegates build on is. A done round carries a
-validated `DelegateDecision` naming one of three routings: a delegate round
-for the `tester` or the `implementer` (with the non-empty brief that is
-that role's whole round-specific input), or `commit` — the relay's
-completion signal, carrying the structured `CommitDecision` (commit
-message, version impact, merge-request title and description) that the
-automation, never an agent, applies. A brief may name declared test paths
-as pointers; only file content crosses no role view. A decision that
-cannot satisfy the closed option set gets one correction round in the
-same session, then escalates to the human rather than failing the run —
-nothing is ever guessed from a malformed line. A `commit` decision while
+verdict already say — requirements, implementation, or tests are never the
+hub's to invent; only the interface both delegates build on is. A round ends
+with one message (ADR 0049): a `task` for the `tester` or the `implementer`,
+which is that role's whole round-specific input, a `commit` — the relay's
+completion signal, which the automation, never an agent, applies — or a
+question to the human, whose answer returns to the orchestrator's own session.
+Every agent that hands in nothing valid gets a second attempt in the same
+session, then the human decides; nothing is ever guessed. A `commit` while
 a rebase conflict is unresolved is never executed — the conflict must be
 delegated and the stopped rebase continued first — and instead of failing
-the run it escalates to the human at once, uncounted. A question pauses
-through `clarify` and the human's answer returns to the orchestrator's
-own session; only one question per round is allowed.
+the run it escalates to the human at once, uncounted.
 
 A delegate never asks the human. Its question goes to the orchestrator, which
-knows the code, and stays open until the asker has its next brief: a `commit`
-before that is refused like any other invalid decision. A question the
+knows the code, and stays open until the asker has its next task: a `commit`
+before that is refused like any other invalid message. A question the
 orchestrator cannot settle it asks the human itself.
 
 Both delegates always report back: `tester` and `implementer` run only
 when the orchestrator delegates to them, and every completed round returns
-to `orchestrator` carrying a `DelegateResult` — the role, the summary the
-agent authored, and the changed paths the factory derived from the
+to `orchestrator` with its result — the summary and suspicions the agent
+wrote, and the changed paths the factory derived from the
 workspace's before/after diff — which is all the orchestrator ever sees of
 that round. No agent reports changed files: the node snapshots the
 workspace before and after each round (factory furniture and git metadata
@@ -55,7 +49,7 @@ ends by continuing the stopped rebase directly (the automation stages the
 resolutions), so a conflict can never be bypassed by a commit — a `commit`
 decision while a conflict is unresolved is not executed, is not counted,
 and escalates to the human on the first violation. `tester` writes the
-tests that would falsify a buggy implementation of the brief — before any
+tests that would falsify a buggy implementation of its task — before any
 implementation exists — at the paths the layout manifest declares as tests.
 Its view is the declared test paths and nothing else, so no source crosses
 into its session, and every path it changed — derived, never reported —
@@ -89,7 +83,7 @@ the `escalation` node — a real phase with its own events — raises an
 interrupt carrying the loop's `origin` (a gate's stage label, the
 implementation reviewer, the conflicts, the relay that never commits, an orchestrator
 that tried to commit past an unresolved conflict, a delegate that crossed
-its role view, or a role whose decision broke the result protocol) and
+its role view, or an agent that handed in nothing valid) and
 its failure feedback, deliberately nothing like a clarify's
 `agent`/`return_to` routing, and lets the human continue or cancel —
 optionally beside a free-text note that is delivered to the next round.
@@ -116,10 +110,8 @@ against the task or issue that asked for it and everything the human
 answered in the run, whichever agent asked (ADR 0040). Its verdict is
 binary. A question pauses through the shared
 `clarify` and the answer returns to the implementation reviewer's own session; asking is
-never a rejection. A rejection validates whole — a `tester` and an
-`implementer` section, each non-empty, not all `none` — and fails the run
-loudly otherwise. An unshaped verdict or an all-`none` rejection is a
-loop without content, so it stops rather than spinning. Approval
+never a rejection. A rejection names at least one problem and who has to
+solve it. Approval
 publishes; providers that do not support pull requests stop there, with
 nothing to publish, and the human PR review that follows publishing is
 `pr_review`.
@@ -138,24 +130,16 @@ from pathlib import Path
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
-from pydantic import ValidationError
 
 from ..agents.base import (
-    AgentDone,
     AgentFailure,
-    AgentQuestion,
     AgentResult,
-    AgentResultDone,
-    AgentRole,
     AgentRunner,
     AgentSend,
     Blocked,
     ConflictReport,
-    DelegateQuestion,
-    DelegateResult,
     HumanAnswer,
 )
-from ..agents.dossier import append_outbox_facts
 from ..checks import PRECOMMIT, PREPUSH, SETUP, GateOutcome, GateRunner
 from ..config import Settings
 from ..connectors.github import GitHubError, issue_number
@@ -164,20 +148,30 @@ from ..events import EventRecorder
 from ..gate_reports import count_problems, save_round
 from ..languages import project_checks, unknown_apps
 from ..layout import load_layout, parse_layout
+from ..messages import (
+    Change,
+    Commit,
+    InvalidMessage,
+    Message,
+    Question,
+    Result,
+    Task,
+    as_text,
+    remarks_by_receiver,
+)
 from ..models import (
     GATE_CANCEL,
     GATE_CONTINUE,
+    AgentRole,
     CheckSpec,
     GateRound,
     GateStep,
     InterruptKind,
     InterruptStatus,
-    ProtocolBreach,
     ViewViolation,
 )
 from ..quality import Finding, QualityGate, QualityOutcome, get_quality_gate
 from ..quality_exceptions import remaining_findings
-from ..steps import StepFolders
 from ..store import Store
 from ..views import (
     inventory,
@@ -188,10 +182,12 @@ from .escalation import continue_updates, escalation_case, escalation_payload
 from .nodes import (
     RunCancelled,
     choice_and_remark,
+    failed_round,
     finish_prepare,
     guarded,
     joined_remarks,
     prepare_workspace,
+    send_round,
 )
 from .state import RunState
 
@@ -213,158 +209,6 @@ _REVIEWED: RunState = {"answer": None, "question": None, "question_agent": None}
 
 def _gate_passed() -> RunState:
     return {"check_report": None, "check_stage": None, "checks_unavailable": False}
-
-
-def _protocol_breach(result: AgentDone, detail: str = "") -> RuntimeError:
-    """A role-specific loud error for a missing or malformed done payload."""
-    payload = result.payload
-    summary = (
-        payload.summary
-        if isinstance(payload, AgentResultDone)
-        else str(payload.get("summary") or "")
-    ) or result.text or "none"
-    if result.agent == AgentRole.ORCHESTRATOR:
-        lead = "the orchestrator returned no usable delegate decision"
-        contract = (
-            "the result protocol requires delegate with role 'tester', "
-            "'implementer', or 'commit' — a delegate decision carries a "
-            "non-empty brief, and a commit decision carries commit with "
-            "message, version ('patch', 'minor', or 'major'), mr_title, "
-            "and mr_description"
-        )
-    elif result.agent == AgentRole.IMPLEMENTATION_REVIEWER:
-        lead = "the implementation reviewer returned no usable verdict"
-        contract = (
-            "the result protocol requires approved true or false and, on a "
-            "rejection, feedback with a 'tester' and an 'implementer' "
-            "section (the explicit word none when a role has nothing to "
-            "address; at least one section must be actionable)"
-        )
-    elif result.agent == AgentRole.PLAN_REVIEWER:
-        lead = "the plan reviewer returned no usable verdict"
-        contract = (
-            "the result protocol requires status 'done', approved true or false "
-            "and, on a rejection, feedback with a non-empty 'planner' text"
-        )
-    elif result.agent == AgentRole.PLANNER:
-        lead = "the planner returned no usable plan proposal"
-        contract = "the result protocol requires goal_title, plan, and shaped items"
-    else:
-        lead = f"the {result.agent} returned no typed done payload"
-        contract = "the result protocol requires a shaped OPENFACTORY_RESULT line"
-    suffix = f" {detail}" if detail else ""
-    return RuntimeError(f"{lead}; {contract} (summary: {summary}){suffix}")
-
-
-def _validate_done(result: AgentDone) -> AgentResultDone:
-    """The role's typed done payload; any missing or malformed shape fails loudly.
-
-    The payload is the model the parser built — except in the one place a
-    raw shape is allowed to survive: the test factory's `malformed_result`
-    deliberately bypasses the constructor so the graph's loud validation can
-    be exercised against exactly the malformed wire data a real model could
-    emit.
-    """
-    payload = result.payload
-    if isinstance(payload, dict):
-        try:
-            payload = AgentResultDone.model_validate(payload)
-        except ValidationError as exc:
-            raise _protocol_breach(result, str(exc)) from exc
-    if payload.agent != result.agent:
-        raise _protocol_breach(result)
-    if not payload.completed():
-        raise _protocol_breach(result)
-    return payload
-
-
-def validated_decision(result: AgentDone) -> AgentResultDone:
-    """The role's complete decision, including a reviewer's binary verdict.
-
-    A structured role has a closed set of valid decisions: one of the
-    orchestrator's three routes, or a reviewer's approval / shaped
-    rejection. Anything else is a protocol breach, never a degraded guess.
-    """
-    done = _validate_done(result)
-    if done.agent in (AgentRole.IMPLEMENTATION_REVIEWER, AgentRole.PLAN_REVIEWER):
-        if done.approved is None:
-            raise _protocol_breach(result)
-        if not done.approved and done.feedback is None:
-            raise _protocol_breach(result, "rejected the change without shaped feedback")
-    return done
-
-
-async def send_validated_round(
-    runner: AgentRunner,
-    emit_fn,
-    *,
-    steps: StepFolders,
-    request: AgentSend,
-    judge: Callable[[AgentDone], object] = validated_decision,
-) -> tuple[AgentResult, str | None]:
-    """One decision round, with a single in-session correction on breach.
-
-    The role keeps its own session and its full context, so a malformed
-    line can be corrected without losing the round's input or guessing a
-    decision from partial wire data. The correction prompt states the
-    exact contract violation and the closed set of valid options; if the
-    second round still fails the contract, the caller parks the run on
-    the human instead of failing it. `judge` raises on a decision that is
-    not valid now.
-    """
-    result = await runner.send(request=request, emit=emit_fn)
-    if not isinstance(result, AgentDone):
-        return result, None
-    try:
-        judge(result)
-        return result, None
-    except RuntimeError as exc:
-        detail = str(exc)
-        steps.end_attempt(request.run_id, "invalid_result")
-        await emit_fn(
-            "log",
-            f"Invalid {result.agent.label} decision; requesting correction round",
-            {"stream": "system", "phase": str(result.agent)},
-        )
-        correction = (
-            f"{detail}\n\n"
-            "Reply with a single valid OPENFACTORY_RESULT line and nothing "
-            "else. Choose exactly one of the options in your role contract, "
-            "include every required field, close every JSON object, or ask "
-            "the human one focused question with a valid question line."
-        )
-        # The correction rides the next inbox as its own section — never
-        # in the human's voice — while a human remark riding in the answer
-        # (a surgical Continue) stays beside it, never replaced.
-        retried = await runner.send(
-            request=request.model_copy(update={"correction": correction}), emit=emit_fn
-        )
-        if not isinstance(retried, AgentDone):
-            return retried, None
-        try:
-            judge(retried)
-        except RuntimeError as breach:
-            steps.end_attempt(request.run_id, "invalid_result")
-            return retried, str(breach)
-        return retried, None
-
-
-def failed_round(
-    failure: AgentFailure, baseline: dict[str, str] | None = None
-) -> RunState:
-    """End the run, or pause it when only the user can get it going again.
-
-    A pause keeps every input of the round in state, so continuing repeats the
-    round as it was. `baseline` is the workspace before the round began: the
-    changes a paused round already made still count as its own.
-    """
-    if failure.status == "error":
-        raise RuntimeError(failure.error)
-    return {
-        "question": failure.error,
-        "question_agent": str(failure.agent),
-        "blocked": Blocked(retry_at=failure.retry_at, baseline=baseline or {}),
-    }
 
 
 async def _log_layout(emit, run_id: str, layout) -> None:
@@ -392,67 +236,25 @@ _DELIVERED: RunState = {
     "question": None,
     "question_agent": None,
     "delegate": None,
-    "brief": None,
+    "delegate_task": None,
 }
 # What an orchestrator round that routes nowhere leaves in state.
 _UNROUTED: RunState = {"answer": None, **_DELIVERED}
 
 
-def _judge_routing(state: RunState) -> Callable[[AgentDone], object]:
-    """What makes a routing decision valid in this state of the run."""
+def _judge_routing(asked: Question | None) -> Callable[[Message], None]:
+    """What makes the orchestrator's message valid in this state of the run."""
 
-    def judge(result: AgentDone) -> None:
-        decision = validated_decision(result).delegate
-        asked = state.get("open_question")
-        if asked is not None and decision is not None and decision.role == "commit":
-            raise RuntimeError(
-                f"the {asked.role}'s question is still open, so nothing can be committed: "
-                f"answer it with a brief for the {asked.role}, or ask the human"
+    def judge(message: Message) -> None:
+        if asked is not None and isinstance(message, Commit):
+            raise InvalidMessage(
+                [
+                    f"the {asked.from_}'s question is still open, so nothing can be committed: "
+                    f"answer it with a task for the {asked.from_}, or ask the human"
+                ]
             )
 
     return judge
-
-
-def _orchestrator_request(state: RunState, checks: list[CheckSpec]) -> AgentSend:
-    feedback = state.get("review_feedback")
-    return AgentSend(
-        task=state.get("issue_text") or state["task"],
-        answer=state.get("answer"),
-        check_report=state.get("check_report"),
-        conflict_report=state.get("conflict_report"),
-        delegate_result=state.get("delegate_result"),
-        open_question=state.get("open_question"),
-        review_feedback=feedback.render() if feedback else None,
-        workspace=Path(state["workspace"]),
-        run_id=state["run_id"],
-        checks=checks,
-    )
-
-
-def _routed_updates(state: RunState, result: AgentDone, decision) -> RunState:
-    asked = state.get("open_question")
-    return {
-        "answer": None,
-        "question": None,
-        "question_agent": None,
-        "delegate": decision,
-        "brief": decision.brief,
-        # The raw reports and the previous delegate's result were consumed by
-        # this round; the session keeps the conversation, and only the brief
-        # rides into the next delegate.
-        "check_report": None,
-        "check_stage": None,
-        "review_feedback": None,
-        "delegate_result": None,
-        # A brief for the asker is the answer to its question.
-        "open_question": None if asked and asked.role == decision.role else asked,
-        "view_violation": None,
-        # `conflict_report` stays in state through the delegate's resolution
-        # round: `after_implementer` / `after_tester` use it to route back to
-        # `rebase`, which continues the stopped rebase and clears it.
-        # Delegates never receive the report — only the brief.
-        "summary": result.payload.summary or state.get("summary") or state["task"],
-    }
 
 
 async def _refuse_commit(emit, run_id: str, updates: RunState) -> RunState:
@@ -469,46 +271,42 @@ async def _refuse_commit(emit, run_id: str, updates: RunState) -> RunState:
         "Commit refused: unresolved rebase conflict",
         {"phase": "orchestrator", "status": "conflict_ignored", "delegate": "commit"},
     )
-    return {**updates, "delegate": None, "brief": None, "conflict_ignored": True}
+    return {**updates, "delegate": None, "conflict_ignored": True}
 
 
-async def _emit_routed(emit, run_id: str, decision) -> None:
-    data = {"phase": "orchestrator", "status": "done", "delegate": decision.role}
-    if decision.brief:
-        data["brief"] = decision.brief
-    if decision.commit:
-        data["commit"] = decision.commit.model_dump(mode="json")
-    await emit(run_id, "phase.finished", "Routed to " + decision.role, data)
+async def _emit_routed(emit, run_id: str, message: Task | Commit) -> None:
+    data: dict = {"phase": "orchestrator", "status": "done"}
+    if isinstance(message, Task):
+        data |= {"delegate": message.to, "brief": as_text(message)}
+    else:
+        data |= {
+            "delegate": "commit",
+            "commit": {
+                "message": "\n".join(message.message),
+                "version": message.version,
+                "title": message.title,
+                "description": "\n".join(message.description),
+            },
+        }
+    await emit(run_id, "phase.finished", f"Routed to {data['delegate']}", data)
 
 
-def _delegate_request(
-    state: RunState, before: dict[str, str], checks: list[CheckSpec] | None = None
-) -> AgentSend:
-    """A delegate's round: its brief, and what an interrupted attempt changed."""
-    workspace = Path(state["workspace"])
-    extra = {} if checks is None else {"checks": checks}
-    return AgentSend(
-        task=state.get("issue_text") or state["task"],
-        brief=state.get("brief"),
-        workspace=workspace,
-        run_id=state["run_id"],
-        unfinished=inventory_changes(before, inventory(workspace)),
-        **extra,
-    )
-
-
-def _derived_changes(workspace: Path, role: AgentRole, before: dict[str, str]) -> list[str]:
-    """What a delegate's round changed, also recorded in its outbox.
-
-    The agent never reports changed files itself (ADR 0033).
-    """
-    changed = inventory_changes(before, inventory(workspace))
-    append_outbox_facts(workspace, str(role), "Changed files (derived by the factory)", changed)
-    return changed
+def _derived_changes(workspace: Path, before: dict[str, str]) -> list[Change]:
+    """What a delegate's round changed; the agent never reports it itself."""
+    after = inventory(workspace)
+    return [
+        Change(
+            path=path,
+            change="added" if path not in before
+            else "deleted" if path not in after
+            else "modified",
+        )
+        for path in inventory_changes(before, after)
+    ]
 
 
 async def _refuse_outside_view(
-    emit, state: RunState, role: AgentRole, changed: list[str]
+    emit, state: RunState, role: AgentRole, changes: list[Change]
 ) -> RunState | None:
     """The barrier's backstop on real file changes; None when all are allowed.
 
@@ -517,7 +315,9 @@ async def _refuse_outside_view(
     """
     # Parse-only, never the full validation: `prepare` already judged the tree,
     # and this re-read happens while the run itself is changing it.
-    offenders, bounds = _view_offenders(Path(state["workspace"]), role, changed)
+    offenders, bounds = _view_offenders(
+        Path(state["workspace"]), role, [change.path for change in changes]
+    )
     if not offenders:
         return None
     await emit(
@@ -544,80 +344,17 @@ def _counted(state: RunState, role: AgentRole) -> RunState:
     return {counter: (state.get(counter) or 0) + 1}
 
 
-def _delegate_report(
-    state: RunState, role: AgentRole, summary: str, changed: list[str]
-) -> RunState:
-    """The round's report-back and its count.
-
-    The role, the summary and the derived paths are all the orchestrator sees
-    of a round — the session's conversation never crosses roles.
-    """
-    return {
-        "delegate_result": DelegateResult(role=role, summary=summary, changed_files=changed),
-        **_counted(state, role),
-    }
-
-
-async def _delegate_asked(
-    emit, state: RunState, result: AgentQuestion, changed: list[str]
-) -> RunState:
-    """A delegate's question: the orchestrator's to answer, never the human's."""
-    await emit(
-        state["run_id"],
-        "phase.finished",
-        "Asked the orchestrator",
-        {"phase": str(result.agent), "status": "question", "question": result.question},
-    )
-    asked = DelegateQuestion(
-        role=result.agent, question=result.question, changed_files=changed
-    )
-    return {**_DELIVERED, "open_question": asked, **_counted(state, result.agent)}
-
-
-async def _tests_ready(
-    emit, state: RunState, done: AgentResultDone, changed: list[str]
-) -> RunState:
-    await emit(
-        state["run_id"],
-        "phase.finished",
-        "Tests ready",
-        {
-            "phase": "tester",
-            "status": "done",
-            "tests": changed,
-            **({"summary": done.summary} if done.summary else {}),
-        },
-    )
-    summary = done.summary or "the tests are ready"
-    return {**_DELIVERED, **_delegate_report(state, AgentRole.TESTER, summary, changed)}
-
-
-async def _implemented(
-    emit, state: RunState, done: AgentResultDone, changed: list[str]
-) -> RunState:
-    data = {"phase": "implementer", "status": "done"}
-    if done.summary:
-        data["summary"] = done.summary
-    await emit(state["run_id"], "phase.finished", "Implementation ready", data)
-    summary = done.summary or "the change is implemented"
-    return {
-        **_DELIVERED,
-        **_delegate_report(state, AgentRole.IMPLEMENTER, summary, changed),
-        "summary": done.summary or state.get("summary") or "Change implemented",
-    }
-
-
 @dataclass
 class GraphDeps:
     settings: Settings
     store: Store
     recorder: EventRecorder
     agent: AgentRunner
-    # The read-only orchestrator whose validated decisions and briefs drive
+    # The read-only orchestrator whose tasks and commits drive
     # every round; one persistent session per (run, agent), like every role.
     orchestrator: AgentRunner
     # The tester whose falsifying tests are written from the orchestrator's
-    # brief, before any implementation exists; one persistent session per
+    # task, before any implementation exists; one persistent session per
     # (run, agent), like every role.
     tester: AgentRunner
     # The read-only implementation reviewer that judges the run's diff against the
@@ -634,7 +371,7 @@ class GraphDeps:
 def _save_quality(workspace: Path, outcome: QualityOutcome) -> GateRound:
     """Keep the quality findings, split by the role whose view holds each file.
 
-    The orchestrator briefs one role from one file, so neither a test path
+    The orchestrator draws one role's task from one file, so neither a test path
     nor its content reaches the implementer, and no source reaches the tester.
     """
     if outcome.unavailable:
@@ -719,9 +456,8 @@ def _finding_refs(findings: list[Finding]) -> list[dict]:
 
 
 def _round_start(state: RunState, workspace: Path) -> dict[str, str]:
-    """The workspace before this round, also when a pause interrupted it."""
-    blocked = state.get("blocked")
-    return (blocked.baseline if blocked else None) or inventory(workspace)
+    """The workspace before this round, also when it is repeated."""
+    return state.get("round_baseline") or inventory(workspace)
 
 
 async def wait_until_unblocked(store: Store, state: RunState, blocked: Blocked) -> str | None:
@@ -764,20 +500,19 @@ def _view_offenders(
     return offenders, bounds
 
 
-def _pr_body(state: RunState) -> str:
+def _pr_body(state: RunState, order: Commit | None) -> str:
     """The PR body the workflow writes — the agent never authors it.
 
-    The orchestrator's commit decision supplies the merge request's
+    The orchestrator's commit message supplies the pull request's
     description and its version impact; the issue-driven closing reference
     and the factory's signature are workflow behavior no agent choice can
-    drop. A legacy checkpoint without a commit decision falls back to the
+    drop. A run without one falls back to the
     run summary, as the body always did.
     """
-    decision = state.get("commit_decision")
     parts: list[str] = []
-    if decision:
-        parts.append(decision.mr_description)
-        parts.append(f"Version impact: {decision.version}")
+    if order:
+        parts.append("\n".join(order.description))
+        parts.append(f"Version impact: {order.version}")
     elif state.get("summary"):
         parts.append(str(state["summary"]))
     number = issue_number(state.get("issue"))
@@ -813,7 +548,12 @@ def _agent_round(fn):
 
     @functools.wraps(fn)
     async def node(self, state: RunState) -> RunState:
-        return {"blocked": None, "gate_rerun": False, **await fn(self, state)}
+        return {
+            "blocked": None,
+            "round_baseline": None,
+            "gate_rerun": False,
+            **await fn(self, state),
+        }
 
     return node
 
@@ -832,6 +572,15 @@ class _Nodes:
         self, run_id: str, type: str, message: str | None = None, data: dict | None = None
     ):
         return await self.recorder.emit(run_id, type, message=message, data=data or {})
+
+    def _message(self, state: RunState, key: str) -> Message | None:
+        """The message whose file `state` names under `key`."""
+        file = state.get(key)
+        return self.store.steps.message(state["run_id"], file) if file else None
+
+    def _received(self, state: RunState, *keys: str) -> dict[str, Message]:
+        files = [state.get(key) for key in keys]
+        return {file: self.store.steps.message(state["run_id"], file) for file in files if file}
 
     def provider_for(self, state: RunState) -> RepoProvider:
         return get_repo_provider(self.settings, state.get("repo"))
@@ -873,56 +622,60 @@ class _Nodes:
 
     @_agent_round
     async def orchestrator(self, state: RunState) -> RunState:
-        """One orchestrator round: a question, or a validated routing decision.
+        """One orchestrator round: a question, a task, or the commit.
 
         Every failure loop and every entry point arrives here: the initial
-        task, a failed gate's raw report, an implementation reviewer's rejection sections,
+        task, a failed gate's raw report, an implementation reviewer's rejection,
         or a stopped rebase's conflict report — plus, after every delegate
-        round, that delegate's report-back. The orchestrator alone sees
-        those raw inputs and the previous delegate's result; on a done
-        round the validated decision replaces them in state, so only the
-        brief crosses into the chosen delegate's session, and only the
-        structured commit instruction crosses toward `commit`. Its listing
+        round, that delegate's result. The orchestrator alone sees
+        those raw inputs; its message replaces them in state, so only the
+        task crosses into the chosen delegate's session, and only the
+        commit order toward `commit`. Its listing
         is the full view, recomputed from the live workspace every round,
         so it sees the code base as it stands — including the tester's and
-        the implementer's changes. An unshaped decision gets one correction
-        round in this same session, then escalates to the human rather than
-        failing the run; a `commit` decision while a rebase conflict is
+        the implementer's changes. A `commit` while a rebase conflict is
         unresolved is never executed — the round is uncounted and escalates
         to the human at once.
         """
         run_id = state["run_id"]
         await self.emit(run_id, "phase.started", "Routing round", {"phase": "orchestrator"})
-        result, breach = await send_validated_round(
+        request = self._orchestrator_request(state)
+        result = await send_round(
             self.deps.orchestrator,
             functools.partial(self.emit, run_id),
             steps=self.store.steps,
-            request=_orchestrator_request(state, project_checks(Path(state["workspace"]))),
-            judge=_judge_routing(state),
+            request=request,
+            judge=_judge_routing(request.open_question),
         )
-        if breach is not None:
-            # Neither round produced a decision from the closed set. No
-            # delegate is selected and no decision is guessed: the human
-            # gets the contract violation and decides whether to continue
-            # with the orchestrator or cancel. Nothing is counted.
-            return {
-                **_UNROUTED,
-                "protocol_breach": ProtocolBreach(role="orchestrator", detail=breach),
-            }
         if isinstance(result, AgentFailure):
-            return failed_round(result)
-        if isinstance(result, AgentQuestion):
-            asked = await self._waiting(
-                run_id, "orchestrator", AgentRole.ORCHESTRATOR, result.question
-            )
-            return {**_UNROUTED, **asked}
+            return self._not_routed(result)
+        file = self.store.steps.put(run_id, result)
+        if isinstance(result, Question):
+            return {**_UNROUTED, **await self._waiting(run_id, "orchestrator", result)}
+        assert isinstance(result, Task | Commit)
+        return await self._route(state, result, file)
 
-        assert isinstance(result, AgentDone)
-        return await self._route(state, result)
+    @staticmethod
+    def _not_routed(failure: AgentFailure) -> RunState:
+        updates = failed_round(failure)
+        # The session has the answer already; a blocked round never saw it.
+        return updates if updates.get("blocked") else {**_UNROUTED, **updates}
 
-    async def _waiting(
-        self, run_id: str, phase: str, role: AgentRole, question: str
-    ) -> RunState:
+    def _orchestrator_request(self, state: RunState) -> AgentSend:
+        workspace = Path(state["workspace"])
+        return AgentSend(
+            task=state.get("issue_text") or state["task"],
+            received=self._received(state, "delegate_result", "open_question", "review_result"),
+            answer=state.get("answer"),
+            check_report=state.get("check_report"),
+            conflict_report=state.get("conflict_report"),
+            changed_before_asking=state.get("changed_before_asking") or [],
+            workspace=workspace,
+            run_id=state["run_id"],
+            checks=project_checks(workspace),
+        )
+
+    async def _waiting(self, run_id: str, phase: str, question: Question) -> RunState:
         """Close a phase on a role's question."""
         await self.emit(
             run_id,
@@ -930,25 +683,46 @@ class _Nodes:
             "Waiting for clarification",
             {"phase": phase, "status": "question"},
         )
-        return {"question": question, "question_agent": str(role)}
+        return {"question": as_text(question), "question_agent": question.from_}
 
-    async def _route(self, state: RunState, result: AgentDone) -> RunState:
-        """Apply the orchestrator's validated decision."""
+    async def _route(self, state: RunState, message: Task | Commit, file: str) -> RunState:
+        """Apply what the orchestrator decided."""
         run_id = state["run_id"]
-        decision = validated_decision(result).delegate
-        assert decision is not None
-        updates = _routed_updates(state, result, decision)
-        if decision.role == "commit":
-            assert decision.commit is not None
+        asked = self._message(state, "open_question")
+        answered = asked is not None and isinstance(message, Task) and asked.from_ == message.to
+        updates: RunState = {
+            "answer": None,
+            "question": None,
+            "question_agent": None,
+            "delegate": message.to if isinstance(message, Task) else "commit",
+            "delegate_task": file if isinstance(message, Task) else None,
+            # What this round worked on is spent: the session keeps the
+            # conversation, and only the task rides into the next delegate.
+            "check_report": None,
+            "check_stage": None,
+            "review_result": None,
+            "delegate_result": None,
+            # A task for the asker is the answer to its question.
+            "open_question": None if answered else state.get("open_question"),
+            "view_violation": None,
+            # `conflict_report` stays in state through the delegate's resolution
+            # round: `after_implementer` / `after_tester` use it to route back to
+            # `rebase`, which continues the stopped rebase and clears it.
+            # Delegates never receive the report — only the task.
+        }
+        if isinstance(message, Commit):
             if state.get("conflict_report"):
                 return await _refuse_commit(self.emit, run_id, updates)
             # The relay's completion signal: the per-role delegate counters
             # measured rounds since the last commit, so they reset here —
             # the next cycle starts its own count.
-            updates["commit_decision"] = decision.commit
-            updates["tester_rounds"] = 0
-            updates["implementer_rounds"] = 0
-        await _emit_routed(self.emit, run_id, decision)
+            updates |= {
+                "commit_order": file,
+                "summary": message.title,
+                "tester_rounds": 0,
+                "implementer_rounds": 0,
+            }
+        await _emit_routed(self.emit, run_id, message)
         return updates
 
     @_agent_round
@@ -956,36 +730,86 @@ class _Nodes:
         """One testing round: a question, or the falsifying tests.
 
         The tester writes the tests that would falsify a buggy implementation
-        of the orchestrator's brief — before any implementation exists, from
-        that brief alone, at the paths the layout manifest declares as tests.
-        Its context is frozen at `prepare` and carries only those paths.
-        A question goes to the orchestrator, whose next brief answers it in
-        this same session. The round's changed files are never the agent's
-        to report: the node diffs the workspace before and after the round,
-        validates every derived change against the declared test globs — a
-        path outside them is never accepted and escalates to the human at
-        once, with nothing counted, naming it — and a round that only asks
-        is guarded the same way, so a rogue write before the question cannot
-        slip through unattributed. Every round reports
-        back to the orchestrator: its summary — the context the hub and any
-        follow-up round need — beside the derived changed paths.
+        of the orchestrator's task — before any implementation exists, from
+        that task alone, at the paths the layout manifest declares as tests.
         """
-        run_id = state["run_id"]
-        await self.emit(run_id, "phase.started", "Writing tests", {"phase": "tester"})
+        await self.emit(state["run_id"], "phase.started", "Writing tests", {"phase": "tester"})
+        checks = project_checks(Path(state["workspace"]))
+        return await self._delegate_round(state, self.deps.tester, "Tests ready", checks)
+
+    async def _delegate_round(
+        self, state: RunState, runner: AgentRunner, ready: str, checks: list[CheckSpec]
+    ) -> RunState:
+        """One round of a delegate, which always reports back to the orchestrator.
+
+        A question goes to the orchestrator, whose next task answers it in
+        this same session. The round's changed files are never the agent's
+        to report: they are derived from the workspace before and after the
+        round, and one outside the role's view is never accepted and escalates
+        to the human at once, with nothing counted. A round that only asks is
+        guarded the same way, so a rogue write before the question cannot
+        slip through.
+        """
+        run_id, role = state["run_id"], runner.agent
         workspace = Path(state["workspace"])
         before = _round_start(state, workspace)
-        result = await self.deps.tester.send(
-            request=_delegate_request(state, before, project_checks(workspace)),
-            emit=functools.partial(self.emit, run_id),
+        result = await send_round(
+            runner,
+            functools.partial(self.emit, run_id),
+            steps=self.store.steps,
+            request=AgentSend(
+                task=state.get("issue_text") or state["task"],
+                received=self._received(state, "delegate_task"),
+                workspace=workspace,
+                run_id=run_id,
+                unfinished=inventory_changes(before, inventory(workspace)),
+                checks=checks,
+            ),
         )
         if isinstance(result, AgentFailure):
             return failed_round(result, before)
-        changed = _derived_changes(workspace, AgentRole.TESTER, before)
-        if refused := await _refuse_outside_view(self.emit, state, AgentRole.TESTER, changed):
+        changes = _derived_changes(workspace, before)
+        if refused := await _refuse_outside_view(self.emit, state, role, changes):
             return refused
-        if isinstance(result, AgentQuestion):
-            return await _delegate_asked(self.emit, state, result, changed)
-        return await _tests_ready(self.emit, state, _validate_done(result), changed)
+        if isinstance(result, Question):
+            return await self._delegate_asked(state, result, changes)
+        assert isinstance(result, Result)
+        return await self._delegate_done(
+            state, result.model_copy(update={"changes": changes}), ready
+        )
+
+    async def _delegate_asked(
+        self, state: RunState, question: Question, changes: list[Change]
+    ) -> RunState:
+        """A delegate's question: the orchestrator's to answer, never the human's."""
+        run_id = state["run_id"]
+        await self.emit(
+            run_id,
+            "phase.finished",
+            "Asked the orchestrator",
+            {"phase": question.from_, "status": "question", "question": as_text(question)},
+        )
+        return {
+            **_DELIVERED,
+            "open_question": self.store.steps.put(run_id, question),
+            "changed_before_asking": [change.path for change in changes],
+            **_counted(state, AgentRole(question.from_)),
+        }
+
+    async def _delegate_done(self, state: RunState, result: Result, ready: str) -> RunState:
+        run_id = state["run_id"]
+        data = {"phase": result.from_, "status": "done", "summary": as_text(result)}
+        updates: RunState = {
+            **_DELIVERED,
+            "delegate_result": self.store.steps.put(run_id, result),
+            **_counted(state, AgentRole(result.from_)),
+        }
+        if result.from_ == AgentRole.TESTER:
+            data["tests"] = [change.path for change in result.changes]
+        else:
+            updates["summary"] = "\n".join(result.summary)
+        await self.emit(run_id, "phase.finished", ready, data)
+        return updates
 
     async def clarify(self, state: RunState) -> RunState:
         """Relay one role's question to the human, tagged for its return.
@@ -1021,35 +845,12 @@ class _Nodes:
     async def implementer(self, state: RunState) -> RunState:
         """One implementing round: a question, or the code change.
 
-        The implementer codes from the orchestrator's relayed brief alone,
+        The implementer codes from the orchestrator's task alone,
         behind the information barrier: every declared test path is outside
-        its view. Like the tester, the round's changed files are never the
-        agent's to report — the node diffs the workspace before and after
-        the round, and a derived change at a declared test path (or any
-        path outside the implementer's view) is never accepted and
-        escalates to the human at once, with nothing counted; a round
-        that only asks the orchestrator is guarded the same way. Every round reports
-        back to the orchestrator — its summary, the context the hub and
-        any follow-up round need, beside the derived changed paths — and
-        the round always returns there so the orchestrator can decide what
-        happens next.
+        its view, and the commands that judge its work are not named to it.
         """
-        run_id = state["run_id"]
-        await self.emit(run_id, "phase.started", "Implementing", {"phase": "implementer"})
-        workspace = Path(state["workspace"])
-        before = _round_start(state, workspace)
-        result = await self.deps.agent.send(
-            request=_delegate_request(state, before),
-            emit=functools.partial(self.emit, run_id),
-        )
-        if isinstance(result, AgentFailure):
-            return failed_round(result, before)
-        changed = _derived_changes(workspace, AgentRole.IMPLEMENTER, before)
-        if refused := await _refuse_outside_view(self.emit, state, AgentRole.IMPLEMENTER, changed):
-            return refused
-        if isinstance(result, AgentQuestion):
-            return await _delegate_asked(self.emit, state, result, changed)
-        return await _implemented(self.emit, state, _validate_done(result), changed)
+        await self.emit(state["run_id"], "phase.started", "Implementing", {"phase": "implementer"})
+        return await self._delegate_round(state, self.deps.agent, "Implementation ready", [])
 
     @staticmethod
     def _conflict_report_of(result: RebaseResult) -> ConflictReport:
@@ -1363,55 +1164,44 @@ class _Nodes:
         listing recomputed at review time, so it sees the whole workspace
         with all changes — and judges the run's diff against the
         authoritative prompt — the task or issue, as amended by everything
-        the human answered in this run, whichever agent asked. No brief or
+        the human answered in this run, whichever agent asked. No task or
         report enters its session. A question
         pauses through `clarify` and the answer returns to this same session;
-        asking is never a rejection. A done round is binary: approval
-        publishes, and a rejection validates whole — both delegate sections
-        present, at least one actionable — before re-entering `orchestrator`,
-        counting as one attempt on the shared counter. An unshaped verdict
-        gets one correction round in this same session, then escalates to
-        the human rather than failing the run.
+        asking is never a rejection. The verdict is binary: approval
+        publishes, and a rejection re-enters `orchestrator`,
+        counting as one attempt on the shared counter.
         """
         run_id = state["run_id"]
         await self.emit(run_id, "phase.started", "Agent review", {"phase": "implementation_reviewer"})
-        result, breach = await self._send_review(state)
+        result = await self._send_review(state)
         if isinstance(result, AgentFailure):
-            return failed_round(result)
-        if breach is not None:
-            return {
-                **_REVIEWED,
-                "protocol_breach": ProtocolBreach(role="implementation_reviewer", detail=breach),
-            }
-        if isinstance(result, AgentQuestion):
-            asked = await self._waiting(
-                run_id,
-                "implementation_reviewer",
-                AgentRole.IMPLEMENTATION_REVIEWER,
-                result.question,
-            )
+            updates = failed_round(result)
+            return updates if updates.get("blocked") else {**_REVIEWED, **updates}
+        file = self.store.steps.put(run_id, result)
+        if isinstance(result, Question):
+            asked = await self._waiting(run_id, "implementation_reviewer", result)
             return {"answer": None, **asked}
-
-        assert isinstance(result, AgentDone)
-        done = validated_decision(result)
-        if done.approved:
+        assert isinstance(result, Result)
+        if result.status == "ok":
             await self.emit(
                 run_id,
                 "phase.finished",
                 "Approved",
-                {"phase": "implementation_reviewer", "approved": True},
+                {
+                    "phase": "implementation_reviewer",
+                    "approved": True,
+                    "summary": as_text(result),
+                },
             )
-            return {**_REVIEWED, "review_approved": True, "review_feedback": None}
+            return {**_REVIEWED, "review_approved": True, "review_result": None}
+        return await self._reject_review(state, result, file)
 
-        assert done.feedback is not None
-        return await self._reject_review(state, done.feedback)
-
-    async def _send_review(self, state: RunState) -> tuple[AgentResult, str | None]:
+    async def _send_review(self, state: RunState) -> AgentResult:
         run_id = state["run_id"]
         diff, _files = await self.provider_for(state).diff(
             Path(state["workspace"]), state.get("base_sha")
         )
-        return await send_validated_round(
+        return await send_round(
             self.deps.implementation_reviewer,
             functools.partial(self.emit, run_id),
             steps=self.store.steps,
@@ -1426,7 +1216,7 @@ class _Nodes:
             ),
         )
 
-    async def _reject_review(self, state: RunState, feedback) -> RunState:
+    async def _reject_review(self, state: RunState, verdict: Result, file: str) -> RunState:
         run_id = state["run_id"]
         attempts = (state.get("attempts") or 0) + 1
         await self.emit(
@@ -1436,14 +1226,15 @@ class _Nodes:
             {
                 "phase": "implementation_reviewer",
                 "approved": False,
-                "feedback": feedback.model_dump(),
+                "summary": "\n".join(verdict.summary),
+                "feedback": remarks_by_receiver(verdict),
                 "attempts": attempts,
             },
         )
         return {
             **_REVIEWED,
             "review_approved": False,
-            "review_feedback": feedback,
+            "review_result": file,
             # A rejection is one automatic attempt on the same counter as
             # the gates and rebase conflicts; the escalation bound covers all.
             "attempts": attempts,
@@ -1455,7 +1246,8 @@ class _Nodes:
         what the answer changes live in `escalation`.
         """
         run_id = state["run_id"]
-        case = escalation_case(state, self.settings.attempts)
+        verdict = self._message(state, "review_result")
+        case = escalation_case(state, self.settings.attempts, as_text(verdict) if verdict else "")
         origin = str(case.origin)
         await self.emit(
             run_id,
@@ -1484,16 +1276,15 @@ class _Nodes:
     async def commit(self, state: RunState) -> RunState:
         """Commit the relay's work — the tester's and the implementer's files.
 
-        Reached only through the orchestrator's `commit` decision, whose
-        structured `CommitDecision` the automation applies: its message
+        Reached only through the orchestrator's `commit` message, which the automation applies: its text
         rides the git commit (a fix cycle amends the single run commit
         with a fresh message), and its version impact is recorded here.
-        The merge-request title and description ride on to `publish`.
+        The pull request's title and description ride on to `publish`.
         """
         run_id = state["run_id"]
         amend = bool(state.get("commit_sha"))
-        decision = state.get("commit_decision")
-        message = decision.message if decision else f"OpenFactory: {state['task'][:60]}"
+        order = self._message(state, "commit_order")
+        message = "\n".join(order.message) if order else f"OpenFactory: {state['task'][:60]}"
         await self.emit(
             run_id,
             "phase.started",
@@ -1501,7 +1292,7 @@ class _Nodes:
             {
                 "phase": "commit",
                 "amend": amend,
-                **({"version": decision.version} if decision else {}),
+                **({"version": order.version} if order else {}),
             },
         )
         workspace = Path(state["workspace"])
@@ -1518,7 +1309,7 @@ class _Nodes:
                 "branch": branch,
                 "commit_sha": sha,
                 "message": message,
-                **({"version": decision.version} if decision else {}),
+                **({"version": order.version} if order else {}),
                 "files": files,
                 "diff": diff[:200_000],
             },
@@ -1527,11 +1318,9 @@ class _Nodes:
             "branch": branch,
             "commit_sha": sha,
             "changed_files": files,
-            # The commit decision is spent: the structured instruction rides
-            # on in `commit_decision` (publish reads it), but no routing
-            # decision outlives the node that executed it.
+            # `publish` reads the order too, but no routing decision outlives
+            # the node that executed it.
             "delegate": None,
-            "brief": None,
         }
 
     async def publish(self, state: RunState) -> RunState:
@@ -1540,20 +1329,19 @@ class _Nodes:
             return {}
         run_id = state["run_id"]
         await self.emit(run_id, "phase.started", "Publishing branch", {"phase": "publish"})
-        # The orchestrator's commit decision owns the merge request's title
-        # (the description rides in the body); without one — a legacy
-        # checkpoint — the task's first line is the title, as it always was.
-        decision = state.get("commit_decision")
+        # The orchestrator owns the pull request's title (the description rides
+        # in the body); without its order the task's first line is the title.
+        order = self._message(state, "commit_order")
         title = (
-            decision.mr_title
-            if decision
+            order.title
+            if order
             else state["task"].strip().splitlines()[0][:72] or "OpenFactory change"
         )
         pr = await provider.publish(
             Path(state["workspace"]),
             repo_ref=state.get("repo"),
             title=title,
-            body=_pr_body(state),
+            body=_pr_body(state, order),
         )
         if pr is None:
             return {}
@@ -1703,14 +1491,7 @@ class _Nodes:
             return "clarify"
         if state.get("conflict_ignored") or state.get("protocol_breach"):
             return "escalation"
-        decision = state.get("delegate")
-        if decision is None:
-            return "implementer"
-        if decision.role == AgentRole.TESTER:
-            return "tester"
-        if decision.role == "commit":
-            return "commit"
-        return "implementer"
+        return state.get("delegate") or "implementer"
 
     def _delegate_rounds_exhausted(self, state: RunState) -> bool:
         """One role's delegate rounds passed the bound since the last commit.
@@ -1728,7 +1509,7 @@ class _Nodes:
 
     def _after_delegate(self, state: RunState) -> str:
         """Both delegates leave their round the same way."""
-        if state.get("view_violation"):
+        if state.get("view_violation") or state.get("protocol_breach"):
             return "escalation"
         # Not the delegate's own question: no account can run its round.
         if state.get("question"):
@@ -1911,6 +1692,8 @@ def _add_closing_edges(graph: StateGraph, nodes: _Nodes) -> None:
         {
             "orchestrator": "orchestrator",
             "implementation_reviewer": "implementation_reviewer",
+            "tester": "tester",
+            "implementer": "implementer",
             "rebase": "rebase",
         },
     )

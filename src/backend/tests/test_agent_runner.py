@@ -7,18 +7,21 @@ from pathlib import Path
 import pytest
 
 from openfactory.accounts import Accounts
-from openfactory.agents.base import AgentFailure, AgentRole, AgentSend
+from openfactory.agents.base import AgentFailure, AgentSend
 from openfactory.agents.runner import SandboxedAgent
 from openfactory.agents.sessions import Sessions, reconcile
 from openfactory.config import Settings
-from openfactory.models import ModelChoice, RunCreate, RunStatus
+from openfactory.messages import Result, Task
+from openfactory.models import AgentRole, ModelChoice, RunCreate, RunStatus
 from openfactory.sandbox import SandboxResult
 from openfactory.store import Store
+from openfactory.testing.agents import finished, hand_in, task_for
 
 FREE = ModelChoice(account="opencode", model="opencode/big-pickle")
 GO = ModelChoice(account="opencode", model="opencode-go/glm-5.4")
 OPUS = ModelChoice(account="claude-code", model="opus")
-DONE = 'OPENFACTORY_RESULT: {"status":"done","summary":"Raised x"}'
+DONE = finished("Raised x")
+TASK_FILE = "0001-orchestrator/out/task.json"
 
 FILES = {
     "src/demo/app.py": "x = 1\n",
@@ -34,11 +37,20 @@ FILES = {
 }
 
 
-def answer(choice: ModelChoice, text: str = DONE) -> tuple[int, list[str]]:
+def answer(choice: ModelChoice, call: tuple[str, dict] | None = DONE) -> tuple[int, list[str], str]:
+    """A program that hands in `call`, and says something nobody has to read."""
+    text = "I am done."
     if choice.account == "opencode":
-        return 0, [json.dumps({"type": "text", "part": {"text": text}})]
-    message = {"content": [{"type": "text", "text": text}]}
-    return 0, [json.dumps({"type": "assistant", "message": message})]
+        lines = [json.dumps({"type": "text", "part": {"text": text}})]
+    else:
+        message = {"content": [{"type": "text", "text": text}]}
+        lines = [json.dumps({"type": "assistant", "message": message})]
+    return 0, lines, json.dumps({"tool": call[0], "message": call[1]}) if call else ""
+
+
+def mounted(call: dict, target: str) -> Path:
+    """The host directory a container saw at `target`."""
+    return next(Path(source) for source, name in call["volumes"] if name == target)
 
 
 def limited(choice: ModelChoice, seconds: float | None = 3600) -> tuple[int, list[str]]:
@@ -64,6 +76,14 @@ def _in_conversation(line: str, command: list[str], number: int) -> str:
     return json.dumps({**json.loads(line), key: named})
 
 
+def _texts(directory: Path) -> dict[str, str]:
+    return {
+        str(path.relative_to(directory)): path.read_text(encoding="utf-8")
+        for path in directory.rglob("*")
+        if path.is_file()
+    }
+
+
 class ScriptedSandbox:
     """Plays one scripted program run after another, and records them."""
 
@@ -77,16 +97,14 @@ class ScriptedSandbox:
             self.calls.append({"command": command, "workspace": None, **options})
             status = '{"loggedIn": true}' if command[0] == "claude" else '[{"id": "opencode"}]'
             return SandboxResult(0, status if self.signed_in else "[]", "", [])
-        seen = {
-            str(path.relative_to(workspace)): path.read_text(encoding="utf-8")
-            for path in workspace.rglob("*")
-            if path.is_file()
-        }
-        self.calls.append({"command": command, "workspace": workspace, "seen": seen, **options})
+        call = {"command": command, "workspace": workspace, "seen": _texts(workspace)}
+        self.calls.append({**call, **options})
         step = self.script.pop(0)
         if callable(step):
             step = step(workspace)
-        returncode, lines = step
+        returncode, lines, *sent = step
+        if sent and sent[0]:
+            (mounted(self.calls[-1], "/out") / "message.json").write_text(sent[0], encoding="utf-8")
         lines = [_in_conversation(line, command, len(self.rounds)) for line in lines]
         for line in lines:
             await on_line(line)
@@ -137,9 +155,11 @@ class Fixture:
 
     async def send(self, **fields):
         request = AgentSend(
-            task="Raise x", brief="Raise x.", workspace=self.workspace,
-            run_id="run_1", **fields
+            task="Raise x", workspace=self.workspace, run_id="run_1", **fields
         )
+        call = task_for("implementer", "Raise x.")
+        task = hand_in(AgentRole.ORCHESTRATOR, request, call)
+        request.received.setdefault(TASK_FILE, task)
         return await self.agent.send(request=request, emit=self.emit)
 
     def inbox(self, number: int, role: str = "implementer") -> str:
@@ -176,15 +196,15 @@ async def test_the_agent_works_in_its_view_and_only_its_changes_return(
     A failed round keeps its edits for the next attempt.
     """
 
-    def work(view: Path) -> tuple[int, list[str]]:
+    def work(view: Path) -> tuple:
         (view / "src/demo/app.py").write_text("x = 2\n", encoding="utf-8")
         (view / ".openfactory/run/implementer/memory.md").write_text("R1: raised x")
-        return returncode, answer(choice)[1]
+        return returncode, answer(choice)[1], answer(choice)[2] if returncode == 0 else ""
 
     await factory.start(choice, script=[work])
     result = await factory.send()
 
-    assert result.status == ("error" if returncode else "done")
+    assert result.status == ("error" if returncode else "ok")
     seen = factory.sandbox.rounds[0]["seen"]
     assert "src/demo/app.py" in seen
     assert "coding agent" in seen[".openfactory/skill.md"]
@@ -200,34 +220,32 @@ async def test_the_agent_works_in_its_view_and_only_its_changes_return(
 async def test_the_bulk_tool_gets_the_same_bounds_as_the_view(factory: Fixture) -> None:
     await factory.start(GO, script=[answer(GO)])
     await factory.send()
-    mounts = {target: source for source, target in factory.sandbox.rounds[0]["volumes"]}
-    scope = json.loads((Path(mounts["/factory:ro"]) / "scope.json").read_text(encoding="utf-8"))
+    config = mounted(factory.sandbox.rounds[0], "/factory:ro") / "tools.json"
+    scope = json.loads(config.read_text(encoding="utf-8"))["bulk_files"]
     assert "tests/**" in scope["deny"]
     assert {".git/**", ".openfactory/**", "openfactory.yaml", "**/CLAUDE.md"} <= set(scope["deny"])
 
 
 async def test_the_testers_view_follows_the_orchestrators_layout_change(factory: Fixture) -> None:
-    decision = 'OPENFACTORY_RESULT: {"status":"done","delegate":{"role":"tester","brief":"Go."}}'
-
-    def widen(view: Path) -> tuple[int, list[str]]:
+    def widen(view: Path) -> tuple:
         manifest = view / "openfactory.yaml"
         body = manifest.read_text(encoding="utf-8")
         manifest.write_text(body + "      - e2e/demo/**\n", encoding="utf-8")
-        return answer(GO, decision)
+        return answer(GO, task_for("tester", "Go."))
 
     await factory.start(GO, script=[widen], role=AgentRole.ORCHESTRATOR)
     await factory.send()
-    mounts = {target: source for source, target in factory.sandbox.rounds[0]["volumes"]}
-    config = "".join(path.read_text("utf-8") for path in Path(mounts["/factory:ro"]).iterdir())
-    assert "set_test_globs" in config
-    assert "bulk_files" not in config
+    folder = mounted(factory.sandbox.rounds[0], "/factory:ro")
+    config = json.loads((folder / "tools.json").read_text("utf-8"))
+    assert config["set_test_globs"] is True
+    assert config["bulk_files"] is None
 
-    def write(view: Path) -> tuple[int, list[str]]:
+    def write(view: Path) -> tuple:
         (view / "e2e" / "demo" / "test_new.py").write_text("NEW = True\n", encoding="utf-8")
         return answer(GO)
 
     await factory.start(GO, script=[write], role=AgentRole.TESTER)
-    assert (await factory.send()).status == "done"
+    assert (await factory.send()).status == "ok"
     assert (factory.workspace / "e2e/demo/test_new.py").is_file()
 
 
@@ -250,11 +268,79 @@ async def test_a_broken_layout_stops_a_writer_but_not_the_orchestrator(factory: 
     assert (await factory.send()).status == "error"
     assert factory.sandbox.calls == []
 
-    decision = (
-        'OPENFACTORY_RESULT: {"status":"done","delegate":{"role":"implementer","brief":"Fix it."}}'
-    )
-    await factory.start(GO, script=[answer(GO, decision)], role=AgentRole.ORCHESTRATOR)
-    assert (await factory.send()).status == "done"
+    fix = task_for("implementer", "Fix it.")
+    await factory.start(GO, script=[answer(GO, fix)], role=AgentRole.ORCHESTRATOR)
+    assert isinstance(await factory.send(), Task)
+
+
+# ── what it hands in ────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("choice", [GO, OPUS], ids=["opencode", "claude-code"])
+async def test_a_round_ends_with_the_message_of_its_tool(
+    factory: Fixture, choice: ModelChoice
+) -> None:
+    await factory.start(choice, script=[answer(choice)])
+    result = await factory.send(step=3)
+    assert isinstance(result, Result)
+    assert (result.from_, result.step, result.summary) == ("implementer", 3, ["Raised x"])
+    # The prompt names the tools as this program calls them, and the tool server
+    # gets their formats.
+    prefix = {"opencode": "factory_", "claude-code": "mcp__factory__"}[choice.account]
+    call = factory.sandbox.rounds[0]
+    assert any(f"{prefix}send_result, {prefix}ask" in part for part in call["command"])
+    config = mounted(call, "/factory:ro") / "tools.json"
+    messages = json.loads(config.read_text(encoding="utf-8"))["messages"]
+    assert [tool["name"] for tool in messages] == ["send_result", "ask"]
+
+
+@pytest.mark.parametrize(
+    ("sent", "error"),
+    [
+        ("", "nothing was handed in"),
+        ("half a mess", "nothing was handed in"),
+        ('{"tool": "send_result"}', "nothing was handed in"),
+        ('{"tool": "send_result", "message": {"summary": "Done"}}', "problems: is missing"),
+        ('{"tool": "send_commit", "message": {}}', "tool: must be one of send_result, ask"),
+    ],
+)
+async def test_a_round_without_a_valid_message_says_why(
+    factory: Fixture, sent: str, error: str
+) -> None:
+    """A plain answer is never read as a result."""
+    code, lines, _ = answer(GO)
+    await factory.start(GO, script=[(code, lines, sent)])
+    result = await factory.send()
+    assert isinstance(result, AgentFailure)
+    assert result.status == "invalid"
+    assert error in result.error
+
+
+async def test_a_message_of_an_earlier_round_never_counts_again(factory: Fixture) -> None:
+    await factory.start(GO, script=[answer(GO), answer(GO, None)])
+    assert (await factory.send()).status == "ok"
+    assert (await factory.send()).status == "invalid"
+
+
+async def test_the_agent_finds_its_messages_and_earlier_memory(factory: Fixture) -> None:
+    steps = factory.store.steps
+    await factory.store.init()
+    steps.begin("run_1", "orchestrator")
+    request = AgentSend(task="Raise x", workspace=factory.workspace)
+    task = hand_in(AgentRole.ORCHESTRATOR, request, task_for("implementer", "Raise x."))
+    file = steps.put("run_1", task)
+    steps.end("run_1", "done")
+    await factory.start(GO, script=[answer(GO), answer(GO)])
+    steps.receive("run_1", [file])
+    await factory.send()
+    await factory.send()
+
+    own = ".openfactory/run/implementer/steps"
+    seen = factory.sandbox.rounds[1]["seen"]
+    assert json.loads(seen[f"{own}/{file}"])["goal"] == "Raise x."
+    assert f"{own}/0002-implementer/memory.md" in seen
+    # The orchestrator's own memory stays its own.
+    assert not [name for name in seen if name.endswith("0001-orchestrator/memory.md")]
 
 
 # ── the conversation ────────────────────────────────────────────────────────
@@ -320,20 +406,20 @@ async def test_a_restart_keeps_only_the_conversations_that_can_continue(factory:
 async def test_a_used_up_model_hands_the_round_to_the_next(factory: Fixture) -> None:
     """The files stay, the new model learns about them, and nothing is retried."""
 
-    def interrupted(view: Path) -> tuple[int, list[str]]:
+    def interrupted(view: Path) -> tuple:
         (view / "src/demo/app.py").write_text("x = half", encoding="utf-8")
         return limited(FREE)
 
     await factory.start(FREE, GO, OPUS, script=[interrupted, limited(GO), answer(OPUS)])
     result = await factory.send()
 
-    assert result.status == "done"
+    assert result.status == "ok"
     assert [model_of(call) for call in factory.sandbox.rounds] == [FREE.model, GO.model, "opus"]
     assert [session_of(call) for call in factory.sandbox.rounds] == [None] * 3
     last = factory.sandbox.rounds[-1]
     assert last["seen"]["src/demo/app.py"] == "x = half"
     assert "- `src/demo/app.py`" in factory.inbox(3)
-    assert "Raise x." in factory.inbox(3)
+    assert TASK_FILE in factory.inbox(3)
     limits = await factory.store.get_limits()
     assert set(limits) == {FREE, GO}
     switches = [data for _, message, data in factory.events if "usage limit" in (message or "")]
@@ -341,8 +427,9 @@ async def test_a_used_up_model_hands_the_round_to_the_next(factory: Fixture) -> 
 
 
 async def test_the_step_records_every_attempt(factory: Fixture) -> None:
-    script = [limited(OPUS), answer(GO), (1, [])]
+    script = [limited(OPUS), answer(GO), answer(GO, None), (1, [])]
     await factory.start(OPUS, GO, script=script)
+    await factory.send()
     await factory.send()
     await factory.send()
 
@@ -351,6 +438,7 @@ async def test_the_step_records_every_attempt(factory: Fixture) -> None:
     assert [(entry["account"], entry["outcome"]) for entry in attempts] == [
         ("claude-code", "limit"),
         ("opencode", "ok"),
+        ("opencode", "invalid_result"),
         ("opencode", "crashed"),
     ]
     assert all(entry["started_at"] <= entry["ended_at"] for entry in attempts)
@@ -372,14 +460,14 @@ async def test_a_short_limit_is_waited_out_on_the_same_model(
     factory: Fixture, seconds: float | None
 ) -> None:
     await factory.start(GO, OPUS, script=[limited(GO, seconds), answer(GO)])
-    assert (await factory.send()).status == "done"
+    assert (await factory.send()).status == "ok"
     assert [model_of(call) for call in factory.sandbox.rounds] == [GO.model, GO.model]
     assert await factory.store.get_limits() == {}
 
 
 async def test_a_limit_without_an_end_switches_after_the_retries(factory: Fixture) -> None:
     await factory.start(GO, OPUS, script=[limited(GO, None)] * 3 + [answer(OPUS)])
-    assert (await factory.send()).status == "done"
+    assert (await factory.send()).status == "ok"
     assert [model_of(call) for call in factory.sandbox.rounds] == [GO.model] * 3 + ["opus"]
     until = (await factory.store.get_limits())[GO]
     assert until > datetime.now(UTC) + timedelta(minutes=25)
@@ -433,8 +521,8 @@ async def test_without_an_account_the_round_is_blocked(factory: Fixture) -> None
 async def test_the_used_allowance_is_remembered_for_the_cockpit(factory: Fixture) -> None:
     info = {"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": 0.25}}}
     line = json.dumps({"type": "rate_limit_event", "rate_limit_info": info})
-    code, lines = answer(OPUS)
-    await factory.start(OPUS, script=[(code, [line, *lines])])
+    code, lines, sent = answer(OPUS)
+    await factory.start(OPUS, script=[(code, [line, *lines], sent)])
     await factory.send()
     [window] = await factory.store.get_usage("claude-code")
     assert (window.name, window.used) == ("5-hour limit", 0.25)

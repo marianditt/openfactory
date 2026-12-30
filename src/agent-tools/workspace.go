@@ -56,27 +56,22 @@ type scope struct {
 	allow, deny []*regexp.Regexp
 }
 
-func loadScope(name string) (*scope, error) {
-	body, err := os.ReadFile(name) //nolint:gosec // the factory passes the path
-	if err != nil {
-		return nil, err
-	}
-	var raw struct {
-		Allow []string `json:"allow"`
-		Deny  []string `json:"deny"`
-	}
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("scope file: %w", err)
-	}
+// scopeGlobs is the same policy as the factory writes it.
+type scopeGlobs struct {
+	Allow []string `json:"allow"`
+	Deny  []string `json:"deny"`
+}
+
+func (g scopeGlobs) compile() (*scope, error) {
 	result := &scope{}
 	for _, part := range []struct {
 		globs []string
 		into  *[]*regexp.Regexp
-	}{{raw.Allow, &result.allow}, {raw.Deny, &result.deny}} {
+	}{{g.Allow, &result.allow}, {g.Deny, &result.deny}} {
 		for _, glob := range part.globs {
 			matcher, err := compileGlob(glob)
 			if err != nil {
-				return nil, fmt.Errorf("scope file: %w", err)
+				return nil, fmt.Errorf("scope of %s: %w", bulkName, err)
 			}
 			*part.into = append(*part.into, matcher)
 		}

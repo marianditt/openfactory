@@ -57,58 +57,6 @@ def test_a_tool_use_holds_its_name_and_input() -> None:
     assert (tool.name, tool.input) == ("Read", {"file_path": "a.py"})
 
 
-@pytest.mark.parametrize(
-    ("text", "kept"),
-    [
-        ("", ""),
-        ('OPENFACTORY_RESULT: {"status":"done"}', ""),
-        ('All done.\nOPENFACTORY_RESULT: {"status":"done"}', "All done."),
-        ('All done.\nOPENFACTORY_RESULT: {"status":"done"}\n', "All done."),
-    ],
-)
-def test_a_trailing_result_line_is_removed(text: str, kept: str) -> None:
-    assert _find("_without_result_line")(text).strip() == kept
-
-
-def test_a_result_line_mentioned_midway_is_kept() -> None:
-    text = "End with an\nOPENFACTORY_RESULT: line.\nThen stop."
-    assert _find("_without_result_line")(text).strip() == text
-
-
-PAYLOAD = 'OPENFACTORY_RESULT: {"status":"done","summary":"Raised x"}'
-
-
-def test_a_final_payload_line_leaves_the_prose_before_it() -> None:
-    text = f"Raised the limit.\n{PAYLOAD}"
-    assert _find("_without_result_line")(text).strip() == "Raised the limit."
-
-
-def test_a_final_fenced_payload_is_removed_with_its_block() -> None:
-    text = f"Raised the limit.\n```json\n{PAYLOAD}\n```"
-    assert _find("_without_result_line")(text).strip() == "Raised the limit."
-
-
-def test_a_payload_followed_by_prose_is_removed() -> None:
-    kept = _find("_without_result_line")(f"Before it.\n{PAYLOAD}\nAfter it.")
-    assert "Before it." in kept
-    assert "After it." in kept
-    assert "OPENFACTORY_RESULT" not in kept
-    assert "Raised x" not in kept
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "The answer ends with this.\nOPENFACTORY_RESULT: followed by the verdict",
-        'An example.\nOPENFACTORY_RESULT: {"summary":"no verdict"}',
-        'An example.\n```json\nOPENFACTORY_RESULT: {"summary":"no verdict"}\n```',
-    ],
-    ids=["words", "object-without-status", "fence-without-status"],
-)
-def test_text_that_is_no_payload_is_kept(text: str) -> None:
-    assert _find("_without_result_line")(text).strip() == text
-
-
 @pytest.mark.parametrize("length", [0, 1999, 2000])
 def test_input_up_to_the_limit_is_not_clipped(length: int) -> None:
     value = "x" * length

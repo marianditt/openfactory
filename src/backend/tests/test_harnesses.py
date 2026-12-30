@@ -15,7 +15,6 @@ from openfactory.harnesses.base import (
     ACCOUNT,
     BULK_TOOL,
     LAYOUT_TOOL,
-    SCOPE_FILE,
     Access,
     Harness,
     expand_braces,
@@ -25,7 +24,7 @@ WRITER = Access(
     writes=True,
     hidden=("tests/**", "**/*.test.{ts,tsx}"),
     memory="run/memory.md",
-    tool=BULK_TOOL,
+    tools=(BULK_TOOL, "send_result"),
 )
 READER = Access(writes=False, hidden=(), memory="run/memory.md")
 
@@ -90,17 +89,18 @@ def test_an_answer_that_mentions_a_limit_is_not_one(harness: Harness) -> None:
     assert not event.signed_out
 
 
-def test_a_role_gets_its_own_factory_tool_and_no_other(harness: Harness) -> None:
+def test_a_role_gets_its_own_factory_tools_and_no_others(harness: Harness) -> None:
     writer = json.dumps(harness.files(WRITER))
-    reader = json.dumps(harness.files(READER))
-    layout = json.dumps(harness.files(replace(READER, tool=LAYOUT_TOOL)))
+    account_check = json.dumps(harness.files(READER))
+    layout = json.dumps(harness.files(replace(READER, tools=(LAYOUT_TOOL, "send_task"))))
     assert "factory-tools" in writer
-    assert SCOPE_FILE in writer
-    assert LAYOUT_TOOL not in writer
-    assert "factory-tools" not in reader
-    # Allowed and started, and it opens no other file for editing.
-    assert f"factory_{LAYOUT_TOOL}" in layout.replace("__", "_")
+    assert harness.tool_name("send_result") in writer
+    assert harness.tool_name(LAYOUT_TOOL) not in writer
+    assert "factory-tools" not in account_check
+    # Allowed and started, and it opens no file for editing.
     assert "factory-tools" in layout
+    assert harness.tool_name(LAYOUT_TOOL) in layout
+    assert harness.tool_name("send_task") in layout
     assert BULK_TOOL not in layout
     assert "/workspace/**" not in layout.replace("Read(//workspace/**)", "")
 

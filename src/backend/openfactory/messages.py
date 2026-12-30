@@ -24,9 +24,8 @@ from pydantic import (
     model_validator,
 )
 
-from .agents.base import AgentRole
 from .gate_reports import LINE_LENGTH, to_lines
-from .models import TestCounts
+from .models import AgentRole, TestCounts
 
 
 def _as_lines(value: object) -> object:
@@ -63,11 +62,24 @@ def _sender(value: str) -> str:
     return value
 
 
+# The JSON schemas say the same as the validators, for the agents' tools.
 # One short line, such as a name, a path, or a title.
-Line = Annotated[str, AfterValidator(_one_line)]
-# Text of any length, stored as a list of lines; `[]` when there is none.
-OptionalText = Annotated[list[str], BeforeValidator(_as_lines)]
-Text = Annotated[list[str], BeforeValidator(_as_lines), AfterValidator(_not_blank)]
+Line = Annotated[
+    str,
+    Field(json_schema_extra={"pattern": r"^[^\r\n]*\S[^\r\n]*$", "maxLength": LINE_LENGTH}),
+    AfterValidator(_one_line),
+]
+# Trackers and pull requests take no longer title.
+Title = Annotated[Line, Field(max_length=256, json_schema_extra={"maxLength": 256})]
+# Text of any length, stored as a list of lines; `[]` when there is none. A
+# writer gives one string.
+OptionalText = Annotated[list[str], BeforeValidator(_as_lines, json_schema_input_type=str)]
+_NOT_BLANK = Annotated[str, Field(json_schema_extra={"pattern": r"\S"})]
+Text = Annotated[
+    list[str],
+    BeforeValidator(_as_lines, json_schema_input_type=_NOT_BLANK),
+    AfterValidator(_not_blank),
+]
 # "12.3" is the third problem of step 12.
 ProblemId = Annotated[str, AfterValidator(_problem_id)]
 LineNumber = Annotated[int, Field(ge=1)]
@@ -113,12 +125,13 @@ class RemarkProblem(_Strict):
 
     kind: Literal["remark"]
     id: ProblemId
-    # Who has to act on it.
-    for_: Literal["orchestrator", "tester", "implementer", "planner"] = Field(alias="for")
-    file: Line | None
+    for_: Literal["orchestrator", "tester", "implementer", "planner"] = Field(
+        alias="for", description="Who has to act on it."
+    )
+    file: Line | None = Field(description="Its path from the workspace root, or null.")
     line: LineNumber | None
-    problem: Text
-    expected: Text
+    problem: Text = Field(description="What is wrong.")
+    expected: Text = Field(description="What has to be true instead.")
 
 
 class ViolationProblem(_Strict):
@@ -144,27 +157,31 @@ class Interface(_Strict):
     """Something the tests use and the source provides."""
 
     name: Line
-    # The exact import, or where to find it.
-    location: Line
-    # Every parameter, the types with their fields, the result, and the errors.
-    signature: Text
-    # What it needs around it, such as a provider or a request it sends.
-    needs: OptionalText
+    location: Line = Field(description="The exact import, or where to find it.")
+    signature: Text = Field(
+        description="Every parameter, the types with all their fields, the result, and the errors."
+    )
+    needs: OptionalText = Field(
+        description="What it needs around it, such as a provider or a request it sends; may be empty."
+    )
 
 
 class PlannedTask(_Strict):
     """One step of a plan, which becomes one issue."""
 
-    goal: Line
-    context: OptionalText
-    requirements: list[Text] = Field(min_length=1)
-    # The goals of the tasks that have to be done before.
-    depends_on: list[Line]
+    goal: Title = Field(description="The issue's title: short and imperative.")
+    context: OptionalText = Field(description="What this step delivers and how, in Markdown.")
+    requirements: list[Text] = Field(
+        min_length=1, description="Its acceptance criteria, each one testable."
+    )
+    depends_on: list[Line] = Field(
+        description="The goals of the tasks that have to be done before, word for word."
+    )
 
 
 class Option(_Strict):
     choice: Line
-    effect: Line
+    effect: Line = Field(description="What happens when it is chosen.")
 
 
 class AcceptedProblem(_Strict):
@@ -237,10 +254,14 @@ class Task(_Message):
     from_: Literal["human", "orchestrator"] = Field(alias="from")
     # The orchestrator chooses who works on it; the human does not.
     to: Literal["tester", "implementer"] | None
-    goal: Line
-    context: OptionalText
-    requirements: list[Text]
-    interfaces: list[Interface]
+    goal: Line = Field(description="What to reach, in one line.")
+    context: OptionalText = Field(
+        description="What helps to understand it, such as the failure to fix; may be empty."
+    )
+    requirements: list[Text] = Field(description="What has to be true in the end, one by one.")
+    interfaces: list[Interface] = Field(
+        description="What the tests use and the source provides; the same words for both."
+    )
     problems: list[Problem]
     # The step whose question this task answers.
     answers: StepNumber | None
@@ -268,10 +289,14 @@ class Question(_Message):
         "plan",
         "pull_request",
     ]
-    text: Text
-    reason: Text
-    options: list[Option]
-    recommendation: Line | None
+    text: Text = Field(description="The question itself.")
+    reason: Text = Field(description="Why you need to know it, and what depends on it.")
+    options: list[Option] = Field(
+        description="The answers to choose from, or an empty list for an open question."
+    )
+    recommendation: Line | None = Field(
+        description="The choice you would make, word for word, or null."
+    )
     # When it can go on by itself, if that is known.
     retry_at: AwareDatetime | None
 
@@ -312,7 +337,7 @@ class Result(_Message):
     type: Literal["result"]
     from_: Sender = Field(alias="from")
     status: Literal["ok", "failed", "unavailable", "skipped"]
-    summary: Text
+    summary: Text = Field(description="What you did or found, for whoever continues.")
     problems: list[Problem]
     changes: list[Change]
     commands: list[Command]
@@ -332,9 +357,13 @@ class Plan(_Message):
 
     type: Literal["plan"]
     from_: Literal["planner"] = Field(alias="from")
-    goal: Line
-    outline: Text
-    tasks: list[PlannedTask] = Field(min_length=1)
+    goal: Title = Field(description="A short, imperative title for what the plan reaches.")
+    outline: Text = Field(
+        description="The numbered steps that reach it and the problem they solve, in Markdown."
+    )
+    tasks: list[PlannedTask] = Field(
+        min_length=1, description="One for each step of the outline, in its order."
+    )
 
     @model_validator(mode="after")
     def _depends_on_its_own_tasks(self) -> Plan:
@@ -354,10 +383,10 @@ class Commit(_Message):
 
     type: Literal["commit"]
     from_: Literal["orchestrator"] = Field(alias="from")
-    message: Text
-    version: Literal["patch", "minor", "major"]
-    title: Annotated[Line, Field(max_length=256)]
-    description: Text
+    message: Text = Field(description="The commit message.")
+    version: Literal["patch", "minor", "major"] = Field(description="What the change means for users.")
+    title: Title = Field(description="The pull request's title.")
+    description: Text = Field(description="The pull request's description, in Markdown.")
 
 
 Message = Annotated[
@@ -418,3 +447,70 @@ def read_message(text: str) -> Message:
 def write_message(message: Message) -> str:
     """The content of the message's file."""
     return message.model_dump_json(by_alias=True, indent=2) + "\n"
+
+
+# ── messages as people read them ────────────────────────────────────────────
+
+
+def as_text(message: Task | Question | Result) -> str:
+    """What a message says, for the run log and the questions to the human."""
+    if isinstance(message, Task):
+        parts = _task_parts(message)
+    elif isinstance(message, Question):
+        parts = _question_parts(message)
+    else:
+        parts = [_joined(message.summary), *(remark_text(item) for item in _remarks(message))]
+    return "\n\n".join(part for part in parts if part)
+
+
+def remarks_by_receiver(result: Result) -> dict[str, str]:
+    """What a result asks each agent to change."""
+    found: dict[str, list[str]] = {}
+    for remark in _remarks(result):
+        found.setdefault(remark.for_, []).append(remark_text(remark))
+    return {receiver: "\n\n".join(texts) for receiver, texts in found.items()}
+
+
+def remark_text(remark: RemarkProblem) -> str:
+    place = remark.file or ""
+    if remark.file and remark.line:
+        place += f":{remark.line}"
+    problem = _joined(remark.problem)
+    return f"{place}: {problem}\nExpected: {_joined(remark.expected)}".removeprefix(": ")
+
+
+def _remarks(result: Result) -> list[RemarkProblem]:
+    return [item for item in result.problems if isinstance(item, RemarkProblem)]
+
+
+def _joined(lines: list[str]) -> str:
+    return "\n".join(lines).strip()
+
+
+def _bullets(items: list[str]) -> str:
+    return "\n".join("- " + item.replace("\n", "\n  ") for item in items)
+
+
+def _task_parts(task: Task) -> list[str]:
+    interfaces = [
+        "\n".join(
+            [f"{item.name} ({item.location})", *item.signature, *(f"Needs: {n}" for n in item.needs)]
+        )
+        for item in task.interfaces
+    ]
+    return [
+        task.goal,
+        _joined(task.context),
+        _bullets([_joined(item) for item in task.requirements]),
+        _bullets(interfaces),
+    ]
+
+
+def _question_parts(question: Question) -> list[str]:
+    advice = f"Recommended: {question.recommendation}" if question.recommendation else ""
+    return [
+        _joined(question.text),
+        _joined(question.reason),
+        _bullets([f"{option.choice}: {option.effect}" for option in question.options]),
+        advice,
+    ]

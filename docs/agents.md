@@ -3,22 +3,24 @@
 Every agent runs headless in a container, with one of the programs described in
 [AI accounts](ai-accounts.md). This page describes what is the same for all of them.
 
-Every round's information travels as files, the **run dossier** under `.openfactory/run/`
-(ADR 0033). The command line carries a constant prompt that names the round's inbox file. The
-`OPENFACTORY_RESULT:` line is the decision protocol.
+Everything an agent gets and gives is a file. It reads the **run dossier** under `.openfactory/run/`
+(ADR 0033), and it hands in one [message](messages.md) through a tool, which the factory stores in the
+step's folder (ADR 0049). The command line carries a short prompt that names the round's inbox file
+and those tools.
 
-## The five roles
+## The six roles
 
-Four agents form the relay of the **implement** workflow; one drives the **plan** workflow. Each
+Four agents form the relay of the **implement** workflow; two work in the **plan** workflow. Each
 has its own skill, models, view of the workspace, and conversation per run.
 
-| Role | Writes | Result |
+| Role | Writes | Ends a round with |
 | --- | --- | --- |
-| orchestrator | nothing (read-only) | `delegate` (`role` + `brief`, or `commit` + the structured `CommitDecision`) |
-| tester | declared test paths only | `summary` |
-| implementer | anything except declared test paths | `summary` |
-| implementation reviewer | nothing (read-only) | `approved` + per-role `feedback` |
-| planner | nothing (read-only) | `goal_title`/`plan`/`items` |
+| orchestrator | nothing (read-only) | `send_task`, `send_commit`, or `ask` |
+| tester | declared test paths only | `send_result` or `ask` |
+| implementer | anything except declared test paths | `send_result` or `ask` |
+| implementation reviewer | nothing (read-only) | `send_result` or `ask` |
+| planner | nothing (read-only) | `send_plan` or `ask` |
+| plan reviewer | nothing (read-only) | `send_result` or `ask` |
 
 ## One round
 
@@ -41,12 +43,14 @@ The view contains, beside the repository's files:
   orchestrator/peers/{README,tester,implementer}.md   # hub only
   <role>/view.md                      # the role's file listing, per round
   <role>/memory.md                    # written by the agent, per run
-  <role>/frames/NNNN-inbox.md         # written before the round
-  <role>/frames/NNNN-outbox.md        # written after it, from the result
+  <role>/frames/NNNN-inbox.md         # what the round is about, and which messages to read
+  <role>/steps/NNNN-<step>/out/*.json # the messages the role handed in and was given
+  <role>/steps/NNNN-<step>/memory.md  # its memory as each of its steps left it
 ```
 
 A view receives only `prompt.md` and the acting role's own directory, and only `memory.md` is
-taken back. The dossier never reaches git.
+taken back. The files under `steps/` are copied unchanged from the run's
+[step folders](adr/0048-one-folder-per-step.md). The dossier never reaches git.
 
 A repository's own agent instructions, settings, hooks, and tool servers (`AGENTS.md`,
 `CLAUDE.md`, `.claude/`, `.opencode/`, `.mcp.json`, and the like) are neither loaded nor shown to
@@ -59,8 +63,9 @@ shell or web access. The rules are allow-lists, so a tool added by a new version
 stays unavailable. They are defense in depth: what a role must not see is absent from its
 container.
 
-Three roles have one factory tool each. Both tools come from a small MCP server
-(`src/agent-tools/`) in the agent image, the same for every program.
+The factory's own tools come from a small MCP server (`src/agent-tools/`) in the agent image, the
+same for every program. Every role has those that [hand in its messages](#handing-in-a-message), and
+three roles have one more.
 
 The implementer and the tester have `bulk_files`, to move, copy, rename, and delete many files at
 once. It accepts paths relative to the workspace only, refuses links, follows the role's
@@ -83,7 +88,7 @@ Each skill is the only place a policy or a protocol shape lives. The skills are
 self-contained — nothing in them refers to another document — and ordered general to
 specific: identity and always-rules first, **the dossier** (the role's files and its
 memory protocol), the role's view and round policies next,
-the exact `OPENFACTORY_RESULT:` shapes last. Concretely:
+how a round ends last. Concretely:
 
 - **Identity and boundaries** — who the agent is inside OpenFactory, what the
   automation owns around it (commits, pushes, PRs, and the checks; relaying questions;
@@ -92,11 +97,11 @@ the exact `OPENFACTORY_RESULT:` shapes last. Concretely:
   relevant only.
 - **The dossier (ADR 0033)** — "Your files": where the round arrives (the inbox file
   the frame names), where the original prompt lives (`prompt.md` — every role's
-  context; a delegate's instruction is always its brief), the recomputed `view.md`,
+  context; a delegate's instruction is always its task), the recomputed `view.md`,
   the immutable frames as the look-back record, and the **memory protocol**: one
   `memory.md` per role, per run, fully replaced every round — keep what matters,
   drop what doesn't, correct what was wrong — strictly private, the only file the
-  agent may write, rebuildable from the previous outbox, and always outranked by the
+  agent may write, kept as each step left it, and always outranked by the
   current round. The orchestrator additionally carries `peers/` — the tester's and
   implementer's own contracts, verbatim — and reads one before relaying to that role;
   the implementation reviewer is a black box in both directions and its contract never crosses out.
@@ -112,17 +117,16 @@ the exact `OPENFACTORY_RESULT:` shapes last. Concretely:
   orchestrator can change something, the test globs, through `set_test_globs`.
 - **Round policies** — the orchestrator is the read-only hub every round flows
   through: its inbox receives the raw task/issue text, gate reports, implementation reviewer feedback,
-  rebase conflicts, and each delegate's report-back (role, summary, derived changed
-  paths) — never another role's session —
+  rebase conflicts, and each delegate's result — never another role's session —
   then routes one of three ways: a delegate round for `tester` or `implementer` with a
-  per-role brief, or `commit` — the relay's completion signal, carrying the commit
-  message, the version impact, and the merge request's title and description. Both
-  delegates work only from that brief (never raw reports, never another delegate's
+  task of its own, or the commit — the relay's completion signal, carrying the commit
+  message, the version impact, and the pull request's title and description. Both
+  delegates work only from their task (never raw reports, never another delegate's
   result) and always report back to the hub. Every role asks at most one
   question per round, only when the answer would change what it does, and never
   forces a solution to something it cannot solve. **The delegates ask the
   orchestrator, never the human**: it knows the code and answers with the asker's
-  next brief (ADR 0045). To make most questions unnecessary, its briefs give both delegates the same
+  next task (ADR 0045). To make most questions unnecessary, its tasks give both delegates the same
   interface: where it is, its complete signature, and its types. The orchestrator asks the human only what the repository
   and the prompt cannot settle. A rebase-conflict
   round is delegated by the orchestrator; the human is asked only when the delegation
@@ -133,95 +137,48 @@ the exact `OPENFACTORY_RESULT:` shapes last. Concretely:
   whichever agent asked (ADR 0040). Its inbox carries those answers beside the run's
   diff. It asks the human instead of rejecting when only they can settle the point. The planner's interview
   and item-balance rules are unchanged from before.
-- **The result protocol** — the exact JSON lines for that role (see below).
+- **The end of a round** — one call of a tool. The skill never repeats the format, because each tool
+  describes its own.
 
-The prompt of every round only names the skill and the inbox file, so an agent meets every
-fact exactly once.
+The prompt of every round only names the skill, the inbox file, and the tools, so an agent meets
+every fact exactly once.
 
-## Result protocol
+## Handing in a message
 
-Headless agents cannot block on interactive `question`/permission prompts, so OpenFactory defines a
-sentinel the agent must emit as its **final line**. Each role has its own `done`
-shape; the question shape is shared:
+An agent ends its round by calling a tool. What it only writes as an answer is shown in the log and
+never read as a result.
 
-```text
-OPENFACTORY_RESULT: {"status":"question","question":"…"}
-```
+1. **The tool checks the format at once.** A wrong call is refused with every field at fault, such as
+   `problems[0].file: is missing`, and the agent corrects it in the same conversation. The formats are
+   generated from the [message types](messages.md) (`agents/tools.py`), so they are defined once.
+2. **The factory checks again when the program has ended**, also what only the state of the run can
+   tell: no commit while a question is open, no approval with problems.
+3. **It completes the message** with what no agent has to report: the header, the ids of problems, the
+   step a task answers, and a delegate's changed files, compared before and after the round. A change
+   outside the role's view is never accepted; the run asks the human (origin `view_violation`).
+4. **It stores the message** in the `out/` folder of the step, such as
+   `0003-orchestrator/out/task.json`. State carries only that path, and `step.json` of a later step
+   names it under `received`.
 
-The relay's shapes:
+An agent that hands in nothing valid gets **a second attempt** in the same conversation. The reason is
+a "Correction" section of its next inbox, beside the round's original input. When that fails too,
+the human decides (origin `protocol_breach`). Nothing is counted, and **Continue** repeats the round.
+Nothing is ever guessed from text.
 
-```text
-# orchestrator — a delegate round and its complete brief…
-OPENFACTORY_RESULT: {"status":"done","summary":"…","delegate":{
-  "role":"tester"|"implementer","brief":"<the full instruction for that role>"}}
+A task may name relevant paths, also declared test paths for the implementer or source paths for the
+tester; only file *content* is gated by the role views. A `send_commit` while a rebase conflict is
+unresolved is never executed: it escalates instead.
 
-# …or the relay's completion signal, carrying the commit instruction
-OPENFACTORY_RESULT: {"status":"done","summary":"…","delegate":{"role":"commit","commit":{
-  "message":"<the commit message>","version":"patch"|"minor"|"major",
-  "mr_title":"<the merge request title>","mr_description":"<the merge request description>"}}}
-
-# tester — the test files it created, updated, or deleted are derived by
-# the factory from the workspace; the payload carries the summary alone
-OPENFACTORY_RESULT: {"status":"done","summary":"<the round's context for the orchestrator>"}
-
-# implementer — same: the changed files are derived, never reported
-OPENFACTORY_RESULT: {"status":"done","summary":"<the round's context for the orchestrator>"}
-
-# implementation reviewer — the binary verdict; a rejection carries one actionable
-# section per delegate, or the explicit "none"
-OPENFACTORY_RESULT: {"status":"done","approved":true}
-OPENFACTORY_RESULT: {"status":"done","approved":false,"feedback":{"tester":"…","implementer":"…"}}
-```
-
-- The orchestrator's `delegate` is validated whole: `role` must be `tester`,
-  `implementer`, or `commit`; a delegate decision needs a non-empty brief and a commit
-  decision needs its complete commit payload (message, version, merge-request title and
-  description) — an unshaped decision is never guessed into a routing. A brief may
-  name relevant paths (including declared test paths for the implementer or source paths
-  for the tester); only file *content* is gated by the role views. A `commit` decision
-  while a rebase conflict is unresolved is never executed — it escalates to the human
-  instead of committing past the conflict.
-- The delegates never report changed files: their `done` payload is the summary alone,
-  and the factory derives the round's changed paths from the workspace's before/after
-  diff — validated against the acting role's view (the tester's paths must match a
-  declared test glob; none of the implementer's may). A derived change outside the
-  role's view is never accepted: the round is uncounted and escalates to the human at
-  once with origin `view_violation`, rather than failing the run. Accepted paths are
-  relayed to the orchestrator beside the summary as the round's `DelegateResult`. The summary is the agent's
-  context for the orchestrator and any follow-up round: what changed, what still needs
-  attention, what the next delegate should know.
-- The implementation reviewer's rejection needs both sections (`tester`, `implementer`); each is
-  one actionable instruction for that delegate or the explicit word `none`, and a
-  rejection whose every section is `none` — or a verdict without its shape — is
-  rejected instead of looping without content. Every valid rejection re-enters
-  `orchestrator`, which reads the sections and decides the next routing.
-
-The planner's shape is the structured plan proposal — `goal_title`, `plan`, and
-`items` (a `title` and a `contribution` each) — which become one filed issue per
-item with a GitHub-safe grouping label derived from the goal title.
-
-The driver parses the **last** occurrence of `OPENFACTORY_RESULT:` (falling back to the last fenced
-JSON block). A deeply nested decision whose only flaw is a dropped closing brace is completed
-structurally — never by inventing a field or a value — and the parsed line becomes a typed
-`AgentResult` whose `done` payload is validated against the role's Pydantic model, the same
-contract the graph enforces. Malformed output degrades gracefully only for the plain working
-roles: the implementer treats the whole reply as a summary.
-
-For a structured role (orchestrator, implementation reviewer), a done result that still fails its contract
-gets **one correction round in that role's own session**: the exact violation and the closed
-set of valid options are delivered as a **protocol-correction section of the next round's
-inbox** — factory voice, never the human's reply section — keeping the round's
-original input and conversation intact. No degraded decision is ever substituted. If the
-second round also fails, the run escalates with origin `protocol_breach` — uncounted and
-surgical on Continue, which returns to the role that breached with the human's optional
-note rather than failing the run.
+An implementation reviewer's rejection names for each problem which delegate has to act. The
+orchestrator reads it and decides who works next. A plan becomes one issue per task, with a label
+derived from its goal.
 
 A question of the tester or the implementer goes to the orchestrator's inbox and stays open
-until that delegate has its next brief; a `commit` before that is an invalid decision and gets
-the correction round above. A round that ended with a question counts towards the delegate's
+until that delegate has its next task; a `send_commit` before that is not valid and gets
+the second attempt above. A round that ended with a question counts towards the delegate's
 round limit.
 
-The graph maps `status=question` from every other agent into a LangGraph `interrupt()`. On
+The graph turns an `ask` of every other agent into a LangGraph `interrupt()`. On
 resume the answer is passed back into the **asking agent's own session** — the
 `clarify` node routes on the role tag the interrupt carries, so the answer joins the
 next round's inbox as its "The human's reply" section and
@@ -268,11 +225,11 @@ again** goes back through the rebase.
 A failed gate loops back to `orchestrator`. Its inbox lists every step, how it ended, and the file
 with its complete output, under `orchestrator/gates/`; no other role's view contains these files,
 and the human finds them on the run's reports page. A test step also leaves its results as JUnit
-XML, and the round counts them. The orchestrator relays a fresh brief to the
+XML, and the round counts them. The orchestrator sends a fresh task to the
 delegate that should fix it, and the rounds amend the single run commit, re-rebase and
 re-run both gates. Every check runs (no early exit), and the
 human's escalation decision names the failed ones. Raw output and file content never
-reach a delegate — only the orchestrator's brief does. It describes a failed test to the
+reach a delegate — only the orchestrator's task does. It describes a failed test to the
 implementer as behavior, expected and actual, and never names the test.
 
 Implementation reviewer rejections and stopped rebases spend one attempt on the shared
@@ -292,9 +249,9 @@ conflict is never executed: the first violation escalates at once with origin
 while the counters keep their counts. A delegate whose real file changes cross its role
 view escalates the same way, at once and uncounted, with origin `view_violation`; its
 Continue clears only the violation flag with the offending files still in place. A role
-that still cannot produce a valid decision after its in-session correction escalates with
+that still hands in nothing valid at its second attempt escalates with
 origin `protocol_breach`, also uncounted; its Continue clears only the breach flag and
-returns to that role (`orchestrator` or `implementation_reviewer`) with the human's remark.
+returns to that role with the human's remark.
 
 ### The project's tools
 
@@ -372,6 +329,7 @@ docker run --rm --init \
   --tmpfs /home/agent:rw,noexec,nosuid,size=256m \
   --volume <agents>/<run>/<agent>/view:/workspace \
   --volume <agents>/<run>/<agent>/config:/factory:ro \
+  --volume <agents>/<run>/<agent>/out:/out \       # the message it hands in
   --volume openfactory-account-<name>:/account \   # the program's own login
   --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges:true \
   --pids-limit 256 --memory 2g --memory-swap 2g --cpus 2 \

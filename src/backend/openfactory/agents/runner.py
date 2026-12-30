@@ -1,10 +1,10 @@
 """Run one agent's rounds in the sandbox, on whichever model is available.
 
-A round's input and output are files (the run dossier), its workspace is the
-role's materialized view, and its conversation continues across rounds. When a
-model's account is out of allowance the round goes on with the agent's next
+A round's input is files (the run dossier), its output is the message it hands
+in through a tool (`tools`), its workspace is the role's materialized view, and
+its conversation continues across rounds. When a model's account is out of allowance the round goes on with the agent's next
 model: the files changed so far stay, and the new model starts a conversation
-of its own from the same brief, the role's memory, and the list of changes.
+of its own from the same task, the role's memory, and the list of changes.
 """
 
 from __future__ import annotations
@@ -12,11 +12,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
+import os
+import shutil
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 from ..accounts import Accounts, Reading, gather, storage, write_config
 from ..config import Settings
@@ -26,13 +28,15 @@ from ..harnesses.base import (
     BULK_TOOL,
     FACTORY,
     LAYOUT_TOOL,
-    SCOPE_FILE,
+    OUT,
+    TOOLS_FILE,
     Access,
     Event,
     Harness,
     Limit,
 )
 from ..layout import Layout, LayoutError, parse_layout
+from ..messages import InvalidMessage
 from ..models import ModelChoice, UsageWindow
 from ..sandbox import SandboxError
 from ..steps import AttemptOutcome
@@ -50,20 +54,26 @@ from ..views import (
 )
 from . import dossier
 from .base import AgentFailure, AgentResult, AgentRole, AgentSend, EmitFn
-from .protocol import _FENCED_JSON, SENTINEL, _decode_object, parse_result
 from .sessions import Session, Sessions, close_run
+from .tools import MESSAGE_TOOLS, complete
 
 logger = logging.getLogger(__name__)
 
 # A limit that ends within this time is waited out; a longer one switches.
 _SHORT_WAIT = timedelta(minutes=5)
 
-# The one factory tool each role has; the others have none.
-_TOOLS = {
-    AgentRole.IMPLEMENTER: BULK_TOOL,
-    AgentRole.TESTER: BULK_TOOL,
-    AgentRole.ORCHESTRATOR: LAYOUT_TOOL,
+# The factory tools a role has beside those that hand in its messages.
+_WORK_TOOLS = {
+    AgentRole.IMPLEMENTER: (BULK_TOOL,),
+    AgentRole.TESTER: (BULK_TOOL,),
+    AgentRole.ORCHESTRATOR: (LAYOUT_TOOL,),
 }
+# The states of the workflow that are not called like the agent working in them.
+_PHASES = {AgentRole.PLANNER: "interview"}
+_NOTHING_SENT = (
+    "nothing was handed in: end the round by calling one of your tools for it; "
+    "what you only write as an answer is lost"
+)
 
 
 @dataclass
@@ -79,6 +89,8 @@ def _ending(attempt: _Round) -> AttemptOutcome:
         return "limit"
     if not isinstance(attempt.result, AgentFailure):
         return "ok"
+    if attempt.result.status == "invalid":
+        return "invalid_result"
     # Without a limit, only a missing sign-in blocks an attempt.
     return "signed_out" if attempt.result.status == "blocked" else "crashed"
 
@@ -103,7 +115,7 @@ class SandboxedAgent:
 
     async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
         # Scoped to this role before any file is written: a delegate never
-        # receives a raw report, and the implementation reviewer never receives a brief.
+        # receives a raw report, and the implementation reviewer never receives a task.
         request = request.for_role(self.agent)
         before = inventory(request.workspace)
         models = await self.store.get_agent_models(self.agent)
@@ -213,15 +225,20 @@ class SandboxedAgent:
         # workspace: what the view hides does not exist for the agent.
         directory = self.sessions.agent_dir(request.run_id, self.agent)
         view = project(request.workspace, layout, self.agent, directory / "view")
-        dossier.publish_round(request.workspace, role, view.view)
+        history = self.store.steps.seen_by(request.run_id, _PHASES.get(self.agent, role))
+        dossier.publish_round(request.workspace, role, view.view, history)
         volumes = self._configure(harness, layout, request.run_id)
+        out = self._empty_out(request.run_id)
+        volumes.append((str(self.settings.host_path_for(out)), OUT))
         await self._announce(emit, choice, round_no, bool(session.id))
 
         reading = Reading()
         command = harness.command(
             model=choice.model,
             session=session.id,
-            prompt=dossier.frame_prompt(role, round_no),
+            prompt=dossier.frame_prompt(
+                role, round_no, [harness.tool_name(tool.name) for tool in MESSAGE_TOOLS[self.agent]]
+            ),
         )
         try:
             outcome = await self.accounts.sandbox.run(
@@ -238,9 +255,10 @@ class SandboxedAgent:
             result: AgentResult = self._failure(str(exc))
         else:
             await _log_stderr(emit, outcome.stderr)
-            result = await self._result(choice, outcome.returncode, outcome.stderr, reading)
-        result = self._collect(request.workspace, view, result)
-        dossier.write_outbox(request.workspace, role, round_no, result)
+            result = self._handed_in(out, request) or await self._why_not(
+                choice, outcome.returncode, outcome.stderr, reading
+            )
+        result = self._collect(request, view, result)
         limited = reading.limit if isinstance(result, AgentFailure) else None
         return _Round(result, limited)
 
@@ -260,8 +278,17 @@ class SandboxedAgent:
         """Write the round's configuration; the volumes its container mounts."""
         directory = self.sessions.agent_dir(run_id, self.agent)
         writes = self.agent not in READ_ONLY_ROLES
-        # Only the bulk file tool reads the scope, and only writing roles have it.
-        scope = {SCOPE_FILE: json.dumps(workspace_scope(self.agent, layout))} if writes else {}
+        work_tools = _WORK_TOOLS.get(self.agent, ())
+        message_tools = MESSAGE_TOOLS[self.agent]
+        tools = {
+            BULK_TOOL: workspace_scope(self.agent, layout) if BULK_TOOL in work_tools else None,
+            LAYOUT_TOOL: LAYOUT_TOOL in work_tools,
+            "messages": [
+                {"name": tool.name, "description": tool.description, "schema": tool.schema()}
+                for tool in message_tools
+            ],
+            "out": OUT,
+        }
         write_config(
             directory / "config",
             harness,
@@ -269,9 +296,9 @@ class SandboxedAgent:
                 writes=writes,
                 hidden=role_view(self.agent, layout).deny,
                 memory=dossier.memory_relpath(str(self.agent)),
-                tool=_TOOLS.get(self.agent),
+                tools=(*work_tools, *(tool.name for tool in message_tools)),
             ),
-            scope,
+            {TOOLS_FILE: json.dumps(tools)},
         )
         volumes = [
             (storage(self.settings, harness), ACCOUNT),
@@ -285,6 +312,15 @@ class SandboxedAgent:
                 )
             )
         return volumes
+
+    def _empty_out(self, run_id: str) -> Path:
+        """Where this attempt's message will lie, writable for the sandbox user."""
+        out = self.sessions.agent_dir(run_id, self.agent) / "out"
+        shutil.rmtree(out, ignore_errors=True)
+        out.mkdir(parents=True)
+        if os.geteuid() == 0:
+            os.chown(out, self.settings.sandbox_uid, self.settings.sandbox_gid)
+        return out
 
     async def _announce(
         self, emit: EmitFn, choice: ModelChoice, round_no: int, continues: bool
@@ -327,22 +363,40 @@ class SandboxedAgent:
         windows = [UsageWindow(name=w.window, used=w.used, resets_at=w.resets_at) for w in usage]
         await self.store.set_usage(account, windows)
 
-    def _collect(self, workspace: Path, view: Projection, result: AgentResult) -> AgentResult:
+    def _collect(self, request: AgentSend, view: Projection, result: AgentResult) -> AgentResult:
         """Bring the round's work back; the result, or why that failed."""
         # Whatever the round wrote returns even when it failed: the next
         # attempt builds its view from the workspace and must find the work.
-        dossier.collect_memory(workspace, str(self.agent), view.view)
+        memory = dossier.collect_memory(request.workspace, str(self.agent), view.view)
+        self.store.steps.remember(request.run_id, memory)
         try:
             copy_back(view)
         except (ViewError, OSError) as exc:
             return self._failure(str(exc))
         return result
 
-    async def _result(
+    def _handed_in(self, out: Path, request: AgentSend) -> AgentResult | None:
+        """The message the agent sent, whatever became of its program afterwards."""
+        file = out / "message.json"
+        if file.is_symlink() or not file.is_file():
+            return None
+        try:
+            match json.loads(file.read_text(encoding="utf-8")):
+                case {"tool": str(name), "message": dict(given)}:
+                    return complete(
+                        self.agent, name, given, step=request.step, asked=request.open_question
+                    )
+        except InvalidMessage as exc:
+            return self._failure("\n".join(exc.errors), "invalid")
+        except ValueError:
+            pass  # the tool did not write this file
+        return self._failure(_NOTHING_SENT, "invalid")
+
+    async def _why_not(
         self, choice: ModelChoice, returncode: int, stderr: str, reading: Reading
-    ) -> AgentResult:
-        text = "\n".join(reading.texts)
-        failed = returncode != 0 or (reading.errors and not text)
+    ) -> AgentFailure:
+        """Why the program ended without a message."""
+        failed = returncode != 0 or (reading.errors and not reading.texts)
         # Not every program names a missing login as the reason of a failure.
         if reading.signed_out or (
             failed
@@ -356,11 +410,11 @@ class SandboxedAgent:
             )
         if failed:
             detail = reading.errors[-1] if reading.errors else stderr.strip()[-4000:]
-            return self._failure(detail or "the agent stopped without an answer", text)
-        return parse_result(text, agent=self.agent)
+            return self._failure(detail or "the agent stopped without an answer")
+        return self._failure(_NOTHING_SENT, "invalid")
 
-    def _failure(self, error: str, text: str = "") -> AgentFailure:
-        return AgentFailure(agent=self.agent, error=error[:20_000], text=text)
+    def _failure(self, error: str, status: Literal["error", "invalid"] = "error") -> AgentFailure:
+        return AgentFailure(status=status, agent=self.agent, error=error[:20_000])
 
     def _blocked(self, error: str, retry_at: datetime | None = None) -> AgentFailure:
         return AgentFailure(status="blocked", agent=self.agent, error=error, retry_at=retry_at)
@@ -375,9 +429,8 @@ async def _log_event(emit: EmitFn, event: Event) -> None:
     """Put what one line of output says into the run log."""
     if event.thinking.strip():
         await emit("log", event.thinking.strip(), {"stream": "agent", "kind": "thinking"})
-    text = _without_result_line(event.text)
-    if text:
-        await emit("log", text, {"stream": "agent"})
+    if event.text.strip():
+        await emit("log", event.text.strip(), {"stream": "agent"})
     for tool in event.tools:
         arguments = _clipped(tool.input)
         await emit(
@@ -387,99 +440,6 @@ async def _log_event(emit: EmitFn, event: Event) -> None:
         )
     if event.error:
         await emit("error", event.error, {"stream": "agent"})
-
-
-def _without_result_line(text: str) -> str:
-    """The agent's prose without its result payload, wherever that sits.
-
-    The factory reports the payload's content through its own events, so
-    keeping it in the log would say the same thing twice.
-    """
-    spans = sorted(_result_spans(text))
-    if not spans:
-        return text.strip()
-    pieces, done = [], 0
-    for start, end in [*spans, (len(text), len(text))]:
-        piece = re.sub(r"\A(?:[ \t]*\n)+|\s+\Z", "", text[done:start])
-        if piece:
-            pieces.append(piece)
-        done = max(done, end)
-    return "\n".join(pieces).strip()
-
-
-def _result_spans(text: str) -> list[tuple[int, int]]:
-    """Where the payloads are, in the forms `protocol._extract_json` accepts."""
-    spans = [
-        found.span()
-        for found in _FENCED_JSON.finditer(text)
-        if _has_status(found.group(1), repair=False)
-    ]
-    last = text.rfind(SENTINEL)
-    done = 0
-    for found in re.finditer(re.escape(SENTINEL), text):
-        index, after = found.span()
-        start = text.find("{", after)
-        if index < done or start == -1 or -1 < text.find(SENTINEL, after) < start:
-            continue
-        # Only the last prefix may introduce a truncated object, as in the parser.
-        length = _payload_length(text[start:].rstrip(), repair=index == last)
-        # A later prefix inside the object is the one the parser would read.
-        if length is None or index < last < start + length:
-            continue
-        done = start + length
-        spans += _payload_spans(text, index, start, done)
-    return spans
-
-
-def _has_status(body: str, *, repair: bool) -> bool:
-    value = _decode_object(body, repair=repair)
-    return value is not None and "status" in value
-
-
-def _payload_length(body: str, *, repair: bool) -> int | None:
-    """How much of `body`, which starts at a `{`, the payload takes."""
-    if _has_status(body, repair=False):
-        return json.JSONDecoder().raw_decode(body)[1]
-    if not repair:
-        return None
-    ends = [position + 1 for position, char in enumerate(body) if char == "}"][-4:]
-    for end in reversed(ends):
-        if _has_status(body[:end], repair=True):
-            return end
-    return len(body) if _has_status(body, repair=True) else None
-
-
-def _payload_spans(text: str, index: int, start: int, end: int) -> list[tuple[int, int]]:
-    """The prefix at `index` and its object, with the code marks around them."""
-    before, after = text[:index], text[end:]
-    gap = text[index + len(SENTINEL) : start]
-    if not re.fullmatch(r"[\s`]*(?:```json\s*)?", gap):
-        # Words between the prefix and the object are prose and stay.
-        return [(index, index + len(SENTINEL)), (start, end)]
-    opening, closing = (
-        _fence_marks(before, gap, after) or _tick_marks(before, gap, after) or (index, 0)
-    )
-    return [(opening, end + closing)]
-
-
-def _fence_marks(before: str, gap: str, after: str) -> tuple[int, int] | None:
-    """Where a code fence around the payload starts, and how far past it ends."""
-    closing = re.match(r"\s*```", after)
-    if not closing:
-        return None
-    opening = re.search(r"```(?:json)?[ \t]*\n\s*\Z", before)
-    if opening and before.count("```") % 2:
-        return opening.start(), closing.end()
-    return (len(before), closing.end()) if "```" in gap else None
-
-
-def _tick_marks(before: str, gap: str, after: str) -> tuple[int, int] | None:
-    """The same for inline backticks."""
-    tick = re.search(r"`+[ \t]*\Z", before)
-    closing = re.match(r"[ \t]*`+", after)
-    if closing and (tick or "`" in gap):
-        return (tick.start() if tick else len(before)), closing.end()
-    return None
 
 
 def _clipped(arguments: object) -> dict:

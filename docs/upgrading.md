@@ -152,6 +152,19 @@ tests. See [ADR 0039](adr/0039-factory-owned-quality-gate.md).
 - The cockpit offers the full quality report as a download.
 - Analyzer versions change only through a release.
 
+## To the release with messages
+
+Agents hand in their results through tools instead of a line at the end of their answer. See
+[how agents run](agents.md#handing-in-a-message).
+
+**What you do**
+
+- Finish or cancel paused runs before you upgrade. They cannot continue afterwards.
+
+**What changes**
+
+- The log of an older run shows the `OPENFACTORY_RESULT:` lines that its agents wrote.
+
 ## To the release with project tools
 
 The image of the checks no longer contains Python, Node, or Go. Each project declares its tools in

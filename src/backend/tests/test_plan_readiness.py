@@ -1,26 +1,25 @@
 """Plan readiness: the plan reviewer gates the human, and issues are complete."""
 
-import json
 import re
 
 import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from support import graph_runner, new_plan_run, pending_interrupts, register_fakes
 
-from openfactory.agents.base import AgentRole
-from openfactory.agents.protocol import parse_result
 from openfactory.automation.plan import PLAN_FILE, PLAN_REVISE
 from openfactory.automation.runner import GraphRunner
 from openfactory.config import Settings
-from openfactory.models import InterruptKind, RunStatus
+from openfactory.messages import as_text
+from openfactory.models import AgentRole, InterruptKind, RunStatus
 from openfactory.store import Store
 from openfactory.testing import FakeIssueTracker, FakePlannerAgent, FakePlanReviewerAgent
+from openfactory.testing.agents import approval, hand_in, plan_rejection, question_to_human
 
 register_fakes()
 
-APPROVE = {"approved": True}
+APPROVE = approval()
 FEEDBACK = "Name the error behaviour of describe() before this plan is ready."
-REJECT = {"approved": False, "feedback": {"planner": FEEDBACK}}
+REJECT = plan_rejection(FEEDBACK)
 
 TITLES = ["Add the report module", "Expose the report command", "Document the report"]
 PLAN = (
@@ -35,13 +34,13 @@ CRITERIA = [
 ]
 
 
-def _item(index: int, depends_on: str | None = None) -> dict[str, str]:
-    contribution = (
-        f"Deliver step {index + 1}.\n\nAcceptance criteria:\n- {CRITERIA[index]}"
-    )
-    if depends_on:
-        contribution += f'\n\nDepends on "{depends_on}"'
-    return {"title": TITLES[index], "contribution": contribution}
+def _item(index: int, depends_on: str | None = None) -> dict:
+    return {
+        "goal": TITLES[index],
+        "context": f"Deliver step {index + 1}.",
+        "requirements": [CRITERIA[index]],
+        "depends_on": [depends_on] if depends_on else [],
+    }
 
 
 THREE = (_item(0), _item(1), _item(2))
@@ -82,7 +81,7 @@ async def checkpointer(settings: Settings):
 class PlanReviewer(FakePlanReviewerAgent):
     """The fake plan reviewer with scripted verdicts; the last one repeats."""
 
-    def __init__(self, settings: Settings, *verdicts: dict) -> None:
+    def __init__(self, settings: Settings, *verdicts: tuple[str, dict]) -> None:
         super().__init__(settings)
         self.verdicts = list(verdicts or (APPROVE,))
         self.corrections: list[str | None] = []
@@ -90,10 +89,7 @@ class PlanReviewer(FakePlanReviewerAgent):
     async def send(self, *, request, emit):  # noqa: ARG002
         self.corrections.append(request.for_role(AgentRole.PLAN_REVIEWER).correction)
         index = min(len(self.corrections), len(self.verdicts)) - 1
-        line = {"status": "done", **self.verdicts[index]}
-        return parse_result(
-            f"OPENFACTORY_RESULT: {json.dumps(line)}", agent=AgentRole.PLAN_REVIEWER
-        )
+        return hand_in(self.agent, request, self.verdicts[index])
 
 
 class RecordingPlanner(FakePlannerAgent):
@@ -102,23 +98,22 @@ class RecordingPlanner(FakePlannerAgent):
     It remembers each round's answer and review feedback.
     """
 
-    def __init__(self, settings: Settings, *lines: dict) -> None:
+    def __init__(self, settings: Settings, *calls: tuple[str, dict]) -> None:
         super().__init__(settings, ask=False)
-        self.lines = list(lines or (_proposal(_item(0), _item(1)),))
+        self.calls = list(calls or (_proposal(_item(0), _item(1)),))
         self.answers: list[str | None] = []
         self.feedback: list[object] = []
 
     async def send(self, *, request, emit):  # noqa: ARG002
         self.answers.append(request.for_role(AgentRole.PLANNER).answer)
-        self.feedback.append(request.review_feedback)
-        line = self.lines[min(len(self.answers), len(self.lines)) - 1]
-        return parse_result(
-            f"OPENFACTORY_RESULT: {json.dumps(line)}", agent=AgentRole.PLANNER
-        )
+        rejected = request.message_from(AgentRole.PLAN_REVIEWER)
+        self.feedback.append(as_text(rejected) if rejected else None)
+        call = self.calls[min(len(self.answers), len(self.calls)) - 1]
+        return hand_in(self.agent, request, call)
 
 
-def _proposal(*items: dict[str, str], plan: str = PLAN) -> dict:
-    return {"status": "done", "goal_title": "Reporting", "plan": plan, "items": list(items)}
+def _proposal(*items: dict, plan: str = PLAN) -> tuple[str, dict]:
+    return "send_plan", {"goal": "Reporting", "outline": plan, "tasks": list(items)}
 
 
 def _runner(settings, store, checkpointer, planner, implementation_reviewer) -> GraphRunner:
@@ -166,7 +161,7 @@ def _section(body: str, heading: str) -> str:
 HEADINGS = ("Plan", "Scope", "Out of scope", "Dependencies")
 
 
-async def _file(settings, store, checkpointer, proposal: dict):
+async def _file(settings, store, checkpointer, proposal: tuple[str, dict]):
     """Approve and confirm a proposal; return the filed bodies and links."""
     runner = _runner(
         settings,
@@ -179,7 +174,7 @@ async def _file(settings, store, checkpointer, proposal: dict):
     confirm = await _proceed(store, runner, run.id)
     assert confirm is not None and confirm.kind is InterruptKind.PLAN_CONFIRM
     assert await _answer(store, runner, run.id, confirm, PLAN_FILE) is None
-    assert len(FakeIssueTracker.filed) == len(proposal["items"])
+    assert len(FakeIssueTracker.filed) == len(proposal[1]["tasks"])
     finished = await store.get_run(run.id)
     return [issue["body"] for issue in FakeIssueTracker.filed], finished.issue_links
 
@@ -234,7 +229,10 @@ async def test_a_rejection_returns_to_the_planner_with_the_feedback(
 
 @pytest.mark.parametrize(
     "verdict",
-    [{"approved": False}, {"approved": False, "feedback": {}}],
+    [
+        ("send_result", {"status": "failed", "summary": "Not ready"}),
+        ("send_result", {**REJECT[1], "problems": []}),
+    ],
     ids=["missing", "empty"],
 )
 async def test_a_rejection_without_feedback_is_a_protocol_breach(
@@ -265,19 +263,16 @@ async def test_the_rejection_limit_escalates_to_the_human(
             self.sends += 1
             return await super().send(request=request, emit=emit)
 
-    def reject(feedback: str) -> dict:
-        return {"approved": False, "feedback": {"planner": feedback}}
-
     settings.attempts = 2
     planner = RecordingPlanner(settings)
     implementation_reviewer = CountingReviewer(
         settings,
         script=[
-            reject("first objection"),
+            plan_rejection("first objection"),
             APPROVE,
-            reject("second objection"),
-            reject("third objection"),
-            reject("fourth objection"),
+            plan_rejection("second objection"),
+            plan_rejection("third objection"),
+            plan_rejection("fourth objection"),
         ],
     )
     runner = _runner(settings, store, checkpointer, planner, implementation_reviewer)
@@ -411,7 +406,7 @@ async def test_headings_in_planner_text_are_demoted(
     settings, store, checkpointer
 ) -> None:
     item = _item(0)
-    item["contribution"] = "## Notes\nKeep it small.\n\n" + item["contribution"]
+    item["context"] = "## Notes\nKeep it small.\n\n" + item["context"]
     plan = PLAN + "\n\n## Risks\nThe format may change."
 
     bodies, _ = await _file(settings, store, checkpointer, _proposal(item, plan=plan))
@@ -465,37 +460,28 @@ async def test_a_dependency_is_named_in_the_dependencies_section(
 
 
 @pytest.mark.parametrize(
-    "contribution",
-    ["", "Tidy things up.", "Tidy things up.\n\nAcceptance criteria:\n"],
-    ids=["empty", "no-criteria-line", "empty-list"],
+    ("change", "error"),
+    [
+        ({"requirements": []}, "tasks[1].requirements"),
+        ({"depends_on": ["Nothing"]}, "tasks[1].depends_on"),
+    ],
+    ids=["no-criteria", "unknown-dependency"],
 )
-async def test_an_item_without_acceptance_criteria_is_not_filed(
-    settings, store, checkpointer, contribution
+async def test_a_plan_that_cannot_be_filed_never_reaches_the_human(
+    settings, store, checkpointer, change, error
 ) -> None:
-    bare = {"title": "Polish everything", "contribution": contribution}
-    runner = _runner(
-        settings,
-        store,
-        checkpointer,
-        RecordingPlanner(settings, _proposal(_item(0), bare)),
-        PlanReviewer(settings),
-    )
-    run = await new_plan_run(store)
+    """The planner gets a second attempt that names the field, then the human decides."""
+    planner = RecordingPlanner(settings, _proposal(_item(0), {**_item(1), **change}))
+    reviewer = PlanReviewer(settings)
 
-    pause = await _proceed(store, runner, run.id)
-    if contribution:
-        assert pause is not None and pause.kind is InterruptKind.PLAN_CONFIRM
-        await _answer(store, runner, run.id, pause, PLAN_FILE)
-    else:
-        # An empty contribution is a malformed proposal: no prompt is raised.
-        assert pause is None
+    pause = await _first_pause(settings, store, checkpointer, planner, reviewer)
 
-    finished = await store.get_run(run.id)
-    assert finished.status is RunStatus.FAILED
-    assert "Polish everything" in (finished.error or "")
-    assert "Polish everything" not in [link.title for link in finished.issue_links]
-    # A refused proposal files nothing; otherwise only the bare item is held back.
-    assert len(FakeIssueTracker.filed) == (1 if contribution else 0)
+    assert pause is not None and pause.kind is InterruptKind.ESCALATION
+    assert pause.payload["origin"] == "protocol_breach"
+    assert error in pause.body
+    assert len(planner.answers) == 2
+    assert reviewer.corrections == []
+    assert FakeIssueTracker.filed == []
 
 
 # ── regressions ─────────────────────────────────────────────────────────────
@@ -533,8 +519,8 @@ async def test_one_question_per_interview_round_answered_to_the_planner(
 ) -> None:
     planner = RecordingPlanner(
         settings,
-        {"status": "question", "question": "Who reads the report?"},
-        {"status": "question", "question": "Which format do they need?"},
+        question_to_human("Who reads the report?"),
+        question_to_human("Which format do they need?"),
         _proposal(_item(0)),
     )
     implementation_reviewer = PlanReviewer(settings)

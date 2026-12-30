@@ -26,11 +26,11 @@ func fixture(t *testing.T, allow, deny string, files ...string) (*workspace, fun
 			t.Fatal(err)
 		}
 	}
-	scopeFile := filepath.Join(t.TempDir(), "scope.json")
-	if err := os.WriteFile(scopeFile, []byte(`{"allow":[`+allow+`],"deny":[`+deny+`]}`), 0o600); err != nil {
+	var globs scopeGlobs
+	if err := json.Unmarshal([]byte(`{"allow":[`+allow+`],"deny":[`+deny+`]}`), &globs); err != nil {
 		t.Fatal(err)
 	}
-	rules, err := loadScope(scopeFile)
+	rules, err := globs.compile()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +225,7 @@ func TestProtocol(t *testing.T) {
 		`{"jsonrpc":"2.0","id":6,"method":"ping"}`,
 	}, "\n")
 	var out bytes.Buffer
-	if err := serve(bulkTool(ws), strings.NewReader(in), &out); err != nil {
+	if err := serve([]tool{bulkTool(ws)}, strings.NewReader(in), &out); err != nil {
 		t.Fatal(err)
 	}
 	var replies []string
@@ -250,8 +250,95 @@ func TestProtocol(t *testing.T) {
 	}
 }
 
-func TestItRefusesToStartWithoutAScope(t *testing.T) {
-	if err := run([]string{bulkName, filepath.Join(t.TempDir(), "missing")}, strings.NewReader(""), &bytes.Buffer{}); err == nil {
-		t.Fatal("a missing scope file must stop the tool")
+func TestItRefusesToStartWithoutItsConfig(t *testing.T) {
+	if err := run([]string{filepath.Join(t.TempDir(), "missing")}, strings.NewReader(""), &bytes.Buffer{}); err == nil {
+		t.Fatal("a missing config file must stop the program")
+	}
+}
+
+const resultSchema = `{
+	"type": "object", "additionalProperties": false, "required": ["summary", "problems"],
+	"properties": {
+		"summary": {"type": "string", "pattern": "\\S"},
+		"problems": {"type": "array", "items": {
+			"type": "object", "additionalProperties": false, "required": ["file", "problem"],
+			"properties": {"file": {"type": ["string", "null"]}, "problem": {"type": "string"}}
+		}}
+	}
+}`
+
+// session runs the program as an agent harness does, with one call per given
+// message, and returns its answers and the directory for accepted messages.
+func session(t *testing.T, calls ...string) (string, string) {
+	t.Helper()
+	out := t.TempDir()
+	described, err := json.Marshal(config{
+		Messages: []messageTool{{Name: "send_result", Description: "Hand in", Schema: json.RawMessage(resultSchema)}},
+		Out:      out,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "tools.json")
+	if err := os.WriteFile(file, described, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lines := []string{`{"jsonrpc":"2.0","id":0,"method":"tools/list"}`}
+	for _, arguments := range calls {
+		lines = append(lines, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_result","arguments":`+arguments+`}}`)
+	}
+	var answers bytes.Buffer
+	if err := run([]string{file}, strings.NewReader(strings.Join(lines, "\n")), &answers); err != nil {
+		t.Fatal(err)
+	}
+	return answers.String(), out
+}
+
+func TestTheLastAcceptedMessageIsLeftForTheFactory(t *testing.T) {
+	answers, out := session(t,
+		`{"summary":"first","problems":[]}`,
+		`{"summary":"second","problems":[{"file":null,"problem":"p"}]}`,
+		`{"summary":" ","problems":[]}`,
+	)
+	if !strings.Contains(answers, `"name":"send_result"`) || strings.Contains(answers, bulkName) || strings.Contains(answers, layoutName) {
+		t.Errorf("it offers the wrong tools: %s", answers)
+	}
+	if strings.Count(answers, "Accepted") != 2 {
+		t.Errorf("answers = %s", answers)
+	}
+	entries, err := os.ReadDir(out)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("left behind: %v, %v", entries, err)
+	}
+	body, err := os.ReadFile(filepath.Join(out, messageFile))
+	want := `{"message":{"summary":"second","problems":[{"file":null,"problem":"p"}]},"tool":"send_result"}`
+	if err != nil || string(body) != want {
+		t.Errorf("message = %s, %v", body, err)
+	}
+}
+
+func TestARefusalNamesEveryFieldAndLeavesNothing(t *testing.T) {
+	for name, tc := range map[string]struct {
+		arguments string
+		want      []string
+	}{
+		"missing fields":   {`{}`, []string{"summary: is missing", "problems: is missing"}},
+		"a missing part":   {`{"summary":"s","problems":[{"problem":"p"}]}`, []string{"problems[0].file: is missing"}},
+		"an unknown field": {`{"summary":"s","problems":[],"status":"ok"}`, []string{"status: is not a field of this message"}},
+		"a blank text":     {`{"summary":"  ","problems":[]}`, []string{"summary: must not be blank"}},
+		"a wrong type":     {`{"summary":"s","problems":"none"}`, []string{"problems: got string, want array"}},
+		"no object":        {`[]`, []string{"got array, want object"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			answers, out := session(t, tc.arguments)
+			for _, want := range tc.want {
+				if !strings.Contains(answers, want) || !strings.Contains(answers, `"isError":true`) {
+					t.Errorf("answers = %s, want %q", answers, want)
+				}
+			}
+			if entries, err := os.ReadDir(out); err != nil || len(entries) != 0 {
+				t.Errorf("left behind: %v, %v", entries, err)
+			}
+		})
 	}
 }

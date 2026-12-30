@@ -32,20 +32,6 @@ from openfactory.testing import FakeIssueTracker, FakePlannerAgent, FakePlanRevi
 register_fakes()
 
 
-class ConventionalPlanner(FakePlannerAgent):
-    """The fake planner, its items guaranteed to carry acceptance criteria."""
-
-    async def send(self, *, request, emit):
-        result = await super().send(request=request, emit=emit)
-        if result.status == "done" and result.payload.proposal is not None:
-            for item in result.payload.proposal.items:
-                if "Acceptance criteria:" not in item.contribution:
-                    item.contribution += (
-                        f"\n\nAcceptance criteria:\n- {item.title} is covered by a test"
-                    )
-        return result
-
-
 @pytest.fixture
 def settings(demo_settings) -> Settings:
     return demo_settings(repo_connector="fixture", issue_tracker="fake")
@@ -91,13 +77,13 @@ async def _graph(settings: Settings, **roles):
         yield store, graph_runner(settings, store, checkpointer, **roles)
 
 
-def _planning(settings: Settings, planner: ConventionalPlanner):
+def _planning(settings: Settings, planner: FakePlannerAgent):
     """`_graph` with the plan workflow's two roles."""
     return _graph(settings, planner=planner, plan_reviewer=FakePlanReviewerAgent(settings))
 
 
 async def test_plan_run_interviews_then_files_issues(settings: Settings) -> None:
-    planner = ConventionalPlanner(settings)
+    planner = FakePlannerAgent(settings)
 
     async with _planning(settings, planner) as (store, runner):
         run = await new_plan_run(store)
@@ -184,7 +170,7 @@ async def test_plan_run_reports_label_warning_without_failing(settings: Settings
     """A tracker that cannot apply a label still files the issue and says why."""
     FakeIssueTracker.warning_titles.add("Add the report module")
 
-    async with _planning(settings, ConventionalPlanner(settings)) as (store, runner):
+    async with _planning(settings, FakePlannerAgent(settings)) as (store, runner):
         run = await new_plan_run(store)
         await _drive(runner, store, run.id, ["The demo area first", PLAN_FILE])
 
@@ -202,7 +188,7 @@ async def test_plan_run_revision_loop_closes_only_on_confirmation(
     settings: Settings,
 ) -> None:
     """The human is not done refining: feedback re-enters the interview."""
-    planner = ConventionalPlanner(settings)
+    planner = FakePlannerAgent(settings)
 
     async with _planning(settings, planner) as (store, runner):
         run = await new_plan_run(store)
@@ -253,7 +239,7 @@ async def test_implement_run_unchanged_by_the_plan_workflow(settings: Settings) 
 async def test_partial_tracker_failure_keeps_the_filed_links(settings: Settings) -> None:
     """A rejected issue fails the run, but the human still sees what landed."""
     # The planner proposes without interviewing, so the only pause is confirm.
-    planner = ConventionalPlanner(settings, ask=False)
+    planner = FakePlannerAgent(settings, ask=False)
 
     async with _planning(settings, planner) as (store, runner):
         run = await new_plan_run(store)

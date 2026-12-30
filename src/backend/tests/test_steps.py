@@ -9,8 +9,10 @@ import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from support import graph_runner, new_plan_run, new_store, pending_interrupts, register_fakes
 
-from openfactory.agents.base import AgentFailure
+from openfactory.agents.base import AgentFailure, AgentSend
+from openfactory.automation.nodes import send_round
 from openfactory.config import Settings
+from openfactory.messages import InvalidMessage
 from openfactory.models import ModelChoice, RunCreate, RunStatus
 from openfactory.steps import StepFolders
 from openfactory.testing import (
@@ -21,6 +23,7 @@ from openfactory.testing import (
     FakePlanReviewerAgent,
     FakeTesterAgent,
 )
+from openfactory.testing.agents import approval, plan_rejection
 
 MODEL = ModelChoice(account="claude-code", model="opus")
 
@@ -150,7 +153,7 @@ async def test_a_failed_run_ends_in_a_failed_step(settings: Settings, drive) -> 
 async def test_a_cancelled_run_leaves_no_open_step(settings: Settings, drive, answer) -> None:
     """Cancelled from outside, or as the answer to a waiting step."""
     store, runner = drive
-    reviewer = FakePlanReviewerAgent(settings, script=[{"approved": False}] * 9)
+    reviewer = FakePlanReviewerAgent(settings, script=[plan_rejection("Not yet")] * 9)
     settings.attempts = 1
     plan = runner(plan_reviewer=reviewer)
     run = await new_plan_run(store)
@@ -181,24 +184,58 @@ async def test_a_restart_closes_the_step_it_interrupted(settings: Settings) -> N
     assert [attempt["outcome"] for attempt in record["attempts"]] == ["interrupted"]
 
 
-async def test_an_invalid_decision_is_an_attempt_of_its_own(settings: Settings, drive) -> None:
-    class Sloppy(FakePlanReviewerAgent):
+async def test_an_invalid_message_is_an_attempt_of_its_own(settings: Settings) -> None:
+    """Also when the agent's tool accepted it and only the run's state speaks against it."""
+    store = await new_store(settings)
+    store.steps.begin("run_1", "plan_reviewer")
+
+    class Reviewer(FakePlanReviewerAgent):
         async def send(self, *, request, emit):
             store.steps.begin_attempt(request.run_id, MODEL)
             result = await super().send(request=request, emit=emit)
             store.steps.end_attempt(request.run_id, "ok")
-            if request.correction is None:
-                result = result.model_copy(
-                    update={"payload": result.payload.model_copy(update={"approved": None})}
-                )
             return result
 
-    store, runner = drive
-    run = await new_plan_run(store)
-    await _turn(store, runner(plan_reviewer=Sloppy(settings)))
+    def judge(message) -> None:
+        if message.status == "ok":
+            raise InvalidMessage(["status: not now"])
 
-    attempts = records(settings, run.id)["0003-plan_reviewer"]["attempts"]
+    async def emit(*args) -> None:
+        pass
+
+    reviewer = Reviewer(settings, script=[approval(), plan_rejection("Too vague")])
+    request = AgentSend(task="Plan", workspace=settings.workspaces_dir, run_id="run_1")
+    result = await send_round(
+        reviewer, emit, steps=store.steps, request=request, judge=judge
+    )
+
+    assert result.status == "failed"
+    assert reviewer.sent_corrections == [None, "status: not now"]
+    attempts = records(settings, "run_1")["0001-plan_reviewer"]["attempts"]
     assert [attempt["outcome"] for attempt in attempts] == ["invalid_result", "ok"]
+
+
+async def test_messages_lie_in_the_step_that_wrote_them(settings: Settings, drive) -> None:
+    """One file each; who was given it only names it."""
+    store, runner = drive
+    reviewer = FakePlanReviewerAgent(settings, script=[plan_rejection("Too vague")])
+    run = await new_plan_run(store)
+    await _turn(store, runner(plan_reviewer=reviewer))
+
+    received = {name: record["received"] for name, record in records(settings, run.id).items()}
+    assert received == {
+        "0001-prepare": [],
+        "0002-interview": [],
+        "0003-plan_reviewer": ["0002-interview/out/plan.json"],
+        "0004-interview": ["0003-plan_reviewer/out/result.json"],
+        "0005-plan_reviewer": ["0004-interview/out/plan.json"],
+        "0006-confirm": [],
+    }
+    root = settings.db_path.parent / "runs" / run.id
+    written = {str(file.relative_to(root)) for file in root.glob("*/*/*")}
+    assert written == {file for files in received.values() for file in files} | {
+        "0005-plan_reviewer/out/result.json"
+    }
 
 
 def test_numbers_go_on_past_a_folder_without_a_record(tmp_path: Path) -> None:

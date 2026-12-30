@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from langgraph.errors import GraphInterrupt
 
+from ..agents.base import AgentFailure, AgentResult, AgentRunner, AgentSend, Blocked
 from ..config import Settings
 from ..connectors.repos import RepoProvider
+from ..messages import InvalidMessage, Message
+from ..models import ProtocolBreach
+from ..steps import StepFolders
 from ..store import Store
 from .state import RunState
 
@@ -49,12 +54,81 @@ def guarded(store: Store, name: str, fn):
         except GraphInterrupt:
             store.steps.wait(run_id)
             raise
-        # A blocked round did not get through; it is repeated in a later step.
-        store.steps.end(run_id, "failed" if updates.get("blocked") else "done")
+        # Such a round did not get through; it is repeated in a later step.
+        repeated = updates.get("blocked") or updates.get("protocol_breach")
+        store.steps.end(run_id, "failed" if repeated else "done")
         return updates
 
     node.__name__ = name
     return node
+
+
+async def send_round(
+    runner: AgentRunner,
+    emit,
+    *,
+    steps: StepFolders,
+    request: AgentSend,
+    judge: Callable[[Message], None] | None = None,
+) -> AgentResult:
+    """One round of an agent, with a second attempt when its message is not valid.
+
+    The agent keeps its conversation, so it can correct itself without losing
+    anything. `judge` raises `InvalidMessage` for a message that is not valid
+    now. An `invalid` failure means that the second attempt was not either.
+    """
+    run_id = request.run_id
+    steps.receive(run_id, list(request.received))
+    request = request.model_copy(update={"step": steps.number(run_id)})
+    result = await _judged(runner, emit, steps, request, judge)
+    if not isinstance(result, AgentFailure) or result.status != "invalid":
+        return result
+    await emit(
+        "log",
+        f"The {result.agent.label} handed in nothing valid; asking once more",
+        {"stream": "system", "phase": str(result.agent), "reason": result.error},
+    )
+    # The correction is a section of its own in the next inbox, never in the
+    # human's voice, and whatever the human said stays beside it.
+    again = request.model_copy(update={"correction": result.error})
+    return await _judged(runner, emit, steps, again, judge)
+
+
+async def _judged(runner: AgentRunner, emit, steps, request: AgentSend, judge) -> AgentResult:
+    result = await runner.send(request=request, emit=emit)
+    if isinstance(result, AgentFailure) or judge is None:
+        return result
+    try:
+        judge(result)
+    except InvalidMessage as exc:
+        steps.end_attempt(request.run_id, "invalid_result")
+        return AgentFailure(status="invalid", agent=runner.agent, error="\n".join(exc.errors))
+    return result
+
+
+def failed_round(failure: AgentFailure, baseline: dict[str, str] | None = None) -> RunState:
+    """End the run, or hand the round to the human when only they can go on.
+
+    The round's input stays in state, so continuing repeats the round as it
+    was. `baseline` is the workspace before a delegate's round began: the
+    changes it already made still count as its own.
+    """
+    if failure.status == "error":
+        raise RuntimeError(failure.error)
+    if failure.status == "invalid":
+        breach = ProtocolBreach(role=str(failure.agent), detail=failure.error)
+        return {
+            "question": None,
+            "question_agent": None,
+            "protocol_breach": breach,
+            "round_baseline": baseline,
+        }
+    return {
+        "question": failure.error,
+        "question_agent": str(failure.agent),
+        "blocked": Blocked(retry_at=failure.retry_at),
+        "round_baseline": baseline,
+    }
 
 
 async def prepare_workspace(

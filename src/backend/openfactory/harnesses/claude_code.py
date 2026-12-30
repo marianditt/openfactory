@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, ClassVar
 from .base import (
     ACCOUNT,
     FACTORY,
-    TOOL_COMMANDS,
+    TOOLS_COMMAND,
     WORKSPACE,
     Access,
     Event,
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 VERSION = "2.1.358"
 SETTINGS = "settings.json"
-TOOLS = "mcp.json"
+SERVERS = "mcp.json"
 _LIMIT_STATUSES = (429, 529)
 
 # Anthropic's terms do not let others redistribute Claude Code, so OpenFactory
@@ -114,9 +114,9 @@ class ClaudeCode:
             for glob in expand_braces(pattern)
         ]
         servers = {}
-        if access.tool:
-            allow.append(f"mcp__factory__{access.tool}")
-            program, *arguments = TOOL_COMMANDS[access.tool]
+        if access.tools:
+            allow += [self.tool_name(tool) for tool in access.tools]
+            program, *arguments = TOOLS_COMMAND
             servers["factory"] = {"command": program, "args": arguments}
         return {
             # `dontAsk` refuses whatever is not allowed here.
@@ -124,8 +124,11 @@ class ClaudeCode:
                 {"permissions": {"defaultMode": "dontAsk", "allow": allow, "deny": deny}},
                 indent=2,
             ),
-            TOOLS: json.dumps({"mcpServers": servers}),
+            SERVERS: json.dumps({"mcpServers": servers}),
         }
+
+    def tool_name(self, tool: str) -> str:
+        return f"mcp__factory__{tool}"
 
     def command(self, *, model: str, session: str, prompt: str) -> list[str]:
         return [
@@ -136,7 +139,7 @@ class ClaudeCode:
             # Only the factory's settings and tools count, never a repository's.
             "--setting-sources", "",
             "--settings", f"{FACTORY}/{SETTINGS}",
-            "--strict-mcp-config", "--mcp-config", f"{FACTORY}/{TOOLS}",
+            "--strict-mcp-config", "--mcp-config", f"{FACTORY}/{SERVERS}",
             "--disable-slash-commands",
             "--tools", "Read,Edit,Write,Glob,Grep",
             "--permission-prompts", "none",

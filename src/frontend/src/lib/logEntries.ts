@@ -63,158 +63,6 @@ const STATUS_TITLES: Record<string, string> = {
   cancelled: "Run cancelled",
 };
 
-// An agent's result payload is left out of the log. The accepted forms mirror
-// the backend's result parser; anything else is prose and stays as written.
-const SENTINEL = "OPENFACTORY_RESULT:";
-const FENCED_JSON = /```(?:json)?\s*(\{[\s\S]*?\})\s*```/g;
-
-type Span = [number, number];
-
-/**
- * Visits each character of `body` outside its strings until `visit` returns
- * true. Returns whether the scan stopped inside a string.
- */
-function scanStructure(body: string, visit: (char: string, index: number) => boolean): boolean {
-  let inString = false;
-  for (let index = 0; index < body.length; index += 1) {
-    const char = body[index];
-    if (inString) {
-      if (char === "\\") index += 1;
-      else if (char === '"') inString = false;
-    } else if (char === '"') inString = true;
-    else if (visit(char, index)) break;
-  }
-  return inString;
-}
-
-/** The index after the object that opens `body`, if its brackets close. */
-function objectEnd(body: string): number | null {
-  let depth = 0;
-  let end: number | null = null;
-  scanStructure(body, (char, index) => {
-    if (char === "{" || char === "[") depth += 1;
-    else if (char === "}" || char === "]") {
-      depth -= 1;
-      if (depth === 0) end = index + 1;
-    }
-    return end !== null;
-  });
-  return end;
-}
-
-/** The closing brackets an incomplete object is missing, else "". */
-function missingClosers(body: string): string {
-  const stack: string[] = [];
-  let mismatched = false;
-  const inString = scanStructure(body, (char) => {
-    if (char === "{" || char === "[") stack.push(char === "{" ? "}" : "]");
-    else if (char === "}" || char === "]") mismatched = stack.pop() !== char;
-    return mismatched;
-  });
-  return mismatched || inString ? "" : stack.reverse().join("");
-}
-
-/** How much of `body` is an object with a status, or null if it is none. */
-function statusLength(body: string, repair: boolean): number | null {
-  const decode = (source: string): number | null => {
-    const end = objectEnd(source);
-    if (end === null) return null;
-    try {
-      const value = record(JSON.parse(source.slice(0, end)));
-      return value && "status" in value ? end : null;
-    } catch {
-      return null;
-    }
-  };
-  const length = decode(body);
-  if (length !== null || !repair) return length;
-  const closers = missingClosers(body);
-  return closers && decode(body + closers) !== null ? body.length : null;
-}
-
-/** As `statusLength`, also completing a truncated object when allowed. */
-function payloadLength(body: string, repair: boolean): number | null {
-  const whole = statusLength(body, false);
-  if (whole !== null || !repair) return whole;
-  const ends = [...body.matchAll(/\}/g)].map((match) => match.index + 1).slice(-4);
-  for (const end of ends.reverse()) {
-    if (statusLength(body.slice(0, end), true) !== null) return end;
-  }
-  return statusLength(body, true);
-}
-
-/** The prefix through its object with the code fence around them, if fenced. */
-function fencedSpan(message: string, index: number, gap: string, end: number): Span | null {
-  const before = message.slice(0, index);
-  const fence = /^\s*```/.exec(message.slice(end));
-  if (!fence) return null;
-  const opening = /```(?:json)?[ \t]*\n\s*$/.exec(before);
-  if (opening && (before.split("```").length - 1) % 2) return [opening.index, end + fence[0].length];
-  return gap.includes("```") ? [index, end + fence[0].length] : null;
-}
-
-/** The prefix through its object with the backticks around them, if ticked. */
-function tickedSpan(message: string, index: number, gap: string, end: number): Span | null {
-  const tick = /`+[ \t]*$/.exec(message.slice(0, index));
-  const closing = /^[ \t]*`+/.exec(message.slice(end));
-  if (!closing || !(tick || gap.includes("`"))) return null;
-  return [tick?.index ?? index, end + closing[0].length];
-}
-
-/** The prefix at `index` and its object, with the code marks around them. */
-function payloadSpans(message: string, index: number, start: number, end: number): Span[] {
-  const gap = message.slice(index + SENTINEL.length, start);
-  // Words between the prefix and the object are prose and stay.
-  if (!/^[\s`]*(?:```json\s*)?$/.test(gap)) return [[index, index + SENTINEL.length], [start, end]];
-  return [
-    fencedSpan(message, index, gap, end) ?? tickedSpan(message, index, gap, end) ?? [index, end],
-  ];
-}
-
-/** Where the object of the prefix at `index` lies, if the parser would read it. */
-function prefixedObject(message: string, index: number, last: number): Span | null {
-  const after = index + SENTINEL.length;
-  const start = message.indexOf("{", after);
-  const next = message.indexOf(SENTINEL, after);
-  if (start === -1 || (next !== -1 && next < start)) return null;
-  // Only the last prefix may introduce a truncated object, as in the parser.
-  const length = payloadLength(message.slice(start).trimEnd(), index === last);
-  // A later prefix inside the object is the one the parser would read.
-  if (length === null || (index < last && last < start + length)) return null;
-  return [start, start + length];
-}
-
-function resultSpans(message: string): Span[] {
-  const spans: Span[] = [...message.matchAll(FENCED_JSON)]
-    .filter((match) => statusLength(match[1], false) !== null)
-    .map((match) => [match.index, match.index + match[0].length]);
-  const last = message.lastIndexOf(SENTINEL);
-  let done = 0;
-  for (let index = message.indexOf(SENTINEL); index !== -1; index = message.indexOf(SENTINEL, index + 1)) {
-    if (index < done) continue;
-    const found = prefixedObject(message, index, last);
-    if (!found) continue;
-    const [start, end] = found;
-    done = end;
-    spans.push(...payloadSpans(message, index, start, end));
-  }
-  return spans.sort((a, b) => a[0] - b[0]);
-}
-
-/** The message's prose: unchanged without a payload, empty if it is only one. */
-function withoutResultPayload(message: string): string {
-  const spans = resultSpans(message);
-  if (spans.length === 0) return message;
-  const pieces: string[] = [];
-  let done = 0;
-  for (const [start, end] of [...spans, [message.length, message.length]]) {
-    const piece = message.slice(done, Math.max(done, start)).replace(/^(?:[ \t]*\n)+|\s+$/g, "");
-    if (piece) pieces.push(piece);
-    done = Math.max(done, end);
-  }
-  return pieces.join("\n").trim();
-}
-
 function text(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value);
 }
@@ -245,11 +93,6 @@ function factContent(value: unknown): string {
 
 function phaseOf(event: RunEvent): string {
   return typeof event.data.phase === "string" ? event.data.phase : "";
-}
-
-/** The agent's own words: tool calls and command output are not. */
-function isProse({ type, data }: RunEvent): boolean {
-  return type === "log" && !data.kind && data.stream !== "checks" && data.stream !== "stderr";
 }
 
 function isOutput(data: EventData): boolean {
@@ -284,9 +127,7 @@ class LogBuilder {
   }
 
   read(event: RunEvent) {
-    const raw = event.message ?? "";
-    const message = isProse(event) ? withoutResultPayload(raw) : raw;
-    if (raw && !message) return;
+    const message = event.message ?? "";
     const handler = this.handlers.get(event.type);
     if (handler) handler(event, message);
     else this.add(event, { title: message || event.type });

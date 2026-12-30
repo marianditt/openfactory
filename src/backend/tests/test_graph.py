@@ -9,13 +9,7 @@ import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from support import GATE_CHECKS, new_store, status_of
 
-from openfactory.agents.base import (
-    AgentDone,
-    AgentFailure,
-    AgentQuestion,
-    AgentResultDone,
-    AgentRole,
-)
+from openfactory.agents.base import AgentFailure
 from openfactory.automation.runner import GraphRunner
 from openfactory.checks import CheckResult, GateOutcome
 from openfactory.config import Settings
@@ -28,10 +22,10 @@ from openfactory.connectors.repos import (
 from openfactory.events import EventBus, EventRecorder
 from openfactory.gate_reports import list_rounds, load_round, read_output
 from openfactory.languages import project_checks
+from openfactory.messages import Commit, Question, Task, as_text
 from openfactory.models import (
+    AgentRole,
     CheckSpec,
-    CommitDecision,
-    DelegateDecision,
     InterruptKind,
     InterruptStatus,
     RunCreate,
@@ -48,7 +42,18 @@ from openfactory.testing import (
     FakeTesterAgent,
     FixtureRepoProvider,
 )
-from openfactory.testing.agents import DEFAULT_FAKE_BRIEF, malformed_result
+from openfactory.testing.agents import (
+    DEFAULT_FAKE_GOAL,
+    DEFAULT_REJECTION,
+    approval,
+    commit_call,
+    finished,
+    hand_in,
+    question,
+    question_to_human,
+    rejection,
+    task_for,
+)
 
 _TASK = "Add a health check endpoint"
 
@@ -261,7 +266,7 @@ async def _rejected_once(settings: Settings, feedback: dict):
     """A run through a reviewer that rejects with `feedback`, then approves."""
     orchestrator, tester, agent = _relay_roles(settings)
     reviewer = FakeImplementationReviewerAgent(
-        settings, script=[{"approved": False, "feedback": feedback}]
+        settings, script=[rejection(feedback)]
     )
     async with _started(
         settings,
@@ -319,8 +324,13 @@ class _QuestioningOrchestrator(FakeOrchestratorAgent):
     async def send(self, **kwargs):
         if not self.asked and self.wants(kwargs["request"]):
             self.asked = True
-            return AgentQuestion(agent=AgentRole.ORCHESTRATOR, question=self.question)
+            return hand_in(self.agent, kwargs["request"], question_to_human(self.question))
         return await super().send(**kwargs)
+
+
+def _route(message: Task | Commit) -> str:
+    """Where the orchestrator's message leads."""
+    return message.to if isinstance(message, Task) else "commit"
 
 
 async def _pending(store: Store, run_id: str) -> list:
@@ -431,9 +441,11 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         # The checkpoint carries the routing across the pause: who gets the
         # human's answer, and which delegate still waits for its own.
         values = await _state(runner, run.id)
-        assert values["question"] == "Should I add a unit test for the new module?"
+        assert values["question"].startswith("Should I add a unit test for the new module?")
         assert values["question_agent"] == "orchestrator"
-        assert values["open_question"].role == "implementer"
+        asked = store.steps.message(run.id, values["open_question"])
+        assert isinstance(asked, Question)
+        assert asked.from_ == "implementer"
 
         await store.answer_interrupt(run.id, pending.id, "Yes, add a test")
         assert (await _execute_next(store, runner)).resume is True
@@ -442,11 +454,11 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         assert finished.commit_sha
         assert finished.summary
 
-        # The answer reached the asker's own session in its next brief, and
+        # The answer reached the asker's own session in its next task, and
         # the routing is spent once the round completes.
         assert agent.sent_runs == [run.id, run.id]
         assert agent.sent_answers == [None, None]
-        assert "Yes, add a test" in agent.sent_briefs[-1]
+        assert "Yes, add a test" in as_text(agent.sent_orders[-1])
         assert agent.closed_runs == [run.id]
         values = await _state(runner, run.id)
         assert values["question_agent"] is None
@@ -492,15 +504,15 @@ async def test_phases_are_announced_in_consistent_wording(
     assert expected in [event.message for event in await store.list_events(run_id)]
 
 
-async def test_the_orchestrator_brief_reaches_each_delegate(settings: Settings) -> None:
+async def test_the_orchestrators_task_reaches_each_delegate(settings: Settings) -> None:
     """A fake-driven run walks orchestrator → tester → orchestrator → code
     → orchestrator → commit.
 
     The orchestrator routes and relays only: each round produces a validated
-    routing — a delegate and its brief, or the structured commit decision.
-    The brief rides the checkpointed state into the chosen delegate's
+    routing — a delegate and its task, or the structured commit decision.
+    The task rides the checkpointed state into the chosen delegate's
     session, while the task beside it stays exactly what the human typed.
-    The tester gets the first brief, the implementer the second, and the
+    The tester gets the first task, the implementer the second, and the
     third round commits both delegates' work.
     """
     orchestrator, tester, agent = _relay_roles(settings)
@@ -510,7 +522,7 @@ async def test_the_orchestrator_brief_reaches_each_delegate(settings: Settings) 
     ) as (store, runner, run):
         await status_of(store, run.id, RunStatus.SUCCEEDED)
 
-        _assert_briefs_reached_the_delegates(orchestrator, tester, agent)
+        _assert_tasks_reached_the_delegates(orchestrator, tester, agent)
 
         # The run walked the relay in order: prepare, orchestrator, tester,
         # orchestrator, implementer, orchestrator, commit.
@@ -535,7 +547,7 @@ async def test_the_orchestrator_brief_reaches_each_delegate(settings: Settings) 
         await _assert_commit_checkpoint(runner, run.id)
 
 
-def _assert_briefs_reached_the_delegates(orchestrator, tester, agent) -> None:
+def _assert_tasks_reached_the_delegates(orchestrator, tester, agent) -> None:
     # Every orchestrator round saw the authoritative task; the decisions
     # followed TDD: the tester first, then the implementer, then the
     # commit that finishes the relay.
@@ -544,15 +556,15 @@ def _assert_briefs_reached_the_delegates(orchestrator, tester, agent) -> None:
         "Add a health check endpoint",
         "Add a health check endpoint",
     ]
-    assert [decision["role"] for decision in orchestrator.decisions] == [
+    assert [_route(message) for message in orchestrator.decisions] == [
         "tester",
         "implementer",
         "commit",
     ]
     _assert_structured_commit(orchestrator.decisions[2])
-    assert tester.sent_briefs == [DEFAULT_FAKE_BRIEF]
+    assert [task.goal for task in tester.sent_orders] == [DEFAULT_FAKE_GOAL]
     assert agent.sent_tasks == ["Add a health check endpoint"]
-    assert agent.sent_briefs == [orchestrator.decisions[1]["brief"]]
+    assert agent.sent_orders == [orchestrator.decisions[1]]
     assert agent.sent_answers == [None]
 
     # Each delegate reported back: the orchestrator's second and third
@@ -560,8 +572,8 @@ def _assert_briefs_reached_the_delegates(orchestrator, tester, agent) -> None:
     # orchestrator ever sees it. The changed paths were derived from the
     # workspace's before/after diff, never reported by the agents.
     assert [
-        (result.role, result.changed_files) if result else (None, None)
-        for result in orchestrator.sent_delegate_results
+        (result.from_, [change.path for change in result.changes]) if result else (None, None)
+        for result in orchestrator.sent_results
     ] == [
         (None, None),
         ("tester", ["tests/test_factory_report.py"]),
@@ -569,20 +581,18 @@ def _assert_briefs_reached_the_delegates(orchestrator, tester, agent) -> None:
     ]
 
 
-def _assert_structured_commit(commit_decision: dict) -> None:
-    """A commit decision: message, version, merge request texts, no brief."""
-    assert commit_decision["brief"] is None
-    assert commit_decision["commit"]["message"]
-    assert commit_decision["commit"]["version"] in ("patch", "minor", "major")
-    assert commit_decision["commit"]["mr_title"]
-    assert commit_decision["commit"]["mr_description"]
+def _assert_structured_commit(order: Commit) -> None:
+    """A commit: message, version, and the pull request's texts."""
+    assert order.message
+    assert order.version in ("patch", "minor", "major")
+    assert order.title
+    assert order.description
 
 
 async def _assert_commit_checkpoint(runner: GraphRunner, run_id: str) -> None:
     values = await _state(runner, run_id)
-    assert values["commit_decision"] is not None
-    assert values["commit_decision"].version == "minor"
-    assert values["commit_decision"].mr_title.startswith("Add the report module")
+    # State names the file; the message itself lies in the step that wrote it.
+    assert values["commit_order"].endswith("-orchestrator/out/commit.json")
     # The commit decision spent the per-role delegate counters: the
     # relay's rounds reset the moment the orchestrator chose commit.
     assert values["tester_rounds"] == 0
@@ -636,7 +646,7 @@ async def test_the_implementer_never_sees_a_test_path(settings: Settings) -> Non
 
 def _assert_implementer_stayed_blind(agent: FakeAgent) -> None:
     # No round of the implementer's ever names a test path — not the
-    # fixture's, not the run's own tester's, nor the relayed brief.
+    # fixture's, not the run's own tester's, nor the task it was sent.
     # (The README is an ordinary file in its view and may mention the
     # tests directory in prose — the barrier hides test paths, not
     # the repo's own documentation.)
@@ -645,11 +655,11 @@ def _assert_implementer_stayed_blind(agent: FakeAgent) -> None:
         assert "tests/test_greeting.py" not in context
         assert "test_greeting" not in context
         assert "test_factory_report" not in context
-    for brief in agent.sent_briefs:
-        assert brief is not None
-        assert "tests/" not in brief
-        assert "test_greeting" not in brief
-        assert "test_factory_report" not in brief
+    for task in agent.sent_orders:
+        said = as_text(task)
+        assert "tests/" not in said
+        assert "test_greeting" not in said
+        assert "test_factory_report" not in said
     # The source it works on is all there.
     assert "src/demo/greeting.py" in agent.sent_views[0]
     assert "README.md" in agent.sent_views[0]
@@ -661,11 +671,11 @@ async def test_the_tester_writes_tests_before_any_implementation(
     """The relay's testing round, end to end on a fake-driven run.
 
     The tester runs after the orchestrator's first round and before the
-    implementer, works from the orchestrator's brief alone, and writes its
+    implementer, works from the orchestrator's task alone, and writes its
     tests at a path the manifest declares — before any implementation
     exists to test. The test it writes falsifies a buggy implementation:
-    it asserts the brief's acceptance behavior, so code that does not meet
-    the brief fails against it.
+    it asserts the task's acceptance behavior, so code that does not meet
+    the task fails against it.
     """
     orchestrator, tester, agent = _relay_roles(settings)
 
@@ -675,7 +685,7 @@ async def test_the_tester_writes_tests_before_any_implementation(
         await status_of(store, run.id, RunStatus.SUCCEEDED)
 
         # The relay in order: the orchestrator delegates to the tester, the
-        # tests are written from its brief, the orchestrator delegates to
+        # tests are written from its task, the orchestrator delegates to
         # the implementer, and only then does the implementer code.
         order = _phase_order(await store.list_events(run.id))
         assert order[:5] == [
@@ -686,13 +696,13 @@ async def test_the_tester_writes_tests_before_any_implementation(
             "implementer",
         ]
 
-        # The tester's one round carried the orchestrator's brief, and no
+        # The tester's one round carried the orchestrator's task, and no
         # implementation existed yet when it wrote the tests.
-        assert tester.sent_briefs == [DEFAULT_FAKE_BRIEF]
+        assert [task.goal for task in tester.sent_orders] == [DEFAULT_FAKE_GOAL]
         assert tester.saw_source == [False]
 
         # The tests sit at the manifest's declared path and assert the
-        # brief's acceptance behavior.
+        # task's acceptance behavior.
         test = settings.workspaces_dir / run.id / "tests" / "test_factory_report.py"
         assert "OpenFactory" in test.read_text(encoding="utf-8")
 
@@ -740,9 +750,9 @@ async def test_the_tester_changes_ride_the_single_commit(settings: Settings) -> 
 
 
 class _KnowingOrchestrator(FakeOrchestratorAgent):
-    """Finds every answer in the repository, once its `first` decisions are spent."""
+    """Finds every answer in the repository, once its `first` calls are spent."""
 
-    def __init__(self, settings: Settings, *first: dict) -> None:
+    def __init__(self, settings: Settings, *first: tuple[str, dict]) -> None:
         super().__init__(settings)
         self.first = list(first)
 
@@ -751,21 +761,17 @@ class _KnowingOrchestrator(FakeOrchestratorAgent):
         if asked is None:
             return await super().send(request=request, emit=emit)
         self._record(request)
-        answer = {"role": asked.role, "brief": "Answer to your question: yes"}
-        decision = DelegateDecision.model_validate(self.first.pop(0) if self.first else answer)
-        return self._delegated(decision, "Answered the question")
+        answer = task_for(asked.from_, "Go on.", "Answer to your question: yes")
+        return hand_in(self.agent, request, self.first.pop(0) if self.first else answer)
 
 
 class _AlwaysAskingTester(FakeTesterAgent):
     async def send(self, *, request, emit):  # noqa: ARG002
         self._record(request)
-        return AgentQuestion(agent=self.agent, question="Which module?")
+        return hand_in(self.agent, request, question("Which module?"))
 
 
-_EARLY_COMMIT = {
-    "role": "commit",
-    "commit": {"message": "m", "version": "patch", "mr_title": "t", "mr_description": "d"},
-}
+_EARLY_COMMIT = commit_call("Too early")
 
 
 def _asking(settings: Settings, role: AgentRole):
@@ -779,7 +785,7 @@ def _asking(settings: Settings, role: AgentRole):
 async def test_a_delegate_asks_the_orchestrator_not_the_human(
     settings: Settings, role: AgentRole
 ) -> None:
-    """The question reaches the orchestrator whole, and its brief answers it."""
+    """The question reaches the orchestrator whole, and its task answers it."""
     tester, agent, asker = _asking(settings, role)
     orchestrator = _KnowingOrchestrator(settings)
 
@@ -790,11 +796,13 @@ async def test_a_delegate_asks_the_orchestrator_not_the_human(
 
         assert await store.list_interrupts(run.id) == []
         (asked,) = [item for item in orchestrator.sent_questions if item]
-        assert asked.role == role
+        assert asked.from_ == role
         events = await store.list_events(run.id)
-        assert asked.question in [event.data.get("question") for event in events]
+        assert as_text(asked) in [event.data.get("question") for event in events]
         assert asker.sent_runs == [run.id, run.id]
-        assert asker.sent_briefs[-1] == "Answer to your question: yes"
+        task = asker.sent_orders[-1]
+        assert task.context == ["Answer to your question: yes"]
+        assert task.answers == asked.step
 
 
 async def test_an_open_question_blocks_the_commit(settings: Settings) -> None:
@@ -841,7 +849,8 @@ async def test_questions_count_as_rounds_of_the_delegate(settings: Settings) -> 
     ) as (store, runner, run):
         await _escalation(store, run.id, "delegates")
         assert len(tester.sent_runs) == settings.attempts + 1
-        assert (await _state(runner, run.id))["open_question"].question == "Which module?"
+        file = (await _state(runner, run.id))["open_question"]
+        assert store.steps.message(run.id, file).text == ["Which module?"]
 
 
 async def test_a_question_during_a_conflict_keeps_the_conflict(settings: Settings) -> None:
@@ -853,9 +862,10 @@ async def test_a_question_during_a_conflict_keeps_the_conflict(settings: Setting
             conflicted = "<<<<<<<" in (
                 request.workspace / "tests" / "test_greeting.py"
             ).read_text(encoding="utf-8")
-            if conflicted and "Answer" not in (request.brief or ""):
+            order = request.message_from(AgentRole.ORCHESTRATOR)
+            if conflicted and order.answers is None:
                 self._record(request)
-                return AgentQuestion(agent=self.agent, question="Which side wins?")
+                return hand_in(self.agent, request, question("Which side wins?"))
             return await super().send(request=request, emit=emit)
 
     GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
@@ -864,7 +874,7 @@ async def test_a_question_during_a_conflict_keeps_the_conflict(settings: Setting
     provider.continues = [RebaseResult(status="complete", base_branch="main")]
     tester = AsksAboutConflict(settings)
     orchestrator = _KnowingOrchestrator(
-        settings, {"role": "implementer", "brief": "Resolve the source side."}
+        settings, task_for("implementer", "Resolve the source side.")
     )
 
     async with _started(
@@ -972,15 +982,12 @@ async def test_a_rogue_write_before_a_question_escalates_too(
     class RogueBeforeQuestion(FakeTesterAgent):
         async def send(self, *, request, emit):
             inp = request.for_role(self.agent)
-            if not inp.brief.startswith("Answer"):
+            if inp.message_from(AgentRole.ORCHESTRATOR).answers is None:
                 target = inp.workspace / "src" / "demo" / "rogue.py"
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("rogue\n", encoding="utf-8")
                 await self._log(emit, "Writing src/demo/rogue.py before asking.")
-                return AgentQuestion(
-                    agent=self.agent,
-                    question="Should the tests import the module through its public package path?",
-                )
+                return hand_in(self.agent, inp, question("Which import path do the tests use?"))
             return await super().send(request=request, emit=emit)
 
     rogue = RogueBeforeQuestion(settings)
@@ -1011,17 +1018,11 @@ async def test_a_view_violation_escalation_continue_is_surgical(
             rogue = request.workspace / "tests" / "test_greeting.py"
             rogue.write_text(f"rogue {self.writes}\n", encoding="utf-8")
             await self._log(emit, f"Writing {rogue.relative_to(request.workspace)}")
-            return AgentDone(
-                agent=self.agent,
-                text="Implemented the requested change.",
-                payload=AgentResultDone(
-                    agent=self.agent, summary="Implemented the requested change"
-                ),
-            )
+            return hand_in(self.agent, request, finished("Implemented the requested change"))
 
     orchestrator = FakeOrchestratorAgent(
         settings,
-        delegate={"role": "implementer", "brief": "Implement inside the source view."},
+        call=task_for("implementer", "Implement inside the source view."),
     )
     agent = RepeatRogue(settings, ask=False)
 
@@ -1075,7 +1076,7 @@ async def test_orchestrator_question_round_returns_to_orchestrator(
         values = await _state(runner, run.id)
         assert values["question_agent"] == "orchestrator"
         assert values["delegate"] is None
-        assert values["brief"] is None
+        assert values["delegate_task"] is None
 
         await store.answer_interrupt(run.id, pending.id, answer)
         assert (await _execute_next(store, runner)).resume is True
@@ -1091,42 +1092,76 @@ async def test_orchestrator_question_round_returns_to_orchestrator(
         # Neither delegate saw the orchestrator's Q&A.
         assert tester.sent_answers == [None]
         assert agent.sent_answers == [None]
-        assert tester.sent_briefs == [DEFAULT_FAKE_BRIEF]
+        assert [task.goal for task in tester.sent_orders] == [DEFAULT_FAKE_GOAL]
 
         # The routing is spent once the resumed orchestration round delegates
-        # and its brief is consumed by the implementer.
+        # and its task is consumed by the implementer.
         values = await _state(runner, run.id)
         assert values["question_agent"] is None
         assert values["delegate"] is None
         # The relay completed: the last decision committed the work, and the
         # commit node spent the decision.
-        assert orchestrator.decisions[-1]["role"] == "commit"
-        assert values["commit_decision"] is not None
+        assert _route(orchestrator.decisions[-1]) == "commit"
+        assert values["commit_order"] is not None
 
 
-async def test_unshaped_delegate_decisions_escalate_instead_of_failing(
-    settings: Settings,
+@pytest.mark.parametrize(
+    ("call", "field"),
+    [
+        (("send_task", {**task_for("implementer", "Go")[1], "to": "planner"}), "to: "),
+        (("send_task", {"to": "implementer"}), "goal: is missing"),
+        (task_for("tester", "  "), "goal: must be one line"),
+        (("send_plan", {}), "tool: must be one of send_task, send_commit, ask"),
+    ],
+)
+async def test_an_invalid_message_escalates_instead_of_failing(
+    settings: Settings, call: tuple[str, dict], field: str
 ) -> None:
-    """The result protocol is a contract: a decision without its shape —
-    an unknown role, or a missing or empty brief — is never guessed into a
-    routing. After one in-session correction it escalates to the human,
-    uncounted, rather than failing the run."""
-    store = await new_store(settings)
+    """Nothing is ever guessed from it. After a second attempt in the same
+    session it escalates to the human, uncounted, rather than failing the run."""
+    orchestrator = FakeOrchestratorAgent(settings, call=call)
+    async with _paused(
+        settings, FakeAgent(settings, ask=False), orchestrator=orchestrator
+    ) as (store, runner, run):
+        pending = await _escalation(store, run.id, "protocol_breach")
+        assert field in (pending.body or "")
+        _assert_corrected_once(orchestrator, field)
+        assert await _phases(store, run.id) == {"prepare", "orchestrator", "escalation"}
+        values = await _state(runner, run.id)
+        assert values.get("attempts", 0) == 0
+        assert values.get("protocol_breach") is not None
 
-    for decision in ({"role": "planner", "brief": "Do something"}, {"role": "implementer"}, {"role": "tester", "brief": "  "}):
-        orchestrator = FakeOrchestratorAgent(settings, delegate=decision)
-        agent = FakeAgent(settings, ask=False)
-        async with _graph(settings, store, agent, orchestrator=orchestrator) as runner:
-            run = await _start(store, runner)
-            await status_of(store, run.id, RunStatus.NEEDS_INPUT)
-            pending = await _escalation(store, run.id, "protocol_breach")
-            assert "no usable delegate decision" in (pending.body or "")
-            _assert_corrected_once(orchestrator, "no usable delegate decision")
-            phases = await _phases(store, run.id)
-            assert phases == {"prepare", "orchestrator", "escalation"}
-            values = await _state(runner, run.id)
-            assert values.get("attempts", 0) == 0
-            assert values.get("protocol_breach") is not None
+
+@pytest.mark.parametrize("role", [AgentRole.TESTER, AgentRole.IMPLEMENTER])
+async def test_a_delegate_that_hands_in_nothing_valid_keeps_its_task_and_changes(
+    settings: Settings, role: AgentRole
+) -> None:
+    """Continue repeats its round, and what it had changed still counts as its own."""
+
+    def silent(base):
+        class Silent(base):
+            async def send(self, *, request, emit):
+                result = await super().send(request=request, emit=emit)
+                if len(self.sent_runs) <= 2:
+                    return hand_in(self.agent, request, ("send_result", {"summary": "Done"}))
+                return result
+
+        return Silent(settings, ask=False)
+
+    tester = silent(FakeTesterAgent) if role == AgentRole.TESTER else FakeTesterAgent(settings)
+    agent = silent(FakeAgent) if role == AgentRole.IMPLEMENTER else FakeAgent(settings, ask=False)
+    orchestrator = FakeOrchestratorAgent(settings)
+    async with _paused(
+        settings, agent, tester=tester, orchestrator=orchestrator
+    ) as (store, runner, run):
+        pending = await _escalation(store, run.id, "protocol_breach")
+        assert "problems: is missing" in (pending.body or "")
+        assert await _answer(store, runner, run.id, "Continue") is RunStatus.SUCCEEDED
+        asker = tester if role == AgentRole.TESTER else agent
+        assert len(asker.sent_orders) == 3
+        assert asker.sent_orders[0] == asker.sent_orders[2]
+        (result,) = [item for item in orchestrator.sent_results if item and item.from_ == role]
+        assert [change.change for change in result.changes] == ["added"]
 
 
 def _assert_corrected_once(role, breach: str) -> None:
@@ -1144,17 +1179,17 @@ async def _phases(store: Store, run_id: str) -> set:
     return set(_phase_order(await store.list_events(run_id)))
 
 
-async def test_an_implementer_brief_naming_a_test_path_is_relayed(
+async def test_an_implementer_task_naming_a_test_path_is_relayed(
     settings: Settings,
 ) -> None:
-    """Path mentions in a brief are pointers, not content leaks.
+    """Path mentions in a task are pointers, not content leaks.
 
     The orchestrator sees the full repository and may name declared test
-    paths in an implementer brief (or source paths in a tester brief). Only
+    paths in an implementer's task (or source paths in a tester's). Only
     file *content* is gated by the role views, so mentioning a test path does
     not fail the run or park it on the human.
     """
-    brief = "Update tests/test_greeting.py to cover the new behavior."
+    goal = "Update tests/test_greeting.py to cover the new behavior."
 
     class OnceThenCommit(FakeOrchestratorAgent):
         calls = 0
@@ -1164,10 +1199,10 @@ async def test_an_implementer_brief_naming_a_test_path_is_relayed(
             if self.calls == 1:
                 return await super().send(request=request, emit=emit)
             await self._log(emit, "The work is done; committing it.")
-            return _commit_reply()
+            return hand_in(self.agent, request, commit_call(request.task))
 
     orchestrator = OnceThenCommit(
-        settings, delegate={"role": "implementer", "brief": brief}
+        settings, call=task_for("implementer", goal)
     )
     agent = FakeAgent(settings, ask=False)
 
@@ -1175,29 +1210,8 @@ async def test_an_implementer_brief_naming_a_test_path_is_relayed(
         settings, agent, orchestrator=orchestrator
     ) as (store, _runner, run):
         await status_of(store, run.id, RunStatus.SUCCEEDED)
-        assert agent.sent_briefs == [brief]
+        assert [task.goal for task in agent.sent_orders] == [goal]
         assert await _pending(store, run.id) == []
-
-
-def _commit_reply() -> AgentDone:
-    """An orchestrator round that chooses to commit."""
-    return AgentDone(
-        agent=AgentRole.ORCHESTRATOR,
-        text="Committing the relay's work.",
-        payload=AgentResultDone(
-            agent=AgentRole.ORCHESTRATOR,
-            summary="Committed the relay's work",
-            delegate=DelegateDecision(
-                role="commit",
-                commit=CommitDecision(
-                    message="Add the report module",
-                    version="patch",
-                    mr_title="Add the report module",
-                    mr_description="The relay's completed work.",
-                ),
-            ),
-        ),
-    )
 
 
 async def test_a_commit_decision_during_an_unresolved_conflict_escalates(
@@ -1228,7 +1242,7 @@ async def test_a_commit_decision_during_an_unresolved_conflict_escalates(
                 await self._log(
                     kwargs["emit"], "The work is done; committing it."
                 )
-                return _commit_reply()
+                return hand_in(self.agent, request, commit_call(request.task))
             return await super().send(**kwargs)
 
     orchestrator = CommittingThroughConflict(settings)
@@ -1331,19 +1345,19 @@ async def test_checks_failure_feeds_report_back_to_the_orchestrator(
 
         # The raw failing report went only to the orchestrator's session and
         # the human-facing event stream; the implementer got the
-        # orchestrator's brief instead, never the report.
+        # orchestrator's task instead, never the report.
         reports = [report for report in orchestrator.sent_reports if report]
         assert len(reports) == 1
         assert reports[0] == {"static": "fake failure #1\n"}
         assert agent.sent_reports == [None, None]
-        assert tester.sent_briefs == [DEFAULT_FAKE_BRIEF]
-        assert agent.sent_briefs == [
-            orchestrator.decisions[1]["brief"],
-            orchestrator.decisions[3]["brief"],
+        assert [task.goal for task in tester.sent_orders] == [DEFAULT_FAKE_GOAL]
+        assert agent.sent_orders == [
+            orchestrator.decisions[1],
+            orchestrator.decisions[3],
         ]
-        assert orchestrator.decisions[2]["role"] == "commit"
-        assert orchestrator.decisions[3]["role"] == "implementer"
-        assert orchestrator.decisions[4]["role"] == "commit"
+        assert _route(orchestrator.decisions[2]) == "commit"
+        assert _route(orchestrator.decisions[3]) == "implementer"
+        assert _route(orchestrator.decisions[4]) == "commit"
         events = await store.list_events(run.id)
         published = _failed_checks(events)
         assert published
@@ -1411,15 +1425,15 @@ async def test_checks_test_stage_relays_before_publish(settings: Settings) -> No
 
         # One failed test round, one orchestrator-led delegation, then a
         # passing test. The raw report reached only the orchestrator; the
-        # implementer received its brief instead.
+        # implementer received its task instead.
         assert len(_gate_events(await store.list_events(run.id), "tests")) == 2
         reports = [report for report in orchestrator.sent_reports if report]
         assert len(reports) == 1
         assert reports[0] == {"tests": "fake failure #1\n"}
         assert agent.sent_reports == [None, None]
-        assert orchestrator.decisions[-2]["role"] == "implementer"
-        assert orchestrator.decisions[-1]["role"] == "commit"
-        assert agent.sent_briefs[-1] == orchestrator.decisions[-2]["brief"]
+        assert _route(orchestrator.decisions[-2]) == "implementer"
+        assert _route(orchestrator.decisions[-1]) == "commit"
+        assert agent.sent_orders[-1] == orchestrator.decisions[-2]
 
 
 async def test_checks_exhaustion_escalates_then_cancel_cancels(settings: Settings) -> None:
@@ -1471,7 +1485,7 @@ async def test_five_unresolved_gate_failures_reach_the_default_bound(
         # back to the orchestrator as authorized delegation rounds.
         assert gate.calls["precommit"] == 5
         # Both raw reports reached the orchestrator alone — with their
-        # per-round numbering; the implementer got only relayed briefs.
+        # per-round numbering; the implementer got only relayed tasks.
         assert agent.sent_reports == [None, None, None, None, None]
         reports = [report for report in orchestrator.sent_reports if report]
         assert len(reports) == 4
@@ -1515,8 +1529,8 @@ async def test_the_relay_that_never_commits_escalates_at_the_delegate_bound(
         # Every completed round reported back to the orchestrator — the
         # hub always saw the implementer's result before deciding again.
         assert [
-            result.role if result else None
-            for result in orchestrator.sent_delegate_results
+            result.from_ if result else None
+            for result in orchestrator.sent_results
         ] == [None, "implementer", "implementer"]
 
         # Continue resets the delegate counters: a full fresh batch of
@@ -1633,11 +1647,11 @@ async def test_escalation_free_text_is_not_an_action(settings: Settings) -> None
 async def test_gate_escalation_continue_re_enters_the_orchestrator(
     settings: Settings,
 ) -> None:
-    """Continue at a gate escalation re-enters the orchestrator, unbriefed.
+    """Continue at a gate escalation re-enters the orchestrator, without a task.
 
     No feedback is synthesized and no delegate is statically selected: the
     Continue round hands the same raw gate report back to the orchestrator,
-    which relays its own brief. The failed-round count restarts from zero,
+    which relays its own task. The failed-round count restarts from zero,
     so the next pause needs a full fresh batch of failures.
     """
     GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
@@ -1663,9 +1677,9 @@ async def test_gate_escalation_continue_re_enters_the_orchestrator(
         assert all("fake failure" in report["static"] for report in reports)
         assert agent.sent_reports == [None, None, None, None]
         # The relay's decisions: TDD to the commit, then a fix round and a
-        # commit per failure — the implementer's briefs are the delegate
+        # commit per failure — the implementer's tasks are the delegate
         # decisions between them, never the commit decisions.
-        assert [decision["role"] for decision in orchestrator.decisions] == [
+        assert [_route(message) for message in orchestrator.decisions] == [
             "tester",
             "implementer",
             "commit",
@@ -1676,11 +1690,11 @@ async def test_gate_escalation_continue_re_enters_the_orchestrator(
             "implementer",
             "commit",
         ]
-        assert agent.sent_briefs == [
-            orchestrator.decisions[1]["brief"],
-            orchestrator.decisions[3]["brief"],
-            orchestrator.decisions[5]["brief"],
-            orchestrator.decisions[7]["brief"],
+        assert agent.sent_orders == [
+            orchestrator.decisions[1],
+            orchestrator.decisions[3],
+            orchestrator.decisions[5],
+            orchestrator.decisions[7],
         ]
         # The count restarted: the second pause arrived only after a full
         # fresh batch of failures, not on the very next one.
@@ -1749,9 +1763,9 @@ def _twice_rejecting_relay(settings: Settings):
     reviewer = FakeImplementationReviewerAgent(
         settings,
         script=[
-            {"approved": False},  # below the threshold: the relay re-runs
-            {"approved": False},  # at the threshold: the human decides
-            {"approved": True},  # the Continue round passes the judgment
+            DEFAULT_REJECTION,  # below the threshold: the relay re-runs
+            DEFAULT_REJECTION,  # at the threshold: the human decides
+            approval(),  # the Continue round passes the judgment
         ],
     )
     return FakeAgent(settings, ask=False), FakeOrchestratorAgent(settings), reviewer
@@ -1764,7 +1778,7 @@ async def test_implementation_reviewer_escalation_continue_reuses_the_rejection_
 
     The rejection's sections are the failure feedback and the orchestrator
     decides which delegate re-runs — no static selection, no synthesized
-    gate brief. The decision's phase events land under the agent review the
+    gate task. The decision's phase events land under the agent review the
     rejections came from, and the feedback is spent once by the orchestrator
     before the implementation reviewer judges again.
     """
@@ -1787,16 +1801,16 @@ async def test_implementation_reviewer_escalation_continue_reuses_the_rejection_
         assert await _answer(store, runner, run.id, "Continue") is RunStatus.SUCCEEDED
         # Two orchestration rounds saw the rejection feedback — one below
         # the threshold, one after Continue — and chose the implementer each
-        # time. Delegates only saw the relayed briefs.
+        # time. Delegates only saw the relayed tasks.
         feedback = [
-            section for section in orchestrator.sent_feedback if section is not None
+            as_text(verdict) for verdict in orchestrator.sent_verdicts if verdict is not None
         ]
         assert len(feedback) == 2
         assert all(
             "Cover the report module's error behavior" in section
             for section in feedback
         )
-        assert [decision["role"] for decision in orchestrator.decisions] == [
+        assert [_route(message) for message in orchestrator.decisions] == [
             "tester",
             "implementer",
             "commit",
@@ -1805,11 +1819,10 @@ async def test_implementation_reviewer_escalation_continue_reuses_the_rejection_
             "implementer",
             "commit",
         ]
-        assert agent.sent_feedback == [None, None, None]
-        assert agent.sent_briefs == [
-            orchestrator.decisions[1]["brief"],
-            orchestrator.decisions[3]["brief"],
-            orchestrator.decisions[5]["brief"],
+        assert agent.sent_orders == [
+            orchestrator.decisions[1],
+            orchestrator.decisions[3],
+            orchestrator.decisions[5],
         ]
         _assert_reviewer_decision_events(await store.list_events(run.id))
 
@@ -1840,7 +1853,7 @@ async def test_implementation_reviewer_escalation_cancel_cancels_the_run(setting
     """
     settings.attempts = 1
     agent = FakeAgent(settings, ask=False)
-    implementation_reviewer = FakeImplementationReviewerAgent(settings, script=[{"approved": False}])
+    implementation_reviewer = FakeImplementationReviewerAgent(settings, script=[DEFAULT_REJECTION])
 
     async with _paused(
         settings, agent, implementation_reviewer=implementation_reviewer
@@ -1869,7 +1882,7 @@ async def test_verification_resume_implementation_reviewer_rejection_escalates_i
     settings.attempts = 1
     agent = FakeAgent(settings, ask=False)
     gate = FakeGate(settings, fail_times=1)  # fail once -> escalate
-    implementation_reviewer = FakeImplementationReviewerAgent(settings, script=[{"approved": False}])
+    implementation_reviewer = FakeImplementationReviewerAgent(settings, script=[DEFAULT_REJECTION])
 
     async with _started(
         settings,
@@ -1904,7 +1917,7 @@ async def test_one_rejection_below_the_threshold_never_asks(settings: Settings) 
     decision interrupt is ever created.
     """
     agent = FakeAgent(settings, ask=False)
-    implementation_reviewer = FakeImplementationReviewerAgent(settings, script=[{"approved": False}])
+    implementation_reviewer = FakeImplementationReviewerAgent(settings, script=[DEFAULT_REJECTION])
 
     async with _started(
         settings, agent, implementation_reviewer=implementation_reviewer
@@ -2347,7 +2360,7 @@ async def test_rebase_conflict_in_a_fix_round_resolves_before_checks(
 
     The move onto the latest base stops with conflicts inside the fix round;
     the raw conflict report goes only to the orchestrator, which relays a
-    brief to the implementer. The same implementer session resolves the marked
+    task to the implementer. The same implementer session resolves the marked
     files in its view, and the continued rebase must land before the checks
     judge anything. No human is asked anything on the way.
     """
@@ -2377,13 +2390,13 @@ async def test_rebase_conflict_in_a_fix_round_resolves_before_checks(
         "gate:prepush",
     ]
     # The conflict went through the orchestrator's session exactly once;
-    # the implementer got only the orchestrator's brief.
+    # the implementer got only the orchestrator's task.
     conflicts = [report for report in orchestrator.sent_conflicts if report]
     assert len(conflicts) == 1
     assert conflicts[0].conflicts == ["README.md"]
     assert conflicts[0].base_branch == "main"
     assert [report for report in agent.sent_conflicts if report] == []
-    assert agent.sent_briefs[-1] == orchestrator.decisions[-1]["brief"]
+    assert agent.sent_orders[-1] == orchestrator.decisions[-1]
     # The session was reattached for the conflict round, on top of the two
     # code rounds (initial + fix).
     assert agent.sent_runs == [run_id, run_id, run_id]
@@ -2582,7 +2595,7 @@ async def test_mixed_rebase_conflicts_go_to_both_delegates_in_sequence(
         decision for decision, conflict in zip(orchestrator.decisions, orchestrator.sent_conflicts, strict=False)
         if conflict is not None
     ]
-    assert [decision["role"] for decision in conflict_decisions] == ["tester", "implementer"]
+    assert [_route(message) for message in conflict_decisions] == ["tester", "implementer"]
     assert tester.sent_runs == [run_id, run_id]
     assert agent.sent_runs == [run_id, run_id]
     assert [report for report in tester.sent_conflicts if report] == []
@@ -2846,7 +2859,7 @@ async def test_implementation_reviewer_approval_gates_publication(settings: Sett
     """The implementation reviewer's approval is what publishes.
 
     Once both gates pass, the read-only implementation reviewer judges the run's diff
-    against the authoritative prompt — alone, with no brief or gate report
+    against the authoritative prompt — alone, with no task or gate report
     in its session — and its approval is what moves the run on to
     publication and the merge. Its round carries the full view: the
     fixture's own test file is in the context, tests included, exactly as
@@ -2876,9 +2889,9 @@ async def test_implementation_reviewer_approval_gates_publication(settings: Sett
         assert "merge" in order
 
         # The judged round carried the authoritative prompt, the run's diff,
-        # and the full view — no brief, gate report, or rejection feedback.
+        # and the full view — no task, gate report, or rejection feedback.
         assert implementation_reviewer.sent_tasks == ["Add a health check endpoint"]
-        assert implementation_reviewer.sent_briefs == [None]
+        assert implementation_reviewer.sent_messages == [{}]
         assert "factory_report.py" in (implementation_reviewer.sent_diffs[0] or "")
         assert "tests/test_greeting.py" in implementation_reviewer.sent_views[0]
         # The graph owns the implementation reviewer's session cleanup on success, like
@@ -2892,34 +2905,29 @@ async def test_an_implementer_rejection_routes_through_the_orchestrator(
     """A rejection addressed to the implementer re-enters via orchestrator.
 
     The implementation reviewer's sections go only to the orchestrator, which relays a
-    brief to the implementer: the tester gets no second round, the
-    implementer's session gets the brief (never the feedback sections), and
+    task to the implementer: the tester gets no second round, the
+    implementer's session gets the task (never the feedback sections), and
     the amended single commit is rebased and both gates re-run before the
     implementation reviewer judges again and approves. The rejection counted as one failed
     round on the gates' own counter.
     """
-    feedback = {
-        "tester": "none",
-        "implementer": "Cover the report module's error behavior in the change.",
-    }
+    feedback = {"implementer": "Cover the report module's error behavior in the change."}
 
     async with _rejected_once(settings, feedback) as (store, runner, run, roles):
-        orchestrator, tester, agent = roles
+        orchestrator, _tester, agent = roles
         events = await store.list_events(run.id)
         _assert_rejection_relayed_through_the_gates(_phase_order(events))
 
         # The rejection event names the sections; the orchestrator alone
-        # received them, and chose the implementer with its own brief.
+        # received them, and chose the implementer with its own task.
         rejected = _rejections(events)
-        assert rejected[0].data["feedback"]["implementer"] == (
-            "Cover the report module's error behavior in the change."
+        assert "Cover the report module's error behavior in the change." in (
+            rejected[0].data["feedback"]["implementer"]
         )
-        assert len([s for s in orchestrator.sent_feedback if s]) == 1
-        assert orchestrator.decisions[-2]["role"] == "implementer"
-        assert orchestrator.decisions[-1]["role"] == "commit"
-        assert tester.sent_feedback == [None]
-        assert agent.sent_feedback == [None, None]
-        assert agent.sent_briefs[-1] == orchestrator.decisions[-2]["brief"]
+        assert len([verdict for verdict in orchestrator.sent_verdicts if verdict]) == 1
+        assert _route(orchestrator.decisions[-2]) == "implementer"
+        assert _route(orchestrator.decisions[-1]) == "commit"
+        assert agent.sent_orders[-1] == orchestrator.decisions[-2]
 
         await _assert_approved_after_one_rejection(runner, run.id)
 
@@ -2968,12 +2976,12 @@ def _rejections(events) -> list:
 
 async def _assert_approved_after_one_rejection(runner: GraphRunner, run_id: str) -> None:
     # The rejection counted as one failed round; the approval spent the
-    # feedback and brief, and nothing after it failed a gate.
+    # feedback and task, and nothing after it failed a gate.
     values = await _state(runner, run_id)
     assert values["attempts"] == 1
     assert values["review_approved"] is True
-    assert values["review_feedback"] is None
-    assert values["brief"] is None
+    assert values["review_result"] is None
+    assert values["delegate_task"] is None
     assert values["delegate"] is None
     # The fix cycle's commit decision reset the delegate counters even
     # though the round counter kept its rejection: two implementer
@@ -2987,15 +2995,12 @@ async def test_a_tester_rejection_routes_through_the_orchestrator(
 ) -> None:
     """A rejection addressed to the tester runs tester → orchestrator → code.
 
-    The tester's section is actionable and the implementer's is `none`:
-    the orchestrator delegates to the tester with its own brief, then
-    delegates to the implementer with a fresh brief once the tests change.
+    Only the tester has to act:
+    the orchestrator delegates to the tester with its own task, then
+    delegates to the implementer with a fresh task once the tests change.
     The implementation reviewer's feedback never crosses into a delegate's session.
     """
-    feedback = {
-        "tester": "The tests must pin the summary's exact wording.",
-        "implementer": "none",
-    }
+    feedback = {"tester": "The tests must pin the summary's exact wording."}
 
     async with _rejected_once(settings, feedback) as (store, _runner, run, roles):
         orchestrator, tester, agent = roles
@@ -3007,15 +3012,13 @@ async def test_a_tester_rejection_routes_through_the_orchestrator(
             "orchestrator",
             "implementer",
         ]
-        assert [decision["role"] for decision in orchestrator.decisions[-3:]] == [
+        assert [_route(message) for message in orchestrator.decisions[-3:]] == [
             "tester",
             "implementer",
             "commit",
         ]
-        assert tester.sent_briefs[-1] == orchestrator.decisions[-3]["brief"]
-        assert agent.sent_briefs[-1] == orchestrator.decisions[-2]["brief"]
-        assert tester.sent_feedback == [None, None]
-        assert agent.sent_feedback == [None, None]
+        assert tester.sent_orders[-1] == orchestrator.decisions[-3]
+        assert agent.sent_orders[-1] == orchestrator.decisions[-2]
 
 
 async def test_an_unclear_rejection_asks_the_human_then_delegates(
@@ -3025,16 +3028,17 @@ async def test_an_unclear_rejection_asks_the_human_then_delegates(
 
     The orchestrator asks the human which delegate should answer the
     rejection; the answer returns to `orchestrator`, and the human's answer
-    never reaches the delegate — only the orchestrator's brief does.
+    never reaches the delegate — only the orchestrator's task does.
     """
     agent = FakeAgent(settings, ask=False)
 
     orchestrator = _QuestioningOrchestrator(
         settings,
-        lambda request: request.review_feedback and not request.answer,
+        lambda request: request.message_from(AgentRole.IMPLEMENTATION_REVIEWER)
+        and not request.answer,
         "Which agent should answer the rejection?",
     )
-    implementation_reviewer = FakeImplementationReviewerAgent(settings, script=[{"approved": False}])
+    implementation_reviewer = FakeImplementationReviewerAgent(settings, script=[DEFAULT_REJECTION])
     answer = "Have the implementer address it"
 
     async with _paused(
@@ -3049,11 +3053,10 @@ async def test_an_unclear_rejection_asks_the_human_then_delegates(
         assert (await _execute_next(store, runner)).resume is True
 
         await status_of(store, run.id, RunStatus.SUCCEEDED)
-        assert orchestrator.decisions[-2]["role"] == "implementer"
-        assert orchestrator.decisions[-1]["role"] == "commit"
+        assert _route(orchestrator.decisions[-2]) == "implementer"
+        assert _route(orchestrator.decisions[-1]) == "commit"
         assert agent.sent_answers == [None, None]
-        assert agent.sent_feedback == [None, None]
-        assert agent.sent_briefs[-1] == orchestrator.decisions[-2]["brief"]
+        assert agent.sent_orders[-1] == orchestrator.decisions[-2]
         order = _phase_order(await store.list_events(run.id))
         first = order.index("implementation_reviewer")
         assert order[first + 1 : first + 5] == [
@@ -3064,82 +3067,40 @@ async def test_an_unclear_rejection_asks_the_human_then_delegates(
         ]
 
 
-async def test_a_rejection_without_content_escalates_instead_of_failing(
-    settings: Settings,
+@pytest.mark.parametrize(
+    ("call", "problem"),
+    [
+        (rejection({}), "problems: a failed result needs a problem"),
+        (rejection({"planner": "Plan it."}), "problems[0].for: must be one of tester, implementer"),
+        (("send_result", {**DEFAULT_REJECTION[1], "status": "ok"}), "problems: an approval has none"),
+        (("send_result", {**approval()[1], "status": "skipped"}), "status: must be one of ok, failed"),
+    ],
+)
+async def test_a_contradicting_verdict_escalates_instead_of_failing(
+    settings: Settings, call: tuple[str, dict], problem: str
 ) -> None:
-    """A rejection that names nothing to change is never routed.
-
-    The rejection validates whole, like the orchestrator's decision: an
-    all-`none` rejection is a loop without content, and a missing section
-    is a feedback shape the relay cannot route. Both get one correction
-    round in the implementation reviewer's session, then escalate to the human rather than
-    failing the run or looping without content.
-    """
-    store = await new_store(settings)
-
-    # The all-`none` rejection: no agent is owed a round, so there is
-    # nothing to amend and nothing to re-run.
-    blank = _rejecting_reviewer(settings, {"tester": "none", "implementer": "none"})
-    async with _graph(
-        settings, store, FakeAgent(settings, ask=False), implementation_reviewer=blank
-    ) as runner:
-        run = await _start(store, runner)
-
-        await status_of(store, run.id, RunStatus.NEEDS_INPUT)
+    """It gets a second attempt in the reviewer's session, then the human decides."""
+    reviewer = FakeImplementationReviewerAgent(settings, script=[call] * 2)
+    async with _paused(
+        settings, FakeAgent(settings, ask=False), implementation_reviewer=reviewer
+    ) as (store, _runner, run):
         pending = await _escalation(store, run.id, "protocol_breach")
-        assert "at least one feedback section must be actionable" in (pending.body or "")
-        # The correction rides its own inbox section (ADR 0033), never the
-        # human's answer channel.
-        _assert_corrected_once(blank, "at least one feedback section must be actionable")
-        order = _phase_order(await store.list_events(run.id))
-        assert order[-1] == "escalation"
-
-    # The missing-section rejection: the feedback shape the relay
-    # cannot route escalates the same way, naming the section.
-    lopsided = _rejecting_reviewer(settings, {"implementer": "Fix the summary's wording."})
-    async with _graph(
-        settings, store, FakeAgent(settings, ask=False), implementation_reviewer=lopsided
-    ) as second_runner:
-        second = await store.create_run(RunCreate(task="Add a report"))
-        assert (await _execute_next(store, second_runner)).id == second.id
-
-        await status_of(store, second.id, RunStatus.NEEDS_INPUT)
-        pending_again = await _escalation(store, second.id, "protocol_breach")
-        assert "'tester' and an 'implementer' section" in (pending_again.body or "")
-        assert "none" in (pending_again.body or "")
-
-
-def _rejecting_reviewer(settings: Settings, feedback: dict):
-    """A reviewer whose two rounds (first and correction) reject identically."""
-    return FakeImplementationReviewerAgent(
-        settings, script=[{"approved": False, "feedback": feedback}] * 2
-    )
+        assert problem in (pending.body or "")
+        _assert_corrected_once(reviewer, problem)
 
 
 class _VerdictlessReviewer(FakeImplementationReviewerAgent):
-    """An implementation reviewer whose round ends without the protocol's verdict."""
+    """An implementation reviewer whose round ends without a verdict."""
 
     async def send(self, *, request, emit):  # noqa: ARG002
         inp = request.for_role(self.agent)
         self.sent_answers.append(inp.answer)
         self.sent_corrections.append(inp.correction)
-        return malformed_result(
-            {"agent": "implementation_reviewer"},
-            agent=AgentRole.IMPLEMENTATION_REVIEWER,
-            summary="I read the change.",
-        )
+        return AgentFailure(status="invalid", agent=self.agent, error="nothing was handed in")
 
 
-async def test_a_verdict_without_its_shape_escalates_instead_of_failing(
-    settings: Settings,
-) -> None:
-    """A done round without the protocol's verdict never fails the run.
-
-    The verdict is binary and shaped: a round that ends done but carries
-    no `approved` boolean is a result-protocol breach, corrected once in
-    the implementation reviewer's session and then handed to the human rather than
-    guessing what the implementation reviewer meant.
-    """
+async def test_a_missing_verdict_escalates_instead_of_failing(settings: Settings) -> None:
+    """It is asked for once more in the reviewer's session, and never guessed."""
     implementation_reviewer = _VerdictlessReviewer(settings)
     agent = FakeAgent(settings, ask=False)
 
@@ -3147,9 +3108,9 @@ async def test_a_verdict_without_its_shape_escalates_instead_of_failing(
         settings, agent, implementation_reviewer=implementation_reviewer
     ) as (store, _runner, run):
         pending = await _escalation(store, run.id, "protocol_breach")
-        assert "no usable verdict" in (pending.body or "")
+        assert "nothing was handed in" in (pending.body or "")
         # The correction rides its own inbox section, never the answer.
-        _assert_corrected_once(implementation_reviewer, "no usable verdict")
+        _assert_corrected_once(implementation_reviewer, "nothing was handed in")
 
 
 async def test_a_correction_round_repairs_a_breach_in_session(
@@ -3160,20 +3121,18 @@ async def test_a_correction_round_repairs_a_breach_in_session(
     The correction carries the exact contract violation into the
     orchestrator's next inbox, as its own section; the role keeps its
     session and its round's original input, and a valid decision on the
-    second send routes the run exactly as if the first line had been
-    well-formed. No escalation, nothing counted.
+    second send routes the run exactly as if the first had been
+    valid. No escalation, nothing counted.
     """
     class FlakyOrchestrator(FakeOrchestratorAgent):
-        """A relay whose first line is unshaped and whose second is valid."""
+        """A relay whose first message is invalid and whose second is valid."""
 
         async def send(
             self, *, request, emit
         ):
             result = await super().send(request=request, emit=emit)
             if len(self.sent_answers) == 1:
-                return malformed_result(
-                    {"role": "implementer"}, agent=self.agent, summary="Delegated the round"
-                )
+                return hand_in(self.agent, request, ("send_task", {"to": "implementer"}))
             return result
 
     orchestrator = FlakyOrchestrator(settings)
@@ -3188,7 +3147,7 @@ async def test_a_correction_round_repairs_a_breach_in_session(
         # context reached the correction round.
         assert await store.list_interrupts(run.id, InterruptStatus.PENDING) == []
         assert orchestrator.sent_answers[0] is None
-        assert "no usable delegate decision" in (orchestrator.sent_corrections[1] or "")
+        assert "goal: is missing" in (orchestrator.sent_corrections[1] or "")
         assert orchestrator.sent_corrections[0] is None
         assert orchestrator.sent_tasks[0] == orchestrator.sent_tasks[1]
         assert (await _state(runner, run.id)).get("protocol_breach") is None
@@ -3248,7 +3207,7 @@ def _assert_note_survived_correction(reviewer, note: str, rounds_before: int) ->
     # correction section of the same inbox — the human's guidance is
     # never replaced by the factory's.
     assert len(resumed_corrections) == 2
-    assert "no usable verdict" in (resumed_corrections[1] or "")
+    assert "nothing was handed in" in (resumed_corrections[1] or "")
     assert resumed_corrections[0] is None
     assert all(note not in (answer or "") for answer in reviewer.sent_answers[:rounds_before])
 
@@ -3282,7 +3241,7 @@ async def test_an_implementation_reviewer_question_returns_to_its_asker(settings
         values = await _state(runner, run.id)
         assert values["question_agent"] == "implementation_reviewer"
         assert values.get("attempts", 0) == 0
-        assert values.get("review_feedback") is None
+        assert values.get("review_result") is None
         assert values.get("delegate") is None
 
         await store.answer_interrupt(run.id, pending.id, answer)
@@ -3313,8 +3272,8 @@ async def test_the_implementation_reviewer_sees_what_the_human_answered_every_ag
     implementation_reviewer = FakeImplementationReviewerAgent(
         settings,
         script=[
-            {"question": "Is the version pin enough?"},
-            {"approved": False, "feedback": {"tester": "none", "implementer": "Pin it."}},
+            question_to_human("Is the version pin enough?"),
+            rejection({"implementer": "Pin it."}),
         ],
     )
 

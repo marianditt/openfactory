@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-25
+- Superseded in part by: ADR 0049 (agents hand in messages through tools)
 - Amends: ADR 0029 (orchestrator routing and brief relay), ADR 0031 (hub-and-spoke relay)
 
 ## Context

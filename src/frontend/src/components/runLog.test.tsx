@@ -48,16 +48,6 @@ function titleOf(entry: Entry): string {
   return entry.title;
 }
 
-function textsOf(entry: Entry): string[] {
-  const texts = [entry.title];
-  for (const detail of entry.details) texts.push(detail.content);
-  return texts;
-}
-
-function shown(entries: Entry[]): string {
-  return entries.flatMap(textsOf).join("\n");
-}
-
 function titles(events: RunEvent[]): string[] {
   return build(events).map(titleOf);
 }
@@ -157,42 +147,6 @@ function agentOutputTests() {
     const entries = build([said("First answer"), said("Second answer")]);
     expect(entries.map((e) => e.kind)).toEqual(["message", "message"]);
   });
-
-  it("drops a message that is only a result line", () => {
-    expect(build([said('OPENFACTORY_RESULT: {"status":"done"}')])).toEqual([]);
-  });
-
-}
-
-function resultPayloadTests() {
-  it("drops a message that is only a valid payload", () => {
-    const payload = 'OPENFACTORY_RESULT: {"status":"done","summary":"Raised x"}';
-    expect(build([said(payload)])).toEqual([]);
-  });
-
-  it("drops a message that is only a fenced payload", () => {
-    expect(build([said('```json\nOPENFACTORY_RESULT: {"status":"done"}\n```')])).toEqual([]);
-  });
-
-  it("shows a message that starts with the result prefix but is no payload", () => {
-    const text = "OPENFACTORY_RESULT: is the line every answer ends with";
-    const entries = build([said(text)]);
-    expect(entries).toHaveLength(1);
-    expect(shown(entries)).toContain(text);
-  });
-
-  it("shows the prose around a payload once, without the payload", () => {
-    const text = shown(
-      build([
-        said('Before the verdict\nOPENFACTORY_RESULT: {"status":"done"}\nAfter the verdict'),
-      ]),
-    );
-    expect(text.split("Before the verdict")).toHaveLength(2);
-    expect(text.split("After the verdict")).toHaveLength(2);
-    expect(text).not.toContain("OPENFACTORY_RESULT");
-    expect(text).not.toContain('"status"');
-  });
-
 }
 
 function runCreationTests() {
@@ -467,7 +421,6 @@ function logEntrySuite() {
   phaseEntryTests();
   checkEntryTests();
   agentOutputTests();
-  resultPayloadTests();
   runCreationTests();
   statusTitleTests();
 }

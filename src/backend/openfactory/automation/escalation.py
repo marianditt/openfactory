@@ -4,7 +4,7 @@ Its interrupt names its `origin` — the failing gate's stage label, the
 implementation reviewer, the rebase conflicts, the relay that kept delegating
 without committing, the orchestrator that tried to commit past an unresolved
 conflict, a delegate whose real file changes crossed its role view, or a role
-whose decision could not satisfy its closed result protocol — carrying that
+that handed in nothing valid — carrying that
 loop's failure feedback. That is deliberately nothing like a clarify's routing:
 an escalation parks the whole run on one decision, never one role's session.
 The answer is one of the listed choices (buttons in the cockpit; the respond
@@ -59,9 +59,12 @@ class EscalationCase:
     overrides: dict = field(default_factory=dict)
 
 
-def escalation_case(state: RunState, bound: int) -> EscalationCase:
-    """Why the run is parked; `bound` is the configured attempt limit."""
-    return _broken_rule_case(state) or _loop_case(state, bound)
+def escalation_case(state: RunState, bound: int, verdict: str) -> EscalationCase:
+    """Why the run is parked; `bound` is the configured attempt limit.
+
+    `verdict` is what the implementation reviewer's rejection says, if there is one.
+    """
+    return _broken_rule_case(state) or _loop_case(state, bound, verdict)
 
 
 def escalation_payload(state: RunState, case: EscalationCase) -> dict:
@@ -152,7 +155,7 @@ def _broken_rule_case(state: RunState) -> EscalationCase | None:
     return None
 
 
-def _loop_case(state: RunState, bound: int) -> EscalationCase:
+def _loop_case(state: RunState, bound: int, verdict: str) -> EscalationCase:
     """A failure loop reached its bound, or the checks could not run."""
     relay = _relay_case(state, bound)
     if relay is not None:
@@ -161,7 +164,7 @@ def _loop_case(state: RunState, bound: int) -> EscalationCase:
     if state.get("checks_unavailable"):
         assert report is not None
         return _unavailable_case(report, _last_output(state, report))
-    return _judged_case(state, report)
+    return _judged_case(state, report, verdict)
 
 
 def _failed_round(state: RunState) -> GateRound | None:
@@ -179,7 +182,7 @@ def _relay_case(state: RunState, bound: int) -> EscalationCase | None:
     """A loop with no gate or review behind it: conflicts, or endless delegating."""
     if state.get("check_stage") or state.get("check_report"):
         return None
-    if state.get("review_feedback") is not None:
+    if state.get("review_result") is not None:
         return None
     conflict = state.get("conflict_report")
     if conflict is not None:
@@ -191,32 +194,30 @@ def _relay_case(state: RunState, bound: int) -> EscalationCase | None:
     return None
 
 
-def _judged_case(state: RunState, report: GateRound | None) -> EscalationCase:
+def _judged_case(state: RunState, report: GateRound | None, verdict: str) -> EscalationCase:
     """The gate or the implementation reviewer that keeps failing."""
     stage = state.get("check_stage")
-    feedback = state.get("review_feedback")
     attempts = state.get("attempts") or 0
-    if stage or report or feedback is None:
+    if stage or report or not verdict:
         return _gate_case(stage or PRECOMMIT, report, attempts)
-    return _rejection_case(feedback.render(), attempts)
+    return _rejection_case(verdict, attempts)
 
 
 def _breach_case(breach: ProtocolBreach) -> EscalationCase:
-    # The role could not produce a decision from its closed option set even
-    # after one correction in its own session. No decision is guessed and the
-    # run never fails.
+    # The agent handed in nothing valid, not even with its second attempt.
+    # Nothing is guessed and the run never fails.
     role = AgentRole(breach.role).label
     detail = breach.detail[:REPORT_IN_EVENT]
     return EscalationCase(
         origin=EscalationOrigin.PROTOCOL_BREACH,
-        title=f"The {role} could not make a valid decision",
+        title=f"The {role} handed in nothing valid",
         question=(
-            f"The {role} returned an unusable result even after one "
-            "correction round. No decision was guessed and no round was "
+            f"The {role} handed in nothing valid, not even when it was asked "
+            "again. Nothing was guessed and no round was "
             f"counted. Continue with the {role}, or cancel the run?\n\n"
             f"{detail}"
         ),
-        cancel_detail=f"the {role} could not satisfy the result protocol:\n{detail}",
+        cancel_detail=f"the {role} handed in nothing valid:\n{detail}",
     )
 
 

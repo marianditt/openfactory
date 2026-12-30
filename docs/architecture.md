@@ -174,21 +174,20 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
 5. `orchestrator` — the read-only **orchestrator** is the hub every round flows
    through: it receives the task or issue, failed gate reports, implementation reviewer feedback,
    rebase-conflict reports, and — after every delegate round — that delegate's
-   report-back (its role, the summary the agent authored, and its changed paths
-   as the factory derived them from the workspace's before/after diff), beside a
+   result (with its changed paths as the factory derived them from the
+   workspace's before/after diff), beside a
    repository listing recomputed from the live workspace each round, so it sees
    the code base as it stands, including the tester's and the implementer's
-   changes. It returns a validated `DelegateDecision` naming one of three
-   routings: a delegate round for `tester` or `implementer` (with a non-empty
-   brief that is that role's whole round-specific input), or `commit` — the
-   relay's completion signal, carrying the structured `CommitDecision` (commit
-   message, `patch`/`minor`/`major` version impact, merge-request title and
-   description) that the automation, never an agent, applies. The orchestrator
+   changes. It hands in one [message](messages.md): a `task` for the `tester` or the
+   `implementer`, which is that role's whole round-specific input, or a `commit` — the
+   relay's completion signal, with the commit
+   message, the `patch`/`minor`/`major` version impact, and the pull request's title and
+   description that the automation, never an agent, applies. The orchestrator
    routes and relays only — apart from the interface between the delegates (ADR 0045), it never
    authors architecture, acceptance criteria,
-   code, or tests. An unshaped decision gets one correction round in that role's
-   own session, then escalates to the human rather than failing the run — no
-   decision is ever guessed from a malformed line. A brief may name
+   code, or tests. An agent that hands in nothing valid gets a second attempt in its
+   own session, then the run escalates to the human rather than failing — nothing
+   is ever guessed (ADR 0049). A task may name
    relevant paths (including test or source paths) as pointers; only file
    content is gated by role views, not path mentions. A `commit` decision while
    a rebase conflict is unresolved is never executed: the round is uncounted and
@@ -197,7 +196,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    first, then to the implementer, on TDD order; when both delegates' work is
    complete, the orchestrator commits it. Raw reports and delegate results
    reach only the orchestrator, the human's decision, and the event stream.
-6. `tester` — the **tester** writes, from the orchestrator's brief alone and before any
+6. `tester` — the **tester** writes, from the orchestrator's task alone and before any
    implementation exists, the tests that would falsify a buggy implementation of it: it
    creates, updates, and deletes test files at the paths the manifest declares as tests, and
    the tests' tool file `mise.test.toml`. Its listing carries only those paths, the names of the
@@ -209,23 +208,22 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    is guarded the same way, so a rogue write before
    the question cannot slip through. The tests ride the run's single commit like any
    other workspace change, and every completed round reports back to `orchestrator`:
-   its summary — the context the hub and any follow-up round need — beside the
-   derived changed paths. A conflict-resolution round is the one exception to the
+   its result, with the derived changed paths. A conflict-resolution round is the one exception to the
    return: it ends by continuing the stopped rebase directly (the automation stages
    the resolutions), so no commit can bypass an unresolved conflict.
-7. `implementer` — the **implementer** codes from its own relayed brief, behind the information
+7. `implementer` — the **implementer** codes from its own task, behind the information
    barrier: every declared test path and `mise.test.toml` are outside its view — excluded from its
    listing and absent from its container (see the security model) — and it never learns the check
-   commands. It owns the project's tool file, `mise.toml`. Its prompt carries
-   only the brief; the orchestrator's and tester's conversations never cross roles with it.
+   commands. It owns the project's tool file, `mise.toml`. It gets
+   only the task; the orchestrator's and tester's conversations never cross roles with it.
    Its changed files are derived from the same before/after diff — never reported — and a
    derived change at a declared test path (outside its view) escalates to the human at
    once, uncounted, the mirror of the tester's guard. Like the tester, every completed round returns to
-   `orchestrator` with its summary and the derived changed paths — the implementer never
+   `orchestrator` with its result — the implementer never
    commits its own work; the orchestrator decides when the relay's work is complete.
 8. Any relay agent may ask **at most one question per round**. The tester and the implementer ask
    the orchestrator: the question stays open in its inbox, through everything else that happens,
-   until the asker has its next brief, and no commit is accepted before that (ADR 0045). The
+   until the asker has its next task, and no commit is accepted before that (ADR 0045). The
    orchestrator and the implementation reviewer ask the human. For them the `clarify` node calls LangGraph `interrupt()` with `kind: clarify`, the
    question, `agent` (who asked), and `return_to` (the asking role's node); the run becomes
    `needs_input` and the interrupt is stored/emitted. The worker stops.
@@ -243,7 +241,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
 11. `rebase` moves that commit onto the latest selected base before either gate.
     If conflicts occur, the stopped rebase is left in place and the raw `ConflictReport` goes
     to `orchestrator`, which delegates resolution to the tester, the implementer, or both in
-    sequence and writes each delegate's brief — a `commit` decision is not an option while
+    sequence and writes each delegate's task — a `commit` decision is not an option while
     the conflict is unresolved: the skill and the conflict round's prompt say so, and a
     decision that ignores it escalates to the human instead of executing. The human is asked
     through a role-tagged
@@ -265,7 +263,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       without progress increments the shared `attempts` counter (since the run began or the human
       last chose Continue). A failing
       report loops back to `orchestrator` alone, which reads it and delegates the next round
-      with a fresh brief. The complete output is kept as files that only the orchestrator's view
+      with a fresh task. The complete output is kept as files that only the orchestrator's view
       contains; the human finds the same files on the run's reports page.
     - When the shared `attempts` counter reaches `OPENFACTORY_ATTEMPTS` (default 5), an
       `escalation` node — a real phase with its own events — raises an interrupt carrying the loop's `origin` —
@@ -283,10 +281,10 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       with nothing counted. A delegate's derived file changes outside its role view (source
       content from the tester, test content from the implementer) are never accepted either:
       the first such violation escalates at once with origin `view_violation`, with nothing
-      counted. A structured role whose decision still fails its closed contract after one
-      in-session correction escalates at once with origin `protocol_breach`, also uncounted.
+      counted. An agent that hands in nothing valid at its second attempt
+      either escalates at once with origin `protocol_breach`, also uncounted.
       Continue behaves as if the human were not in the loop: every counter resets and the run
-      re-enters `orchestrator` with the same report or the implementation reviewer's own sections,
+      re-enters `orchestrator` with the same report or the implementation reviewer's own problems,
       then the amended commit moves through rebase → checks → quality → tests → implementation_reviewer again. The
       surgical exception is a violation Continue (`conflict_ignored`, `view_violation`, or
       `protocol_breach`) — only the violation flag clears, the counters keep their counts, and
@@ -308,17 +306,14 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
     it — and everything the human answered in the run, whichever agent asked: an answer
     outranks the prompt (ADR 0040). Its listing
     is the full view, recomputed at review time, so it sees the whole workspace with all
-    changes; no brief, gate report, or delegate report crosses into its session. The verdict
+    changes; no task, gate report, or delegate result crosses into its session. The verdict
     is binary. Approval publishes — the implementation reviewer is a quality gate for the
     human PR review, not a publish alternative — and providers without pull requests end at `done` with the
-    approved work as the run's whole deliverable. A rejection carries structured feedback with
-    one actionable section per delegate — `tester`, `implementer`, with the explicit `none`
-    where a delegate has nothing to address; an all-`none` rejection, or a verdict without its
-    shape, is corrected once in the implementation reviewer's own session and then escalates to the human
-    instead of looping without content. Every rejection re-enters
-    `orchestrator`, which reads the sections and delegates accordingly; the rounds amend the
+    approved work as the run's whole deliverable. A rejection lists its
+    problems, each for the `tester` or the `implementer`. Every rejection re-enters
+    `orchestrator`, which reads them and delegates accordingly; the rounds amend the
     single commit, rebase, and re-run both gates before the implementation reviewer judges again, and the
-    feedback is spent once the relay completes at `implementer`. A rejection counts as one attempt
+    rejection is spent once the relay completes at `implementer`. A rejection counts as one attempt
     on the same counter as the gates: below the bound `orchestrator` re-delegates at once;
     at the bound the run escalates, and the human's Continue re-enters `orchestrator`.
 14. For pull-request providers, `publish` pushes the branch and opens a PR. The backend owns the
@@ -360,20 +355,20 @@ graph and a different agent. The task is a feature idea, not a coding assignment
    blocking — anywhere a plan would otherwise rest on an implicit assumption. Answers return
    into the same planner session, so the interview accumulates context.
 2. When the planner has nothing material left to ask, it proposes a **plan: a titled
-   goal, a brief numbered outline, and one item per step** (validated before use: only a
-   whole shaped proposal survives). The skill also sets the balance: few simple items are
-   the ideal — merge work that belongs together, split only when an item would be too
+   goal, a brief numbered outline, and one task per step**, checked before anyone sees it. The
+   plan reviewer judges it first. The skill also sets the balance: few simple tasks are
+   the ideal — merge work that belongs together, split only when a task would be too
    complex for one implementer run.
 3. A button-only `plan_confirm` interrupt shows the proposed plan:
    `File the issues` / `Keep refining` (per ADR 0019, nothing destructive; prose is refused
    by the respond API). Refusing asks for revision feedback (free text) and re-enters the
    interview, so the loop closes only when the agent is satisfied *and* the human confirms.
 4. On confirmation, the `file` node files the plan through the configured **issue
-   tracker** (`OPENFACTORY_ISSUE_TRACKER`; GitHub is built in): one issue per item,
+   tracker** (`OPENFACTORY_ISSUE_TRACKER`; GitHub is built in): one issue per task,
    each labeled with a GitHub-safe label derived from the plan's goal title — truncated
    with a stable hash when needed, so the label identifies the plan's issues as one group
    without exceeding GitHub's 50-character limit — with the plan outline as the issue's
-   introduction, the item's contribution as its in-scope section, and every other step
+   introduction, the task's context and requirements as its scope, and every other step
    fenced out as the plan's
    other issues' work. Filing runs strictly after the interrupt, so a resume can never
    file twice. Each issue emits an `issue.created` event; the run's `issue_links`
@@ -481,7 +476,7 @@ choice does, is saved on the interrupt, and is shown in the run's log. Where it 
 
 | Decision | The remark |
 | --- | --- |
-| `escalation`, `blocked`: go on | waits for the next orchestrator, planner, or reviewer round, also when the gates run first. The tester and the implementer get it only through the orchestrator's brief. The implementation reviewer reads all of them |
+| `escalation`, `blocked`: go on | waits for the next orchestrator, planner, or reviewer round, also when the gates run first. The tester and the implementer get it only through the orchestrator's task. The implementation reviewer reads all of them |
 | `plan_confirm`: File the issues | is added to every filed issue, as the section **Remark** |
 | `plan_confirm`: Keep refining | is the feedback for the planner, so nothing more is asked |
 | `pr_review` | is posted as a comment on the pull request before it is merged or closed. If GitHub refuses the comment, the log says so and the decision still counts |
@@ -628,7 +623,7 @@ workspace/commit/diff path is the same.
 ## 9. How agents run
 
 One container per round runs the provider's program with a constant prompt, the role's view, and
-the role's rules. Skills, dossier, result protocol, conversations, and the checks gate:
+the role's rules. Skills, dossier, handing in messages, conversations, and the checks gate:
 [`agents.md`](agents.md).
 
 ## 10. AI accounts and fallbacks
@@ -643,7 +638,7 @@ Accounts, quality levels, model lists, and what happens at a usage limit:
 - **AI accounts** — add an adapter in `harnesses/`. See
   [`ai-accounts.md`](ai-accounts.md#add-an-account-type).
 - **Agents and skills** — factory-owned, not operator-editable. They are constants in
-  `agents/skills.py`; a new role joins the same contracts (view, conversation, result protocol).
+  `agents/skills.py`; a new role joins the same contracts (view, conversation, message tools).
 - **Generated project state** — `openfactory up` initializes and writes everything under
   the state directory: `openfactory.yaml` (`apiVersion: openfactory/v1`, non-secret choices),
   `.env` (secrets, mode `0600`), the rendered `compose.yaml`,

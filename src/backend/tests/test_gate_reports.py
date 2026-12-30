@@ -102,13 +102,13 @@ def test_later_rounds_still_name_the_latest_failed_gate(tmp_path: Path) -> None:
 
 def test_only_the_orchestrators_view_holds_the_files(tmp_path: Path) -> None:
     saved = gate_reports.save_round(tmp_path, "tests", [(_failed(), "x")])
-    request = AgentSend(task="Add it", brief="Do it.", workspace=tmp_path)
+    request = AgentSend(task="Add it", workspace=tmp_path)
     for role in ("orchestrator", "tester", "implementer", "implementation_reviewer"):
         view = tmp_path / f"view-{role}"
         view.mkdir()
         (view / ".openfactory").mkdir()
         dossier.prepare_round(tmp_path, role, request)
-        dossier.publish_round(tmp_path, role, view)
+        dossier.publish_round(tmp_path, role, view, {})
         found = [path.name for path in view.rglob("*.log")]
         assert found == ([saved.steps[0].output] if role == "orchestrator" else [])
 

@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-25
+- Superseded in part by: ADR 0049 (agents hand in messages through tools)
 - Amended by: ADR 0040 (the implementation reviewer sees the human's answers)
 - Amends: ADR 0028 (per-agent views, sessions, and clarify routing), ADR 0031 (hub-and-spoke relay), ADR 0032 (closed decision protocol and correction round)
 
