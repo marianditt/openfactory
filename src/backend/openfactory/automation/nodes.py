@@ -7,15 +7,27 @@ from pathlib import Path
 
 from langgraph.errors import GraphInterrupt
 
-from ..agents.base import AgentFailure, AgentResult, AgentRunner, AgentSend, Blocked
+from ..agents.base import (
+    AgentFailure,
+    AgentResult,
+    AgentRunner,
+    AgentSend,
+    Blocked,
+    Violation,
+    refused,
+)
 from ..config import Settings
 from ..connectors.repos import RepoProvider
-from ..factory_results import factory_result, reference
-from ..messages import InvalidMessage, Message
-from ..models import ProtocolBreach
+from ..factory_results import factory_result, reference, violation_result
+from ..messages import Change, Message
+from ..models import BrokenRule
 from ..steps import StepFolders
 from ..store import Store
+from ..views import inventory, inventory_changes
 from .state import RunState
+
+# The rules that a message breaks in the state the run is in.
+Judge = Callable[[Message], list[Violation]]
 
 
 class RunCancelled(Exception):
@@ -48,7 +60,7 @@ def guarded(store: Store, name: str, fn):
             store.steps.put(run_id, factory_result(step, "unavailable", reason))
             raise
         # Such a round did not get through; it is repeated in a later step.
-        repeated = updates.get("blocked") or updates.get("protocol_breach")
+        repeated = updates.get("blocked") or updates.get("broken_rule")
         store.steps.end(run_id, "failed" if repeated else "done")
         return updates
 
@@ -62,13 +74,13 @@ async def send_round(
     *,
     steps: StepFolders,
     request: AgentSend,
-    judge: Callable[[Message], None] | None = None,
+    judge: Judge | None = None,
 ) -> AgentResult:
-    """One round of an agent, with a second attempt when its message is not valid.
+    """One round of an agent, with a second attempt when it broke a rule.
 
     The agent keeps its conversation, so it can correct itself without losing
-    anything. `judge` raises `InvalidMessage` for a message that is not valid
-    now. An `invalid` failure means that the second attempt was not either.
+    anything. `judge` names the rules that a message breaks in the state the
+    run is in. An `invalid` failure means that the second attempt broke one, too.
     """
     run_id = request.run_id
     steps.receive(run_id, request.for_role(runner.agent).files)
@@ -78,7 +90,7 @@ async def send_round(
         return result
     await emit(
         "log",
-        f"The {result.agent.label} handed in nothing valid; asking once more",
+        f"The {result.agent.label} broke a rule; asking once more",
         {"stream": "system", "phase": str(result.agent), "reason": result.error},
     )
     # The correction is a section of its own in the next inbox, never in the
@@ -91,15 +103,32 @@ async def _judged(runner: AgentRunner, emit, steps, request: AgentSend, judge) -
     result = await runner.send(request=request, emit=emit)
     if isinstance(result, AgentFailure) or judge is None:
         return result
-    try:
-        judge(result)
-    except InvalidMessage as exc:
+    if violations := judge(result):
         steps.end_attempt(request.run_id, "invalid_result")
-        return AgentFailure(status="invalid", agent=runner.agent, error="\n".join(exc.errors))
+        return refused(runner.agent, violations)
     return result
 
 
-def failed_round(failure: AgentFailure, baseline: dict[str, str] | None = None) -> RunState:
+def derived_changes(workspace: Path, before: dict[str, str]) -> list[Change]:
+    """What a round changed; the agent never reports it itself."""
+    after = inventory(workspace)
+    return [
+        Change(
+            path=path,
+            change="added" if path not in before
+            else "deleted" if path not in after
+            else "modified",
+        )
+        for path in inventory_changes(before, after)
+    ]
+
+
+def failed_round(
+    steps: StepFolders,
+    state: RunState,
+    failure: AgentFailure,
+    baseline: dict[str, str] | None = None,
+) -> RunState:
     """End the run, or hand the round to the human when only they can go on.
 
     The round's input stays in state, so continuing repeats the round as it
@@ -109,11 +138,17 @@ def failed_round(failure: AgentFailure, baseline: dict[str, str] | None = None) 
     if failure.status == "error":
         raise RuntimeError(failure.error)
     if failure.status == "invalid":
-        breach = ProtocolBreach(role=str(failure.agent), detail=failure.error)
+        run_id = state["run_id"]
+        changes = derived_changes(Path(state["workspace"]), baseline) if baseline else []
+        result = violation_result(steps.number(run_id), failure, changes)
         return {
             "question": None,
             "question_agent": None,
-            "protocol_breach": breach,
+            "broken_rule": BrokenRule(
+                role=str(failure.agent),
+                result=steps.put(run_id, result),
+                back_to=failure.agent.phase,
+            ),
             "round_baseline": baseline,
         }
     return {

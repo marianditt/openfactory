@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 
 from ..config import Settings
 from ..mentions import DELEGATES, mentioned
-from ..messages import Answer, Message, Question, Result, Task
+from ..messages import Answer, InvalidMessage, Message, Question, Result, Task
 from ..models import AgentRole, CheckSpec
 from ..steps import with_named_files
 
@@ -100,7 +100,7 @@ class AgentSend(BaseModel):
         found = [item for item in self.received.values() if item.from_ in senders]
         return max(found, key=lambda item: item.step, default=None)
 
-    def result_from(self, sender: AgentRole) -> Result | None:
+    def result_from(self, sender: str) -> Result | None:
         """The newest result of this agent; a question it asked is none."""
         found = [
             item
@@ -161,11 +161,19 @@ class AgentSend(BaseModel):
         return self.model_copy(update=update)
 
 
+class Violation(BaseModel):
+    """A rule that an agent broke, and what it has to do instead."""
+
+    message: str
+    rule: Literal["outside_view", "invalid_result", "commit_during_conflict"] = "invalid_result"
+    file: str | None = None
+
+
 class AgentFailure(BaseModel):
     """One round without a usable message.
 
     `error`: it failed. `blocked`: no account can run it now. `invalid`: the
-    agent handed in nothing, or nothing valid.
+    agent broke a rule, such as handing in nothing valid.
     """
 
     status: Literal["error", "blocked", "invalid"] = "error"
@@ -173,6 +181,20 @@ class AgentFailure(BaseModel):
     error: str = Field(min_length=1, max_length=20_000)
     # When a blocked round can go on, if that only takes time.
     retry_at: datetime | None = None
+    # What makes a round invalid.
+    violations: list[Violation] = Field(default_factory=list)
+
+
+def refused(agent: AgentRole, violations: list[Violation]) -> AgentFailure:
+    """A round that broke these rules, however good the rest of it is."""
+    error = "\n".join(violation.message for violation in violations)
+    return AgentFailure(
+        status="invalid", agent=agent, error=error[:20_000], violations=violations
+    )
+
+
+def not_valid(agent: AgentRole, exc: InvalidMessage) -> AgentFailure:
+    return refused(agent, [Violation(message=error) for error in exc.errors])
 
 
 # What an agent handed in, or why there is nothing.

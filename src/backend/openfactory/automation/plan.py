@@ -56,7 +56,7 @@ from ..models import (
 from ..plan_issues import issue_body
 from ..steps import ORDER
 from ..store import Store
-from .escalation import EscalationCase, breach_case, escalation_payload
+from .escalation import EscalationCase, broken_rule_case, escalation_payload
 from .human import Asking, ask, decide, hear, heard, wait_until_unblocked, waits
 from .nodes import (
     failed_round,
@@ -113,11 +113,8 @@ def _described(plan: Plan) -> str:
     return "\n".join(lines)
 
 
-def _escalation_case(state: RunState, verdict: Result | None) -> EscalationCase:
-    """What the human decides about; `verdict` is the plan reviewer's rejection."""
-    breach = state.get("protocol_breach")
-    if breach is not None:
-        return breach_case(breach)
+def _rejections_case(state: RunState, verdict: Result | None) -> EscalationCase:
+    """The plan reviewer's rejections, the last of which is `verdict`, reached the bound."""
     rejections = state.get("plan_rejections") or 0
     detail = as_text(verdict)[:_DETAIL_IN_QUESTION] if verdict else ""
     return EscalationCase(
@@ -233,7 +230,7 @@ class _PlanNodes:
             ),
         )
         if isinstance(result, AgentFailure):
-            return {"blocked": None, **failed_round(result)}
+            return {"blocked": None, **failed_round(self.store.steps, state, result)}
         file = self.store.steps.put(run_id, result)
         # The answer and the verdict were consumed by this round; the
         # session keeps every earlier question and answer in context.
@@ -311,7 +308,7 @@ class _PlanNodes:
             "question_agent": None,
         }
         if isinstance(result, AgentFailure):
-            updates = failed_round(result)
+            updates = failed_round(self.store.steps, state, result)
             return updates if updates.get("blocked") else {**spent, **updates}
         file = self.store.steps.put(run_id, result)
         if isinstance(result, Question):
@@ -374,18 +371,17 @@ class _PlanNodes:
         """The plan reviewer's verdict stayed unusable, or its rejections
         reached the bound: the human decides."""
         run_id = state["run_id"]
-        breach = state.get("protocol_breach")
-        case = _escalation_case(state, self._message(state, "plan_review"))
-        if verdict := state.get("plan_review"):
-            self.store.steps.receive(run_id, [verdict])
+        broken = state.get("broken_rule")
+        about = broken.result if broken else state.get("plan_review")
+        found = self.store.steps.message(run_id, about) if about else None
+        case = broken_rule_case(broken, found) if broken else _rejections_case(state, found)
+        self.store.steps.receive(run_id, [about] if about else [])
         payload = {**escalation_payload(case), "agents": PLAN_AGENTS}
         file, answer = await decide(self.store, self.emit, run_id, case, payload)
-        if breach is not None:
+        if broken:
             return {
-                "protocol_breach": None,
-                "escalation_return": (
-                    "plan_reviewer" if breach.role == AgentRole.PLAN_REVIEWER else "interview"
-                ),
+                "broken_rule": None,
+                "escalation_return": broken.back_to,
                 **heard(state, file, answer),
             }
         # Continue buys a full cycle; the feedback stays for the planner.
@@ -514,14 +510,14 @@ class _PlanNodes:
 
     @staticmethod
     def after_interview(state: RunState) -> str:
-        if state.get("protocol_breach"):
+        if state.get("broken_rule"):
             return "escalation"
         return "ask" if waits(state) else "plan_reviewer"
 
     def after_review(self, state: RunState) -> str:
         if waits(state):
             return "ask"
-        if state.get("protocol_breach"):
+        if state.get("broken_rule"):
             return "escalation"
         if state.get("review_approved"):
             return "interview" if self._unheard(state["run_id"]) else "confirm"

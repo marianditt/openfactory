@@ -333,6 +333,13 @@ _START_FRAMING = (
 )
 
 
+_VIOLATION_FRAMING = (
+    "From: the factory. A delegate changed files outside its view, also in its second "
+    "attempt, as the result says. Those changes were not kept; its other changes were. Send it a "
+    "task it can do inside its view, or give that part to the other delegate."
+)
+
+
 def _orchestrator_framing(request: AgentSend) -> str:
     """What the round is about: a conflict before anything else, then the newest result."""
     result = request.newest_result
@@ -343,6 +350,8 @@ def _orchestrator_framing(request: AgentSend) -> str:
     if result.from_ != "factory":
         return _START_FRAMING
     kinds = {problem.kind for problem in result.problems}
+    if "violation" in kinds:
+        return _VIOLATION_FRAMING
     if "quality" in kinds:
         return _QUALITY_FRAMING
     stopped = "conflict" in kinds or any(item.name == "rebase" for item in result.commands)

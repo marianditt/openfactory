@@ -158,44 +158,20 @@ class EscalationOrigin(StrEnum):
     # per-role round bound (the same `OPENFACTORY_ATTEMPTS` threshold)
     # without a commit decision.
     DELEGATES = "delegates"
-    # The orchestrator chose commit while a rebase conflict was still
-    # unresolved. Committing past a conflict is never executed: the first
-    # such violation escalates at once, with nothing counted.
-    CONFLICT_IGNORED = "conflict_ignored"
-    # A delegate's real file changes crossed its role view: test content
-    # from the implementer or source content from the tester. The changes
-    # are never accepted: the first violation escalates at once, with
-    # nothing counted.
-    VIEW_VIOLATION = "view_violation"
-    # A role could not produce a decision that satisfies its closed option
-    # set even after one in-session correction. No degraded decision is
-    # ever substituted and the run never fails: the human decides.
-    PROTOCOL_BREACH = "protocol_breach"
+    # An agent broke a rule, also in its second attempt: it handed in nothing
+    # valid, changed a file outside its view, or committed past a conflict.
+    # Nothing is counted, nothing is guessed, and the run never fails.
+    VIOLATION = "violation"
 
 
-class ProtocolBreach(BaseModel):
-    """One role's unusable decision after its in-session correction round.
-
-    The factory never guesses a decision from a malformed line and never
-    fails the run over one: this small record carries the role's contract
-    violation into the escalation, where the human decides what to do.
-    """
+class BrokenRule(BaseModel):
+    """An agent that broke a rule twice, for the human to decide about."""
 
     role: str
-    detail: str
-
-
-class ViewViolation(BaseModel):
-    """One delegate's derived changes outside its role view.
-
-    The graph derives the changes from the workspace diff — the agent never
-    reports them — and carries this small record into the escalation, where
-    the human judges what to do next.
-    """
-
-    role: str
-    offenders: list[str]
-    bounds: list[str]
+    # The file of the factory's result, which names every rule.
+    result: str
+    # The step with which the run goes on when the human continues it.
+    back_to: str
 
 
 class RunCreate(BaseModel):

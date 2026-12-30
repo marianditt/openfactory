@@ -18,7 +18,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal
 
 from ..accounts import Accounts, Reading, gather, storage, write_config
 from ..config import Settings
@@ -53,7 +52,16 @@ from ..views import (
     workspace_scope,
 )
 from . import dossier
-from .base import AgentFailure, AgentResult, AgentRole, AgentSend, EmitFn
+from .base import (
+    AgentFailure,
+    AgentResult,
+    AgentRole,
+    AgentSend,
+    EmitFn,
+    Violation,
+    not_valid,
+    refused,
+)
 from .sessions import Session, Sessions, close_run
 from .tools import MESSAGE_TOOLS, complete
 
@@ -368,10 +376,23 @@ class SandboxedAgent:
         memory = dossier.collect_memory(request.workspace, str(self.agent), view.view)
         self.store.steps.remember(request.run_id, memory)
         try:
-            copy_back(view)
+            outside = copy_back(view)
         except (ViewError, OSError) as exc:
             return self._failure(str(exc))
-        return result
+        failed = isinstance(result, AgentFailure) and result.status != "invalid"
+        if not outside or failed:
+            return result
+        earlier = result.violations if isinstance(result, AgentFailure) else []
+        return refused(self.agent, [*earlier, *(self._outside(path) for path in outside)])
+
+    def _outside(self, path: str) -> Violation:
+        why = (
+            "your role changes no files"
+            if self.agent in READ_ONLY_ROLES
+            else "this file is outside your view"
+        )
+        message = f"{path}: {why}, so your change was not kept. Do your work without it."
+        return Violation(rule="outside_view", file=path, message=message)
 
     def _handed_in(self, out: Path, request: AgentSend) -> AgentResult | None:
         """The message the agent sent, whatever became of its program afterwards."""
@@ -383,10 +404,10 @@ class SandboxedAgent:
                 case {"tool": str(name), "message": dict(given)}:
                     return complete(self.agent, name, given, request)
         except InvalidMessage as exc:
-            return self._failure("\n".join(exc.errors), "invalid")
+            return not_valid(self.agent, exc)
         except ValueError:
             pass  # the tool did not write this file
-        return self._failure(_NOTHING_SENT, "invalid")
+        return refused(self.agent, [Violation(message=_NOTHING_SENT)])
 
     async def _why_not(
         self, choice: ModelChoice, returncode: int, stderr: str, reading: Reading
@@ -407,10 +428,10 @@ class SandboxedAgent:
         if failed:
             detail = reading.errors[-1] if reading.errors else stderr.strip()[-4000:]
             return self._failure(detail or "the agent stopped without an answer")
-        return self._failure(_NOTHING_SENT, "invalid")
+        return refused(self.agent, [Violation(message=_NOTHING_SENT)])
 
-    def _failure(self, error: str, status: Literal["error", "invalid"] = "error") -> AgentFailure:
-        return AgentFailure(status=status, agent=self.agent, error=error[:20_000])
+    def _failure(self, error: str) -> AgentFailure:
+        return AgentFailure(agent=self.agent, error=error[:20_000])
 
     def _blocked(self, error: str, retry_at: datetime | None = None) -> AgentFailure:
         return AgentFailure(status="blocked", agent=self.agent, error=error, retry_at=retry_at)

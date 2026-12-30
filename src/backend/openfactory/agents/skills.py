@@ -431,9 +431,9 @@ continues an escalation, they may attach a note for you — it arrives
 the same way. When you know who should act, delegate without asking.
 
 """ + _END + """
-A `send_commit` while a delegate's question is open is refused. While a rebase
-conflict is unresolved it is never executed: the run goes to the human instead.
-Have the conflict resolved first.
+A `send_commit` is refused while a delegate's question is open, or while it does
+not know what the human said to it. It is refused while a rebase conflict is
+unresolved, too. Have the conflict resolved first.
 """
 
 TESTER = """\

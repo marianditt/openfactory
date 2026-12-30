@@ -241,7 +241,7 @@ async def test_a_rejection_returns_to_the_planner_with_the_feedback(
     ],
     ids=["missing", "empty"],
 )
-async def test_a_rejection_without_feedback_is_a_protocol_breach(
+async def test_a_rejection_without_feedback_breaks_a_rule(
     settings, store, checkpointer, verdict
 ) -> None:
     planner = RecordingPlanner(settings)
@@ -250,7 +250,7 @@ async def test_a_rejection_without_feedback_is_a_protocol_breach(
     pause = await _first_pause(settings, store, checkpointer, planner, implementation_reviewer)
 
     assert pause is not None and pause.kind.value == "escalation"
-    assert pause.payload["origin"] == "protocol_breach"
+    assert pause.payload["origin"] == "violation"
     # Corrected once in the implementation reviewer's session; the planner saw no rejection.
     assert len(implementation_reviewer.corrections) == 2
     assert implementation_reviewer.corrections[0] is None
@@ -481,7 +481,7 @@ async def test_a_plan_that_cannot_be_filed_never_reaches_the_human(
     pause = await _first_pause(settings, store, checkpointer, planner, reviewer)
 
     assert pause is not None and pause.kind is InterruptKind.ESCALATION
-    assert pause.payload["origin"] == "protocol_breach"
+    assert pause.payload["origin"] == "violation"
     assert error in pause.body
     assert len(planner.answers) == 2
     assert reviewer.corrections == []

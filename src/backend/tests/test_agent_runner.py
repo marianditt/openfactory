@@ -184,6 +184,23 @@ def session_of(call: dict) -> str | None:
 # ── the view ────────────────────────────────────────────────────────────────
 
 
+async def test_a_change_outside_the_view_is_refused_with_its_name(factory: Fixture) -> None:
+    def work(view: Path) -> tuple:
+        (view / "tests").mkdir(exist_ok=True)
+        (view / "tests/test_new.py").write_text("x = 1\n", encoding="utf-8")
+        (view / "src/demo/app.py").write_text("x = 2\n", encoding="utf-8")
+        return 0, *answer(GO)[1:]
+
+    await factory.start(GO, script=[work])
+    result = await factory.send()
+
+    (violation,) = result.violations
+    assert (result.status, violation.rule) == ("invalid", "outside_view")
+    assert violation.file == "tests/test_new.py"
+    assert not (factory.workspace / "tests/test_new.py").exists()
+    assert (factory.workspace / "src/demo/app.py").read_text(encoding="utf-8") == "x = 2\n"
+
+
 @pytest.mark.parametrize("choice", [GO, OPUS], ids=["opencode", "claude-code"])
 @pytest.mark.parametrize("returncode", [0, 1])
 async def test_the_agent_works_in_its_view_and_only_its_changes_return(

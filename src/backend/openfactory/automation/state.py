@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import TypedDict
 
 from ..agents.base import Blocked
-from ..models import IssueLink, ProtocolBreach, ViewViolation
+from ..models import BrokenRule, IssueLink
 
 
 class RunState(TypedDict, total=False):
@@ -95,24 +95,11 @@ class RunState(TypedDict, total=False):
     # The file of a stopped rebase's result, waiting for the orchestrator to
     # decide which delegate resolves it.
     conflict: str | None
-    # The orchestrator chose commit while that conflict was unresolved.
-    # The commit is never executed: the flag routes the round to the
-    # escalation at once — first violation, nothing counted — and the
-    # human's Continue clears it with the conflict still in place.
-    conflict_ignored: bool
-    # A delegate's derived file changes crossed its role view (source
-    # content from the tester, test content from the implementer). The
-    # round is never accepted: the violation routes straight to the
-    # escalation at once — nothing counted — and the human's Continue
-    # clears only this flag with the offending files still in place.
-    view_violation: ViewViolation | None
-    # An agent handed in nothing valid, even with a second attempt. Nothing is
-    # guessed and the run never fails: this record routes straight to the
-    # escalation, nothing counted, and the human's Continue clears only
-    # this flag, returning to the role that breached.
-    protocol_breach: ProtocolBreach | None
-    # Where a surgical escalation Continue returns: the role that breached
-    # the format, or `rebase` to try checks that could not start again.
+    # An agent broke a rule twice. The run goes straight to the escalation, and
+    # the human's Continue clears only this and counts nothing.
+    broken_rule: BrokenRule | None
+    # Where a surgical escalation Continue returns: after a broken rule, or
+    # `rebase` to try checks that could not start again.
     # Otherwise it is the hub.
     escalation_return: str | None
     # Automatic loop-backs since the run began or the human last chose

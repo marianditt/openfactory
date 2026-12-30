@@ -67,9 +67,8 @@ export interface QualityException {
 
 /** The payload of the implement workflow's escalation decision. */
 export interface EscalationPayload {
-  /** Which failure loop reached the bound, checks that Docker cannot run, the orchestrator's ignored
-   * conflict, a delegate's role-view violation, or a role's unusable
-   * decision. */
+  /** Which failure loop reached the bound, checks that Docker cannot run, or an agent that broke a
+   * rule twice. */
   origin:
     | "checks"
     | "tests"
@@ -79,9 +78,7 @@ export interface EscalationPayload {
     | "plan_reviewer"
     | "conflicts"
     | "delegates"
-    | "conflict_ignored"
-    | "view_violation"
-    | "protocol_breach";
+    | "violation";
   choices: string[];
   destructive: string[];
 }

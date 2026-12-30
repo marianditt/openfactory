@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-26
+- Superseded in part by: ADR 0051 (a second attempt after every broken rule)
 - Amends: ADR 0028 (per-agent views, sessions, and clarify routing), ADR 0033 (the run dossier)
 
 ## Context

@@ -220,15 +220,23 @@ def test_copy_back_merges_the_rounds_changes(tmp_path: Path) -> None:
     assert (root / "src" / "demo" / "app.py").read_text(encoding="utf-8") == "APP = 1\n"
 
 
-def test_copy_back_shows_the_graph_a_change_outside_the_view(tmp_path: Path) -> None:
-    """The merge judges nothing: the graph's diff does, so it must see it all."""
+def test_only_changes_inside_the_view_return(tmp_path: Path) -> None:
     root, layout = _workspace(tmp_path)
-    projection = project(root, layout, AgentRole.TESTER, tmp_path / "views" / "tester")
-    (projection.view / "src" / "demo" / "evil.py").write_text("EVIL = 1\n", encoding="utf-8")
+    tester = project(root, layout, AgentRole.TESTER, tmp_path / "views" / "tester")
+    (tester.view / "src" / "demo" / "evil.py").write_text("EVIL = 1\n", encoding="utf-8")
+    (tester.view / "tests" / "test_new.py").write_text("NEW = 1\n", encoding="utf-8")
 
-    copy_back(projection)
+    assert copy_back(tester) == ["src/demo/evil.py"]
+    assert not (root / "src" / "demo" / "evil.py").exists()
+    assert (root / "tests" / "test_new.py").is_file()
 
-    assert (root / "src" / "demo" / "evil.py").is_file()
+    # A role that only reads changes and deletes nothing.
+    reader = project(root, layout, AgentRole.PLANNER, tmp_path / "views" / "planner")
+    (reader.view / "src" / "demo" / "app.py").unlink()
+    (reader.view / "notes.md").write_text("Notes\n", encoding="utf-8")
+    assert copy_back(reader) == ["notes.md", "src/demo/app.py"]
+    assert (root / "src" / "demo" / "app.py").is_file()
+    assert not (root / "notes.md").exists()
 
 
 def test_copy_back_replaces_a_directory_with_a_file_and_back(tmp_path: Path) -> None:

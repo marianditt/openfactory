@@ -9,7 +9,7 @@ import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from support import GATE_CHECKS, new_store, status_of
 
-from openfactory.agents.base import AgentFailure
+from openfactory.agents.base import AgentFailure, Violation, refused
 from openfactory.automation.runner import GraphRunner
 from openfactory.checks import CheckResult, GateOutcome
 from openfactory.config import Settings
@@ -49,7 +49,6 @@ from openfactory.testing.agents import (
     approval,
     commit_call,
     conflict_in,
-    finished,
     hand_in,
     order_in,
     question,
@@ -831,7 +830,7 @@ async def test_insisting_on_a_commit_past_a_question_asks_the_human(settings: Se
     async with _paused(
         settings, agent, tester=tester, orchestrator=orchestrator
     ) as (store, runner, run):
-        await _escalation(store, run.id, "protocol_breach")
+        await _escalation(store, run.id, "violation")
         assert (await _state(runner, run.id)).get("commit_sha") is None
 
         # The question survives the escalation, and Continue gets it answered.
@@ -897,161 +896,48 @@ async def test_a_question_during_a_conflict_keeps_the_conflict(settings: Setting
     assert provider.order == ["rebase", "continue", "gate:precommit"]
 
 
-async def test_tester_changes_outside_the_declared_globs_escalate(
-    settings: Settings,
+@pytest.mark.parametrize("role", [AgentRole.TESTER, AgentRole.IMPLEMENTER])
+async def test_changes_outside_the_view_get_a_second_attempt_and_then_the_human(
+    settings: Settings, role: AgentRole
 ) -> None:
-    """The declared test globs bound what the tester may change.
-
-    The changed files are derived from the workspace — the tester never
-    reports them — so a rogue write to a path no declared glob names is
-    caught from the real file change: the round is never accepted and the
-    first violation escalates to the human, uncounted, before any code round
-    runs.
-    """
-    rogue = FakeTesterAgent(settings, rogue_files=["src/demo/rogue.py"])
-    agent = FakeAgent(settings, ask=False)
-
-    async with _paused(settings, agent, tester=rogue) as (store, runner, run):
-        pending = await _escalation(store, run.id, "view_violation")
-        assert "src/demo/rogue.py" in (pending.body or "")
-        assert "tests/**" in (pending.body or "")
-
-        await _assert_uncounted_violation(runner, run.id, "tester", "src/demo/rogue.py")
-
-        # The violation belongs to the testing phase: no code round ran.
-        phases = await _phases(store, run.id)
-        assert phases == {"prepare", "orchestrator", "tester", "escalation"}
-        assert agent.sent_runs == []
-
-        # Cancel ends the run as cancelled, not failed.
-        await _cancel(store, runner, run.id)
-        assert await _pending(store, run.id) == []
-
-
-async def _assert_uncounted_violation(
-    runner: GraphRunner, run_id: str, role: str, offender: str
-) -> None:
-    """Nothing was counted, and the checkpoint names who wrote what."""
-    values = await _state(runner, run_id)
-    assert values.get("attempts", 0) == 0
-    assert values.get(f"{role}_rounds", 0) == 0
-    violation = values.get("view_violation")
-    assert violation is not None
-    assert violation.role == role
-    assert violation.offenders == [offender]
-
-
-async def test_an_implementer_change_at_a_test_path_escalates(
-    settings: Settings,
-) -> None:
-    """The implementer's side of the barrier, enforced on real changes.
-
-    The implementer's changed files are derived from the workspace — never
-    reported — and a derived change at a declared test path is never
-    accepted: the first violation escalates to the human at once, with
-    nothing counted, even when the tool denies were bypassed.
-    """
+    """Nothing is counted, and Continue has the orchestrator give a better task."""
+    tester, agent = FakeTesterAgent(settings), FakeAgent(settings, ask=False)
+    rogue = tester if role == AgentRole.TESTER else agent
+    rogue.rogue_files = ["elsewhere.py"]
     orchestrator = FakeOrchestratorAgent(settings)
-    tester = FakeTesterAgent(settings)
-    agent = FakeAgent(settings, ask=False, rogue_files=["tests/test_greeting.py"])
 
     async with _paused(
-        settings, agent, orchestrator=orchestrator, tester=tester
+        settings, agent, tester=tester, orchestrator=orchestrator
     ) as (store, runner, run):
-        pending = await _escalation(store, run.id, "view_violation")
-        assert "tests/test_greeting.py" in (pending.body or "")
-        assert "tests/**" in (pending.body or "")
+        pending = await _escalation(store, run.id, "violation")
+        assert "elsewhere.py: this file is outside your view" in (pending.body or "")
+        assert "Continue with the orchestrator" in (pending.body or "")
+        _assert_corrected_once(rogue, "elsewhere.py")
+        values = await _state(runner, run.id)
+        assert values.get("attempts", 0) == values.get(f"{role}_rounds", 0) == 0
 
-        await _assert_uncounted_violation(
-            runner, run.id, "implementer", "tests/test_greeting.py"
+        rogue.rogue_files = []
+        rounds = len(orchestrator.sent_runs)
+        assert await _answer(store, runner, run.id, "Continue") is RunStatus.SUCCEEDED
+        (problem,) = orchestrator.sent_findings[rounds].problems
+        assert (problem.kind, problem.rule, problem.file) == (
+            "violation",
+            "outside_view",
+            "elsewhere.py",
         )
 
-        events = await store.list_events(run.id)
-        phases = set(_phase_order(events))
-        assert phases == {"prepare", "orchestrator", "tester", "implementer", "escalation"}
-        assert "commit" not in phases
-        assert "Changes refused: outside implementer view" in [e.message for e in events]
 
-
-async def test_a_rogue_write_before_a_question_escalates_too(
-    settings: Settings,
-) -> None:
-    """A round that only asks is guarded the same way.
-
-    The question path diffs the workspace too: a rogue write made before
-    the agent asks its question cannot slip through unattributed — the
-    guard fires on the real file change, exactly as on a done round, and
-    escalates to the human instead of failing the run.
-    """
-    class RogueBeforeQuestion(FakeTesterAgent):
+async def test_a_corrected_round_keeps_the_run_going(settings: Settings) -> None:
+    class OnceRogue(FakeTesterAgent):
         async def send(self, *, request, emit):
-            inp = request.for_role(self.agent)
-            if inp.message_from(AgentRole.ORCHESTRATOR).answers is None:
-                target = inp.workspace / "src" / "demo" / "rogue.py"
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text("rogue\n", encoding="utf-8")
-                await self._log(emit, "Writing src/demo/rogue.py before asking.")
-                return hand_in(self.agent, inp, question("Which import path do the tests use?"))
+            self.rogue_files = [] if request.correction else ["src/demo/rogue.py"]
             return await super().send(request=request, emit=emit)
 
-    rogue = RogueBeforeQuestion(settings)
-    agent = FakeAgent(settings, ask=False)
-
-    async with _paused(settings, agent, tester=rogue) as (store, _runner, run):
-        pending = await _escalation(store, run.id, "view_violation")
-        assert "src/demo/rogue.py" in (pending.body or "")
-        # The question never paused the run; the violation did.
-        assert agent.sent_runs == []
-
-
-async def test_a_view_violation_escalation_continue_is_surgical(
-    settings: Settings,
-) -> None:
-    """A view-violation Continue clears only that flag, like a conflict.
-
-    Every violation is the human's to judge: nothing is counted, the
-    offending files stay in place, and the orchestrator gets another round
-    to direct them away. Cancel ends the run as cancelled, not failed.
-    """
-    class RepeatRogue(FakeAgent):
-        writes = 0
-
-        async def send(self, *, request, emit):
-            await super().send(request=request, emit=emit)
-            self.writes += 1
-            rogue = request.workspace / "tests" / "test_greeting.py"
-            rogue.write_text(f"rogue {self.writes}\n", encoding="utf-8")
-            await self._log(emit, f"Writing {rogue.relative_to(request.workspace)}")
-            return hand_in(self.agent, request, finished("Implemented the requested change"))
-
-    orchestrator = FakeOrchestratorAgent(
-        settings,
-        call=task_for("implementer", "Implement inside the source view."),
-    )
-    agent = RepeatRogue(settings, ask=False)
-
-    async with _started(
-        settings, agent, orchestrator=orchestrator
-    ) as (store, runner, run):
-        await _assert_flagged_uncounted(store, runner, run.id)
-
-        # Continue re-enters the orchestrator; the still-roguish implementer
-        # violates again, so the human is asked again with nothing counted.
-        await _answer(store, runner, run.id, "Continue")
-        await _assert_flagged_uncounted(store, runner, run.id)
-
-        await _cancel(store, runner, run.id)
-        assert await _pending(store, run.id) == []
-
-
-async def _assert_flagged_uncounted(
-    store: Store, runner: GraphRunner, run_id: str
-) -> None:
-    await _escalation(store, run_id, "view_violation")
-    values = await _state(runner, run_id)
-    assert values.get("attempts", 0) == 0
-    assert values.get("implementer_rounds", 0) == 0
-    assert values.get("view_violation") is not None
+    tester = OnceRogue(settings)
+    async with _started(settings, FakeAgent(settings, ask=False), tester=tester) as (store, _, run):
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
+        assert len(tester.sent_runs) == 2
+        assert "escalation" not in await _phases(store, run.id)
 
 
 async def test_orchestrator_question_round_returns_to_orchestrator(
@@ -1127,13 +1013,13 @@ async def test_an_invalid_message_escalates_instead_of_failing(
     async with _paused(
         settings, FakeAgent(settings, ask=False), orchestrator=orchestrator
     ) as (store, runner, run):
-        pending = await _escalation(store, run.id, "protocol_breach")
+        pending = await _escalation(store, run.id, "violation")
         assert field in (pending.body or "")
         _assert_corrected_once(orchestrator, field)
         assert await _phases(store, run.id) == {"prepare", "orchestrator", "escalation"}
         values = await _state(runner, run.id)
         assert values.get("attempts", 0) == 0
-        assert values.get("protocol_breach") is not None
+        assert values.get("broken_rule") is not None
 
 
 @pytest.mark.parametrize("role", [AgentRole.TESTER, AgentRole.IMPLEMENTER])
@@ -1158,7 +1044,7 @@ async def test_a_delegate_that_hands_in_nothing_valid_keeps_its_task_and_changes
     async with _paused(
         settings, agent, tester=tester, orchestrator=orchestrator
     ) as (store, runner, run):
-        pending = await _escalation(store, run.id, "protocol_breach")
+        pending = await _escalation(store, run.id, "violation")
         assert "problems: is missing" in (pending.body or "")
         assert await _answer(store, runner, run.id, "Continue") is RunStatus.SUCCEEDED
         asker = tester if role == AgentRole.TESTER else agent
@@ -1218,69 +1104,42 @@ async def test_an_implementer_task_naming_a_test_path_is_relayed(
         assert await _pending(store, run.id) == []
 
 
-async def test_a_commit_decision_during_an_unresolved_conflict_escalates(
+async def test_a_commit_during_a_conflict_is_corrected_and_then_escalates(
     settings: Settings,
 ) -> None:
-    """Committing past an unresolved conflict is never executed — and never
-    a run failure.
-
-    The orchestrator is instructed (skill and conflict-round prompt) that
-    commit is unavailable while a rebase is stopped. If it chooses commit
-    anyway, the decision is not routed, nothing is counted, and the first
-    violation escalates to the human with the conflict still in place:
-    Continue returns the orchestrator to the conflict (a repeat violation
-    escalates again, immediately), Cancel ends the run.
-    """
+    """It is never executed, and the conflict stays for the orchestrator to delegate."""
     GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
-    settings.attempts = 3  # the conflict itself stays below the gate bound
     provider = _scripted(settings)
     provider.rebases = [_conflict_step]
-    agent = FakeAgent(settings, ask=False)
+    provider.continues = [RebaseResult(status="complete", base_branch="main")]
 
-    class CommittingThroughConflict(FakeOrchestratorAgent):
-        """Follows the default relay, but answers a conflict with commit."""
+    class CommitsThroughConflict(FakeOrchestratorAgent):
+        insists = 2
 
-        async def send(self, **kwargs):
-            request = kwargs["request"]
-            if conflict_in(request) is not None:
-                await self._log(
-                    kwargs["emit"], "The work is done; committing it."
-                )
+        async def send(self, *, request, emit):
+            result = await super().send(request=request, emit=emit)
+            if conflict_in(request) is not None and self.insists:
+                self.insists -= 1
                 return hand_in(self.agent, request, commit_call(order_in(request)))
-            return await super().send(**kwargs)
+            return result
 
-    orchestrator = CommittingThroughConflict(settings)
-    gate = RecordingGate(settings, provider.order)
-
+    orchestrator = CommitsThroughConflict(settings)
     async with _paused(
-        settings, agent, "Add a scripted helper", orchestrator=orchestrator, gate=gate
+        settings,
+        FakeAgent(settings, ask=False),
+        orchestrator=orchestrator,
+        gate=RecordingGate(settings, provider.order),
     ) as (store, runner, run):
-        run_id = run.id
-
-        # The first violation is the human's to judge — immediately, uncounted.
-        pending = await _escalation(store, run_id, "conflict_ignored")
+        pending = await _escalation(store, run.id, "violation")
         assert "unresolved conflicts" in (pending.body or "")
-        # The violation counted nothing: the stopped rebase's single attempt
-        # is all that exists.
-        values = await _state(runner, run_id)
-        assert values.get("attempts", 0) == 1
-        assert values.get("conflict_ignored") is True
-        # The conflict was never continued, and no gate ever judged the
-        # half-moved workspace.
+        (correction,) = [text for text in orchestrator.sent_corrections if text]
+        assert "have them resolved" in correction
+        # Only the stopped rebase itself was counted.
+        assert (await _state(runner, run.id)).get("attempts", 0) == 1
         assert provider.order == ["rebase"]
 
-        # Continue is surgical: only the violation flag clears — the
-        # conflict stays, the counters keep their counts — and the
-        # orchestrator, still pressed by the same fake, violates again at
-        # once. Every violation is a first violation.
-        await _answer(store, runner, run_id, "Continue")
-        await _escalation(store, run_id, "conflict_ignored")
-        assert (await _state(runner, run_id)).get("attempts", 0) == 1
-        assert provider.order == ["rebase"]
-
-        # The run can leave the loop the way it always could.
-        await _cancel(store, runner, run_id)
-        assert await _pending(store, run_id) == []
+        assert await _answer(store, runner, run.id, "Continue") is RunStatus.SUCCEEDED
+        assert provider.order == ["rebase", "continue", "gate:precommit"]
 
 
 async def test_prepare_enforces_the_layout_contract(settings: Settings) -> None:
@@ -3067,7 +2926,7 @@ async def test_a_contradicting_verdict_escalates_instead_of_failing(
     async with _paused(
         settings, FakeAgent(settings, ask=False), implementation_reviewer=reviewer
     ) as (store, _runner, run):
-        pending = await _escalation(store, run.id, "protocol_breach")
+        pending = await _escalation(store, run.id, "violation")
         assert problem in (pending.body or "")
         _assert_corrected_once(reviewer, problem)
 
@@ -3079,7 +2938,7 @@ class _VerdictlessReviewer(FakeImplementationReviewerAgent):
         inp = request.for_role(self.agent)
         self.sent_answers.append(answer_in(inp))
         self.sent_corrections.append(inp.correction)
-        return AgentFailure(status="invalid", agent=self.agent, error="nothing was handed in")
+        return refused(self.agent, [Violation(message="nothing was handed in")])
 
 
 async def test_a_missing_verdict_escalates_instead_of_failing(settings: Settings) -> None:
@@ -3090,7 +2949,7 @@ async def test_a_missing_verdict_escalates_instead_of_failing(settings: Settings
     async with _paused(
         settings, agent, implementation_reviewer=implementation_reviewer
     ) as (store, _runner, run):
-        pending = await _escalation(store, run.id, "protocol_breach")
+        pending = await _escalation(store, run.id, "violation")
         assert "nothing was handed in" in (pending.body or "")
         # The correction rides its own inbox section, never the answer.
         _assert_corrected_once(implementation_reviewer, "nothing was handed in")
@@ -3133,20 +2992,19 @@ async def test_a_correction_round_repairs_a_breach_in_session(
         assert "goal: is missing" in (orchestrator.sent_corrections[1] or "")
         assert orchestrator.sent_corrections[0] is None
         assert orchestrator.sent_tasks[0] == orchestrator.sent_tasks[1]
-        assert (await _state(runner, run.id)).get("protocol_breach") is None
+        assert (await _state(runner, run.id)).get("broken_rule") is None
         order = _phase_order(await store.list_events(run.id))
         assert "escalation" not in order
         assert order[0] == "prepare"
 
 
-async def test_a_protocol_breach_escalation_continue_is_surgical(
+async def test_continue_after_a_broken_rule_repeats_the_round(
     settings: Settings,
 ) -> None:
-    """A protocol-breach Continue returns to the breaching role, not the hub.
+    """It returns to the same role, not to the orchestrator, and keeps every count.
 
-    The human's choice clears only the breach flag and keeps every count;
-    the optional note is delivered to the breaching role's next round, and
-    a role that breaches again re-escalates with nothing counted. Cancel
+    The optional note is delivered to that role's next round. A role that
+    breaks a rule again escalates again, with nothing counted. Cancel
     ends the run as cancelled, never failed.
     """
     implementation_reviewer = _VerdictlessReviewer(settings)
@@ -3155,9 +3013,9 @@ async def test_a_protocol_breach_escalation_continue_is_surgical(
     async with _started(
         settings, agent, implementation_reviewer=implementation_reviewer
     ) as (store, runner, run):
-        pending = await _escalation(store, run.id, "protocol_breach")
+        pending = await _escalation(store, run.id, "violation")
         values = await _state(runner, run.id)
-        assert values.get("protocol_breach") is not None
+        assert values.get("broken_rule") is not None
         assert values.get("attempts", 0) == 0
 
         # Continue with a note: only the flag clears, the note reaches the
@@ -3170,7 +3028,7 @@ async def test_a_protocol_breach_escalation_continue_is_surgical(
         rounds_before = len(implementation_reviewer.sent_answers)
         await _execute_next(store, runner)
 
-        await _escalation(store, run.id, "protocol_breach")
+        await _escalation(store, run.id, "violation")
         _assert_note_survived_correction(implementation_reviewer, note, rounds_before)
         assert (await _state(runner, run.id)).get("attempts", 0) == 0
         order = _phase_order(await store.list_events(run.id))

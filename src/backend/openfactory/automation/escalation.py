@@ -2,9 +2,7 @@
 
 Its interrupt names its `origin` — the failing gate's stage label, the
 implementation reviewer, the rebase conflicts, the relay that kept delegating
-without committing, the orchestrator that tried to commit past an unresolved
-conflict, a delegate whose real file changes crossed its role view, or a role
-that handed in nothing valid — carrying that
+without committing, or an agent that broke a rule twice — carrying that
 loop's failure feedback. That is deliberately nothing like a clarify's routing:
 an escalation parks the whole run on one decision, never one role's session.
 The answer is one of the listed choices (buttons in the cockpit; the respond
@@ -18,10 +16,8 @@ re-runs with the same failure context, just as a below-bound loop would, then
 the amended commit moves through rebase → checks → tests →
 implementation_reviewer again. No feedback is synthesized and no relay is
 statically selected: the orchestrator decides. The surgical exception is a
-violation Continue (`conflict_ignored`, `view_violation`, or
-`protocol_breach`): the decision was about the violation, not about buying
-another batch of attempts, so only the violation flag clears and the counters
-keep their counts. Checks that Docker cannot run (`unavailable`) are simply
+Continue after a broken rule (`violation`): the decision was about the rule, not
+about buying another batch of attempts, so the counters keep their counts. Checks that Docker cannot run (`unavailable`) are simply
 tried again, back through the rebase. Cancel ends the run as cancelled at
 escalation, which keeps it eligible to resume later for verification only.
 """
@@ -37,9 +33,8 @@ from ..models import (
     GATE_CANCEL,
     GATE_CONTINUE,
     GATE_RETRY,
+    BrokenRule,
     EscalationOrigin,
-    ProtocolBreach,
-    ViewViolation,
 )
 from .state import RunState
 
@@ -75,11 +70,15 @@ class Findings:
     gate: Result | None = None
     conflict: Result | None = None
     verdict: Result | None = None
+    broken: Result | None = None
 
 
 def escalation_case(state: RunState, bound: int, found: Findings) -> EscalationCase:
     """Why the run is parked; `bound` is the configured attempt limit."""
-    return _broken_rule_case(state, found.conflict) or _loop_case(state, bound, found)
+    if broken := state.get("broken_rule"):
+        assert found.broken is not None
+        return broken_rule_case(broken, found.broken)
+    return _loop_case(state, bound, found)
 
 
 def escalation_payload(case: EscalationCase, gate: Result | None = None) -> dict:
@@ -110,21 +109,9 @@ def finding_refs(gate: Result) -> list[dict]:
 
 def continue_updates(state: RunState, origin: EscalationOrigin, answer: Answer) -> RunState:
     """The state changes of a Continue (or Retry) answer."""
-    if origin is EscalationOrigin.PROTOCOL_BREACH:
-        # Surgical: return to the role whose decision breached the contract,
-        # with the human's remark. Nothing is counted and no decision is
-        # synthesized.
-        breach = state.get("protocol_breach")
-        assert breach is not None
-        return {"protocol_breach": None, "escalation_return": breach.role}
-    if origin is EscalationOrigin.CONFLICT_IGNORED:
-        # Surgical: only the violation flag clears (the conflict stays for
-        # the orchestrator to delegate).
-        return {"conflict_ignored": False, "escalation_return": None}
-    if origin is EscalationOrigin.VIEW_VIOLATION:
-        # Surgical: the offending files stay in the workspace for the
-        # orchestrator to direct away, and nothing is counted.
-        return {"view_violation": None, "escalation_return": None}
+    if broken := state.get("broken_rule"):
+        # The decision was about the rule: every counter keeps its count.
+        return {"broken_rule": None, "escalation_return": broken.back_to}
     if answer.accepted_problems:
         # The human excepted findings: run the gates again, with no agent
         # round and the attempts as they were.
@@ -153,27 +140,28 @@ def continue_updates(state: RunState, origin: EscalationOrigin, answer: Answer) 
     }
 
 
-def _again(agent: str) -> dict[str, str]:
-    """The choices after a broken rule, which counts no attempt."""
-    return {GATE_CONTINUE: f"The {agent} goes on. No attempt was counted.", **_CANCEL}
-
-
 def _summary(result: Result | None) -> str:
     return "\n".join(result.summary) if result else ""
 
 
-def _broken_rule_case(state: RunState, conflict: Result | None) -> EscalationCase | None:
-    """A role broke a rule; nothing was counted."""
-    breach = state.get("protocol_breach")
-    if breach is not None:
-        return breach_case(breach)
-    violation = state.get("view_violation")
-    if violation is not None:
-        return _violation_case(violation)
-    if state.get("conflict_ignored"):
-        assert conflict is not None
-        return _ignored_conflict_case(conflict)
-    return None
+def broken_rule_case(broken: BrokenRule, result: Result) -> EscalationCase:
+    """An agent broke a rule, also in its second attempt."""
+    role = AgentRole(broken.role)
+    messages = ["\n".join(item.message) for item in result.problems if item.kind == "violation"]
+    detail = "\n".join(f"- {message}" for message in messages)[:REPORT_IN_EVENT]
+    again = role.label if broken.back_to == role.phase else AgentRole(broken.back_to).label
+    return EscalationCase(
+        origin=EscalationOrigin.VIOLATION,
+        title=f"The {role.label} broke a rule twice",
+        question=f"Continue with the {again}, or cancel the run?",
+        reason=(
+            f"The {role.label} was told what was wrong and broke a rule again. "
+            f"Nothing was guessed and no attempt was counted.\n\n{detail}"
+        ),
+        cancel_detail=f"the {role.label} broke a rule twice:\n{detail}",
+        topic="violation",
+        choices={GATE_CONTINUE: f"The {again} goes on. No attempt was counted.", **_CANCEL},
+    )
 
 
 def _loop_case(state: RunState, bound: int, found: Findings) -> EscalationCase:
@@ -192,80 +180,10 @@ def _loop_case(state: RunState, bound: int, found: Findings) -> EscalationCase:
     )
 
 
-def breach_case(breach: ProtocolBreach) -> EscalationCase:
-    """An agent handed in nothing valid, not even with its second attempt.
-
-    Nothing is guessed and the run never fails.
-    """
-    role = AgentRole(breach.role).label
-    detail = breach.detail[:REPORT_IN_EVENT]
-    return EscalationCase(
-        origin=EscalationOrigin.PROTOCOL_BREACH,
-        title=f"The {role} handed in nothing valid",
-        question=f"Continue with the {role}, or cancel the run?",
-        reason=(
-            f"The {role} handed in nothing valid, not even when it was asked "
-            "again. Nothing was guessed and no round was counted.\n\n"
-            f"{detail}"
-        ),
-        cancel_detail=f"the {role} handed in nothing valid:\n{detail}",
-        topic="violation",
-        choices=_again(role),
-    )
-
-
-def _violation_case(violation: ViewViolation) -> EscalationCase:
-    # A delegate's derived changes crossed its role view: source content from
-    # the tester, test content from the implementer. The offending files are
-    # still in the workspace.
-    paths = ", ".join(violation.offenders) or "(none reported)"
-    bounds = ", ".join(violation.bounds) or "none declared"
-    return EscalationCase(
-        origin=EscalationOrigin.VIEW_VIOLATION,
-        title=f"The {violation.role} crossed its role view",
-        question=_ORCHESTRATOR_OR_CANCEL,
-        reason=(
-            f"The {violation.role} changed files outside its view — "
-            "test content and source content must not cross roles. "
-            "Nothing was committed and no round was counted. The "
-            "orchestrator should direct the offending changes away.\n\n"
-            f"Offending paths: {paths}\n\n"
-            f"Role bounds ({violation.role}): {bounds}"
-        ),
-        cancel_detail=f"the {violation.role} changed files outside its view ({paths})",
-        topic="violation",
-        choices=_again("orchestrator"),
-    )
-
-
 def _conflict_detail(conflict: Result) -> tuple[str, str]:
     """The conflicted paths, and what Git said."""
     paths = [item.file for item in conflict.problems if item.kind == "conflict"]
     return ", ".join(paths) or "(none reported)", _summary(conflict)[:REPORT_IN_EVENT]
-
-
-def _ignored_conflict_case(conflict: Result) -> EscalationCase:
-    paths, output = _conflict_detail(conflict)
-    return EscalationCase(
-        origin=EscalationOrigin.CONFLICT_IGNORED,
-        title="The orchestrator ignored the conflict",
-        question=_ORCHESTRATOR_OR_CANCEL,
-        reason=(
-            "The orchestrator chose to commit while the rebase still has "
-            "unresolved conflicts — committing is not available until "
-            "they are resolved and the rebase has continued. It should "
-            "delegate the resolution.\n\n"
-            f"Conflicted paths: {paths}\n\n"
-            f"{output}"
-        ),
-        cancel_detail=(
-            "the orchestrator tried to commit past unresolved rebase "
-            f"conflicts ({paths}):\n"
-            f"{output}"
-        ),
-        topic="violation",
-        choices=_again("orchestrator"),
-    )
 
 
 def _conflicts_case(conflict: Result, attempts: int) -> EscalationCase:

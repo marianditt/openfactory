@@ -185,13 +185,12 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    description that the automation, never an agent, applies. The orchestrator
    routes and relays only — apart from the interface between the delegates (ADR 0045), it never
    authors architecture, acceptance criteria,
-   code, or tests. An agent that hands in nothing valid gets a second attempt in its
+   code, or tests. An agent that breaks a rule gets a second attempt in its
    own session, then the run escalates to the human rather than failing — nothing
-   is ever guessed (ADR 0049). A task may name
+   is ever guessed (ADR 0051). A task may name
    relevant paths (including test or source paths) as pointers; only file
-   content is gated by role views, not path mentions. A `commit` decision while
-   a rebase conflict is unresolved is never executed: the round is uncounted and
-   escalates to the human at once (origin `conflict_ignored`) — the conflict
+   content is gated by role views, not path mentions. A `commit` while
+   a rebase conflict is unresolved breaks a rule, and the conflict
    stays in place for the orchestrator to delegate properly. A fresh change delegates to the tester
    first, then to the implementer, on TDD order; when both delegates' work is
    complete, the orchestrator commits it. Raw reports and delegate results
@@ -267,8 +266,8 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       contains; the human finds the same files on the run's reports page.
     - When the shared `attempts` counter reaches `OPENFACTORY_ATTEMPTS` (default 5), an
       `escalation` node — a real phase with its own events — raises an interrupt carrying the loop's `origin` —
-      `checks`, `quality`, `tests`, `implementation_reviewer`, `conflicts`, `delegates`, `conflict_ignored`,
-      `view_violation`, or `protocol_breach` — and that loop's failure feedback,
+      `checks`, `quality`, `tests`, `implementation_reviewer`, `conflicts`, `delegates`,
+      or `violation` — and that loop's failure feedback,
       offering **Continue** or **Cancel**, optionally beside the human's remark (see
       [section 6](#6-human-in-the-loop-protocol)). Every automatic loop-back counts: a failed gate,
       an implementation reviewer rejection, or a stopped rebase; a clarifying question never does. The relay
@@ -276,19 +275,13 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       role's counter, and more calls to either delegate than the bound without a commit
       decision escalates with origin `delegates` — an orchestrator that never commits cannot
       loop the relay forever. The per-role counters reset the moment the orchestrator chooses
-      `commit`. A `commit` decision that ignores an unresolved rebase conflict is never
-      executed: the first violation escalates at once with origin `conflict_ignored`,
-      with nothing counted. A delegate's derived file changes outside its role view (source
-      content from the tester, test content from the implementer) are never accepted either:
-      the first such violation escalates at once with origin `view_violation`, with nothing
-      counted. An agent that hands in nothing valid at its second attempt
-      either escalates at once with origin `protocol_breach`, also uncounted.
+      `commit`. An agent that breaks a rule also in its second attempt escalates with origin
+      `violation`, with nothing counted ([agents.md](agents.md#handing-in-a-message)).
       Continue behaves as if the human were not in the loop: every counter resets and the run
       re-enters `orchestrator` with the same report or the implementation reviewer's own problems,
       then the amended commit moves through rebase → checks → quality → tests → implementation_reviewer again. The
-      surgical exception is a violation Continue (`conflict_ignored`, `view_violation`, or
-      `protocol_breach`) — only the violation flag clears, the counters keep their counts, and
-      Continue returns to the role that needs to act (`orchestrator`, or the breaching role). Cancel ends the
+      exception is a `violation`: the counters keep their counts, and
+      Continue returns to the role that needs to act (`orchestrator`, or the one that broke the rule). Cancel ends the
       run as `cancelled`, not `failed`.
     - A run cancelled at that decision can later be **resumed for verification only**
       (`POST /api/runs/{id}/resume-verification`, the cockpit's **Resume checks** button): the
@@ -459,7 +452,7 @@ All human input is an interrupt with a `kind`:
 | --- | --- | --- | --- |
 | `clarify` | the orchestrator or the implementation reviewer, via the `clarify` node | question, `agent` (who asked), `return_to` (the asking role's node) | free-text answer, returned to the asking agent's own session |
 | `agent_question` | the planner (plan workflow's interview) | question text | free-text answer (consumed by the agent) |
-| `escalation` | the implement workflow's `escalation` node | the failing loop's `origin` (`checks`, `tests`, `unavailable`, `implementation_reviewer`, `conflicts`, `delegates`, `conflict_ignored`, `view_violation`, or `protocol_breach`) with its failure feedback | choice buttons + remark |
+| `escalation` | the implement workflow's `escalation` node | the failing loop's `origin` (`checks`, `tests`, `unavailable`, `implementation_reviewer`, `conflicts`, `delegates`, or `violation`) with its failure feedback | choice buttons + remark |
 | `plan_confirm` | the plan workflow's `confirm` node | the proposed plan, rendered as the question | choice buttons + remark |
 | `blocked` | any agent whose models are all at their limit, or whose account needs a sign-in | `agent`, `retry_at` (the earliest reset, or null) | continue / cancel buttons + remark, the reset time, a link to AI accounts |
 | `pr_review` | the `pr_review` node | PR link/number, summary, branch + choices | approve+merge / reject+close buttons + remark |
@@ -489,22 +482,15 @@ The escalation decision is the one place the implement workflow hands the loop t
 Failed gates, implementation reviewer rejections, and stopped rebases all spend one attempt on the same counter;
 when it reaches `OPENFACTORY_ATTEMPTS` (default 5), the `escalation` node raises an `escalation`
 whose payload names the loop's `origin` — `checks`, `tests`, `implementation_reviewer`, `conflicts`,
-`delegates`, `conflict_ignored`, `view_violation`, or `protocol_breach` — and offers **Continue**
+`delegates`, or `violation` — and offers **Continue**
 or **Cancel** (Cancel is the destructive choice). A clarify never counts.
 Checks that Docker cannot run raise the same decision with the origin `unavailable`, at once and
 uncounted, with the choices **Try again** and **Cancel** (see [agents.md](agents.md#the-checks-gate)).
 The relay carries its own bound on the same threshold: each delegate role counts
 its finished rounds since the last commit decision, also those that ended with a question, and more calls to either than the bound
 escalate with origin `delegates` — an orchestrator that never commits cannot loop the relay
-forever. A `commit` decision that ignores an unresolved rebase conflict is never executed
-and never fails the run: the first violation escalates at once with origin
-`conflict_ignored`, uncounted, and the human's Continue clears only the violation flag —
-the surgical exception to the full counter reset every other origin's Continue takes.
-A delegate whose derived changes cross its role view is never accepted either: the first
-violation escalates at once with origin `view_violation`, uncounted, with the same surgical
-Continue. A role whose decision still fails its closed contract after one in-session
-correction escalates with origin `protocol_breach`, also uncounted, and its Continue returns
-to that role with the human's remark.
+forever. An agent that breaks a rule also in its second attempt escalates with origin
+`violation`, uncounted, and Continue keeps every counter.
 Continue behaves as if the human
 were not in the loop: every counter resets and the relay re-runs, then the amended commit moves
 through rebase → checks → tests → implementation_reviewer again — the same cycle with the same rules, so
@@ -568,12 +554,8 @@ The agents are untrusted. Layered controls:
     out of the workspace are left out. The read-only roles cannot edit files: only `read`,
     `glob`, and `grep` are allowed, and for the orchestrator the tool that changes the manifest's
     test globs without letting an existing file change sides (ADR 0041). After each send the round's changes are merged into
-    the workspace. The barrier's backstop runs on real file changes: each delegate round's
-    changed files are derived from a before/after snapshot of the workspace (factory
-    furniture and git metadata excluded), and the derived set is
-    validated against the acting role's view — every path the tester changed must match a
-    declared test glob, and no path the implementer changed may — on done rounds and
-    question rounds alike, failing the run loudly by name. Gate reports
+    the workspace, and the merge refuses every file outside the acting role's view (ADR 0051). A
+    delegate's changed files are derived from a before/after snapshot of the workspace. Gate reports
     never cross the barrier: only the orchestrator reads them, and its contract has it describe
     a failed test to the implementer as behavior. Nothing one agent says is visible to another,
     except a delegate's question, which the orchestrator answers, and the questions to the human, which the implementation reviewer reads with the answers —

@@ -171,20 +171,15 @@ async def test_the_wait_can_be_cancelled(settings: Settings) -> None:
         assert (await store.get_run(run.id)).status is RunStatus.CANCELLED
 
 
-async def test_work_from_before_the_wait_is_reviewed_and_still_checked(settings: Settings) -> None:
-    """A round is one round, however often it waited.
-
-    A file the implementer must not touch, changed before the wait, would
-    otherwise count as the starting point of the repeated round.
-    """
+async def test_work_from_before_the_wait_is_reviewed_and_still_counted(settings: Settings) -> None:
+    """A round is one round, however often it waited."""
     role = AgentRole.IMPLEMENTER
-    agent = blocked_once(role, settings, {"tests/planted.py": "x", "src/demo/half.py": "y"})
+    agent = blocked_once(role, settings, {"src/demo/half.py": "y"})
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
         store, runner, run = await start(settings, role, agent, checkpointer)
         waiting = await proceed(store, runner, run.id)
         await store.answer_interrupt(run.id, waiting.id, "Continue")
-        following = await proceed(store, runner, run.id)
-        assert agent.unfinished == ["src/demo/half.py", "tests/planted.py"]
-        assert following.kind.value == "escalation"
-        assert following.payload["origin"] == "view_violation"
-        assert "tests/planted.py" in (following.body or "")
+        assert await proceed(store, runner, run.id) is None
+        assert agent.unfinished == ["src/demo/half.py"]
+        (result,) = store.steps.results(run.id, "implementer").values()
+        assert "src/demo/half.py" in [change.path for change in result.changes]

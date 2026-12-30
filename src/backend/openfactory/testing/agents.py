@@ -16,10 +16,12 @@ from pathlib import Path
 
 from ..agents.base import (
     DELEGATES,
-    AgentFailure,
     AgentResult,
     AgentSend,
     EmitFn,
+    Violation,
+    not_valid,
+    refused,
 )
 from ..agents.dossier import view_listing
 from ..agents.tools import complete
@@ -114,7 +116,7 @@ def hand_in(role: AgentRole, request: AgentSend, call: Call) -> AgentResult:
     try:
         return complete(role, *call, request)
     except InvalidMessage as exc:
-        return AgentFailure(status="invalid", agent=role, error="\n".join(exc.errors))
+        return not_valid(role, exc)
 
 
 def order_in(inp: AgentSend) -> str:
@@ -255,15 +257,6 @@ class _FakeRole:
         await emit("log", message, {"stream": "agent", **data})
         await asyncio.sleep(PACE)
 
-    async def _write_rogue(self, workspace: Path, rogue_files: list[str], emit: EmitFn) -> None:
-        """Deliberate out-of-view writes: the graph's guard must catch the
-        real file change, derived from the workspace diff."""
-        for rogue in rogue_files:
-            target = workspace / rogue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("rogue\n", encoding="utf-8")
-            await self._log(emit, f"Writing {rogue}")
-
     async def close_run(self, run_id: str) -> None:
         """Close every agent session of the run; the fake records the sweep."""
         self.closed_runs.append(run_id)
@@ -293,6 +286,14 @@ class _FakeDelegate(_FakeRole):
         self.sent_orders: list[Task | None] = []
         self.sent_tasks: list[str] = []
         self.sent_views: list[str] = []
+
+    def _outside_view(self) -> AgentResult:
+        """What the runner says when an agent also changed `rogue_files`."""
+        violations = [
+            Violation(rule="outside_view", file=file, message=f"{file}: this file is outside your view")
+            for file in self.rogue_files
+        ]
+        return refused(self.agent, violations)
 
     def _record(self, inp: AgentSend) -> None:
         super()._record(inp)
@@ -351,7 +352,8 @@ class FakeAgent(_FakeDelegate):
         await self._log(emit, "Writing src/demo/factory_report.py")
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text(_report_module(order_in(inp), _answer_in(_task_of(inp))), encoding="utf-8")
-        await self._write_rogue(inp.workspace, self.rogue_files, emit)
+        if self.rogue_files:
+            return self._outside_view()
         await self._log(emit, "Change ready.")
         summary = f"Added a generated report module for: {order_in(inp).strip()}"
         return hand_in(self.agent, inp, finished(summary))
@@ -579,6 +581,8 @@ class FakeOrchestratorAgent(_FakeRole):
         # The other agents' messages it was given.
         self.sent_verdicts: list[Result | None] = []
         self.sent_results: list[Result | None] = []
+        # What the factory found, such as a broken rule.
+        self.sent_findings: list[Result | None] = []
         self.sent_questions: list[Question | None] = []
         self.decisions: list[Task | Commit] = []
         self.conflict_rounds = 0
@@ -592,6 +596,7 @@ class FakeOrchestratorAgent(_FakeRole):
         self.sent_reports.append(_gate_output(self.settings, inp))
         self.sent_conflicts.append(conflict_in(inp))
         self.sent_verdicts.append(inp.result_from(AgentRole.IMPLEMENTATION_REVIEWER))
+        self.sent_findings.append(inp.result_from("factory"))
         results = [
             item
             for item in inp.received.values()
@@ -751,7 +756,8 @@ class FakeTesterAgent(_FakeDelegate):
         await self._log(emit, "Writing tests/test_factory_report.py")
         test.parent.mkdir(parents=True, exist_ok=True)
         test.write_text(_FALSIFYING_TEST, encoding="utf-8")
-        await self._write_rogue(inp.workspace, self.rogue_files, emit)
+        if self.rogue_files:
+            return self._outside_view()
         await self._log(emit, "Tests ready.")
         summary = "Wrote the tests that falsify a buggy report module"
         return hand_in(self.agent, inp, finished(summary))

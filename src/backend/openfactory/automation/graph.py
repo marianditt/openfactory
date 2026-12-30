@@ -42,25 +42,25 @@ wrote, and the changed paths the factory derived from the
 workspace's before/after diff — which is all the orchestrator ever sees of
 that round. No agent reports changed files: the node snapshots the
 workspace before and after each round (factory furniture and git metadata
-excluded), and the derived set is the authority — validated against the
-acting role's view, on done rounds and question rounds alike. The
+excluded), and the derived set is the authority. The
 exception to the return is the rebase-conflict loop: a resolution round
 ends by continuing the stopped rebase directly (the automation stages the
-resolutions), so a conflict can never be bypassed by a commit — a `commit`
-decision while a conflict is unresolved is not executed, is not counted,
-and escalates to the human on the first violation. `tester` writes the
+resolutions), so a conflict can never be bypassed by a commit. `tester` writes the
 tests that would falsify a buggy implementation of its task — before any
 implementation exists — at the paths the layout manifest declares as tests.
 Its view is the declared test paths and nothing else, so no source crosses
-into its session, and every path it changed — derived, never reported —
-must match a declared test glob or the run escalates to the human, naming
-the path. `implementer` works behind the information barrier: every test
+into its session. `implementer` works behind the information barrier: every test
 path the layout manifest declares is outside its view — excluded from its
 repository listing, denied to its tools, and gated by content, not by path
-mentions — and a derived change at one of those paths escalates to the
-human just as well. Both delegate views are frozen at `prepare`; the orchestrator's
+mentions. Both delegate views are frozen at `prepare`; the orchestrator's
 own listing is the full view, recomputed at every round so it sees the
 code base as it stands, including the delegates' changes.
+
+An agent that breaks a rule gets a second attempt in the same session, which
+says what was wrong: it handed in nothing valid, changed a file outside its
+view (the change never reaches the workspace), or chose `commit` during a
+conflict or past an open question. When the second attempt breaks a rule, too,
+the human decides. Nothing is counted.
 
 The relay is bounded per role: each finished tester / implementer round, one
 that ended with a question included, increments its role's counter, and passing
@@ -81,18 +81,16 @@ tests gate, or an implementation reviewer rejection — counts as one attempt on
 `attempts` counter; a question never does. Once `attempts` is reached
 the `escalation` node — a real phase with its own events — raises an
 interrupt carrying the loop's `origin` (a gate's stage label, the
-implementation reviewer, the conflicts, the relay that never commits, an orchestrator
-that tried to commit past an unresolved conflict, a delegate that crossed
-its role view, or an agent that handed in nothing valid) and
+implementation reviewer, the conflicts, the relay that never commits, or an
+agent that broke a rule twice) and
 its failure feedback, deliberately nothing like a clarify's
 `agent`/`return_to` routing, and lets the human continue or cancel —
 optionally beside a free-text note that is delivered to the next round.
 Continue resets every counter and re-enters `orchestrator`, which
 re-delegates from its own session's context; then the amended commit
-moves through rebase → checks → tests → implementation_reviewer again. The surgical
-Continues (`conflict_ignored`, `view_violation`, `protocol_breach`) clear
-only the violation flag, keep the counters, and return to the role that
-needs to act. A run
+moves through rebase → checks → tests → implementation_reviewer again. After
+a broken rule (`violation`), Continue keeps the counters and returns to the
+role that needs to act. A run
 cancelled at that decision can later be
 resumed for verification only: the runner re-enters the checkpointed
 thread at `rebase` (as if `commit` had just finished) with the attempt
@@ -124,7 +122,6 @@ so restarts, interrupts, and idle waits are harmless.
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -135,6 +132,7 @@ from ..agents.base import (
     AgentResult,
     AgentRunner,
     AgentSend,
+    Violation,
 )
 from ..checks import PRECOMMIT, PREPUSH, SETUP, GateRunner
 from ..config import Settings
@@ -152,12 +150,11 @@ from ..factory_results import (
     reference,
 )
 from ..languages import project_checks, unknown_apps
-from ..layout import load_layout, parse_layout
+from ..layout import load_layout
 from ..mentions import open_mentions, quoted
 from ..messages import (
     Change,
     Commit,
-    InvalidMessage,
     Message,
     Question,
     Result,
@@ -166,7 +163,7 @@ from ..messages import (
     human_task,
     remarks_by_receiver,
 )
-from ..models import IMPLEMENT_AGENTS, AgentRole, CheckSpec, ViewViolation
+from ..models import IMPLEMENT_AGENTS, AgentRole, CheckSpec
 from ..quality import QualityGate, QualityOutcome, get_quality_gate
 from ..quality_exceptions import remaining_findings
 from ..steps import ORDER, beside
@@ -174,11 +171,12 @@ from ..store import Store
 from ..views import (
     inventory,
     inventory_changes,
-    role_view,
 )
 from .escalation import Findings, continue_updates, escalation_case, escalation_payload
 from .human import Asking, ask, decide, hear, heard, wait_until_unblocked, waits
 from .nodes import (
+    Judge,
+    derived_changes,
     failed_round,
     finish_prepare,
     guarded,
@@ -243,45 +241,45 @@ _DELIVERED: RunState = {
 _UNROUTED: RunState = {"answers": [], **_DELIVERED}
 
 
-def _judge_routing(request: AgentSend) -> Callable[[Message], None]:
+def _judge_routing(request: AgentSend, conflict: Message | None) -> Judge:
     """What makes the orchestrator's message valid in this state of the run."""
     asked = request.open_question
 
-    def judge(message: Message) -> None:
+    def judge(message: Message) -> list[Violation]:
         if not isinstance(message, Commit):
-            return
-        reasons = []
-        if asked is not None:
-            reasons.append(
-                f"the {asked.from_}'s question is still open, so nothing can be committed: "
-                f"answer it with a task for the {asked.from_}, or ask the human"
+            return []
+        broken = []
+        if conflict is not None:
+            broken.append(
+                Violation(
+                    rule="commit_during_conflict",
+                    message=(
+                        "the rebase still has unresolved conflicts, so nothing can be "
+                        "committed: have them resolved with a task first"
+                    ),
+                )
             )
-        reasons += [
-            f"the {role} does not know yet what the human said to it, so nothing can be "
-            f"committed: pass it on in a task for the {role}"
+        if asked is not None:
+            broken.append(
+                Violation(
+                    message=(
+                        f"the {asked.from_}'s question is still open, so nothing can be "
+                        f"committed: answer it with a task for the {asked.from_}, or ask the human"
+                    )
+                )
+            )
+        broken += [
+            Violation(
+                message=(
+                    f"the {role} does not know yet what the human said to it, so nothing can "
+                    f"be committed: pass it on in a task for the {role}"
+                )
+            )
             for role in request.to_pass_on
         ]
-        if reasons:
-            raise InvalidMessage(reasons)
+        return broken
 
     return judge
-
-
-async def _refuse_commit(emit, run_id: str, updates: RunState) -> RunState:
-    """Refuse to commit past an unresolved conflict.
-
-    The edge is unavailable while the rebase is stopped. A decision that
-    ignores that is not a run failure and never a commit: the round is
-    uncounted and the first violation is the human's to judge, with the
-    conflict still in place for the orchestrator to delegate properly.
-    """
-    await emit(
-        run_id,
-        "phase.finished",
-        "Commit refused: unresolved rebase conflict",
-        {"phase": "orchestrator", "status": "conflict_ignored", "delegate": "commit"},
-    )
-    return {**updates, "delegate": None, "conflict_ignored": True}
 
 
 async def _emit_routed(emit, run_id: str, message: Task | Commit) -> None:
@@ -299,49 +297,6 @@ async def _emit_routed(emit, run_id: str, message: Task | Commit) -> None:
             },
         }
     await emit(run_id, "phase.finished", f"Routed to {data['delegate']}", data)
-
-
-def _derived_changes(workspace: Path, before: dict[str, str]) -> list[Change]:
-    """What a delegate's round changed; the agent never reports it itself."""
-    after = inventory(workspace)
-    return [
-        Change(
-            path=path,
-            change="added" if path not in before
-            else "deleted" if path not in after
-            else "modified",
-        )
-        for path in inventory_changes(before, after)
-    ]
-
-
-async def _refuse_outside_view(
-    emit, state: RunState, role: AgentRole, changes: list[Change]
-) -> RunState | None:
-    """The barrier's backstop on real file changes; None when all are allowed.
-
-    A change outside the role's view is never accepted: the round is uncounted
-    and escalates to the human at once.
-    """
-    # Parse-only, never the full validation: `prepare` already judged the tree,
-    # and this re-read happens while the run itself is changing it.
-    offenders, bounds = _view_offenders(
-        Path(state["workspace"]), role, [change.path for change in changes]
-    )
-    if not offenders:
-        return None
-    await emit(
-        state["run_id"],
-        "phase.finished",
-        f"Changes refused: outside {role} view",
-        {"phase": str(role), "status": "view_violation", "offenders": offenders},
-    )
-    return {
-        **_DELIVERED,
-        "view_violation": ViewViolation(
-            role=str(role), offenders=offenders, bounds=list(bounds)
-        ),
-    }
 
 
 def _counted(state: RunState, role: AgentRole) -> RunState:
@@ -411,22 +366,6 @@ async def _apply_exceptions(
 def _round_start(state: RunState, workspace: Path) -> dict[str, str]:
     """The workspace before this round, also when it is repeated."""
     return state.get("round_baseline") or inventory(workspace)
-
-
-def _view_offenders(
-    workspace: Path, role: AgentRole, changed: list[str]
-) -> tuple[list[str], tuple[str, ...]]:
-    """The changed paths outside one delegate's view, and the view's bounds.
-
-    The declared test globs decide both sides of the barrier from the one
-    registry: every path the tester changed must match one, and no path
-    the implementer changed may. The offenders are real file changes —
-    derived from the workspace, never reported by the agent.
-    """
-    view = role_view(role, parse_layout(workspace))
-    offenders = [path for path in changed if view.owns(path) is None]
-    bounds = view.include if role == AgentRole.TESTER else view.deny
-    return offenders, bounds
 
 
 def _pr_title(state: RunState, order: Commit | None) -> str:
@@ -568,21 +507,17 @@ class _Nodes:
             functools.partial(self.emit, run_id),
             steps=self.store.steps,
             request=request,
-            judge=_judge_routing(request),
+            judge=_judge_routing(request, self._message(state, "conflict")),
         )
         if isinstance(result, AgentFailure):
-            return self._not_routed(result)
+            updates = failed_round(self.store.steps, state, result)
+            # The session has the answer already; a blocked round never saw it.
+            return updates if updates.get("blocked") else {**_UNROUTED, **updates}
         file = self.store.steps.put(run_id, result)
         if isinstance(result, Question):
             return {**_UNROUTED, **await self._waiting(run_id, "orchestrator", result, file)}
         assert isinstance(result, Task | Commit)
         return await self._route(state, result, file)
-
-    @staticmethod
-    def _not_routed(failure: AgentFailure) -> RunState:
-        updates = failed_round(failure)
-        # The session has the answer already; a blocked round never saw it.
-        return updates if updates.get("blocked") else {**_UNROUTED, **updates}
 
     def _orchestrator_request(self, state: RunState) -> AgentSend:
         workspace, run_id = Path(state["workspace"]), state["run_id"]
@@ -644,15 +579,12 @@ class _Nodes:
             "delegate_result": None,
             # A task for the asker is the answer to its question.
             "open_question": None if answered else state.get("open_question"),
-            "view_violation": None,
             # `conflict` stays in state through the delegate's resolution
             # round: `after_implementer` / `after_tester` use it to route back to
             # `rebase`, which continues the stopped rebase and clears it.
             # Delegates never receive the result of the rebase — only the task.
         }
         if isinstance(message, Commit):
-            if state.get("conflict"):
-                return await _refuse_commit(self.emit, run_id, updates)
             # The relay's completion signal: the per-role delegate counters
             # measured rounds since the last commit, so they reset here —
             # the next cycle starts its own count.
@@ -685,12 +617,9 @@ class _Nodes:
         A question goes to the orchestrator, whose next task answers it in
         this same session. The round's changed files are never the agent's
         to report: they are derived from the workspace before and after the
-        round, and one outside the role's view is never accepted and escalates
-        to the human at once, with nothing counted. A round that only asks is
-        guarded the same way, so a rogue write before the question cannot
-        slip through.
+        round.
         """
-        run_id, role = state["run_id"], runner.agent
+        run_id = state["run_id"]
         workspace = Path(state["workspace"])
         before = _round_start(state, workspace)
         result = await send_round(
@@ -706,16 +635,30 @@ class _Nodes:
             ),
         )
         if isinstance(result, AgentFailure):
-            return failed_round(result, before)
-        changes = _derived_changes(workspace, before)
-        if refused := await _refuse_outside_view(self.emit, state, role, changes):
-            return refused
+            return self._delegate_failed(state, result, before)
+        changes = derived_changes(workspace, before)
         if isinstance(result, Question):
             return await self._delegate_asked(state, result, changes)
         assert isinstance(result, Result)
         return await self._delegate_done(
             state, result.model_copy(update={"changes": changes}), ready
         )
+
+    def _delegate_failed(
+        self, state: RunState, failure: AgentFailure, before: dict[str, str]
+    ) -> RunState:
+        updates = failed_round(self.store.steps, state, failure, before)
+        broken = updates.get("broken_rule")
+        if broken is None or all(item.rule != "outside_view" for item in failure.violations):
+            return updates
+        # The same task would end the same way: the orchestrator gives a better one.
+        return {
+            **updates,
+            **_DELIVERED,
+            "round_baseline": None,
+            "delegate_result": broken.result,
+            "broken_rule": broken.model_copy(update={"back_to": AgentRole.ORCHESTRATOR.phase}),
+        }
 
     async def _delegate_asked(
         self, state: RunState, question: Question, changes: list[Change]
@@ -1120,7 +1063,7 @@ class _Nodes:
         await self.emit(run_id, "phase.started", "Agent review", {"phase": "implementation_reviewer"})
         result = await self._send_review(state)
         if isinstance(result, AgentFailure):
-            updates = failed_round(result)
+            updates = failed_round(self.store.steps, state, result)
             return updates if updates.get("blocked") else {**_REVIEWED, **updates}
         file = self.store.steps.put(run_id, result)
         if isinstance(result, Question):
@@ -1190,10 +1133,13 @@ class _Nodes:
         gate, conflict, verdict = (
             self._message(state, key) for key in ("gate_result", "conflict", "review_result")
         )
+        rule = state.get("broken_rule")
+        broken = self.store.steps.message(run_id, rule.result) if rule else None
         case = escalation_case(
-            state, self.settings.attempts, Findings(gate, conflict, verdict)
+            state, self.settings.attempts, Findings(gate, conflict, verdict, broken)
         )
         about = [state.get(key) for key in ("gate_result", "conflict", "review_result")]
+        about.append(rule.result if rule else None)
         self.store.steps.receive(run_id, [file for file in about if file])
         payload = {**escalation_payload(case, gate), "agents": IMPLEMENT_AGENTS}
         file, answer = await decide(self.store, self.emit, run_id, case, payload)
@@ -1463,7 +1409,7 @@ class _Nodes:
         decision, both of which go straight to the human, uncounted."""
         if waits(state):
             return "clarify"
-        if state.get("conflict_ignored") or state.get("protocol_breach"):
+        if state.get("broken_rule"):
             return "escalation"
         return state.get("delegate") or "implementer"
 
@@ -1483,7 +1429,7 @@ class _Nodes:
 
     def _after_delegate(self, state: RunState) -> str:
         """Both delegates leave their round the same way."""
-        if state.get("view_violation") or state.get("protocol_breach"):
+        if state.get("broken_rule"):
             return "escalation"
         # Not the delegate's own question: no account can run its round.
         if waits(state):
@@ -1537,7 +1483,7 @@ class _Nodes:
         """
         if waits(state):
             return "clarify"
-        if state.get("protocol_breach"):
+        if state.get("broken_rule"):
             return "escalation"
         if state.get("review_approved"):
             if self._unheard(state["run_id"]):

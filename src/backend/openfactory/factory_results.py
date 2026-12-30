@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import re
 
+from .agents.base import AgentFailure
 from .checks import CheckResult, GateOutcome
 from .connectors.repos import RebaseResult
-from .messages import Command, Reference, Result, to_lines
+from .messages import Change, Command, Reference, Result, to_lines
 from .models import utcnow
 from .quality import QualityOutcome
 
@@ -157,6 +158,26 @@ def conflict_result(step: int, report: RebaseResult) -> Result:
         ],
         commands=[stopped],
         references=reference("base", report.base_sha) + reference("commit", report.head_sha),
+    )
+
+
+def violation_result(step: int, failure: AgentFailure, changes: list[Change]) -> Result:
+    """An agent broke a rule twice; `changes` are those of its allowed files."""
+    return factory_result(
+        step,
+        "failed",
+        f"The {failure.agent.label} broke a rule, also in its second attempt",
+        problems=[
+            {
+                "kind": "violation",
+                "id": f"{step}.{number}",
+                "rule": violation.rule,
+                "file": violation.file,
+                "message": violation.message,
+            }
+            for number, violation in enumerate(failure.violations, start=1)
+        ],
+        changes=changes,
     )
 
 

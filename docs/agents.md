@@ -154,20 +154,26 @@ never read as a result.
 2. **The factory checks again when the program has ended**, also what only the state of the run can
    tell: no commit while a question is open, no approval with problems.
 3. **It completes the message** with what no agent has to report: the header, the ids of problems, the
-   step a task answers, and a delegate's changed files, compared before and after the round. A change
-   outside the role's view is never accepted; the run asks the human (origin `view_violation`).
+   step a task answers, and a delegate's changed files, compared before and after the round.
 4. **It stores the message** in the `out/` folder of the step, such as
    `0003-orchestrator/out/task.json`. State carries only that path, and `step.json` of a later step
    names it under `received`.
 
-An agent that hands in nothing valid gets **a second attempt** in the same conversation. The reason is
-a "Correction" section of its next inbox, beside the round's original input. When that fails too,
-the human decides (origin `protocol_breach`). Nothing is counted, and **Continue** repeats the round.
-Nothing is ever guessed from text.
+An agent that breaks a rule gets **a second attempt** in the same conversation. The reason is a
+"Correction" section of its next inbox, beside the round's original input. These are the rules:
+
+| Rule | Broken when |
+| --- | --- |
+| `invalid_result` | the agent hands in nothing, or nothing valid |
+| `outside_view` | it changes a file outside its view; the change never reaches the workspace, its other changes do |
+| `commit_during_conflict` | the orchestrator commits while a rebase conflict is unresolved |
+
+When the second attempt breaks a rule, too, the human decides (origin `violation`), and the `result` of
+the step lists each `violation`. Nothing is counted. **Continue** repeats the round, or, after a change
+outside its view, has the orchestrator send a better task. Nothing is ever guessed from text.
 
 A task may name relevant paths, also declared test paths for the implementer or source paths for the
-tester; only file *content* is gated by the role views. A `send_commit` while a rebase conflict is
-unresolved is never executed: it escalates instead.
+tester; only file *content* is gated by the role views.
 
 An implementation reviewer's rejection names for each problem which delegate has to act. The
 orchestrator reads it and decides who works next. A plan becomes one issue per task, with a label
@@ -237,21 +243,14 @@ Implementation reviewer rejections and stopped rebases spend one attempt on the 
 problems than this gate ever had in the run. A question never counts as an attempt. When the bound
 is reached, the `escalation` node pauses on an `escalation` interrupt whose payload names
 the failing loop's `origin` — `checks`, `tests`, `unavailable`, `implementation_reviewer`, `conflicts`, `delegates`,
-`conflict_ignored`, `view_violation`, or `protocol_breach` — and offers
+or `violation` — and offers
 **Continue** (resetting every counter and re-entering `orchestrator` with the same failure
 context) or **Cancel** (which ends the run as `cancelled`), optionally beside the
 human's remark for the next round. Rebase conflicts go to
 `orchestrator` like any other failure loop, so they can escalate too. The relay itself is
 bounded the same way: more calls to either delegate than the bound without a commit decision
-escalates with origin `delegates`. And a `commit` decision that ignores an unresolved
-conflict is never executed: the first violation escalates at once with origin
-`conflict_ignored`, uncounted — its Continue is surgical, clearing only the violation flag
-while the counters keep their counts. A delegate whose real file changes cross its role
-view escalates the same way, at once and uncounted, with origin `view_violation`; its
-Continue clears only the violation flag with the offending files still in place. A role
-that still hands in nothing valid at its second attempt escalates with
-origin `protocol_breach`, also uncounted; its Continue clears only the breach flag and
-returns to that role with the human's remark.
+escalates with origin `delegates`. A [broken rule](#handing-in-a-message) escalates uncounted, and its
+Continue keeps the counters.
 
 ### The project's tools
 

@@ -352,18 +352,22 @@ class Projection:
 
     ``content`` records the files the view was built from, which is how
     ``copy_back`` tells a file the role deleted from one it never had.
-    ``owns_manifest`` lets the role's change to the layout manifest cross:
-    the orchestrator's, made with the factory's own tool.
+    ``role`` says which of its changes may cross. ``owns_manifest`` lets the
+    role's change to the layout manifest cross: the orchestrator's, made with
+    the factory's own tool.
     """
 
     root: Path
     view: Path
     content: tuple[str, ...]
+    role: RoleView
     owns_manifest: bool = False
 
     def may_return(self, rel: str) -> bool:
         """Whether a change to ``rel`` may cross into the workspace."""
-        return not is_factory_path(rel) or (self.owns_manifest and rel == MANIFEST_NAME)
+        if is_factory_path(rel):
+            return self.owns_manifest and rel == MANIFEST_NAME
+        return not self.role.read_only and self.role.owns(rel) is not None
 
 
 def _copy_entry(source: Path, target: Path) -> None:
@@ -417,51 +421,67 @@ def project(root: Path, layout: Layout, role: str, target: Path) -> Projection:
         root=root,
         view=target,
         content=content,
+        role=spec,
         owns_manifest=role == AgentRole.ORCHESTRATOR,
     )
 
 
-def _incoming_changes(projection: Projection) -> list[str]:
-    """The view's changed files; raises before any would leave the workspace."""
+def _incoming_changes(projection: Projection) -> tuple[list[str], list[str]]:
+    """The view's changed files that may cross, and those the role may not change.
+
+    Raises before any would leave the workspace.
+    """
     root = projection.root
     view = projection.view
     incoming: list[str] = []
+    refused: list[str] = []
     for rel in all_files(view):
-        if not projection.may_return(rel) or _same_entry(view / rel, root / rel):
+        if _same_entry(view / rel, root / rel):
+            continue
+        if not projection.may_return(rel):
+            # The factory writes its own files into the view.
+            if not is_factory_path(rel):
+                refused.append(rel)
             continue
         if (view / rel).is_symlink() or not _stays_inside(
             root, (root / rel).parent, strict=False
         ):
             raise ViewError(f"the round's change at {rel} would leave the workspace")
         incoming.append(rel)
-    return incoming
+    return incoming, refused
 
 
-def _remove_deleted(projection: Projection) -> None:
-    for rel in projection.content:
-        entry = projection.view / rel
-        if not os.path.lexists(entry) or (entry.is_dir() and not entry.is_symlink()):
-            (projection.root / rel).unlink(missing_ok=True)
+def _deleted(projection: Projection) -> list[str]:
+    """The files the role had and that are gone, or directories now."""
+    return [
+        rel
+        for rel in projection.content
+        for entry in [projection.view / rel]
+        if not os.path.lexists(entry) or (entry.is_dir() and not entry.is_symlink())
+    ]
 
 
-def copy_back(projection: Projection) -> None:
-    """Merge the round's written changes back into the workspace.
+def copy_back(projection: Projection) -> list[str]:
+    """Merge the round's changes back into the workspace; the ones that were refused.
 
-    Everything the round wrote crosses, except the factory's own files
-    (the layout manifest does cross for the role that owns it), so the graph's before/after diff sees every change and is the one
-    place that judges it against the role's view. What never crosses is a
-    path that would leave the workspace: a link the round created, or a
-    file below a workspace symlink that points outside. Both are refused
-    before anything is applied.
+    This is the one place that holds a role to its view: a change that the role
+    may not make never reaches the workspace, and neither do the factory's own
+    files (the layout manifest crosses for the role that owns it). A path that
+    would leave the workspace raises before anything is applied: a link the
+    round created, or a file below a workspace symlink that points outside.
     """
     root = projection.root
     view = projection.view
-    incoming = _incoming_changes(projection)
+    incoming, refused = _incoming_changes(projection)
+    deleted = _deleted(projection)
     # Deletions first: a round may replace a file with a directory of the
     # same name, or the other way around.
-    _remove_deleted(projection)
+    for rel in deleted:
+        if projection.may_return(rel):
+            (root / rel).unlink(missing_ok=True)
     for rel in incoming:
         if (root / rel).is_dir():
             for base, _dirs, _names in os.walk(root / rel, topdown=False):
                 Path(base).rmdir()  # refuses a directory that still holds files
         _copy_entry(view / rel, root / rel)
+    return sorted({*refused, *(rel for rel in deleted if not projection.may_return(rel))})
