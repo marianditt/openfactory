@@ -132,7 +132,7 @@ class Fixture:
         for rel, content in FILES.items():
             (self.workspace / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.workspace / rel).write_text(content, encoding="utf-8")
-        self.events: list[tuple] = []
+        self.activity: list[tuple] = []
 
     async def start(self, *choices: ModelChoice, script=(), role=AgentRole.IMPLEMENTER) -> None:
         await self.store.init()
@@ -150,15 +150,15 @@ class Fixture:
     async def _image(self, harness) -> str:
         return f"image-{harness.name}"
 
-    async def emit(self, kind: str, message: str | None = None, data: dict | None = None) -> None:
-        self.events.append((kind, message, data or {}))
+    async def note(self, kind: str, text: str = "", **facts) -> None:
+        self.activity.append((kind, text, facts))
 
     async def send(self, **fields):
         request = AgentSend(workspace=self.workspace, run_id="run_1", **fields)
         call = task_for("implementer", "Raise x.")
         task = hand_in(AgentRole.ORCHESTRATOR, request, call)
         request.received.setdefault(TASK_FILE, task)
-        return await self.agent.send(request=request, emit=self.emit)
+        return await self.agent.send(request=request, note=self.note)
 
     def inbox(self, number: int, role: str = "implementer") -> str:
         frames = self.workspace / ".openfactory" / "run" / role / "frames"
@@ -437,8 +437,11 @@ async def test_a_used_up_model_hands_the_round_to_the_next(factory: Fixture) -> 
     assert TASK_FILE in factory.inbox(3)
     limits = await factory.store.get_limits()
     assert set(limits) == {FREE, GO}
-    switches = [data for _, message, data in factory.events if "usage limit" in (message or "")]
-    assert [data["model"] for data in switches] == [FREE.model, GO.model]
+    switches = [text for _, text, _ in factory.activity if "usage limit" in text]
+    assert [choice.model in text for choice, text in zip((FREE, GO), switches, strict=True)] == [
+        True,
+        True,
+    ]
 
 
 async def test_the_step_records_every_attempt(factory: Fixture) -> None:

@@ -38,9 +38,6 @@ from ..models import (
 )
 from .state import RunState
 
-# How much of a report a question carries.
-REPORT_IN_EVENT = 2000
-
 _CANCEL = {GATE_CANCEL: "The run ends. Its work is kept, and its checks can be run again later."}
 _ORCHESTRATOR_OR_CANCEL = "Continue with the orchestrator, or cancel the run?"
 
@@ -52,6 +49,7 @@ class EscalationCase:
     # What is asked, and why: the two texts of the `question`.
     question: str
     reason: str
+    # Why a run ended that is cancelled here; the steps have the details.
     cancel_detail: str
     topic: str = "limit_reached"
     # What each choice does.
@@ -148,7 +146,7 @@ def broken_rule_case(broken: BrokenRule, result: Result) -> EscalationCase:
     """An agent broke a rule, also in its second attempt."""
     role = AgentRole(broken.role)
     messages = ["\n".join(item.message) for item in result.problems if item.kind == "violation"]
-    detail = "\n".join(f"- {message}" for message in messages)[:REPORT_IN_EVENT]
+    detail = "\n".join(f"- {message}" for message in messages)
     again = role.label if broken.back_to == role.phase else AgentRole(broken.back_to).label
     return EscalationCase(
         origin=EscalationOrigin.VIOLATION,
@@ -158,7 +156,7 @@ def broken_rule_case(broken: BrokenRule, result: Result) -> EscalationCase:
             f"The {role.label} was told what was wrong and broke a rule again. "
             f"Nothing was guessed and no attempt was counted.\n\n{detail}"
         ),
-        cancel_detail=f"the {role.label} broke a rule twice:\n{detail}",
+        cancel_detail=f"the {role.label} broke a rule twice",
         topic="violation",
         choices={GATE_CONTINUE: f"The {again} goes on. No attempt was counted.", **_CANCEL},
     )
@@ -183,7 +181,7 @@ def _loop_case(state: RunState, bound: int, found: Findings) -> EscalationCase:
 def _conflict_detail(conflict: Result) -> tuple[str, str]:
     """The conflicted paths, and what Git said."""
     paths = [item.file for item in conflict.problems if item.kind == "conflict"]
-    return ", ".join(paths) or "(none reported)", _summary(conflict)[:REPORT_IN_EVENT]
+    return ", ".join(paths) or "(none reported)", _summary(conflict)
 
 
 def _conflicts_case(conflict: Result, attempts: int) -> EscalationCase:
@@ -197,7 +195,7 @@ def _conflicts_case(conflict: Result, attempts: int) -> EscalationCase:
             f"Conflicted paths: {paths}\n\n"
             f"{output}"
         ),
-        cancel_detail=f"the rebase conflicted {attempts} time(s):\n{output}",
+        cancel_detail=f"the rebase conflicted {attempts} time(s)",
     )
 
 
@@ -223,7 +221,7 @@ def _delegates_case(tester: int, implementer: int, bound: int) -> EscalationCase
 def _unavailable_case(quality: bool, gate: Result) -> EscalationCase:
     """Whoever runs the machine needs the reason itself, not only where it is."""
     subject = "quality gate" if quality else "checks"
-    detail = _summary(gate)[-REPORT_IN_EVENT:]
+    detail = _summary(gate)
     return EscalationCase(
         origin=EscalationOrigin.UNAVAILABLE,
         title="The quality gate can't run" if quality else "The checks can't start",
@@ -232,7 +230,7 @@ def _unavailable_case(quality: bool, gate: Result) -> EscalationCase:
             f"Docker could not run the {subject}. The change is safe, and no "
             f"attempt was counted.\n\n{detail}"
         ),
-        cancel_detail=f"the checks could not start:\n{detail}",
+        cancel_detail="the checks could not start",
         topic="unavailable",
         choices={GATE_RETRY: "The checks run again. No attempt is counted.", **_CANCEL},
     )
@@ -251,22 +249,19 @@ def _gate_case(stage: str, gate: Result, attempts: int) -> EscalationCase:
         reason=(
             f"The agents did not make the {origin} gate pass in "
             f"{attempts} attempt(s).\n\n"
-            f"{detail}\n\nThe run's reports have the complete output."
+            f"{detail}\n\nThe complete output is in the files of that step."
         ),
-        cancel_detail=f"the gate failed {attempts} time(s):\n{detail}",
+        cancel_detail=f"the {origin} gate failed {attempts} time(s)",
     )
 
 
 def _rejection_case(sections: str, attempts: int) -> EscalationCase:
-    detail = sections[:REPORT_IN_EVENT]
     return EscalationCase(
         origin=EscalationOrigin.IMPLEMENTATION_REVIEWER,
         title="The implementation reviewer keeps rejecting",
         question=_ORCHESTRATOR_OR_CANCEL,
         reason=(
-            f"The implementation reviewer rejected the change {attempts} time(s).\n\n{detail}"
+            f"The implementation reviewer rejected the change {attempts} time(s).\n\n{sections}"
         ),
-        cancel_detail=(
-            f"the implementation reviewer rejected the change {attempts} time(s):\n{detail}"
-        ),
+        cancel_detail=f"the implementation reviewer rejected the change {attempts} time(s)",
     )

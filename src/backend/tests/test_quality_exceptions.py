@@ -90,7 +90,7 @@ class _ScanGate:
         self.files = files
         self.calls = 0
 
-    async def run(self, workspace, *, run_id, emit) -> QualityOutcome:  # noqa: ARG002
+    async def run(self, workspace, *, run_id, note) -> QualityOutcome:  # noqa: ARG002
         self.calls += 1
         return QualityOutcome(self.findings(Path(workspace)))
 

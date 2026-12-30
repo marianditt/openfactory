@@ -18,7 +18,7 @@ from ..agents.base import (
     DELEGATES,
     AgentResult,
     AgentSend,
-    EmitFn,
+    NoteFn,
     Violation,
     not_valid,
     refused,
@@ -90,14 +90,14 @@ def _conflicted_files(workspace: Path, *, tests: bool) -> list[str]:
 
 
 async def _resolve_visible_conflicts(
-    workspace: Path, *, tests: bool, emit: EmitFn
+    workspace: Path, *, tests: bool, note: NoteFn
 ) -> Call | None:
     """Resolve marked files in this role's view, the way a delegate round does."""
     paths = _conflicted_files(workspace, tests=tests)
     if not paths:
         return None
     base = "the configured base branch"
-    await emit("log", f"A rebase onto {base} stopped with conflicts.", {"stream": "agent"})
+    await note("message", f"A rebase onto {base} stopped with conflicts.")
     resolved: list[str] = []
     for path in paths:
         target = workspace / path
@@ -106,8 +106,8 @@ async def _resolve_visible_conflicts(
         if merged != text:
             target.write_text(merged, encoding="utf-8")
             resolved.append(path)
-            await emit("log", f"Resolved the conflict in {path}", {"stream": "agent"})
-    await emit("log", "Conflicts resolved; the rebase can continue.", {"stream": "agent"})
+            await note("message", f"Resolved the conflict in {path}")
+    await note("message", "Conflicts resolved; the rebase can continue.")
     return finished(f"Resolved the rebase conflicts onto {base}")
 
 
@@ -253,8 +253,8 @@ class _FakeRole:
         self.sent_answers.append(answer_in(inp))
         self.sent_corrections.append(inp.correction)
 
-    async def _log(self, emit: EmitFn, message: str, **data) -> None:
-        await emit("log", message, {"stream": "agent", **data})
+    async def _log(self, note: NoteFn, message: str) -> None:
+        await note("message", message)
         await asyncio.sleep(PACE)
 
     async def close_run(self, run_id: str) -> None:
@@ -321,40 +321,40 @@ class FakeAgent(_FakeDelegate):
     ) -> None:
         super().__init__(settings, agent, ask, rogue_files)
 
-    async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
+    async def send(self, *, request: AgentSend, note: NoteFn) -> AgentResult:
         inp = request.for_role(self.agent)
         self._record(inp)
-        await self._log(emit, "Reading the repository and the task…")
+        await self._log(note, "Reading the repository and the task…")
         # A conflict round arrives as a task asking to resolve the marked
         # files in this role's view.
         _assert_delegate_barrier(inp)
 
         resolution = await _resolve_visible_conflicts(
-            inp.workspace, tests=False, emit=emit
+            inp.workspace, tests=False, note=note
         )
         if resolution is not None:
             return hand_in(self.agent, inp, resolution)
 
         answer = _answer_in(_task_of(inp))
         if self.ask and not answer:
-            await self._log(emit, "I need one clarification before writing code.")
+            await self._log(note, "I need one clarification before writing code.")
             return hand_in(
                 self.agent, inp, question("Should I add a unit test for the new module?")
             )
 
-        await self._log(emit, "Applying the change…")
+        await self._log(note, "Applying the change…")
         if answer:
-            await self._log(emit, f"Using the answer: {answer}")
-        return await self._apply_change(inp, emit)
+            await self._log(note, f"Using the answer: {answer}")
+        return await self._apply_change(inp, note)
 
-    async def _apply_change(self, inp: AgentSend, emit: EmitFn) -> AgentResult:
+    async def _apply_change(self, inp: AgentSend, note: NoteFn) -> AgentResult:
         report = inp.workspace / "src" / "demo" / "factory_report.py"
-        await self._log(emit, "Writing src/demo/factory_report.py")
+        await self._log(note, "Writing src/demo/factory_report.py")
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text(_report_module(order_in(inp), _answer_in(_task_of(inp))), encoding="utf-8")
         if self.rogue_files:
             return self._outside_view()
-        await self._log(emit, "Change ready.")
+        await self._log(note, "Change ready.")
         summary = f"Added a generated report module for: {order_in(inp).strip()}"
         return hand_in(self.agent, inp, finished(summary))
 
@@ -393,14 +393,14 @@ class FakePlannerAgent(_FakeRole):
         super().__init__(settings, agent)
         self.ask = ask
 
-    async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
+    async def send(self, *, request: AgentSend, note: NoteFn) -> AgentResult:
         inp = request.for_role(self.agent)
         self._record(inp)
-        await self._log(emit, "Reading the repository and the idea…")
+        await self._log(note, "Reading the repository and the idea…")
 
         answer, verdict = answer_in(inp), inp.result_from(AgentRole.PLAN_REVIEWER)
         if self.ask and not answer and not verdict:
-            await self._log(emit, "One thing is unclear before I can plan this.")
+            await self._log(note, "One thing is unclear before I can plan this.")
             return hand_in(
                 self.agent,
                 inp,
@@ -408,9 +408,9 @@ class FakePlannerAgent(_FakeRole):
             )
 
         if answer:
-            await self._log(emit, f"Using your answer: {answer}")
+            await self._log(note, f"Using your answer: {answer}")
 
-        await self._log(emit, "Drafting the plan…")
+        await self._log(note, "Drafting the plan…")
         return hand_in(self.agent, inp, ("send_plan", DEMO_PLAN))
 
 
@@ -425,11 +425,11 @@ class FakePlanReviewerAgent(_FakeRole):
         self.script = list(script or [])
         self.sent_plans: list[Plan] = []
 
-    async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
+    async def send(self, *, request: AgentSend, note: NoteFn) -> AgentResult:
         inp = request.for_role(self.agent)
         self._record(inp)
         self.sent_plans += [item for item in inp.received.values() if isinstance(item, Plan)]
-        await emit("log", "Judging the plan's readiness…", {"stream": "agent"})
+        await note("message", "Judging the plan's readiness…")
         await asyncio.sleep(PACE)
         return hand_in(self.agent, inp, self.script.pop(0) if self.script else approval())
 
@@ -605,15 +605,15 @@ class FakeOrchestratorAgent(_FakeRole):
         self.sent_results.append(results[0] if results else None)
         self.sent_questions.append(inp.open_question)
 
-    async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
+    async def send(self, *, request: AgentSend, note: NoteFn) -> AgentResult:
         inp = request.for_role(self.agent)
         self._record(inp)
-        await self._log(emit, "Reading the repository and the round's input…")
+        await self._log(note, "Reading the repository and the round's input…")
 
         answer = answer_in(inp)
         if self.ask and not self.asked and not answer:
             self.asked = True
-            await self._log(emit, "One thing is unclear before I can delegate.")
+            await self._log(note, "One thing is unclear before I can delegate.")
             return hand_in(
                 self.agent,
                 inp,
@@ -621,20 +621,20 @@ class FakeOrchestratorAgent(_FakeRole):
             )
 
         if answer:
-            await self._log(emit, f"Using your answer: {answer}")
+            await self._log(note, f"Using your answer: {answer}")
 
         if self.call is not None:
             return hand_in(self.agent, inp, self.call)
 
         if inp.open_question and not answer:
-            await self._log(emit, "The repository does not settle the question.")
+            await self._log(note, "The repository does not settle the question.")
             asked = "\n".join(inp.open_question.text)
             return hand_in(self.agent, inp, question_to_human(asked))
 
         message = hand_in(self.agent, inp, self._decide(inp, self.sent_reports[-1]))
         assert isinstance(message, Task | Commit), message
         self.decisions.append(message)
-        await self._log(emit, f"Sending a {message.type}.")
+        await self._log(note, f"Sending a {message.type}.")
         return message
 
     def _decide(self, inp: AgentSend, gate_output: dict[str, str]) -> Call:
@@ -725,40 +725,40 @@ class FakeTesterAgent(_FakeDelegate):
         super().__init__(settings, agent, ask, rogue_files)
         self.saw_source: list[bool] = []
 
-    async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
+    async def send(self, *, request: AgentSend, note: NoteFn) -> AgentResult:
         inp = request.for_role(self.agent)
         self._record(inp)
-        await self._log(emit, "Reading the declared test paths and the task…")
+        await self._log(note, "Reading the declared test paths and the task…")
         _assert_delegate_barrier(inp)
 
         resolution = await _resolve_visible_conflicts(
-            inp.workspace, tests=True, emit=emit
+            inp.workspace, tests=True, note=note
         )
         if resolution is not None:
             return hand_in(self.agent, inp, resolution)
 
         answer = _answer_in(_task_of(inp))
         if self.ask and not answer:
-            await self._log(emit, "One thing is unclear before I can write the tests.")
+            await self._log(note, "One thing is unclear before I can write the tests.")
             text = "Should the tests import the module through its public package path?"
             return hand_in(self.agent, inp, question(text))
 
         if answer:
-            await self._log(emit, f"Using the answer: {answer}")
-        return await self._write_tests(inp, emit)
+            await self._log(note, f"Using the answer: {answer}")
+        return await self._write_tests(inp, note)
 
-    async def _write_tests(self, inp: AgentSend, emit: EmitFn) -> AgentResult:
+    async def _write_tests(self, inp: AgentSend, note: NoteFn) -> AgentResult:
         self.saw_source.append(
             (inp.workspace / "src" / "demo" / "factory_report.py").exists()
         )
-        await self._log(emit, "Writing the falsifying tests…")
+        await self._log(note, "Writing the falsifying tests…")
         test = inp.workspace / "tests" / "test_factory_report.py"
-        await self._log(emit, "Writing tests/test_factory_report.py")
+        await self._log(note, "Writing tests/test_factory_report.py")
         test.parent.mkdir(parents=True, exist_ok=True)
         test.write_text(_FALSIFYING_TEST, encoding="utf-8")
         if self.rogue_files:
             return self._outside_view()
-        await self._log(emit, "Tests ready.")
+        await self._log(note, "Tests ready.")
         summary = "Wrote the tests that falsify a buggy report module"
         return hand_in(self.agent, inp, finished(summary))
 
@@ -818,18 +818,18 @@ class FakeImplementationReviewerAgent(_FakeRole):
         self.sent_human_answers.append(_answered(inp))
         self.sent_views.append(view_listing(inp.workspace, self.agent, inp.checks))
 
-    async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
+    async def send(self, *, request: AgentSend, note: NoteFn) -> AgentResult:
         inp = request.for_role(self.agent)
         self._record(inp)
-        await self._log(emit, "Reading the change against the authoritative prompt…")
+        await self._log(note, "Reading the change against the authoritative prompt…")
 
         assert not any(isinstance(message, Result) for message in inp.received.values())
 
         if self.ask and not answer_in(inp):
-            await self._log(emit, "One thing is unclear before I can judge the change.")
+            await self._log(note, "One thing is unclear before I can judge the change.")
             text = "Should the verdict also weigh the fixture's own tests?"
             return hand_in(self.agent, inp, question_to_human(text))
 
         call = self.script.pop(0) if self.script else approval()
-        await self._log(emit, "Handing in the verdict.")
+        await self._log(note, "Handing in the verdict.")
         return hand_in(self.agent, inp, call)

@@ -17,11 +17,13 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from .activity import Activity, read_activity
 from .messages import Answer, Message, Question, Result, Task, read_message, write_message
 from .models import ModelChoice, utcnow
 
 _RECORD = "step.json"
 _MEMORY = "memory.md"
+_ACTIVITY = "activity.jsonl"
 _ORDER = "0000-human"
 # What the human wants from the run, which every agent reads.
 ORDER = f"{_ORDER}/out/task.json"
@@ -96,6 +98,7 @@ class StepFolders:
             step = _read(folder)
             if step.status == "waiting":
                 _write(folder, step.model_copy(update={"status": "running"}))
+                self.note(run_id, Activity(kind="answered"))
                 return
         number = _number(folder) + 1 if folder else 1
         folder = self.root / run_id / f"{number:04d}-{phase}"
@@ -106,6 +109,7 @@ class StepFolders:
         """The step asked the human and goes on with the answer."""
         folder = self._current(run_id)
         _write(folder, _read(folder).model_copy(update={"status": "waiting"}))
+        self.note(run_id, Activity(kind="asked"))
 
     def end(self, run_id: str, status: Literal["done", "failed", "cancelled"]) -> None:
         """Close the step that is going on, if there is one."""
@@ -141,6 +145,18 @@ class StepFolders:
             attempt.ended_at = attempt.ended_at or utcnow()
             attempt.outcome = outcome
         _write(folder, step)
+
+    def note(self, run_id: str, activity: Activity) -> None:
+        """Add what just happened to the step that is going on."""
+        folder = self._current(run_id)
+        attempt = len(_read(folder).attempts) or None
+        with (folder / _ACTIVITY).open("a", encoding="utf-8") as file:
+            file.write(activity.model_copy(update={"attempt": attempt}).line())
+
+    def activity(self, run_id: str, step: int) -> list[Activity]:
+        """What happened in this step so far."""
+        files = (self.root / run_id).glob(f"{step:04d}-*/{_ACTIVITY}")
+        return [entry for file in files for entry in read_activity(file.read_text("utf-8"))]
 
     def number(self, run_id: str) -> int:
         """The number of the step that is going on."""

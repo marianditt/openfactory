@@ -59,10 +59,10 @@ def blocked_once(role: AgentRole, settings: Settings, partial: dict[str, str] | 
         waited = False
         unfinished: list[str] | None = None
 
-        async def send(self, *, request, emit):
+        async def send(self, *, request, note):
             if self.waited:
                 self.unfinished = request.unfinished
-                return await super().send(request=request, emit=emit)
+                return await super().send(request=request, note=note)
             self.waited = True
             for rel, content in (partial or {}).items():
                 (request.workspace / rel).write_text(content, encoding="utf-8")
@@ -99,10 +99,10 @@ def _note_who_hears(agent, role: AgentRole, remark: str, heard: list[AgentRole])
     """Add the role to `heard` for each round whose request carries the remark."""
     send = agent.send
 
-    async def noting(*, request, emit):
+    async def noting(*, request, note):
         if answer_in(request.for_role(role)) == remark:
             heard.append(role)
-        return await send(request=request, emit=emit)
+        return await send(request=request, note=note)
 
     agent.send = noting
 

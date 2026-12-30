@@ -52,7 +52,7 @@ An agent uses the first model in its list that is connected and not at its limit
    again. Continue then, or connect another account and continue at once.
 
 Only limits cause a switch. Other errors fail the round as before. A switch does not count as a
-failed attempt. The run log names the account and model of every round and the reason for a
+failed attempt. Each step names the account and model of every attempt and the reason for a
 switch. An expired login pauses the run until you sign in again.
 
 ## Add an account type

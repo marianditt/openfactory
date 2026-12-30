@@ -268,11 +268,12 @@ async def test_a_remark_is_posted_on_the_pull_request(
         finished = await when_the_review_is_answered(
             pr_review_settings, store, checkpointer, review, choice, "Rename it next time."
         )
-        logged = [event for event in await store.list_events(finished.id) if event.type == "log"]
+        merge = store.steps.number(finished.id) - 1
+        noted = [entry for entry in store.steps.activity(finished.id, merge) if entry.text]
 
     assert finished.status is RunStatus.SUCCEEDED
     assert finished.pr_state == state
     assert posted == ([] if refused else [("owner/name", 9, "Rename it next time.")])
-    (entry,) = [event for event in logged if "your remark" in (event.message or "")]
-    assert entry.data["remark"] == "Rename it next time."
-    assert entry.data.get("reason") == ("no permission to comment" if refused else None)
+    (entry,) = [entry for entry in noted if "your remark" in entry.text]
+    assert entry.kind == ("error" if refused else "action")
+    assert ("no permission to comment" in entry.text) == refused

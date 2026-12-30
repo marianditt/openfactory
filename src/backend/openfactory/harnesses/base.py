@@ -68,10 +68,20 @@ class Usage:
 
 @dataclass(frozen=True)
 class ToolUse:
-    """One tool call of an agent, for the run log."""
+    """One tool call of an agent; its result comes back under the same id."""
 
+    id: str
     name: str
     input: dict
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    """What a tool answered."""
+
+    id: str
+    text: str
+    failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -79,9 +89,10 @@ class Event:
     """One line of a harness's output, reduced to what the factory acts on."""
 
     text: str = ""
-    # Activity shown in the run log; never part of the agent's answer.
+    # Activity to show; never part of the agent's answer.
     thinking: str = ""
     tools: tuple[ToolUse, ...] = ()
+    results: tuple[ToolResult, ...] = ()
     error: str = ""
     limit: Limit | None = None
     # The login is missing, expired, or revoked.

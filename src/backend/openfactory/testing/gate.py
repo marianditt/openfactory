@@ -31,7 +31,7 @@ class FakeQualityGate:
         workspace: Path,  # noqa: ARG002 - interface signature
         *,
         run_id: str,  # noqa: ARG002 - interface signature
-        emit,  # noqa: ARG002 - interface signature
+        note,  # noqa: ARG002 - interface signature
     ) -> QualityOutcome:
         return QualityOutcome(findings=[])
 
@@ -58,11 +58,7 @@ class FakeGate:
         count = self.calls.get(stage, 0) + 1
         self.calls[stage] = count
         if count <= self.fail_times:
-            await round_.emit(
-                "log",
-                f"Fake gate failure #{count}",
-                {"stream": "checks", "stage": stage},
-            )
+            await round_.note("action", f"Fake gate failure #{count}")
             return GateOutcome(
                 results=[
                     CheckResult(

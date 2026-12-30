@@ -76,8 +76,8 @@ class QualityGate:
         self.settings = settings
         self.sandbox = sandbox or DockerSandbox(settings)
 
-    async def run(self, workspace: Path, *, run_id: str, emit) -> QualityOutcome:
-        await _progress(emit, "Running quality analyzers", "running")
+    async def run(self, workspace: Path, *, run_id: str, note) -> QualityOutcome:
+        await note("action", "Running quality analyzers")
         safe = re.sub(r"[^a-zA-Z0-9_.-]", "-", run_id)[:60]
         round_dir = (
             self.settings.workspaces_dir / GATE_STAGE_DIR / safe / f"quality-{uuid.uuid4().hex[:8]}"
@@ -93,7 +93,7 @@ class QualityGate:
             except OSError:
                 pass
         state = "passed" if outcome.passed else "failed"
-        await _progress(emit, f"Quality analyzers {state}", state)
+        await note("action", f"Quality analyzers {state}")
         return outcome
 
     async def _scan_views(self, workspace: Path, round_dir: Path, run_id: str) -> QualityOutcome:
@@ -179,11 +179,6 @@ def _stage(workspace: Path, copy: Path, files: list[str]) -> None:
             continue
         (copy / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, copy / rel)
-
-
-async def _progress(emit, message: str, state: str) -> None:
-    data = {"stream": "checks", "kind": "progress", "check": "quality", "state": state}
-    await emit("log", message, data)
 
 
 def get_quality_gate(settings: Settings) -> QualityGate:

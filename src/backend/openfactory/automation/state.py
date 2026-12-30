@@ -76,8 +76,8 @@ class RunState(TypedDict, total=False):
     pr_state: str | None
     merged_sha: str | None
     review_decision: str | None
-    # The human's remark beside it, posted as a comment on the pull request.
-    review_remark: str | None
+    # The file of the human's answer, whose remark is posted on the pull request.
+    review_answer: str | None
     error: str | None
     # Why the current round is paused without the agent having asked anything:
     # no account can run it. The round's inputs stay in state meanwhile.
@@ -137,8 +137,8 @@ class RunState(TypedDict, total=False):
     issue_links: list[IssueLink] | None
     # The human's confirmation of the proposed plan (a PLAN choice).
     plan_decision: str | None
-    # The human's remark beside it, added to every filed issue.
-    plan_remark: str | None
+    # The file of the answer that files it, whose remark is added to every issue.
+    plan_answer: str | None
     # The file of the plan reviewer's rejection, waiting for the planner.
     plan_review: str | None
     # Plan reviewer rejections since the run began or the human last chose

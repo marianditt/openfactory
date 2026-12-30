@@ -30,7 +30,8 @@ from ..messages import Answer, InvalidMessage, Message, Question, Result, Task
 from ..models import AgentRole, CheckSpec
 from ..steps import with_named_files
 
-EmitFn = Callable[..., Awaitable[None]]
+# Adds to the activity of the step that is going on, as `EventRecorder.note` does.
+NoteFn = Callable[..., Awaitable[None]]
 
 
 class Blocked(BaseModel):
@@ -204,7 +205,7 @@ AgentResult = Message | AgentFailure
 class AgentRunner(Protocol):
     agent: AgentRole
 
-    async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult: ...
+    async def send(self, *, request: AgentSend, note: NoteFn) -> AgentResult: ...
 
     async def close_run(self, run_id: str) -> None: ...
 

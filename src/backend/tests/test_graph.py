@@ -759,17 +759,17 @@ class _KnowingOrchestrator(FakeOrchestratorAgent):
         super().__init__(settings)
         self.first = list(first)
 
-    async def send(self, *, request, emit):
+    async def send(self, *, request, note):
         asked = request.open_question
         if asked is None:
-            return await super().send(request=request, emit=emit)
+            return await super().send(request=request, note=note)
         self._record(request)
         answer = task_for(asked.from_, "Go on.", "Answer to your question: yes")
         return hand_in(self.agent, request, self.first.pop(0) if self.first else answer)
 
 
 class _AlwaysAskingTester(FakeTesterAgent):
-    async def send(self, *, request, emit):  # noqa: ARG002
+    async def send(self, *, request, note):  # noqa: ARG002
         self._record(request)
         return hand_in(self.agent, request, question("Which module?"))
 
@@ -861,7 +861,7 @@ async def test_a_question_during_a_conflict_keeps_the_conflict(settings: Setting
     delegate worked in between."""
 
     class AsksAboutConflict(FakeTesterAgent):
-        async def send(self, *, request, emit):
+        async def send(self, *, request, note):
             conflicted = "<<<<<<<" in (
                 request.workspace / "tests" / "test_greeting.py"
             ).read_text(encoding="utf-8")
@@ -869,7 +869,7 @@ async def test_a_question_during_a_conflict_keeps_the_conflict(settings: Setting
             if conflicted and order.answers is None:
                 self._record(request)
                 return hand_in(self.agent, request, question("Which side wins?"))
-            return await super().send(request=request, emit=emit)
+            return await super().send(request=request, note=note)
 
     GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
     provider = _scripted(settings)
@@ -929,9 +929,9 @@ async def test_changes_outside_the_view_get_a_second_attempt_and_then_the_human(
 
 async def test_a_corrected_round_keeps_the_run_going(settings: Settings) -> None:
     class OnceRogue(FakeTesterAgent):
-        async def send(self, *, request, emit):
+        async def send(self, *, request, note):
             self.rogue_files = [] if request.correction else ["src/demo/rogue.py"]
-            return await super().send(request=request, emit=emit)
+            return await super().send(request=request, note=note)
 
     tester = OnceRogue(settings)
     async with _started(settings, FakeAgent(settings, ask=False), tester=tester) as (store, _, run):
@@ -1030,8 +1030,8 @@ async def test_a_delegate_that_hands_in_nothing_valid_keeps_its_task_and_changes
 
     def silent(base):
         class Silent(base):
-            async def send(self, *, request, emit):
-                result = await super().send(request=request, emit=emit)
+            async def send(self, *, request, note):
+                result = await super().send(request=request, note=note)
                 if len(self.sent_runs) <= 2:
                     return hand_in(self.agent, request, ("send_result", {"summary": "Done"}))
                 return result
@@ -1084,11 +1084,11 @@ async def test_an_implementer_task_naming_a_test_path_is_relayed(
     class OnceThenCommit(FakeOrchestratorAgent):
         calls = 0
 
-        async def send(self, *, request, emit):
+        async def send(self, *, request, note):
             self.calls += 1
             if self.calls == 1:
-                return await super().send(request=request, emit=emit)
-            await self._log(emit, "The work is done; committing it.")
+                return await super().send(request=request, note=note)
+            await self._log(note, "The work is done; committing it.")
             return hand_in(self.agent, request, commit_call(order_in(request)))
 
     orchestrator = OnceThenCommit(
@@ -1116,8 +1116,8 @@ async def test_a_commit_during_a_conflict_is_corrected_and_then_escalates(
     class CommitsThroughConflict(FakeOrchestratorAgent):
         insists = 2
 
-        async def send(self, *, request, emit):
-            result = await super().send(request=request, emit=emit)
+        async def send(self, *, request, note):
+            result = await super().send(request=request, note=note)
             if conflict_in(request) is not None and self.insists:
                 self.insists -= 1
                 return hand_in(self.agent, request, commit_call(order_in(request)))
@@ -1175,15 +1175,8 @@ async def test_prepare_enforces_the_layout_contract(settings: Settings) -> None:
         events = await store.list_events(conforming.id)
         phases = set(_phase_order(events))
         assert {"prepare", "orchestrator", "tester", "implementer"} <= phases
-        resolved = [
-            event
-            for event in events
-            if event.type == "log" and event.data.get("apps") is not None
-        ]
-        assert resolved
-        assert resolved[0].data["apps"] == [
-            {"name": "demo", "path": "src/demo", "tests": ["tests/**"]}
-        ]
+        prepared = [entry.text for entry in store.steps.activity(conforming.id, 1)]
+        assert "App demo at src/demo, tests: tests/**" in prepared
 
 
 async def test_checks_failure_feeds_report_back_to_the_orchestrator(
@@ -1937,7 +1930,7 @@ class _QualityGate:
         self.order = order
         self.outcomes = list(outcomes or [])
 
-    async def run(self, workspace, *, run_id, emit) -> QualityOutcome:  # noqa: ARG002
+    async def run(self, workspace, *, run_id, note) -> QualityOutcome:  # noqa: ARG002
         self.order.append("quality")
         return self.outcomes.pop(0) if self.outcomes else QualityOutcome([])
 
@@ -2253,7 +2246,7 @@ async def test_rebase_conflict_in_a_fix_round_resolves_before_checks(
     _assert_both_sides_kept(settings.workspaces_dir / run_id)
     # Conflicts produce no human interrupt — the run simply finished.
     assert await store.list_interrupts(run_id, InterruptStatus.PENDING) == []
-    _assert_conflict_messages(await store.list_events(run_id))
+    _assert_conflict_messages(store, run_id, await store.list_events(run_id))
 
 
 def _assert_both_sides_kept(workspace: Path) -> None:
@@ -2264,13 +2257,18 @@ def _assert_both_sides_kept(workspace: Path) -> None:
     assert "The upstream line." in readme
 
 
-def _assert_conflict_messages(events) -> None:
+def _assert_conflict_messages(store: Store, run_id: str, events) -> None:
     messages = [event.message or "" for event in events]
+    noted = [
+        entry.text
+        for step in range(1, store.steps.number(run_id) + 1)
+        for entry in store.steps.activity(run_id, step)
+    ]
     stopped = re.compile(
         r"Rebase onto \S+ stopped with 1 conflict\(s\); "
         r"delegating resolution \(attempt \d of 3\)"
     )
-    assert any(stopped.fullmatch(message) for message in messages)
+    assert any(stopped.fullmatch(text) for text in noted)
     assert "Resolved rebase conflicts" in messages
     assert "Already on latest base" in messages
     assert not any("conflicts were resolved" in message for message in messages)
@@ -2638,7 +2636,7 @@ class _DockerDownGate:
     repaired = False
 
     async def run(self, workspace, checks, **options) -> GateOutcome:  # noqa: ARG002
-        assert {"run_id", "emit"} <= options.keys()
+        assert {"run_id", "note"} <= options.keys()
         if not self.repaired:
             failure = CheckResult("docker", "docker", output="no daemon")
             return GateOutcome([failure], unavailable=True)
@@ -2934,7 +2932,7 @@ async def test_a_contradicting_verdict_escalates_instead_of_failing(
 class _VerdictlessReviewer(FakeImplementationReviewerAgent):
     """An implementation reviewer whose round ends without a verdict."""
 
-    async def send(self, *, request, emit):  # noqa: ARG002
+    async def send(self, *, request, note):  # noqa: ARG002
         inp = request.for_role(self.agent)
         self.sent_answers.append(answer_in(inp))
         self.sent_corrections.append(inp.correction)
@@ -2970,9 +2968,9 @@ async def test_a_correction_round_repairs_a_breach_in_session(
         """A relay whose first message is invalid and whose second is valid."""
 
         async def send(
-            self, *, request, emit
+            self, *, request, note
         ):
-            result = await super().send(request=request, emit=emit)
+            result = await super().send(request=request, note=note)
             if len(self.sent_answers) == 1:
                 return hand_in(self.agent, request, ("send_task", {"to": "implementer"}))
             return result

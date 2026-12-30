@@ -44,7 +44,16 @@ from ..connectors.repos import get_repo_provider
 from ..events import EventRecorder
 from ..factory_results import factory_result, reference
 from ..mentions import open_mentions
-from ..messages import Message, Plan, Question, Result, as_text, human_task, remarks_by_receiver
+from ..messages import (
+    Answer,
+    Message,
+    Plan,
+    Question,
+    Result,
+    as_text,
+    human_task,
+    remarks_by_receiver,
+)
 from ..models import (
     GATE_CANCEL,
     GATE_CONTINUE,
@@ -81,10 +90,6 @@ _PLAN_EFFECTS = {
     PLAN_REVISE: "The planner works on the plan again, with what you add.",
 }
 
-# How much of each issue's scope the confirm question carries.
-_BODY_IN_QUESTION = 400
-_DETAIL_IN_QUESTION = 2000
-
 
 @dataclass
 class PlanGraphDeps:
@@ -109,20 +114,20 @@ def _described(plan: Plan) -> str:
     for index, task in enumerate(plan.tasks, start=1):
         lines.append(f"{index}. {task.goal}")
         if task.context:
-            lines.append("   " + "\n".join(task.context)[:_BODY_IN_QUESTION])
+            lines.append("   " + "\n".join(task.context))
     return "\n".join(lines)
 
 
 def _rejections_case(state: RunState, verdict: Result | None) -> EscalationCase:
     """The plan reviewer's rejections, the last of which is `verdict`, reached the bound."""
     rejections = state.get("plan_rejections") or 0
-    detail = as_text(verdict)[:_DETAIL_IN_QUESTION] if verdict else ""
+    detail = as_text(verdict) if verdict else ""
     return EscalationCase(
         origin=EscalationOrigin.PLAN_REVIEWER,
         title="The plan reviewer keeps rejecting",
         question="Continue with the planner, or cancel the run?",
         reason=f"The plan reviewer rejected the plan {rejections} time(s).\n\n{detail}",
-        cancel_detail=f"the plan reviewer rejected the plan {rejections} time(s):\n{detail}",
+        cancel_detail=f"the plan reviewer rejected the plan {rejections} time(s)",
         choices={
             GATE_CONTINUE: "The planner goes on with all attempts available again.",
             GATE_CANCEL: "The run ends.",
@@ -133,11 +138,11 @@ def _rejections_case(state: RunState, verdict: Result | None) -> EscalationCase:
 class _Filing:
     """The issues of one confirmed plan, as they get filed."""
 
-    def __init__(self, tracker, state: RunState, plan: Plan) -> None:
+    def __init__(self, tracker, state: RunState, plan: Plan, remark: str) -> None:
         self.tracker = tracker
         self.repo = state.get("repo")
         self.plan = plan
-        self.remark = state.get("plan_remark")
+        self.remark = remark
         self.label = plan.goal
         self.links: list[IssueLink] = []
         self.failures: list[str] = []
@@ -215,7 +220,7 @@ class _PlanNodes:
         await self.emit(run_id, "phase.started", "Refining idea", {"phase": "interview"})
         result = await send_round(
             self.deps.planner,
-            functools.partial(self.emit, run_id),
+            functools.partial(self.deps.recorder.note, run_id),
             steps=self.store.steps,
             request=AgentSend(
                 received=self._received(
@@ -293,7 +298,7 @@ class _PlanNodes:
         said = steps.with_questions(run_id, steps.answers(run_id))
         result = await send_round(
             self.deps.plan_reviewer,
-            functools.partial(self.emit, run_id),
+            functools.partial(self.deps.recorder.note, run_id),
             steps=steps,
             request=AgentSend(
                 received=self._received(state, state.get("plan"), *said),
@@ -432,9 +437,7 @@ class _PlanNodes:
             {"phase": "confirm", "decision": answer.choice},
         )
         updates: RunState = {"plan_decision": answer.choice}
-        if files:
-            return {**updates, "plan_remark": "\n".join(answer.text) or None}
-        return {**updates, "plan_remark": None, **heard(state, file, answer)}
+        return {**updates, "plan_answer": file} if files else {**updates, **heard(state, file, answer)}
 
     async def revise(self, state: RunState) -> RunState:
         """The human wants changes: collect the feedback, re-enter the interview."""
@@ -473,7 +476,10 @@ class _PlanNodes:
             f"Filing {len(plan.tasks)} issue(s)",
             {"phase": "file"},
         )
-        filing = _Filing(get_issue_tracker(self.settings), state, plan)
+        answer = self._message(state, "plan_answer")
+        self.store.steps.receive(run_id, [str(state["plan"]), str(state["plan_answer"])])
+        remark = "\n".join(answer.text) if isinstance(answer, Answer) else ""
+        filing = _Filing(get_issue_tracker(self.settings), state, plan, remark)
         for index in range(len(plan.tasks)):
             if link := await filing.file(index):
                 await _emit_filed(self.emit, run_id, link, filing.warning)

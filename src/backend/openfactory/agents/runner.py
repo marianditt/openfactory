@@ -57,7 +57,7 @@ from .base import (
     AgentResult,
     AgentRole,
     AgentSend,
-    EmitFn,
+    NoteFn,
     Violation,
     not_valid,
     refused,
@@ -119,7 +119,7 @@ class SandboxedAgent:
     async def close_run(self, run_id: str) -> None:
         await close_run(self.accounts, self.sessions, run_id)
 
-    async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
+    async def send(self, *, request: AgentSend, note: NoteFn) -> AgentResult:
         # Scoped to this role before any file is written: a delegate never
         # receives a raw report, and the implementation reviewer never receives a task.
         request = request.for_role(self.agent)
@@ -131,18 +131,14 @@ class SandboxedAgent:
             if choice is None:
                 return blocked
             self.store.steps.begin_attempt(request.run_id, choice)
-            outcome = await self._attempt(choice, request, emit)
+            outcome = await self._attempt(choice, request, note)
             self.store.steps.end_attempt(request.run_id, _ending(outcome))
             if outcome.limit is None:
                 return outcome.result
             wait = self._wait(outcome.limit, retries)
             if wait is not None:
                 retries += 1
-                await emit(
-                    "log",
-                    f"{_label(choice)} busy; retrying in {wait:.0f}s",
-                    {"stream": "system", "phase": str(self.agent), "retry": retries},
-                )
+                await note("action", f"{_label(choice)} busy; retrying in {wait:.0f}s")
                 await asyncio.sleep(wait)
             else:
                 retries = 0
@@ -150,16 +146,8 @@ class SandboxedAgent:
                     seconds=self.settings.agent_limit_cooldown
                 )
                 await self.store.set_limit(choice, until)
-                await emit(
-                    "log",
-                    f"{_label(choice)} usage limit reached until {_clock(until)}",
-                    {
-                        "stream": "system",
-                        "phase": str(self.agent),
-                        "account": choice.account,
-                        "model": choice.model,
-                        "until": until.isoformat(),
-                    },
+                await note(
+                    "action", f"{_label(choice)} usage limit reached until {_clock(until)}"
                 )
             changes = inventory_changes(before, inventory(request.workspace))
             request = request.model_copy(
@@ -214,7 +202,7 @@ class SandboxedAgent:
                 return Layout(apps=())
             raise
 
-    async def _attempt(self, choice: ModelChoice, request: AgentSend, emit: EmitFn) -> _Round:
+    async def _attempt(self, choice: ModelChoice, request: AgentSend, note: NoteFn) -> _Round:
         harness = HARNESSES[choice.account]
         session = await self._session(choice, request.run_id)
         try:
@@ -236,7 +224,6 @@ class SandboxedAgent:
         volumes = self._configure(harness, layout, request.run_id)
         out = self._empty_out(request.run_id)
         volumes.append((str(self.settings.host_path_for(out)), OUT))
-        await self._announce(emit, choice, round_no, bool(session.id))
 
         reading = Reading()
         command = harness.command(
@@ -252,7 +239,7 @@ class SandboxedAgent:
                 command,
                 run_id=request.run_id,
                 image=image,
-                on_line=self._line_handler(request.run_id, session, reading, emit),
+                on_line=self._line_handler(request.run_id, session, reading, note),
                 labels={"openfactory.role": "agent", "openfactory.agent": role},
                 volumes=volumes,
                 extra_env=await self.accounts.environment(harness),
@@ -260,7 +247,8 @@ class SandboxedAgent:
         except SandboxError as exc:
             result: AgentResult = self._failure(str(exc))
         else:
-            await _log_stderr(emit, outcome.stderr)
+            if outcome.stderr.strip():
+                await note("output", outcome.stderr.strip())
             result = self._handed_in(out, request) or await self._why_not(
                 choice, outcome.returncode, outcome.stderr, reading
             )
@@ -328,26 +316,8 @@ class SandboxedAgent:
             os.chown(out, self.settings.sandbox_uid, self.settings.sandbox_gid)
         return out
 
-    async def _announce(
-        self, emit: EmitFn, choice: ModelChoice, round_no: int, continues: bool
-    ) -> None:
-        role = str(self.agent)
-        await emit(
-            "log",
-            f"Round {round_no} on {_label(choice)}",
-            {
-                "stream": "system",
-                "phase": role,
-                "account": choice.account,
-                "model": choice.model,
-                "round": round_no,
-                "inbox": dossier.inbox_relpath(role, round_no),
-                "continues": continues,
-            },
-        )
-
     def _line_handler(
-        self, run_id: str, session: Session, reading: Reading, emit: EmitFn
+        self, run_id: str, session: Session, reading: Reading, note: NoteFn
     ) -> Callable[[str], Awaitable[None]]:
         """What happens to each line of the harness's output."""
         harness = HARNESSES[session.account]
@@ -361,7 +331,7 @@ class SandboxedAgent:
                 self.sessions.save(run_id, self.agent, session)
             if event.usage:
                 await self._record_usage(session.account, event.usage)
-            await _log_event(emit, event)
+            await _note_event(note, event)
 
         return on_line
 
@@ -437,46 +407,20 @@ class SandboxedAgent:
         return AgentFailure(status="blocked", agent=self.agent, error=error, retry_at=retry_at)
 
 
-async def _log_stderr(emit: EmitFn, stderr: str) -> None:
-    if stderr.strip():
-        await emit("log", stderr.strip()[-4000:], {"stream": "stderr", "kind": "output"})
-
-
-async def _log_event(emit: EmitFn, event: Event) -> None:
-    """Put what one line of output says into the run log."""
+async def _note_event(note: NoteFn, event: Event) -> None:
+    """Add what one line of output says to the activity."""
     if event.thinking.strip():
-        await emit("log", event.thinking.strip(), {"stream": "agent", "kind": "thinking"})
+        await note("thought", event.thinking.strip())
     if event.text.strip():
-        await emit("log", event.text.strip(), {"stream": "agent"})
+        await note("message", event.text.strip())
     for tool in event.tools:
-        arguments = _clipped(tool.input)
-        await emit(
-            "log",
-            _tool_message(tool.name, arguments),
-            {"stream": "agent", "kind": "tool", "tool": tool.name, "input": arguments},
-        )
+        await note("tool_call", call=tool.id, tool=tool.name, input=tool.input)
+    for result in event.results:
+        await note("tool_result", result.text, call=result.id, failed=result.failed)
+    for usage in event.usage:
+        await note("usage", f"{usage.window}: {usage.used:.0%} used")
     if event.error:
-        await emit("error", event.error, {"stream": "agent"})
-
-
-def _clipped(arguments: object) -> dict:
-    """A tool call's arguments, short enough to store with an event."""
-    if not isinstance(arguments, dict):
-        return {}
-    clipped = {}
-    for key, value in arguments.items():
-        text = value if isinstance(value, str) else json.dumps(value, default=str)
-        clipped[str(key)] = text[:2000] + "…" if len(text) > 2000 else value
-    return clipped
-
-
-def _tool_message(name: str, arguments: dict) -> str:
-    """One line naming the tool and what it works on."""
-    for key in ("file_path", "filePath", "path", "pattern", "command"):
-        target = arguments.get(key)
-        if isinstance(target, str) and target:
-            return f"{name}: {target.removeprefix('/workspace/')}"[:200]
-    return name
+        await note("error", event.error)
 
 
 def _label(choice: ModelChoice) -> str:

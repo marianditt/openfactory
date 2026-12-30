@@ -21,6 +21,7 @@ from .base import (
     Event,
     Limit,
     Model,
+    ToolResult,
     ToolUse,
     Usage,
     expand_braces,
@@ -71,6 +72,24 @@ def _of_type(blocks: list[dict], kind: str) -> list[dict]:
 def _joined(blocks: list[dict], key: str) -> str:
     """The text every block carries under `key`, one per line."""
     return "\n".join(block[key] for block in blocks if isinstance(block.get(key), str))
+
+
+def _blocks(content: object) -> list[dict]:
+    """The parts of a message or of a tool's answer; plain text is one part."""
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    return [block for block in content or [] if isinstance(block, dict)]
+
+
+def _tool_results(blocks: list[dict]) -> tuple[ToolResult, ...]:
+    return tuple(
+        ToolResult(
+            id=str(block.get("tool_use_id") or ""),
+            text=_joined(_blocks(block.get("content")), "text"),
+            failed=bool(block.get("is_error")),
+        )
+        for block in _of_type(blocks, "tool_result")
+    )
 
 
 class ClaudeCode:
@@ -156,10 +175,11 @@ class ClaudeCode:
         kind = payload.get("type")
         if kind == "rate_limit_event":
             return self._allowance(payload.get("rate_limit_info") or {})
-        if kind != "assistant":
+        if kind not in ("assistant", "user"):
             return Event()
-        content = (payload.get("message") or {}).get("content") or []
-        blocks = [block for block in content if isinstance(block, dict)]
+        blocks = _blocks((payload.get("message") or {}).get("content"))
+        if kind == "user":
+            return Event(results=_tool_results(blocks))
         text = _joined(blocks, "text")
         if payload.get("error"):
             return self._failure(payload, text)
@@ -168,7 +188,9 @@ class ClaudeCode:
     def _message(self, blocks: list[dict], text: str) -> Event:
         thinking = _joined(_of_type(blocks, "thinking"), "thinking")
         tools = tuple(
-            ToolUse(str(block.get("name") or "tool"), block.get("input") or {})
+            ToolUse(
+                str(block.get("id") or ""), str(block.get("name") or "tool"), block.get("input") or {}
+            )
             for block in _of_type(blocks, "tool_use")
         )
         return Event(text=text, thinking=thinking, tools=tools)

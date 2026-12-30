@@ -7,6 +7,7 @@ from collections import defaultdict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+from .activity import Activity, Kind
 from .models import Event
 
 
@@ -47,3 +48,7 @@ class EventRecorder:
         event = await self.store.append_event(run_id, type, **fields)
         await self.bus.publish(event)
         return event
+
+    async def note(self, run_id: str, kind: Kind, text: str = "", **facts) -> None:
+        """Add to the activity of the step that is going on; ``facts`` are `Activity`'s."""
+        self.store.steps.note(run_id, Activity(kind=kind, text=text, **facts))

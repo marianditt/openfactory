@@ -15,6 +15,7 @@ from .base import (
     Event,
     Limit,
     Model,
+    ToolResult,
     ToolUse,
     expand_braces,
     json_object,
@@ -42,12 +43,19 @@ def _part_event(kind: object, part: dict) -> Event | None:
         return Event(text=str(part.get("text") or ""))
     if kind == "reasoning":
         return Event(thinking=str(part.get("text") or ""))
-    if kind != "tool_use":
-        return None
-    state = part.get("state")
-    arguments = state.get("input") if isinstance(state, dict) else None
-    tool = ToolUse(str(part.get("tool") or "tool"), arguments or {})
-    return Event(tools=(tool,))
+    return _tool_event(part) if kind == "tool_use" else None
+
+
+def _tool_event(part: dict) -> Event:
+    """A tool call, which is reported when it has ended, together with its result."""
+    given = part.get("state")
+    state = given if isinstance(given, dict) else {}
+    call = str(part.get("callID") or "")
+    tool = ToolUse(call, str(part.get("tool") or "tool"), state.get("input") or {})
+    failed = state.get("status") == "error"
+    said = state.get("error" if failed else "output")
+    result = ToolResult(call, said if isinstance(said, str) else "", failed)
+    return Event(tools=(tool,), results=(result,))
 
 
 def _error_event(error: dict, payload: dict) -> Event:

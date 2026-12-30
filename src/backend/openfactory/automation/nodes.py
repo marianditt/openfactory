@@ -70,7 +70,7 @@ def guarded(store: Store, name: str, fn):
 
 async def send_round(
     runner: AgentRunner,
-    emit,
+    note,
     *,
     steps: StepFolders,
     request: AgentSend,
@@ -85,22 +85,20 @@ async def send_round(
     run_id = request.run_id
     steps.receive(run_id, request.for_role(runner.agent).files)
     request = request.model_copy(update={"step": steps.number(run_id)})
-    result = await _judged(runner, emit, steps, request, judge)
+    result = await _judged(runner, note, steps, request, judge)
     if not isinstance(result, AgentFailure) or result.status != "invalid":
         return result
-    await emit(
-        "log",
-        f"The {result.agent.label} broke a rule; asking once more",
-        {"stream": "system", "phase": str(result.agent), "reason": result.error},
+    await note(
+        "action", f"The {result.agent.label} broke a rule; asking once more:\n{result.error}"
     )
     # The correction is a section of its own in the next inbox, never in the
     # human's voice, and whatever the human said stays beside it.
     again = request.model_copy(update={"correction": result.error})
-    return await _judged(runner, emit, steps, again, judge)
+    return await _judged(runner, note, steps, again, judge)
 
 
-async def _judged(runner: AgentRunner, emit, steps, request: AgentSend, judge) -> AgentResult:
-    result = await runner.send(request=request, emit=emit)
+async def _judged(runner: AgentRunner, note, steps, request: AgentSend, judge) -> AgentResult:
+    result = await runner.send(request=request, note=note)
     if isinstance(result, AgentFailure) or judge is None:
         return result
     if violations := judge(result):

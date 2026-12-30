@@ -101,7 +101,7 @@ class GateOptions:
     """The keyword options of `GateRunner.run`."""
 
     run_id: str
-    emit: Callable
+    note: Callable
 
 
 class GateRunner(Protocol):
@@ -110,7 +110,7 @@ class GateRunner(Protocol):
     ) -> GateOutcome:
         """Run every check; collect per-check results without early exit.
 
-        Keyword options: `run_id` and `emit`. The project's tools are
+        Keyword options: `run_id` and `note`. The project's tools are
         installed first, then every `setup` command runs. When either fails,
         no check runs.
         """
@@ -222,7 +222,7 @@ class DockerGate:
         dind = None
         try:
             round_.image = await self._install_tools(
-                round_.directory, round_.run_id, round_.emit
+                round_.directory, round_.run_id, round_.note
             )
             round_.running = None
             if self.settings.checks_dind:
@@ -235,11 +235,11 @@ class DockerGate:
             return await self._run_steps(round_, checks)
         except ToolsError as exc:
             failure = CheckResult("tools", "install-tools", output=str(exc))
-            await self._emit_failure(round_, failure, "tools")
+            await round_.note("error", "Failed to prepare project tools")
             return GateOutcome(results=[failure])
         except SandboxError as exc:
             failure = CheckResult("docker", "docker", output=str(exc))
-            await self._emit_failure(round_, failure, round_.running or "docker")
+            await round_.note("error", f"Docker could not run {round_.running or 'the checks'}")
             return GateOutcome(results=[*round_.results, failure], unavailable=True)
         finally:
             # Every path — passed, failed, sandbox error, container timeout —
@@ -251,57 +251,32 @@ class DockerGate:
     async def _run_steps(self, round_: _Round, checks: list[CheckSpec]) -> GateOutcome:
         setup = [check for check in checks if check.stage == SETUP]
         for check in setup:
-            round_.results.append(await self._run_step(round_, check, 20))
+            round_.results.append(await self._run_step(round_, check))
         if all(result.passed for result in round_.results):
             for check in checks:
                 if check.stage != SETUP:
-                    round_.results.append(await self._run_step(round_, check, 40))
+                    round_.results.append(await self._run_step(round_, check))
         return GateOutcome(results=round_.results)
 
-    async def _run_step(self, round_: _Round, check: CheckSpec, lines: int) -> CheckResult:
+    async def _run_step(self, round_: _Round, check: CheckSpec) -> CheckResult:
         round_.running = check.name
-        await self._emit_state(round_.emit, check.name, "running", command=check.command)
+        await round_.note("action", f"Running check {check.name}: {check.command}")
         result = await self._run_one(round_, check)
-        await self._emit_output(round_.emit, result, lines)
-        await self._emit_state(round_.emit, check.name, "passed" if result.passed else "failed")
+        await round_.note("action", f"Check {check.name} {'passed' if result.passed else 'failed'}")
         round_.running = None
         return result
 
-    async def _emit_failure(self, round_: _Round, failure: CheckResult, step: str) -> None:
-        await self._emit_output(round_.emit, failure, 40)
-        await self._emit_state(round_.emit, step, "failed")
-
-    async def _install_tools(self, round_dir: Path, run_id: str, emit) -> str:
+    async def _install_tools(self, round_dir: Path, run_id: str, note) -> str:
         """The image this round runs in, with the project's tools."""
-        await self._emit_state(emit, "tools", "running")
+        await note("action", "Preparing project tools")
         try:
             image = await tools_image(
                 self.sandbox, round_dir / "workspace", round_dir / "tools", run_id
             )
         except SandboxTimeout as exc:
             raise ToolsError(f"{exc.output}\n{exc}".strip()) from exc
-        await self._emit_state(emit, "tools", "passed")
+        await note("action", "Prepared project tools")
         return image
-
-    @staticmethod
-    async def _emit_state(emit, check: str, state: str, *, command: str | None = None) -> None:
-        """Report that one gate step started or how it ended."""
-        if check == "tools":
-            subject, verbs = "project tools", ("Preparing", "Prepared", "Failed to prepare")
-            message = f"{verbs[('running', 'passed', 'failed').index(state)]} {subject}"
-        elif state == "running":
-            message = f"Running check: {check}"
-        else:
-            message = f"Check {state}: {check}"
-        data = {"stream": "checks", "kind": "progress", "check": check, "state": state}
-        if command is not None:
-            data["command"] = command
-        await emit("log", message, data)
-
-    @staticmethod
-    async def _emit_output(emit, result: CheckResult, lines: int) -> None:
-        for line in result.output.splitlines()[-lines:]:
-            await emit("log", line, {"stream": "checks", "kind": "output", "check": result.name})
 
     async def _run_one(self, round_: _Round, check: CheckSpec) -> CheckResult:
         round_dir, run_id = round_.directory, round_.run_id

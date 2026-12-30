@@ -16,12 +16,11 @@ from support import (
     register_fakes,
 )
 
-from openfactory.agents.base import AgentFailure, AgentSend
+from openfactory.agents.base import AgentFailure, AgentSend, Violation
 from openfactory.automation.nodes import send_round
 from openfactory.checks import CheckResult, GateOutcome
 from openfactory.config import Settings
 from openfactory.factory_results import checks_result
-from openfactory.messages import InvalidMessage
 from openfactory.models import AgentRole, CheckSpec, ModelChoice, RunCreate, RunStatus
 from openfactory.steps import ORDER, StepFolders
 from openfactory.testing import (
@@ -130,9 +129,9 @@ async def test_a_blocked_round_is_repeated_as_a_new_step(settings: Settings, dri
     class Blocked(FakePlannerAgent):
         waited = False
 
-        async def send(self, *, request, emit):
+        async def send(self, *, request, note):
             if self.waited:
-                return await super().send(request=request, emit=emit)
+                return await super().send(request=request, note=note)
             self.waited = True
             return AgentFailure(status="blocked", agent="planner", error="Out of allowance.")
 
@@ -150,7 +149,7 @@ async def test_a_blocked_round_is_repeated_as_a_new_step(settings: Settings, dri
 
 async def test_a_failed_run_ends_in_a_failed_step(settings: Settings, drive) -> None:
     class Broken(FakePlannerAgent):
-        async def send(self, *, request, emit):  # noqa: ARG002
+        async def send(self, *, request, note):  # noqa: ARG002
             store.steps.begin_attempt(request.run_id, MODEL)
             raise RuntimeError("no answer")
 
@@ -207,23 +206,22 @@ async def test_an_invalid_message_is_an_attempt_of_its_own(settings: Settings) -
     store.steps.begin("run_1", "plan_reviewer")
 
     class Reviewer(FakePlanReviewerAgent):
-        async def send(self, *, request, emit):
+        async def send(self, *, request, note):
             store.steps.begin_attempt(request.run_id, MODEL)
-            result = await super().send(request=request, emit=emit)
+            result = await super().send(request=request, note=note)
             store.steps.end_attempt(request.run_id, "ok")
             return result
 
-    def judge(message) -> None:
-        if message.status == "ok":
-            raise InvalidMessage(["status: not now"])
+    def judge(message) -> list[Violation]:
+        return [Violation(message="status: not now")] if message.status == "ok" else []
 
-    async def emit(*args) -> None:
+    async def note(*args) -> None:
         pass
 
     reviewer = Reviewer(settings, script=[approval(), plan_rejection("Too vague")])
     request = AgentSend(workspace=settings.workspaces_dir, run_id="run_1")
     result = await send_round(
-        reviewer, emit, steps=store.steps, request=request, judge=judge
+        reviewer, note, steps=store.steps, request=request, judge=judge
     )
 
     assert result.status == "failed"
@@ -383,7 +381,7 @@ async def test_what_the_human_is_asked_and_answers_is_kept(settings: Settings, d
 
 async def test_a_step_that_fails_says_why(settings: Settings, drive) -> None:
     class Broken(FakePlannerAgent):
-        async def send(self, *, request, emit):  # noqa: ARG002
+        async def send(self, *, request, note):  # noqa: ARG002
             raise RuntimeError("the disk is full")
 
     store, runner = drive
@@ -435,8 +433,8 @@ async def test_words_for_a_delegate_are_passed_on_before_the_commit(
     """The orchestrator tries to commit first and has to correct itself."""
 
     class Hasty(FakeOrchestratorAgent):
-        async def send(self, *, request, emit):
-            result = await super().send(request=request, emit=emit)
+        async def send(self, *, request, note):
+            result = await super().send(request=request, note=note)
             if AgentRole.IMPLEMENTER in request.to_pass_on and not request.correction:
                 return hand_in(self.agent, request, commit_call("Commit it"))
             return result

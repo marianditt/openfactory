@@ -241,7 +241,7 @@ class _Sandbox:
         return self.answer
 
 
-async def _emit(*args, **kwargs) -> None:  # noqa: ARG001
+async def _note(*args, **kwargs) -> None:  # noqa: ARG001
     return None
 
 
@@ -263,7 +263,7 @@ async def test_an_analyzer_that_cannot_answer_never_passes(tmp_path: Path, answe
     _write(workspace, "other.py", "VALUE = 1\n")
 
     outcome = await QualityGate(_settings(tmp_path), sandbox=_Sandbox(answer)).run(
-        workspace, run_id="run_x", emit=_emit
+        workspace, run_id="run_x", note=_note
     )
 
     assert outcome.passed is False
@@ -289,7 +289,7 @@ async def test_analyzers_work_on_a_copy_of_the_workspace(tmp_path: Path) -> None
     sandbox = _Sandbox(SandboxResult(0, '{"findings": []}', "", []))
 
     await QualityGate(_settings(tmp_path), sandbox=sandbox).run(
-        workspace, run_id="run_x", emit=_emit
+        workspace, run_id="run_x", note=_note
     )
 
     assert sandbox.mounts, "the analyzers never ran"
@@ -334,7 +334,7 @@ async def _judge(
     for index, name in enumerate(names):
         _write(workspace, f"src/shop/{name}", f"head{index}\n{_block(40)}\ntail{index}\n")
     gate = QualityGate(_settings(tmp_path), sandbox=sandbox or _ScanningSandbox())
-    return await gate.run(workspace, run_id="run_x", emit=_emit)
+    return await gate.run(workspace, run_id="run_x", note=_note)
 
 
 async def test_a_test_may_repeat_the_source(tmp_path: Path) -> None:
@@ -397,7 +397,7 @@ async def test_a_finding_without_the_full_path_is_refused(tmp_path: Path, file: 
 
     outcome = await QualityGate(
         _settings(tmp_path), sandbox=_Sandbox(SandboxResult(0, answer, "", []))
-    ).run(workspace, run_id="run_x", emit=_emit)
+    ).run(workspace, run_id="run_x", note=_note)
 
     assert outcome.unavailable is True
     assert file in outcome.error

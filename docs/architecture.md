@@ -81,7 +81,8 @@ time, this is simple and adequate.
 
 - `config` — environment-driven settings.
 - `db` / `store` — SQLite schema and repositories (runs, events, interrupts).
-- `events` — append-only event log + in-process pub/sub for SSE.
+- `events` — append-only log of what is about the run itself + in-process pub/sub for SSE. What
+  happened in a step is in its folder ([messages.md](messages.md#activity-what-happened-while-a-step-ran)).
 - `worker` — claims queued runs, executes/resumes the graph, marks results.
 - `scheduling` — computing time, scheduling time, and the late-joiner rule (ADR 0042).
 - `automation` — LangGraph state, one graph per workflow (`build_graph` for `implement`,

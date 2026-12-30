@@ -242,3 +242,32 @@ Failed commands and tests are no problems of their own: `commands` has them alre
   "changes": [], "commands": [], "references": []
 }
 ```
+
+## Activity: what happened while a step ran
+
+Beside its messages, each step has an `activity.jsonl`, with one JSON object per line
+([ADR 0052](adr/0052-activity-is-a-file-of-its-step.md)). It is for you: nobody reads it as a result. A
+field without a value is left out.
+
+| Field | Meaning |
+| --- | --- |
+| `time`, `kind` | when, and what it is |
+| `text` | what was thought, said, done, or answered, complete |
+| `attempt` | the attempt of the agent; `step.json` says on which model |
+| `call`, `tool`, `input` | a tool call; its result has the same `call` |
+| `failed` | `true` when a tool refused or failed |
+
+| Who | Kinds |
+| --- | --- |
+| An agent | `thought`, `message`, `tool_call`, `tool_result`, `usage` |
+| The factory | `action`; `output` is what an agent's program printed as an error |
+| You | `asked`, `answered`: when the step waited for you, not what was said |
+| Both | `error` |
+
+What a check printed is not activity: it is the `output_file` of its command.
+
+```jsonl
+{"time":"2026-12-30T17:12:04Z","kind":"thought","text":"I should look at the card first.","attempt":1}
+{"time":"2026-12-30T17:12:05Z","kind":"tool_call","attempt":1,"call":"c1","tool":"read","input":{"filePath":"src/pages/AgentsPage.tsx"}}
+{"time":"2026-12-30T17:12:05Z","kind":"tool_result","text":"export function AgentsPage() {","attempt":1,"call":"c1"}
+```

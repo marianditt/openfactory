@@ -92,7 +92,7 @@ class PlanReviewer(FakePlanReviewerAgent):
         self.verdicts = list(verdicts or (APPROVE,))
         self.corrections: list[str | None] = []
 
-    async def send(self, *, request, emit):  # noqa: ARG002
+    async def send(self, *, request, note):  # noqa: ARG002
         self.corrections.append(request.for_role(AgentRole.PLAN_REVIEWER).correction)
         index = min(len(self.corrections), len(self.verdicts)) - 1
         return hand_in(self.agent, request, self.verdicts[index])
@@ -110,7 +110,7 @@ class RecordingPlanner(FakePlannerAgent):
         self.answers: list[str | None] = []
         self.feedback: list[object] = []
 
-    async def send(self, *, request, emit):  # noqa: ARG002
+    async def send(self, *, request, note):  # noqa: ARG002
         self.answers.append(answer_in(request))
         rejected = request.message_from(AgentRole.PLAN_REVIEWER)
         self.feedback.append(as_text(rejected) if rejected else None)
@@ -265,9 +265,9 @@ async def test_the_rejection_limit_escalates_to_the_human(
     class CountingReviewer(FakePlanReviewerAgent):
         sends = 0
 
-        async def send(self, *, request, emit):
+        async def send(self, *, request, note):
             self.sends += 1
-            return await super().send(request=request, emit=emit)
+            return await super().send(request=request, note=note)
 
     settings.attempts = 2
     planner = RecordingPlanner(settings)

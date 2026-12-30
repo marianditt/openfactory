@@ -153,6 +153,7 @@ from ..languages import project_checks, unknown_apps
 from ..layout import load_layout
 from ..mentions import open_mentions, quoted
 from ..messages import (
+    Answer,
     Change,
     Commit,
     Message,
@@ -208,25 +209,6 @@ _REVIEWED: RunState = {"answers": [], "question": None, "question_agent": None}
 
 def _gate_passed() -> RunState:
     return {"gate_result": None, "check_stage": None, "checks_unavailable": False}
-
-
-async def _log_layout(emit, run_id: str, layout) -> None:
-    if not layout.apps:
-        return
-    await emit(
-        run_id,
-        "log",
-        "Resolved workspace layout: "
-        + ", ".join(f"{app.name} at {app.path}" for app in layout.apps),
-        {
-            "stream": "system",
-            "phase": "prepare",
-            "apps": [
-                {"name": app.name, "path": app.path, "tests": list(app.tests)}
-                for app in layout.apps
-            ],
-        },
-    )
 
 
 # What a delegate's round leaves in state. `answers` are not its to read: what the
@@ -463,7 +445,9 @@ class _Nodes:
         # unmapped path fails the run with the app path and the offending
         # glob, never as a surprise mid-run. The plan workflow skips this
         # gate: it files issues, it never judges the tree.
-        await _log_layout(self.emit, run_id, load_layout(workspace))
+        for app in load_layout(workspace).apps:
+            tests = ", ".join(app.tests) or "none"
+            await self.recorder.note(run_id, "action", f"App {app.name} at {app.path}, tests: {tests}")
         # The issue entry point: the workflow — never the agent — pulls the
         # selected issue with the backend-owned token, and the content becomes
         # the human's order. Only text crosses toward the session, and a
@@ -472,12 +456,7 @@ class _Nodes:
         order = state["task"]
         if state.get("issue"):
             order = await provider.issue_content(state.get("repo"), state.get("issue"))
-            await self.emit(
-                run_id,
-                "log",
-                "Loaded selected issue as prompt",
-                {"stream": "system", "phase": "prepare", "issue": state.get("issue")},
-            )
+            await self.recorder.note(run_id, "action", f"Loaded issue {state['issue']} as the task")
         updates: RunState = {"workspace": str(workspace), "base_sha": base_sha}
         self.store.steps.order(run_id, human_task(order))
         return await finish_prepare(self.store, self.emit, state, updates, provider)
@@ -504,7 +483,7 @@ class _Nodes:
         request = self._orchestrator_request(state)
         result = await send_round(
             self.deps.orchestrator,
-            functools.partial(self.emit, run_id),
+            functools.partial(self.recorder.note, run_id),
             steps=self.store.steps,
             request=request,
             judge=_judge_routing(request, self._message(state, "conflict")),
@@ -624,7 +603,7 @@ class _Nodes:
         before = _round_start(state, workspace)
         result = await send_round(
             runner,
-            functools.partial(self.emit, run_id),
+            functools.partial(self.recorder.note, run_id),
             steps=self.store.steps,
             request=AgentSend(
                 received=self._received(state, state.get("delegate_task")),
@@ -758,18 +737,12 @@ class _Nodes:
 
     async def _rebase_stopped(self, state: RunState, report: RebaseResult) -> RunState:
         attempts = (state.get("attempts") or 0) + 1
-        await self.emit(
+        await self.recorder.note(
             state["run_id"],
-            "log",
+            "action",
             f"Rebase onto {report.base_branch or 'latest base'} stopped with "
             f"{len(report.conflicts)} conflict(s); delegating resolution "
             f"(attempt {attempts} of {self.settings.attempts})",
-            {
-                "stream": "system",
-                "phase": "rebase",
-                "conflicts": list(report.conflicts),
-                "attempt": attempts,
-            },
         )
         run_id, steps = state["run_id"], self.store.steps
         result = conflict_result(steps.number(run_id), report)
@@ -889,7 +862,7 @@ class _Nodes:
 
         await self.emit(run_id, "phase.started", "Checking code quality", {"phase": "quality"})
         outcome = await self.quality_gate.run(
-            workspace, run_id=run_id, emit=functools.partial(self.emit, run_id)
+            workspace, run_id=run_id, note=functools.partial(self.recorder.note, run_id)
         )
         outcome = await _apply_exceptions(self.store, state, outcome)
         result = quality_result(self.store.steps.number(run_id), outcome)
@@ -971,7 +944,7 @@ class _Nodes:
             workspace,
             [spec for spec in found if spec.stage in (SETUP, stage)],
             run_id=run_id,
-            emit=functools.partial(self.emit, run_id),
+            note=functools.partial(self.recorder.note, run_id),
         )
         result, files = checks_result(self.store.steps.number(run_id), outcome)
         file = self.store.steps.put(run_id, result, files)
@@ -988,11 +961,10 @@ class _Nodes:
     async def _warn_of_unknown_apps(self, run_id: str, workspace: Path) -> None:
         """Say which apps nothing can check, instead of passing them in silence."""
         for app in unknown_apps(workspace):
-            await self.emit(
+            await self.recorder.note(
                 run_id,
-                "log",
+                "action",
                 f"No checks for {app}: OpenFactory found no project file it knows",
-                {"stream": "system", "phase": "checks", "app": app},
             )
 
     async def _no_checks(self, run_id: str, phase: str) -> RunState:
@@ -1089,7 +1061,7 @@ class _Nodes:
         said = steps.with_questions(run_id, steps.answers(run_id))
         return await send_round(
             self.deps.implementation_reviewer,
-            functools.partial(self.emit, run_id),
+            functools.partial(self.recorder.note, run_id),
             steps=steps,
             request=AgentSend(
                 received=self._received(state, *said),
@@ -1192,7 +1164,6 @@ class _Nodes:
                 "message": message,
                 **({"version": order.version} if order else {}),
                 "files": files,
-                "diff": diff[:200_000],
             },
         )
         return {
@@ -1273,7 +1244,7 @@ class _Nodes:
         await self.emit(
             run_id, "phase.started", "Waiting for review", {"phase": "pr_review"}
         )
-        _, answer = ask(
+        file, answer = ask(
             self.store.steps,
             run_id,
             Asking(
@@ -1300,7 +1271,7 @@ class _Nodes:
         )
         return {
             "review_decision": answer.choice,
-            "review_remark": "\n".join(answer.text) or None,
+            "review_answer": file,
         }
 
     async def merge(self, state: RunState) -> RunState:
@@ -1321,19 +1292,20 @@ class _Nodes:
 
     async def _post_remark(self, state: RunState, provider: RepoProvider, number) -> None:
         """The human's remark as a comment: no agent follows that could read it."""
-        remark = state.get("review_remark")
-        if not remark:
+        answer = self._message(state, "review_answer")
+        if not isinstance(answer, Answer):
             return
-        message, reason = f"Posted your remark on PR #{number}", None
+        self.store.steps.receive(state["run_id"], [str(state["review_answer"])])
+        if not answer.text:
+            return
+        remark = "\n".join(answer.text)
+        kind, said = "action", f"Posted your remark on PR #{number}"
         try:
             await provider.comment_on_pull_request(state.get("repo"), int(number), quoted(remark))
         except (GitError, GitHubError) as exc:
             # A missing comment does not hold up the decision.
-            message, reason = f"Could not post your remark on PR #{number}", str(exc)
-        data = {"stream": "system", "phase": "merge", "remark": remark}
-        if reason:
-            data["reason"] = reason
-        await self.emit(state["run_id"], "log", message, data)
+            kind, said = "error", f"Could not post your remark on PR #{number}: {exc}"
+        await self.recorder.note(state["run_id"], kind, said)
 
     async def _merge_pr(self, state: RunState, provider: RepoProvider, number) -> RunState:
         run_id = state["run_id"]
@@ -1392,11 +1364,8 @@ class _Nodes:
         try:
             await self.deps.agent.close_run(run_id)
         except Exception:  # noqa: BLE001 - never fail a finished run here
-            await self.emit(
-                run_id,
-                "log",
-                "Could not delete run conversations; next start retries",
-                {"stream": "system"},
+            await self.recorder.note(
+                run_id, "error", "Could not delete the run's conversations; the next start retries"
             )
         self._finish(state, "ok", state.get("summary") or "The run is finished")
         await self.emit(run_id, "phase.finished", "Done", {"phase": "done"})
