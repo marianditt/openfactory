@@ -1,5 +1,38 @@
 # Upgrading
 
+## What is cleaned up after an upgrade
+
+The backend of an installed release removes what the running version does not use. It does this in
+the background after each start, once the upgrade helper has exited. If the helper still runs after
+10 minutes, the next start cleans up. Rolling back to an earlier release is not supported. A source
+checkout and testing mode remove nothing.
+
+**Removed**
+
+- Stopped containers of OpenFactory that are not part of the current stack.
+- Unused networks and volumes of OpenFactory.
+- Unused images of OpenFactory: earlier releases of the backend, cockpit, agent, and checks images,
+  superseded `openfactory-claude-code` images, and `openfactory-tools` images built on a replaced
+  checks image.
+- `compose.yaml.bak` in the state directory. A cockpit upgrade no longer creates it.
+
+"Of OpenFactory" means that the object has the label `openfactory.managed=true`, or, for containers,
+networks, and volumes, the label of the factory's Compose project. An image must also be in one of
+OpenFactory's own repositories.
+
+**Kept**
+
+- Settings, the database, run data, and resumable sessions.
+- The AI logins of supported accounts.
+- The current stack with its networks.
+- The images of the running release, images you configured, such as `OPENFACTORY_CHECKS_IMAGE`, and
+  `openfactory-tools` images built on the current checks image.
+- Everything a container still uses, and containers of runs.
+- All other images, and all Docker objects without those labels.
+
+Nothing is removed by force. A removal that Docker refuses is listed, with everything removed, in
+the diagnostics entry `backend.upgrade_cleanup`.
+
 ## When the cockpit cannot upgrade ("Read-only file system")
 
 Up to version 5.0.0, an upgrade from the cockpit made the next one fail. Upgrade once in a
