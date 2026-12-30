@@ -379,6 +379,21 @@ async def test_tool_installation_reports_its_progress(
     assert messages.index("Preparing project tools") < messages.index(final)
 
 
+@pytest.mark.parametrize(("returncode", "count"), [(1, 1), (0, 0)])
+async def test_a_failed_check_names_what_it_found(
+    tmp_path: Path, returncode: int, count: int
+) -> None:
+    settings, workspace = _settings(tmp_path), _workspace(tmp_path)
+    (workspace / "a.py").write_text("import os\n", encoding="utf-8")
+    printed = "a.py:1:8: F401 unused\nFound 1 error.\n"
+    sandbox = _RecordingSandbox(settings, [SandboxResult(returncode, printed, "", [])])
+
+    outcome = await _run_gate(DockerGate(settings, sandbox=sandbox), workspace)
+
+    (result,) = outcome.results
+    assert [(item.file, item.rule) for item in result.findings] == [("a.py", "F401")] * count
+
+
 async def test_gate_pollution_dies_with_the_copy(tmp_path: Path) -> None:
     """Checks write freely — and none of it reaches the run's real workspace.
 

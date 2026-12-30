@@ -17,7 +17,7 @@ export interface Message extends Fields {
 
 const TYPES = new Set(["task", "question", "answer", "result", "plan", "commit"]);
 // Shown in the heading, or only there to find a problem again.
-const HIDDEN = new Set(["type", "step", "from", "time", "status", "commands", "kind", "fingerprint"]);
+const HIDDEN = new Set(["type", "step", "from", "time", "status", "commands", "fingerprint"]);
 const CODE = new Set(["source", "signature", "command"]);
 
 const STATUSES = {

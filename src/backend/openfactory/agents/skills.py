@@ -304,6 +304,9 @@ command to be run again. No other agent can read them.
   tools usually sum up their failures at the end.
 - Find the cause of every failure, not only of the last one shown. Different
   failures can belong to different delegates.
+- What a linter or a compiler found is among the `problems` of the result, each
+  with its file, line, rule, and message. Pass them on by their ids, as you do
+  with quality findings. The output still has what names no place in the code.
 - Compare with the earlier results in `steps/` when a failure comes back.
 - A command without an exit code was stopped because it ran too long: its output shows how far it came.
 

@@ -7,7 +7,9 @@ import pytest
 
 from openfactory.agents.base import AgentSend
 from openfactory.agents.tools import MESSAGE_TOOLS, complete
-from openfactory.factory_results import quality_result
+from openfactory.checks import CheckResult, GateOutcome
+from openfactory.factory_results import checks_result, quality_result
+from openfactory.lint_output import CodeFinding
 from openfactory.messages import Commit, InvalidMessage, Message, Plan, Question, Result, Task
 from openfactory.models import AgentRole
 from openfactory.quality import Finding, QualityOutcome
@@ -115,6 +117,26 @@ def test_the_factory_copies_the_problems_a_task_names() -> None:
     for role, problem in zip(("implementer", "tester"), found, strict=True):
         call = task_for(role, "Simplify it", problems=[problem.id, problem.id])
         assert complete(AgentRole.ORCHESTRATOR, *call, request).problems == [problem]
+
+
+def test_what_a_linter_found_can_be_passed_on_like_any_finding() -> None:
+    lint = CheckResult(
+        "lint",
+        "ruff check .",
+        "…",
+        exit_code=1,
+        findings=[
+            CodeFinding("src/demo/cart.py", 3, "F401 unused", "F401"),
+            CodeFinding("tests/test_cart.py", 1, "E1 odd", None),
+        ],
+    )
+    result, _ = checks_result(8, GateOutcome([CheckResult("fmt", "fmt", "", exit_code=0), lint]))
+    request = _request(9, {"0008-checks/out/result.json": result})
+    call = task_for("implementer", "Clean up", problems=["8.1"])
+    (problem,) = complete(AgentRole.ORCHESTRATOR, *call, request).problems
+    assert (problem.kind, problem.check, problem.rule) == ("code", "lint", "F401")
+    with pytest.raises(InvalidMessage, match=r"tests/test_cart\.py is not in"):
+        complete(AgentRole.ORCHESTRATOR, *task_for("implementer", "x", problems=["8.2"]), request)
 
 
 def test_a_task_names_only_known_problems_its_receiver_may_see() -> None:

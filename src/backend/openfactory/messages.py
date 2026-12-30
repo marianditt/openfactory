@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from datetime import date
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import (
     AfterValidator,
@@ -123,6 +123,19 @@ class QualityProblem(_Strict):
     fingerprint: Line
 
 
+class CodeProblem(_Strict):
+    """What a check found in one place, such as a linter or a compiler."""
+
+    kind: Literal["code"]
+    id: ProblemId
+    # The name of the command that found it.
+    check: Line
+    rule: Line | None
+    file: Line
+    line: LineNumber
+    message: Text
+
+
 class ConflictProblem(_Strict):
     """A file that a rebase could not merge."""
 
@@ -157,12 +170,12 @@ class ViolationProblem(_Strict):
 
 
 Problem = Annotated[
-    QualityProblem | ConflictProblem | RemarkProblem | ViolationProblem,
+    QualityProblem | CodeProblem | ConflictProblem | RemarkProblem | ViolationProblem,
     Field(discriminator="kind"),
 ]
 
 # What the factory itself found: the only problems that are passed on as they are.
-Finding = Annotated[QualityProblem | ConflictProblem, Field(discriminator="kind")]
+Finding = Annotated[QualityProblem | CodeProblem | ConflictProblem, Field(discriminator="kind")]
 
 
 # ── parts of messages ───────────────────────────────────────────────────────
@@ -411,7 +424,9 @@ Message = Annotated[
 _MESSAGE: TypeAdapter[Message] = TypeAdapter(Message)
 # Where the wording of the library would not help an agent.
 _REASONS = {"missing": "is missing", "extra_forbidden": "is not a field of this message"}
-_KINDS = frozenset({"quality", "conflict", "remark", "violation"})
+_KINDS = frozenset(
+    get_args(problem.model_fields["kind"].annotation)[0] for problem in get_args(get_args(Problem)[0])
+)
 
 
 class InvalidMessage(ValueError):
@@ -555,7 +570,8 @@ def _found(problem: Finding) -> str:
             f"{problem.file}:{problem.line}: {problem.metric} {problem.measured}, "
             f"allowed {problem.limit}"
         )
-    return f"{problem.file}: {_joined(problem.message)}"
+    line = f":{problem.line}" if isinstance(problem, CodeProblem) else ""
+    return f"{problem.file}{line}: {_joined(problem.message)}"
 
 
 def _question_parts(question: Question) -> list[str]:

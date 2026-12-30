@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Protocol
 
 from .config import Settings
+from .lint_output import CodeFinding, read_findings
 from .models import CheckSpec, TestCounts
 from .sandbox import DindSidecar, DockerSandbox, SandboxError, SandboxTimeout
 from .sandbox.docker import docker_failed
@@ -74,6 +75,8 @@ class CheckResult:
     # What its tests found, and the same as JUnit; None and '' without results.
     tests: TestCounts | None = None
     junit: str = ""
+    # What a failed check found in the code, as far as it says where.
+    findings: list[CodeFinding] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -312,6 +315,9 @@ class DockerGate:
         output = (outcome.stdout + outcome.stderr).strip()
         found = read_results(round_dir / "workspace" / check.directory, check.results, since)
         tests, junit = found or (None, "")
+        judged = check.stage == PRECOMMIT and outcome.returncode != 0
+        root = round_dir / "workspace"
+        findings = read_findings(output, root, root / check.directory) if judged else []
         return CheckResult(
             check.name,
             check.command,
@@ -320,6 +326,7 @@ class DockerGate:
             seconds=time.monotonic() - started,
             tests=tests,
             junit=junit,
+            findings=findings,
         )
 
 

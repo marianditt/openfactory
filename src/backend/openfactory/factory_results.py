@@ -76,7 +76,26 @@ def checks_result(step: int, outcome: GateOutcome) -> tuple[Result, dict[str, st
     else:
         failed = [command for command in commands if not command.succeeded]
         summary = "\n".join(f"{command.name}: {_ending(command)}" for command in failed)
-    return factory_result(step, status, summary or "No reason was given", commands=commands), files
+    summary, problems = summary or "No reason was given", _code_problems(step, ran)
+    return factory_result(step, status, summary, commands=commands, problems=problems), files
+
+
+def _code_problems(step: int, ran: list[CheckResult]) -> list[dict]:
+    """What the failed checks found, numbered across all of them."""
+    return [
+        {
+            "kind": "code",
+            "id": f"{step}.{number}",
+            "check": check,
+            "rule": found.rule,
+            "file": found.file,
+            "line": found.line,
+            "message": found.message,
+        }
+        for number, (check, found) in enumerate(
+            ((check.name, found) for check in ran for found in check.findings), start=1
+        )
+    ]
 
 
 def _command(position: int, check: CheckResult, files: dict[str, str]) -> Command:

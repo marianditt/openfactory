@@ -43,7 +43,7 @@ def test_the_page_has_an_example_of_everything() -> None:
         "task", "question", "answer", "result", "plan", "commit"
     }  # fmt: skip
     kinds = {problem["kind"] for item in EXAMPLES for problem in item.get("problems", [])}
-    assert kinds == {"quality", "conflict", "remark", "violation"}
+    assert kinds == {"quality", "code", "conflict", "remark", "violation"}
 
 
 @pytest.mark.parametrize("example", EXAMPLES, ids=lambda item: item["type"])

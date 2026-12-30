@@ -231,7 +231,9 @@ again** goes back through the rebase.
 A failed gate loops back to `orchestrator`. Its inbox names the gate's `result.json`, which lists
 every command and how it ended, and the files with the complete outputs; no other role's view contains these files,
 and the human finds them in the step that wrote them. A test step also leaves its results as JUnit
-XML, and the round counts them. The orchestrator sends a fresh task to the
+XML, and the round counts them. What a linter or a compiler found becomes `code`
+[problems](messages.md#problems), read from what it printed (`lint_output.py`), so it works for a project's
+own `lint` script too. The orchestrator sends a fresh task to the
 delegate that should fix it, and the rounds amend the single run commit, re-rebase and
 re-run both gates. Every check runs (no early exit), and the
 human's escalation decision names the failed ones. Raw output and file content never

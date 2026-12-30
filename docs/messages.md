@@ -35,7 +35,7 @@ From you, or from the orchestrator to the tester or the implementer.
 | `goal`, `context` | what to reach, and what helps to understand it |
 | `requirements` | what has to be true in the end; at least one from the orchestrator |
 | `interfaces` | what the tests use and the source provides: `name`, `location` (the exact import), `signature`, and what it `needs` around it |
-| `problems` | the `quality` and `conflict` [problems](#problems) to fix. The orchestrator names their ids, and the factory copies them unchanged from the result that found them, only for files the receiver may see |
+| `problems` | the `quality`, `code`, and `conflict` [problems](#problems) to fix. The orchestrator names their ids, and the factory copies them unchanged from the result that found them, only for files the receiver may see |
 | `answers` | the step whose question this task answers, or `null` |
 
 ```json
@@ -211,11 +211,13 @@ A problem has a `kind` with its own fields, and an `id` such as `12.3`: the thir
 | Kind | Meaning | Fields |
 | --- | --- | --- |
 | `quality` | code exceeds a limit | `metric`, `measured`, `limit`, `file`, `line`, `source`, `fix`, and the `fingerprint` that recognizes the same code later |
+| `code` | a linter or a compiler found something | `check` (the command that found it), `rule` or `null`, `file`, `line`, and the `message` as it was printed |
 | `conflict` | a file cannot be merged with the base | `file`, `message` |
 | `remark` | an agent objects, or suspects a defect | `for` (who has to act), `file`, `line`, `problem`, `expected` |
 | `violation` | an agent broke a rule | `rule` (`outside_view`, `invalid_result`, or `commit_during_conflict`), `file`, `message` |
 
-Failed commands and tests are no problems of their own: `commands` has them already.
+Failed commands and tests are no problems of their own: `commands` has them already. What a failed check
+printed without a place in the code is only in its `output_file`. Warnings count when there are no errors.
 
 ```json
 {
@@ -228,6 +230,10 @@ Failed commands and tests are no problems of their own: `commands` has them alre
       "file": "src/pages/AgentsPage.tsx", "line": 40,
       "source": ["export function AgentCard(props) {", "}"],
       "fix": ["Split the function"], "fingerprint": "a81f"
+    },
+    {
+      "kind": "code", "id": "12.5", "check": "app-eslint", "rule": "no-undef", "file": "src/pages/AgentsPage.tsx",
+      "line": 12, "message": ["error  'model' is not defined  no-undef"]
     },
     {"kind": "conflict", "id": "12.2", "file": "src/pages/AgentsPage.tsx", "message": ["Changed on both sides"]},
     {

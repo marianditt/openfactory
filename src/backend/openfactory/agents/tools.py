@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 from ..layout import LayoutError, parse_layout
 from ..messages import (
+    CodeProblem,
     Commit,
     ConflictProblem,
     Finding,
@@ -71,7 +72,7 @@ class MessageTool:
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    "The ids of the quality and conflict problems to fix, such as 12.3, or an "
+                    "The ids of the quality, code, and conflict problems to fix, such as 12.3, or an "
                     "empty list. The factory copies each problem completely into the task."
                 ),
             }
@@ -124,7 +125,7 @@ def _factory_findings(request: AgentSend) -> dict[str, Finding]:
         for message in request.received.values()
         if isinstance(message, Result) and message.from_ == "factory"
         for problem in message.problems
-        if isinstance(problem, QualityProblem | ConflictProblem)
+        if isinstance(problem, QualityProblem | CodeProblem | ConflictProblem)
     }
 
 
@@ -146,7 +147,7 @@ def _copied(ids: list, receiver: object, request: AgentSend) -> list[dict]:
         problem = known.get(str(given))
         if problem is None:
             errors.append(
-                f"problems[{index}]: {given!r} is not the id of a quality or conflict problem "
+                f"problems[{index}]: {given!r} is not the id of a quality, code, or conflict problem "
                 "in a result of this step"
             )
         elif not view.owns(problem.file):
