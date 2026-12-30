@@ -386,6 +386,11 @@ class Run(BaseModel):
     # Resume a cancelled escalation as verification only: rebase + gates,
     # without returning to code or resetting the attempt count.
     resume_verify: bool = Field(default=False, exclude=True)
+    # The run yielded at a step boundary and continues from its checkpoint.
+    continue_checkpoint: bool = Field(default=False, exclude=True)
+    # Scheduling (ADR 0042): time spent executing, and the run's place in turn.
+    computing_seconds: float = Field(default=0.0, exclude=True)
+    scheduling_time: float = Field(default=0.0, exclude=True)
 
 
 class Event(BaseModel):

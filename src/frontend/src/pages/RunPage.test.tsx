@@ -1,24 +1,13 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, waitFor } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { cleanup, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { stubRun } from "../components/apiStub.test-helper";
 import { aRun } from "../components/runs.test-helper";
-import RunPage from "./RunPage";
+import { renderRunRoute } from "./renderRunPage.test-helper";
 
 function renderRun(excepted: number | undefined) {
-  const calls = stubRun(aRun({ status: "succeeded", excepted_findings: excepted }));
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(
-    <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={["/runs/run_1"]}>
-        <Routes>
-          <Route path="/runs/:runId" element={<RunPage />} />
-        </Routes>
-      </MemoryRouter>
-    </QueryClientProvider>,
+  return renderRunRoute(() =>
+    stubRun(aRun({ status: "succeeded", excepted_findings: excepted })),
   );
-  return calls;
 }
 
 describe("RunPage excepted findings", () => {

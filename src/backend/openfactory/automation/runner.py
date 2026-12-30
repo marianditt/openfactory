@@ -1,6 +1,8 @@
 """Execute a claimed run through its workflow's LangGraph graph.
 
-The worker claims runs FIFO regardless of workflow; dispatch happens here —
+The worker claims runs by scheduling time regardless of workflow (ADR 0042).
+A claimed run executes one graph node at a time (static breakpoints) until it
+pauses, finishes, or yields to a queued run. Dispatch happens here —
 `run.workflow` selects the graph (and with it the agent role, phases, and
 side effects) that executes the run. Both graphs share one state schema,
 one checkpointer, and one pause/resume contract, so everything below the
@@ -41,6 +43,26 @@ def _resume_value(interrupt: Interrupt) -> str | dict:
         if interrupt.prompt:
             return {"choice": interrupt.response, "prompt": interrupt.prompt}
     return interrupt.response
+
+
+def _thread(run_id: str) -> dict:
+    """The checkpointer config of a run's graph thread."""
+    return {"configurable": {"thread_id": run_id}}
+
+
+# Nodes of either graph that only put a question or a decision to the human.
+_ASKING_NODES = frozenset({"clarify", "escalation", "ask", "confirm", "revise"})
+
+# What a turn returns when the run went back to the queue.
+_YIELDED: dict = {}
+
+
+def _asks_human(upcoming: tuple[str, ...], state: dict, settings: Settings) -> bool:
+    """Whether the next step pauses for the human instead of computing."""
+    if "pr_review" in upcoming:
+        # The node passes through unless there is a pull request to review.
+        return bool(settings.pr_review and state.get("pr_number"))
+    return not _ASKING_NODES.isdisjoint(upcoming)
 
 
 @dataclass
@@ -176,14 +198,14 @@ class GraphRunner:
             return True
 
     async def _invoke(self, run: Run, graph_input, graph) -> dict | None:
-        """Run the graph to completion, interrupting it on a cancel request.
+        """Run the graph's next node, interrupting it on a cancel request.
 
         Returns the graph result, or `None` when the run was cancelled while
         the graph was still executing.
         """
-        config = {"configurable": {"thread_id": run.id}}
         graph_task: asyncio.Task = asyncio.create_task(
-            graph.ainvoke(graph_input, config), name=f"graph-{run.id}"
+            graph.ainvoke(graph_input, _thread(run.id), interrupt_after="*"),
+            name=f"graph-{run.id}",
         )
         watcher: asyncio.Task = asyncio.create_task(
             self._watch_cancel(run.id), name=f"cancel-watch-{run.id}"
@@ -226,30 +248,17 @@ class GraphRunner:
         return None
 
     async def execute(self, run: Run) -> None:
-        resume_verify = run.resume_verify
+        """Give a claimed run its turn, then close out, pause, or requeue it."""
+        # The resume input is spent here: a later turn continues the checkpoint.
         await self.store.update_run(
-            run.id, resume=False, resume_interrupt_id=None, resume_verify=False
+            run.id,
+            resume=False,
+            resume_interrupt_id=None,
+            resume_verify=False,
+            continue_checkpoint=False,
         )
-
-        if run.resume and run.resume_interrupt_id:
-            interrupt = await self.store.get_interrupt(run.resume_interrupt_id)
-            if interrupt is None or interrupt.response is None:
-                message = "cannot resume: the interrupt or its answer is missing"
-                await self._fail(run, message)
-                return
-            graph_input = Command(resume=_resume_value(interrupt))
-        elif resume_verify:
-            graph_input = await self._verification_input(run)
-        else:
-            graph_input = {
-                "run_id": run.id,
-                "task": run.task,
-                "repo": run.repo,
-                "issue": run.issue,
-            }
-
         try:
-            result = await self._run_graph(run, graph_input, resume_verify)
+            result = await self._turn(run)
         except RunCancelled:
             await self._cancelled(run)
             return
@@ -258,7 +267,45 @@ class GraphRunner:
             await self._close_session(run)
             await self._fail(run, str(exc) or exc.__class__.__name__)
             return
+        if result is _YIELDED:
+            await self._note_yielded(run)
+            return
         await self._settle(run, result)
+
+    async def _turn(self, run: Run) -> dict | None:
+        """Execute the run, counting its computing time."""
+        self.store.start_clock(run.id)
+        try:
+            return await self._run_graph(run, await self._graph_input(run))
+        finally:
+            await self.store.stop_clock(run.id)
+
+    async def _graph_input(self, run: Run):
+        """What the turn's first step receives; `None` continues the checkpoint."""
+        if run.continue_checkpoint:
+            await self.recorder.emit(
+                run.id, "run.continued", message="Continuing from the last completed step"
+            )
+            return None
+        if run.resume and run.resume_interrupt_id:
+            interrupt = await self.store.get_interrupt(run.resume_interrupt_id)
+            if interrupt is None or interrupt.response is None:
+                raise RuntimeError("cannot resume: the interrupt or its answer is missing")
+            return Command(resume=_resume_value(interrupt))
+        if run.resume_verify:
+            return await self._verification_input(run)
+        return {"run_id": run.id, "task": run.task, "repo": run.repo, "issue": run.issue}
+
+    async def _note_yielded(self, run: Run) -> None:
+        await self.recorder.emit(
+            run.id, "run.yielded", message="Yielded to a run with less computing time"
+        )
+        await self.recorder.emit(
+            run.id,
+            "run.status",
+            message=RunStatus.QUEUED.value,
+            data={"status": RunStatus.QUEUED.value, "run_id": run.id},
+        )
 
     async def _verification_input(self, run: Run) -> None:
         """Verification resume never prompts the agent again: the thread is
@@ -271,23 +318,43 @@ class GraphRunner:
             data={"mode": "verification"},
         )
 
-    async def _run_graph(self, run: Run, graph_input, resume_verify: bool) -> dict | None:
-        graphs = self.graphs
+    async def _run_graph(self, run: Run, graph_input) -> dict | None:
+        settings, graphs = self.settings, self.graphs
         if self.settings_loader is not None:
-            _, _, graphs = self._build_graphs(await self.settings_loader())
+            settings = await self.settings_loader()
+            _, _, graphs = self._build_graphs(settings)
         graph = self._graph_for(run, graphs)
-        if resume_verify:
+        if run.resume_verify:
             # Park the checkpointed thread as if `commit` had just finished:
             # the next node is `rebase`, and the thread's state (workspace,
             # commit, attempts, report) is exactly what the gates need. A
             # missing or unreadable checkpoint fails the run through the
             # caller's error path.
             await graph.aupdate_state(
-                {"configurable": {"thread_id": run.id}},
+                _thread(run.id),
                 {"resume_verify": True},
                 as_node="commit",
             )
-        return await self._invoke(run, graph_input, graph)
+        return await self._step_through(run, graph_input, graph, settings)
+
+    async def _step_through(
+        self, run: Run, graph_input, graph, settings: Settings
+    ) -> dict | None:
+        """Run node after node until the graph pauses or ends, or the run yields."""
+        while True:
+            result = await self._invoke(run, graph_input, graph)
+            # A step shorter than the watcher's poll is never polled, and no
+            # node entry follows the last one: look again at every boundary.
+            if result is None or await self.store.is_cancel_requested(run.id):
+                return None
+            if result.get("__interrupt__"):
+                return result
+            upcoming = (await graph.aget_state(_thread(run.id))).next
+            if not upcoming:
+                return result
+            if not _asks_human(upcoming, result, settings) and await self.store.yield_run(run.id):
+                return _YIELDED
+            graph_input = None
 
     async def _settle(self, run: Run, result: dict | None) -> None:
         """Close out, pause, or finish a run whose graph call returned."""

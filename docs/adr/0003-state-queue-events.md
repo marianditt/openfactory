@@ -14,7 +14,8 @@ later. v1 runs one job at a time.
 - **SQLite** (one file) for `runs`, `events`, `interrupts`, plus LangGraph checkpoints (separate
   SQLite DB via `AsyncSqliteSaver`).
 - The **queue is the `runs` table**: the worker atomically claims the oldest `queued` run
-  (`queued → running`). Resumes re-queue the same run with a `resume` flag.
+  (`queued → running`). Resumes re-queue the same run with a `resume` flag. (Amended by ADR 0042:
+  the claim is by lowest scheduling time, and runs take turns between graph steps.)
 - **One worker** processes runs sequentially.
 - **SSE** for live updates. Events are appended to `events` and fanned out to in-process
   subscribers; reconnects replay from `Last-Event-ID`.

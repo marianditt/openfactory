@@ -1,4 +1,7 @@
-"""Background worker: claims queued runs and executes them one at a time."""
+"""Background worker: claims queued runs and executes them one at a time.
+
+A claimed run may yield at a step boundary and return to the queue (ADR 0042).
+"""
 
 from __future__ import annotations
 

@@ -27,4 +27,4 @@ apps:
     path: src/frontend
     tests:
       - src/frontend/src/**/*.test.{ts,tsx}
-      - src/frontend/src/**/*.test-helper.ts
+      - src/frontend/src/**/*.test-helper.{ts,tsx}
