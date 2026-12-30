@@ -83,6 +83,7 @@ time, this is simple and adequate.
 - `db` / `store` — SQLite schema and repositories (runs, events, interrupts).
 - `events` — append-only event log + in-process pub/sub for SSE.
 - `worker` — claims queued runs, executes/resumes the graph, marks results.
+- `scheduling` — computing time, scheduling time, and the late-joiner rule (ADR 0042).
 - `automation` — LangGraph state, one graph per workflow (`build_graph` for `implement`,
   `build_plan_graph` for `plan`), and the runner, which dispatches on `run.workflow`.
 - `agents` — the sandboxed AgentRunner, one per role, with the skills, the run dossier, the result
@@ -153,7 +154,8 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    (the dispatch carries the issue number and a short label task like
    `Issue #12: Stream the report API`).
 2. Backend inserts a `queued` run and emits `run.created`.
-3. Worker claims it (atomically `queued → running`) and emits `run.status` + `phase.started`.
+3. Worker claims it (atomically `queued → running`, lowest scheduling time first) and emits
+   `run.status` + `phase.started`. The run may yield between graph nodes (see the state machine).
 4. LangGraph runs the implement graph
    `prepare → orchestrator ⇄ {tester, implementer} → commit → rebase → checks → quality → tests → implementation_reviewer → publish → pr_review → merge → done`
    (with `clarify` and `escalation` as the pause points between). Every node checks cancellation
@@ -383,18 +385,17 @@ work is the run's whole deliverable — the graph ends at `done` straight after 
 ## 4. State machine
 
 ```
-queued ──▶ running ──▶ succeeded
-   ▲          │  ▲
-   │          ▼  │ resume
-   │     needs_input
-   │          │
-   └──────────┘ (answer)
-              │
-              ▼
-           failed / cancelled
+   ┌──── (yield) ─────┐
+   ▼                  │
+queued ──────────▶ running ──▶ succeeded
+   ▲                  │
+   │                  ▼
+   └── (answer) ── needs_input
+
+queued / running / needs_input ──▶ failed / cancelled
 ```
 
-- **queued** — waiting for the worker (new run or a resume).
+- **queued** — waiting for the worker (new run, a resume, or a yielded run).
 - **running** — worker is executing the graph.
 - **needs_input** — paused on an interrupt.
 - **succeeded / failed / cancelled** — terminal.
@@ -403,12 +404,21 @@ Only one run may be `running` at a time — the worker is a single-job loop. Any
 cancelled; a running one carries `cancel_requested` for the few seconds between the request
 and the terminal `cancelled` status.
 
+**Queue order** (ADR 0042). The worker claims the queued run with the lowest `scheduling_time`,
+oldest first on a tie. `computing_seconds` counts the time a run is executing, and
+`scheduling_time` advances with it. A new run, or one returning from the human, starts no lower
+than the lowest among the other queued or running runs. The graph stops after every node: if a
+queued run has a strictly lower `scheduling_time`, the current one yields (`run.yielded`) and later
+continues from its checkpoint (`run.continued`), also after a restart. It does not yield when the
+next step only asks the human.
+
 ## 5. Data model (SQLite)
 
 ```
 runs(id, status, task, workflow, repo, issue, issue_links, branch, commit_sha, base_sha, plan,
      summary, error, pr_url, pr_number, pr_state, merged_sha, resume, awaiting_interrupt_id,
-     cancel_requested, created_at, updated_at, started_at, finished_at)
+     cancel_requested, continue_checkpoint, computing_seconds, scheduling_time,
+     created_at, updated_at, started_at, finished_at)
 events(id, run_id, seq, type, level, message, data, created_at)
 interrupts(id, run_id, kind, title, body, payload, status, response, created_at, answered_at)
 ```

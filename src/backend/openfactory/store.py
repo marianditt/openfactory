@@ -22,7 +22,6 @@ from .db import connect, init_db
 from .models import (
     GATE_CANCEL,
     GATE_CONTINUE,
-    TERMINAL_STATUSES,
     Event,
     Interrupt,
     InterruptKind,
@@ -39,6 +38,7 @@ from .models import (
     UsageWindow,
     utcnow,
 )
+from .scheduling import StepClocks, catch_up, charge
 
 
 def _new_id(prefix: str) -> str:
@@ -118,6 +118,9 @@ def _run_from_row(row: aiosqlite.Row) -> Run:
         resume=bool(row["resume"]),
         resume_interrupt_id=row["resume_interrupt_id"],
         resume_verify=bool(row["resume_verify"]) if "resume_verify" in row.keys() else False,
+        continue_checkpoint=bool(row["continue_checkpoint"]),
+        computing_seconds=row["computing_seconds"],
+        scheduling_time=row["scheduling_time"],
     )
 
 
@@ -226,6 +229,7 @@ class Store:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self._write_lock = asyncio.Lock()
+        self._clocks = StepClocks()
 
     async def init(self) -> None:
         await init_db(self.db_path)
@@ -271,6 +275,7 @@ class Store:
                     _iso(run.updated_at),
                 ),
             )
+            run.scheduling_time = await catch_up(conn, run.id, self._clocks)
             await conn.commit()
         return run
 
@@ -291,10 +296,14 @@ class Store:
         return [_run_from_row(row) for row in rows]
 
     async def claim_next(self) -> Run | None:
-        """Atomically move the oldest queued run to running."""
+        """Atomically move the next queued run to running.
+
+        That is the one with the lowest scheduling time, oldest first on a tie.
+        """
         async with self._write_lock, connect(self.db_path) as conn:
             cursor = await conn.execute(
-                "SELECT * FROM runs WHERE status = ? ORDER BY created_at ASC LIMIT 1",
+                "SELECT * FROM runs WHERE status = ? "
+                "ORDER BY scheduling_time ASC, created_at ASC LIMIT 1",
                 (RunStatus.QUEUED.value,),
             )
             row = await cursor.fetchone()
@@ -312,6 +321,52 @@ class Store:
             refreshed.updated_at = now
             refreshed.started_at = _dt(row["started_at"]) or now
             return refreshed
+
+    # ── computing time ──────────────────────────────────────────────────────
+
+    def start_clock(self, run_id: str) -> None:
+        """Count the run's computing time from now."""
+        self._clocks.start(run_id)
+
+    async def stop_clock(self, run_id: str) -> None:
+        """Persist the time counted since the last step and stop counting."""
+        async with self._write_lock, connect(self.db_path) as conn:
+            await charge(conn, run_id, self._clocks.stop(run_id))
+            await conn.commit()
+
+    async def yield_run(self, run_id: str) -> bool:
+        """At a step boundary, requeue the run if a queued one is due first.
+
+        True when it yielded: a queued run has a strictly lower scheduling
+        time and no cancellation is pending. The step's time is persisted
+        either way.
+        """
+        async with self._write_lock, connect(self.db_path) as conn:
+            await charge(conn, run_id, self._clocks.lap(run_id))
+            cursor = await conn.execute(
+                "UPDATE runs SET status = ?, continue_checkpoint = 1, updated_at = ? "
+                "WHERE id = ? AND status = ? AND cancel_requested = 0 AND EXISTS "
+                "(SELECT 1 FROM runs AS other WHERE other.status = ? "
+                "AND other.scheduling_time < runs.scheduling_time)",
+                (
+                    RunStatus.QUEUED.value,
+                    _iso(utcnow()),
+                    run_id,
+                    RunStatus.RUNNING.value,
+                    RunStatus.QUEUED.value,
+                ),
+            )
+            await conn.commit()
+        yielded = cursor.rowcount == 1
+        if yielded:
+            self._clocks.stop(run_id)
+        return yielded
+
+    async def _join_queue(self, run_id: str) -> None:
+        """Apply the late-joiner rule before a waiting run is requeued."""
+        async with self._write_lock, connect(self.db_path) as conn:
+            await catch_up(conn, run_id, self._clocks)
+            await conn.commit()
 
     async def update_run(self, run_id: str, **fields: Any) -> Run | None:
         allowed = {
@@ -331,6 +386,9 @@ class Store:
             "resume",
             "resume_interrupt_id",
             "resume_verify",
+            "continue_checkpoint",
+            "computing_seconds",
+            "scheduling_time",
             "excepted_findings",
             "started_at",
             "finished_at",
@@ -359,6 +417,7 @@ class Store:
         return await self.get_run(run_id)
 
     async def requeue_for_resume(self, run_id: str, interrupt_id: str) -> None:
+        await self._join_queue(run_id)
         await self.update_run(
             run_id,
             status=RunStatus.QUEUED,
@@ -370,6 +429,7 @@ class Store:
 
     async def requeue_for_verification(self, run_id: str) -> Run | None:
         """Requeue a cancelled escalation run for rebase+gate verification only."""
+        await self._join_queue(run_id)
         return await self.update_run(
             run_id,
             status=RunStatus.QUEUED,
@@ -399,6 +459,7 @@ class Store:
             "resume": False,
             "resume_interrupt_id": None,
             "resume_verify": False,
+            "continue_checkpoint": False,
         }
         # Preserve pull-request metadata when a run fails or is cancelled after
         # publishing; only overwrite it when the caller has a new value.
@@ -418,22 +479,34 @@ class Store:
         terminal run is returned unchanged — there is nothing left to stop,
         and setting the flag would make a finished run read as "cancelling".
         """
-        run = await self.get_run(run_id)
-        if run is None:
-            return None
-        if run.status in TERMINAL_STATUSES:
-            return run
-        if run.status in {RunStatus.QUEUED, RunStatus.NEEDS_INPUT}:
-            await self.cancel_pending_interrupts(run_id)
-            return await self.finish_run(
-                run_id, RunStatus.CANCELLED, error="cancelled by user"
-            )
+        # One transaction: neither a claim nor a yield can slip in between
+        # reading the status and acting on it.
+        now = _iso(utcnow())
         async with self._write_lock, connect(self.db_path) as conn:
+            cursor = await conn.execute(
+                "UPDATE runs SET status = ?, error = ?, updated_at = ?, finished_at = ?, "
+                "awaiting_interrupt_id = NULL, cancel_requested = 0, resume = 0, "
+                "resume_interrupt_id = NULL, resume_verify = 0, continue_checkpoint = 0 "
+                "WHERE id = ? AND status IN (?, ?)",
+                (
+                    RunStatus.CANCELLED.value,
+                    "cancelled by user",
+                    now,
+                    now,
+                    run_id,
+                    RunStatus.QUEUED.value,
+                    RunStatus.NEEDS_INPUT.value,
+                ),
+            )
+            stopped = cursor.rowcount == 1
             await conn.execute(
-                "UPDATE runs SET cancel_requested = 1, updated_at = ? WHERE id = ?",
-                (_iso(utcnow()), run_id),
+                "UPDATE runs SET cancel_requested = 1, updated_at = ? "
+                "WHERE id = ? AND status = ?",
+                (now, run_id, RunStatus.RUNNING.value),
             )
             await conn.commit()
+        if stopped:
+            await self.cancel_pending_interrupts(run_id)
         return await self.get_run(run_id)
 
     async def is_cancel_requested(self, run_id: str) -> bool:

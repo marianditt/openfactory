@@ -317,5 +317,7 @@ export const EVENT_TYPES = [
   "issue.created",
   "issue.label_warning",
   "run.resumed_verification",
+  "run.yielded",
+  "run.continued",
   "error",
 ] as const;

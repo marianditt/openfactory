@@ -821,10 +821,17 @@ function stoppedRuntime(runtime: PhaseRuntime, failed: boolean): PhaseRuntime {
   };
 }
 
+// A queued run may be between two turns: what it reached stays, but nothing
+// is executing, so a phase left open is not shown as running.
+function queuedRuntime(runtime: PhaseRuntime): PhaseRuntime {
+  if (runtime.state !== "active") return runtime;
+  return { state: "pending", at: runtime.at, meta: "queued" };
+}
+
 function statusRuntime(id: string, runtime: PhaseRuntime, run: Run | undefined): PhaseRuntime {
   switch (run?.status) {
     case "queued":
-      return { state: "pending", at: 0, meta: "" };
+      return queuedRuntime(runtime);
     case "succeeded":
       return succeededRuntime(id, runtime, run);
     case "failed":

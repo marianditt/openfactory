@@ -53,7 +53,7 @@ so merging it closes the issue. `null` for prompt-dispatched runs and all plan r
   "id": 42,
   "run_id": "run_...",
   "seq": 7,
-  "type": "run.created|run.status|phase.started|phase.finished|log|interrupt.created|interrupt.answered|artifact.updated|run.pr|run.issues|issue.created|error",
+  "type": "run.created|run.status|phase.started|phase.finished|log|interrupt.created|interrupt.answered|artifact.updated|run.pr|run.issues|issue.created|run.yielded|run.continued|error",
   "level": "info|warn|error",
   "message": "string|null",
   "data": { },
@@ -456,4 +456,6 @@ Standard FastAPI status codes (400/404/409/503).
   `github` is built in; plugin connectors can register more (Jira, Azure-style, …) without
   touching the graph. Partial filing failures persist the links that did land and fail the
   run with a per-issue report.
-- The backend enforces one running job; extra runs stay `queued`.
+- The backend enforces one running job; extra runs stay `queued`. Runs take turns between graph
+  steps (ADR 0042), so a run can return to `queued` and later continue (`run.yielded`,
+  `run.continued`).

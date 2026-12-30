@@ -33,7 +33,10 @@ CREATE TABLE IF NOT EXISTS runs (
     cancel_requested      INTEGER NOT NULL DEFAULT 0,
     resume_verify         INTEGER NOT NULL DEFAULT 0,
     excepted_findings     INTEGER NOT NULL DEFAULT 0,
-    created_at           TEXT NOT NULL,
+    continue_checkpoint   INTEGER NOT NULL DEFAULT 0,
+    computing_seconds     REAL NOT NULL DEFAULT 0,
+    scheduling_time       REAL NOT NULL DEFAULT 0,
+    created_at          TEXT NOT NULL,
     updated_at            TEXT NOT NULL,
     started_at            TEXT,
     finished_at           TEXT
@@ -200,6 +203,10 @@ async def _migrate(conn: aiosqlite.Connection) -> None:
         # verification only (rebase + gates, never another agent round).
         "resume_verify": "INTEGER NOT NULL DEFAULT 0",
         "excepted_findings": "INTEGER NOT NULL DEFAULT 0",
+        # Step-wise scheduling (ADR 0042).
+        "continue_checkpoint": "INTEGER NOT NULL DEFAULT 0",
+        "computing_seconds": "REAL NOT NULL DEFAULT 0",
+        "scheduling_time": "REAL NOT NULL DEFAULT 0",
     }
     for column, sql_type in additions.items():
         if column not in existing:
