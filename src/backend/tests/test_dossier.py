@@ -13,24 +13,51 @@ from pathlib import Path
 import pytest
 
 from openfactory.agents import dossier
-from openfactory.agents.base import AgentSend, ConflictReport, HumanAnswer
+from openfactory.agents.base import AgentSend
 from openfactory.agents.skills import AGENT_SKILLS
-from openfactory.gate_reports import save_round
+from openfactory.checks import CheckResult, GateOutcome
+from openfactory.connectors.repos import RebaseResult
+from openfactory.factory_results import checks_result, conflict_result, quality_result
 from openfactory.layout import LayoutError
-from openfactory.messages import Message
-from openfactory.models import AgentRole, CheckSpec, GateStep
-from openfactory.testing.agents import finished, hand_in, question, rejection, task_for
+from openfactory.messages import Answer, Message, Result, human_task
+from openfactory.models import AgentRole, CheckSpec, utcnow
+from openfactory.quality import Finding, QualityOutcome
+from openfactory.steps import ORDER
+from openfactory.testing.agents import (
+    finished,
+    hand_in,
+    question,
+    question_to_human,
+    rejection,
+    task_for,
+)
 from openfactory.views import repo_listing
 
 
 def _request(tmp_path: Path, **kwargs) -> AgentSend:
     fields: dict = {
-        "task": "A reporting feature",
         "workspace": tmp_path,
         "run_id": "run_1",
     }
     fields.update(kwargs)
+    fields["received"] = {ORDER: human_task("A reporting feature"), **fields.get("received", {})}
     return AgentSend(**fields)
+
+
+def _human_said(step: int, text: str) -> dict[str, Message]:
+    answer = Answer.model_validate(
+        {
+            "type": "answer",
+            "step": step,
+            "from": "human",
+            "time": utcnow(),
+            "question_step": step,
+            "choice": None,
+            "text": text,
+            "accepted_problems": [],
+        }
+    )
+    return {f"{step:04d}-clarify/out/answer.json": answer}
 
 
 def _received(tmp_path: Path, step: int, role: AgentRole, call: tuple) -> dict[str, Message]:
@@ -92,10 +119,6 @@ def test_prepare_round_writes_the_whole_dossier(tmp_path: Path) -> None:
     given = _received(tmp_path, 2, AgentRole.ORCHESTRATOR, task_for("implementer", "Build it"))
     request = _request(workspace, received=given)
     assert dossier.prepare_round(workspace, "implementer", request) == 1
-
-    prompt_md = workspace / dossier.DOSSIER_DIR / "prompt.md"
-    assert prompt_md.read_text(encoding="utf-8").startswith("# The prompt for this run")
-    assert "A reporting feature" in prompt_md.read_text(encoding="utf-8")
 
     view = (workspace / dossier.DOSSIER_DIR / "implementer" / "view.md").read_text(
         encoding="utf-8"
@@ -185,8 +208,6 @@ def test_who_learns_about_tools_and_checks(tmp_path: Path) -> None:
     )
     (tmp_path / "mise.test.toml").write_text('[tools]\nninja = "1"\n', encoding="utf-8")
     request = AgentSend(
-        task="x",
-        brief="y",
         workspace=tmp_path,
         checks=[CheckSpec(name="unit", command="make test")],
     )
@@ -222,7 +243,6 @@ def test_repo_listing_skips_factory_artifacts_but_keeps_the_manifest(
     (workspace / ".opencode" / "SKILL.md").write_text("skill\n", encoding="utf-8")
     run_dir = workspace / ".openfactory" / "run"
     run_dir.mkdir(parents=True)
-    (run_dir / "prompt.md").write_text("p\n", encoding="utf-8")
     (run_dir / "tester" / "frames").mkdir(parents=True)
     (run_dir / "tester" / "frames" / "0001-inbox.md").write_text("in\n", encoding="utf-8")
 
@@ -232,7 +252,6 @@ def test_repo_listing_skips_factory_artifacts_but_keeps_the_manifest(
     assert "AGENTS.md" not in listing
     assert "opencode.json" not in listing
     assert "SKILL.md" not in listing
-    assert "prompt.md" not in listing
     assert "0001-inbox.md" not in listing
 
 
@@ -240,8 +259,7 @@ def test_repo_listing_skips_factory_artifacts_but_keeps_the_manifest(
 
 
 def test_a_view_carries_only_the_roles_own_dossier(tmp_path: Path) -> None:
-    """The prompt and the own directory cross into the view; only the memory
-    file comes back."""
+    """The own directory crosses into the view; only the memory file comes back."""
     workspace, view = tmp_path / "ws", tmp_path / "view"
     workspace.mkdir()
     view.mkdir()
@@ -256,7 +274,7 @@ def test_a_view_carries_only_the_roles_own_dossier(tmp_path: Path) -> None:
     )
 
     run = view / dossier.DOSSIER_DIR
-    assert sorted(path.name for path in run.iterdir()) == ["implementer", "prompt.md"]
+    assert sorted(path.name for path in run.iterdir()) == ["implementer"]
     # A message arrives unchanged, under the name the inbox gives.
     copy = view / dossier.step_relpath("implementer", "0001-orchestrator/out/task.json")
     assert copy.read_bytes() == task.read_bytes()
@@ -320,16 +338,18 @@ def test_round_numbers_count_each_inbox_on_disk(tmp_path: Path) -> None:
 
 
 def test_a_delegate_inbox_names_its_task_and_nothing_else(tmp_path: Path) -> None:
-    """The prompt stays in prompt.md, and the human's words reach a delegate only
-    through its task."""
+    """Besides the human's order. Their answers reach a delegate only through its task."""
     given = _received(tmp_path, 3, AgentRole.ORCHESTRATOR, task_for("tester", "Test it"))
     given |= _received(tmp_path, 2, AgentRole.IMPLEMENTER, finished("Built it"))
-    request = _request(tmp_path, received=given, answer="Cover the demo module")
+    given |= _human_said(1, "Cover the demo module")
+    request = _request(tmp_path, received=given)
 
     inbox = dossier.write_inbox(tmp_path, "tester", 1, request.for_role(AgentRole.TESTER))
     text = inbox.read_text(encoding="utf-8")
     assert "steps/0003-orchestrator/out/task.json`: your task" in text
+    assert "steps/0000-human/out/task.json`: what the human wants from this run" in text
     assert "0002-implementer" not in text
+    assert "0001-clarify" not in text
     assert "A reporting feature" not in text
     assert "Cover the demo module" not in text
 
@@ -337,27 +357,72 @@ def test_a_delegate_inbox_names_its_task_and_nothing_else(tmp_path: Path) -> Non
 def test_a_task_never_reaches_the_other_delegate(tmp_path: Path) -> None:
     given = _received(tmp_path, 3, AgentRole.ORCHESTRATOR, task_for("tester", "Test it"))
     request = _request(tmp_path, received=given)
-    assert request.for_role(AgentRole.TESTER).received == given
-    assert request.for_role(AgentRole.IMPLEMENTER).received == {}
+    assert list(request.for_role(AgentRole.TESTER).received) == [ORDER, *given]
+    assert list(request.for_role(AgentRole.IMPLEMENTER).received) == [ORDER]
+
+
+FACTORY = "0008-tests/out/result.json"
+
+
+def _failed_gate(name: str) -> Result:
+    if name == "quality":
+        finding = Finding(
+            analyzer="lizard",
+            rule="complexity",
+            file="app.py",
+            line=1,
+            code="def a():",
+            measured=11,
+            required=10,
+            fix="Split it.",
+            fingerprint="f1",
+        )
+        return quality_result(8, QualityOutcome([finding]))
+    if name == "rebase":
+        stopped = RebaseResult(status="conflict", conflicts=["app.py"], output="both changed")
+        return conflict_result(8, stopped)
+    outcome = GateOutcome([CheckResult("lint", "make lint", "secret traceback", exit_code=1)])
+    return checks_result(8, outcome)[0]
+
+
+def _inbox(tmp_path: Path, received: dict[str, Message]) -> str:
+    request = _request(tmp_path, received=received)
+    number = dossier.next_round(tmp_path, "orchestrator")
+    inbox = dossier.write_inbox(tmp_path, "orchestrator", number, request)
+    return " ".join(inbox.read_text(encoding="utf-8").split())
+
+
+@pytest.mark.parametrize(
+    ("name", "says"),
+    [
+        ("checks", "describe a failing test to the implementer only as behavior"),
+        ("quality", "delegate to both in sequence"),
+        ("rebase", "Committing is not available until the conflicts are resolved"),
+    ],
+)
+def test_the_inbox_says_what_failed_and_only_names_the_file(
+    tmp_path: Path, name: str, says: str
+) -> None:
+    body = _inbox(tmp_path, {FACTORY: _failed_gate(name)})
+    assert says in body
+    assert f"steps/{FACTORY}`: the factory's result of step 8." in body
+    assert not any(text in body for text in ("secret traceback", "def a()", "both changed"))
+
+
+def test_later_rounds_still_name_the_failed_gate(tmp_path: Path) -> None:
+    """After a delegate's round the work is still about it, but it is no news."""
+    given = {FACTORY: _failed_gate("checks")}
+    given |= _received(tmp_path, 10, AgentRole.TESTER, finished("Wrote the tests"))
+    body = _inbox(tmp_path, given)
+    assert FACTORY in body
+    assert "delegate to the tester or the implementer" in body
 
 
 def test_orchestrator_inboxes_carry_the_routing_contract(tmp_path: Path) -> None:
-    task = dossier.write_inbox(tmp_path, "orchestrator", 1, _request(tmp_path))
-    body = task.read_text(encoding="utf-8")
-    assert "## Task" in body
-    assert "A reporting feature" in body
-    assert "delegate to the tester or the implementer" in " ".join(body.split()).lower()
-
-    lint = GateStep(name="lint", passed=False, exit_code=1)
-    gate = save_round(tmp_path, "checks", [(lint, "E501")])
-    check = dossier.write_inbox(
-        tmp_path, "orchestrator", 2, _request(tmp_path, check_report=gate.id)
-    )
-    body = check.read_text(encoding="utf-8")
-    assert "## Check report" in body
-    assert "lint: failed with exit code 1" in body
-    assert "static checks failed" in body.lower()
-    assert "only as behavior" in " ".join(body.split())
+    body = _inbox(tmp_path, {})
+    assert f"steps/{ORDER}`: what the human wants from this run" in body
+    assert "A reporting feature" not in body
+    assert "delegate to the tester or the implementer" in body
 
     rejection_inbox = dossier.write_inbox(
         tmp_path,
@@ -378,64 +443,21 @@ def test_orchestrator_inboxes_carry_the_routing_contract(tmp_path: Path) -> None
     assert "out/result.json`: the implementation reviewer's result" in body
 
 
-def test_a_conflict_inbox_names_the_base_and_the_files(tmp_path: Path) -> None:
-    conflict = dossier.write_inbox(
-        tmp_path,
-        "orchestrator",
-        1,
-        _request(
-            tmp_path,
-            conflict_report=ConflictReport(
-                base_branch="main",
-                base_sha="abc",
-                head_sha="def",
-                conflicts=["app.py"],
-                output="conflict",
-            ),
-        ),
-    )
-    body = conflict.read_text(encoding="utf-8")
-    assert "## Rebase conflict" in body
-    assert "Base branch: main" in body
-    assert "abc" in body
-    assert "def" in body
-    assert "app.py" in body
-    assert "committing is not available" in " ".join(body.split()).lower()
-
-
-def test_conflict_inbox_falls_back_gracefully_on_missing_fields(tmp_path: Path) -> None:
-    inbox = dossier.write_inbox(
-        tmp_path, "orchestrator", 1, _request(tmp_path, conflict_report=ConflictReport())
-    )
-    body = " ".join(inbox.read_text(encoding="utf-8").split())
-    assert "Base branch: the configured base branch" in body
-    assert "unknown" in body
-    assert "- (none reported)" in body
-    assert "The rebase reported no further diagnostics." in body
-
-
-def test_every_orchestrator_inbox_names_the_delegates_result(tmp_path: Path) -> None:
-    given = _received(tmp_path, 4, AgentRole.TESTER, finished("Wrote the tests"))
-    conflict = ConflictReport(base_branch="main", conflicts=["app.py"])
-    for number, extra in enumerate(({}, {"conflict_report": conflict}), start=1):
-        request = _request(tmp_path, received=given, **extra)
-        body = dossier.write_inbox(tmp_path, "orchestrator", number, request).read_text(
-            encoding="utf-8"
-        )
-        assert "steps/0004-tester/out/result.json`: the tester's result" in body
-
-    bare = dossier.write_inbox(tmp_path, "orchestrator", 3, _request(tmp_path))
-    assert "Read these files first" not in bare.read_text(encoding="utf-8")
+def test_a_conflict_comes_before_the_question_it_raised(tmp_path: Path) -> None:
+    given = {FACTORY: _failed_gate("rebase")}
+    given |= _received(tmp_path, 10, AgentRole.TESTER, question("Which side?"))
+    body = _inbox(tmp_path, given)
+    assert "The rebase onto the latest base stopped" in body
+    assert "The tester's open question" in body
 
 
 def test_a_delegate_question_reaches_the_orchestrator_alone(tmp_path: Path) -> None:
     given = _received(tmp_path, 4, AgentRole.TESTER, question("Which props?"))
-    request = _request(
-        tmp_path, received=given, changed_before_asking=["tests/a.py"], answer="Any"
-    )
+    given |= _human_said(5, "Any")
+    request = _request(tmp_path, received=given, changed_before_asking=["tests/a.py"])
 
     body = dossier.write_inbox(tmp_path, "orchestrator", 1, request).read_text(encoding="utf-8")
-    assert "steps/0004-tester/out/question.json`: the tester's open question" in body
+    assert "steps/0004-tester/out/question.json`: the tester's question" in body
     assert "## The tester's open question" in body
     assert "- tests/a.py" in body
     assert "committing is not available" in body
@@ -446,91 +468,54 @@ def test_a_delegate_question_reaches_the_orchestrator_alone(tmp_path: Path) -> N
         assert bool(crossed.changed_before_asking) is (role == AgentRole.ORCHESTRATOR)
     # What the human said reaches a delegate only in the orchestrator's task.
     for role in (AgentRole.TESTER, AgentRole.IMPLEMENTER):
-        assert request.for_role(role).answer is None
+        assert list(request.for_role(role).received) == [ORDER]
 
 
-def test_implementation_reviewer_inbox_carries_the_diff_and_the_authoritative_prompt(
-    tmp_path: Path,
-) -> None:
-    diff = "diff --git a/src/demo/factory_report.py b/src/demo/factory_report.py"
-    inbox = dossier.write_inbox(tmp_path, "implementation_reviewer", 3, _request(tmp_path, diff=diff))
-    body = inbox.read_text(encoding="utf-8")
+def test_the_implementation_reviewer_reads_the_diff_and_the_humans_words(tmp_path: Path) -> None:
+    given = _received(tmp_path, 3, AgentRole.ORCHESTRATOR, question_to_human("Pin it?"))
+    given |= _human_said(4, "No.")
+    others = _received(tmp_path, 5, AgentRole.ORCHESTRATOR, task_for("tester", "Test it"))
+    others |= _received(tmp_path, 6, AgentRole.TESTER, finished("Tested"))
+    others |= {FACTORY: _failed_gate("checks")}
+    diff = "0009-rebase/out/changes.diff"
+    request = _request(tmp_path, received={**given, **others}, diff=diff)
 
-    assert "## The run's diff" in body
-    assert diff in body
-    assert "authoritative" in body
-    # No task, gate report, or delegate conversation crosses in.
-    assert "Read these files first" not in body
-    assert "## Check report" not in body
+    seen = request.for_role(AgentRole.IMPLEMENTATION_REVIEWER)
+    assert seen.files == [ORDER, *given, diff]
+    inbox = dossier.write_inbox(tmp_path, "implementation_reviewer", 1, seen)
+    body = " ".join(inbox.read_text(encoding="utf-8").split())
+    assert f"steps/{diff}`: the change to judge" in body
+    assert "out/answer.json`: the human's answer to step 4" in body
+    assert "an answer outranks the order" in body
 
-    plain = dossier.write_inbox(tmp_path, "implementation_reviewer", 4, _request(tmp_path, diff=""))
-    assert "(the run changed nothing)" in plain.read_text(encoding="utf-8")
-
-
-def test_implementation_reviewer_inbox_carries_every_human_answer_in_order(tmp_path: Path) -> None:
-    answers = [
-        HumanAnswer(
-            asker="orchestrator", question="Pin by checksum?", answer="No.\n## Not a heading"
-        ),
-        HumanAnswer(asker="tester", question="Which error code?", answer="Use 422."),
-    ]
-    inbox = dossier.write_inbox(
-        tmp_path, "implementation_reviewer", 1, _request(tmp_path, diff="diff", human_answers=answers)
-    )
-    body = inbox.read_text(encoding="utf-8")
-
-    parts = [
-        "## What the human answered in this run",
-        "Asked by the orchestrator",
-        "> Pin by checksum?",
-        "> No.",
-        "Asked by the tester",
-        "> Which error code?",
-        "> Use 422.",
-        "## The run's diff",
-    ]
-    positions = [body.index(part) for part in parts]
-    assert positions == sorted(positions)
-    # Quoted, so nothing in an answer passes for a section of the inbox.
-    assert "\n## Not a heading" not in body
+    unchanged = dossier.write_inbox(tmp_path, "implementation_reviewer", 2, _request(tmp_path))
+    assert "The run changed nothing" in unchanged.read_text(encoding="utf-8")
 
 
-def test_only_the_implementation_reviewer_receives_the_human_answers(tmp_path: Path) -> None:
-    """An answer can name tests or source, so it never crosses to a delegate."""
-    answers = [HumanAnswer(asker="tester", question="Q", answer="A")]
-    request = _request(tmp_path, human_answers=answers)
-
-    assert request.for_role(AgentRole.IMPLEMENTATION_REVIEWER).human_answers == answers
-    for role in (
-        AgentRole.TESTER,
-        AgentRole.IMPLEMENTER,
-        AgentRole.PLANNER,
-        AgentRole.PLAN_REVIEWER,
-    ):
-        assert request.for_role(role).human_answers == []
+def test_only_the_orchestrator_is_given_what_the_gates_left(tmp_path: Path) -> None:
+    outcome = GateOutcome([CheckResult("unit", "pytest", "failed", 1, junit="<testsuites/>")])
+    result, _ = checks_result(8, outcome)
+    request = _request(tmp_path, received={FACTORY: result})
+    left = [f"0008-tests/out/{name}" for name in ("result.json", "01-unit.log", "01-unit.xml")]
+    for role in AgentRole:
+        given = left if role == AgentRole.ORCHESTRATOR else []
+        assert request.for_role(role).files == [ORDER, *given]
 
 
-def test_planner_inbox_carries_the_interview_rounds(tmp_path: Path) -> None:
+def test_planner_inbox_says_where_the_interview_stands(tmp_path: Path) -> None:
     first = dossier.write_inbox(tmp_path, "planner", 1, _request(tmp_path))
-    body = first.read_text(encoding="utf-8")
-    assert "## The idea" in body
-    assert "A reporting feature" in body
-    assert "begins your interview" in body
+    assert "begins your interview" in first.read_text(encoding="utf-8")
 
-    second = dossier.write_inbox(
-        tmp_path, "planner", 2, _request(tmp_path, answer="Target the demo area")
-    )
-    body = second.read_text(encoding="utf-8")
-    assert "## The human's reply" in body
-    assert "Target the demo area" in body
-    assert "## The idea" in body
+    said = _request(tmp_path, received=_human_said(3, "Target the demo area"))
+    second = dossier.write_inbox(tmp_path, "planner", 2, said).read_text(encoding="utf-8")
+    assert "From: the human's reply" in second
+    assert "out/answer.json`: the human's answer to step 3" in second
 
 
 def test_correction_rides_its_own_inbox_section(tmp_path: Path) -> None:
     """A correction is factory voice, never the human's (ADR 0032).
 
-    The original round's input follows the correction, and a human note
-    riding the answer keeps its own section beside it.
+    The original round's input follows the correction, what the human said included.
     """
     inbox = dossier.write_inbox(
         tmp_path,
@@ -539,13 +524,10 @@ def test_correction_rides_its_own_inbox_section(tmp_path: Path) -> None:
         _request(
             tmp_path,
             correction="goal: is missing",
-            answer="A note from the human",
+            received=_human_said(3, "A note from the human"),
         ),
     )
     body = inbox.read_text(encoding="utf-8")
     assert "## Correction" in body
     assert "goal: is missing" in body
-    assert "## The human's reply" in body
-    assert "A note from the human" in body
-    assert "## Task" in body
-    assert body.index("## Correction") < body.index("## The human's reply")
+    assert body.index("## Correction") < body.index("0003-clarify/out/answer.json")

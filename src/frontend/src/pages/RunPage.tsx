@@ -297,7 +297,7 @@ function PipelineCard({
         <ConnectionStatus connection={connection} />
       </div>
       <PhaseGraph events={events} run={run} />
-      {Boolean(reports.data?.length) && (
+      {Object.keys(reports.data ?? {}).length > 0 && (
         <Link
           to={`/runs/${runId}/reports`}
           className="mt-2 flex w-fit items-center gap-1.5 rounded-lg border border-midnight-700/60 px-3 py-2 text-xs font-medium text-ink-muted transition hover:text-ink"

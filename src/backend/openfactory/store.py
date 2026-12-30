@@ -169,6 +169,24 @@ def _interrupt_from_row(row: aiosqlite.Row) -> Interrupt:
     )
 
 
+def _accepted_problems(
+    escalation: Interrupt, items: list[QualityExceptionCreate]
+) -> list[dict[str, str | None]]:
+    """The excepted findings as the `answer` names them: by the ids of the problems."""
+    offered = {
+        (finding["rule"], finding["file"], finding["fingerprint"]): finding["id"]
+        for finding in escalation.payload["findings"]
+    }
+    return [
+        {
+            "id": offered[item.rule, item.file, item.fingerprint],
+            "reason": item.reason,
+            "expires_on": item.expires_on.isoformat() if item.expires_on else None,
+        }
+        for item in items
+    ]
+
+
 async def _insert_exceptions(
     conn: aiosqlite.Connection, repo: str, items: list[QualityExceptionCreate]
 ) -> list[QualityException]:
@@ -641,13 +659,14 @@ class Store:
         async with self._write_lock, connect(self.db_path) as conn:
             cursor = await conn.execute(
                 "UPDATE interrupts SET status = ?, response = ?, prompt = ?, answered_at = ?, "
-                "payload = json_set(payload, '$.granted', json('true')) "
+                "payload = json_set(payload, '$.accepted_problems', json(?)) "
                 "WHERE id = ? AND run_id = ? AND status = ?",
                 (
                     InterruptStatus.ANSWERED.value,
                     GATE_CONTINUE,
                     prompt,
                     _iso(utcnow()),
+                    json.dumps(_accepted_problems(escalation, items)),
                     escalation.id,
                     escalation.run_id,
                     InterruptStatus.PENDING.value,

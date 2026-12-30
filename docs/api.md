@@ -325,41 +325,40 @@ Refresh `pr_state`/`merged_sha` from the repository provider (GitHub). Response:
 `409` if the run has no PR or the provider has no pull requests; `502` if GitHub rejects the call.
 
 ### `GET /api/runs/{run_id}/reports`
-Every finished round of the checks, quality, and tests gates, oldest first. `404` unknown run.
+What the checks, quality, and tests of a run found, oldest first: each `result`
+[message](messages.md) by its file. `404` unknown run.
 
 ```json
-[
-  {
-    "id": "0003-tests",
-    "gate": "tests",
-    "passed": false,
-    "unavailable": false,
-    "finished_at": "2026-12-30T10:37:00Z",
-    "steps": [
+{
+  "0009-tests/out/result.json": {
+    "type": "result",
+    "step": 9,
+    "from": "factory",
+    "time": "2026-12-30T10:37:00Z",
+    "status": "failed",
+    "summary": ["unit: 2 of 412 test(s) failed"],
+    "commands": [
       {
         "name": "unit",
         "command": "gotestsum … ./...",
-        "passed": false,
         "exit_code": 1,
         "seconds": 308.8,
-        "findings": 0,
-        "output": "01-unit.log",
-        "lines": 8431,
-        "tests": { "total": 412, "failed": 2, "skipped": 0 },
-        "results": "01-unit.xml"
+        "output_file": "01-unit.log",
+        "results_file": "01-unit.xml",
+        "tests": { "total": 412, "failed": 2, "skipped": 0 }
       }
     ]
   }
-]
+}
 ```
 
-`exit_code` is `null` for a step that was stopped or never started. `findings` counts what the
-quality gate found. `tests` is `null` and `results` empty when the step left no test results.
+`status` is `unavailable` when the gate could not run. `exit_code` is `null` when a command was
+stopped or never started.
 
-### `GET /api/runs/{run_id}/reports/{round_id}/{name}`
-One file of a step as a download: `output`, its complete output as plain text, or `results`, its test
-results as JUnit XML. `404` when the run, the round, or the
-file does not exist.
+### `GET /api/runs/{run_id}/reports/{step}/{name}`
+One file of a step as a download, such as `0009-tests/01-unit.log`: the `result.json` itself, or an
+`output_file` or `results_file` that it names. `404` when the run, the step, or the file does not
+exist.
 
 ### `POST /api/runs/{run_id}/pull-request/close`
 Reject the run's pull request: close it without merging. While a `pr_review` interrupt is

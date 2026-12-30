@@ -27,20 +27,22 @@ from ..models import Interrupt, InterruptKind, Run, RunStatus, RunWorkflow
 from ..quality import QualityGate, get_quality_gate
 from ..sandbox import remove_run_containers
 from ..store import Store
-from .graph import GraphDeps, RunCancelled, build_graph
+from .graph import GraphDeps, build_graph
+from .nodes import RunCancelled
 from .plan import PlanGraphDeps, build_plan_graph
 
 logger = logging.getLogger(__name__)
 
 
-def _resume_value(interrupt: Interrupt) -> str | dict:
-    """What the paused node receives for the human's answer."""
-    beside: dict = {}
-    if interrupt.payload.get("granted"):
-        beside["granted"] = True
-    if interrupt.prompt:
-        beside["prompt"] = interrupt.prompt
-    return {"choice": interrupt.response, **beside} if beside else interrupt.response
+def _resume_value(interrupt: Interrupt) -> dict:
+    """The human's part of the `answer` that the paused node writes."""
+    if "choices" not in interrupt.payload:
+        return {"choice": None, "text": interrupt.response, "accepted_problems": []}
+    return {
+        "choice": interrupt.response,
+        "text": interrupt.prompt or "",
+        "accepted_problems": interrupt.payload.get("accepted_problems") or [],
+    }
 
 
 def _thread(run_id: str) -> dict:

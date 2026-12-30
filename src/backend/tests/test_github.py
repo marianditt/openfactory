@@ -551,7 +551,7 @@ async def test_github_provider_clone_commit_push_and_merge(
     (workspace / ".git").unlink()
     assert branch.startswith("openfactory/")
     diff, files = await provider.diff(workspace, base_sha)
-    assert "app.py" in files
+    assert [(change.path, change.change) for change in files] == [("app.py", "modified")]
     assert "VALUE = 2" in diff
 
     pr = await provider.publish(

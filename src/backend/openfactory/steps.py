@@ -3,22 +3,28 @@
 A step is one visit to a state of the workflow, such as `0007-tester`. The
 folders are beside the database and never in the project's copy, so nothing in
 them can be committed. A run does one thing at a time: the step that is going on
-is always its last one.
+is always its last one. What came out of a step is in its `out` folder: one or
+more messages, and the files they name. The human's order, which starts the run,
+is step 0.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel
 
-from .messages import Message, read_message, write_message
+from .messages import Answer, Message, Question, Result, Task, read_message, write_message
 from .models import ModelChoice, utcnow
 
 _RECORD = "step.json"
 _MEMORY = "memory.md"
+_ORDER = "0000-human"
+# What the human wants from the run, which every agent reads.
+ORDER = f"{_ORDER}/out/task.json"
 
 AttemptOutcome = Literal[
     "ok", "invalid_result", "limit", "signed_out", "crashed", "interrupted"
@@ -52,11 +58,36 @@ class Step(BaseModel):
         return self.status in ("running", "waiting")
 
 
+def beside(file: str, name: str) -> str:
+    """The place of a file that the message in `file` names."""
+    return str(Path(file).with_name(name))
+
+
+def with_named_files(messages: Mapping[str, Message]) -> list[str]:
+    """The files of these messages, each with the files its commands name."""
+    files: list[str] = []
+    for file, message in messages.items():
+        files.append(file)
+        for command in message.commands if isinstance(message, Result) else ():
+            named = (command.output_file, command.results_file)
+            files += [beside(file, name) for name in named if name]
+    return files
+
+
 class StepFolders:
     """The step folders of every run."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
+
+    def order(self, run_id: str, task: Task) -> None:
+        """Keep what the human wants from the run, as the step before the first."""
+        folder = self.root / run_id / _ORDER
+        folder.mkdir(parents=True, exist_ok=True)
+        _put(folder, task, {})
+        _write(
+            folder, Step(phase="human", status="done", started_at=task.time, ended_at=task.time)
+        )
 
     def begin(self, run_id: str, phase: str) -> None:
         """Start the next step, or go on with the one that waited for the human."""
@@ -115,16 +146,57 @@ class StepFolders:
         """The number of the step that is going on."""
         return _number(self._current(run_id))
 
-    def put(self, run_id: str, message: Message) -> str:
-        """Store what came out of the step; the file's place among the run's steps."""
+    def put(self, run_id: str, message: Message, files: dict[str, str] | None = None) -> str:
+        """Store what came out of the step; the message's place among the run's steps.
+
+        `files` are the ones the message names, by name.
+        """
+        return _put(self._current(run_id), message, files or {})
+
+    def ask(self, run_id: str, question: Question) -> str:
+        """Store the step's question once: the step asks it again when it goes on."""
         folder = self._current(run_id)
-        target = folder / "out" / f"{message.type}.json"
-        target.parent.mkdir(exist_ok=True)
-        _replace(target, write_message(message))
-        return str(target.relative_to(folder.parent))
+        asked = folder / "out" / "question.json"
+        if asked.is_file():
+            return str(asked.relative_to(folder.parent))
+        return _put(folder, question, {})
+
+    def text(self, run_id: str, file: str) -> str:
+        return (self.root / run_id / file).read_text(encoding="utf-8")
 
     def message(self, run_id: str, file: str) -> Message:
-        return read_message((self.root / run_id / file).read_text(encoding="utf-8"))
+        return read_message(self.text(run_id, file))
+
+    def results(self, run_id: str, *phases: str) -> dict[str, Result]:
+        """The results of these phases by their files, oldest first."""
+        found = {file: self.message(run_id, file) for file in self._out(run_id, "result.json")}
+        return {
+            file: message
+            for file, message in found.items()
+            if isinstance(message, Result) and Path(file).parts[0].split("-", 1)[1] in phases
+        }
+
+    def answers(self, run_id: str) -> list[str]:
+        """The files of everything the human said in this run, oldest first."""
+        found = {file: self.message(run_id, file) for file in self._out(run_id, "answer.json")}
+        return [
+            file for file, message in found.items() if isinstance(message, Answer) and message.text
+        ]
+
+    def with_questions(self, run_id: str, answers: list[str]) -> list[str]:
+        """The files of these answers, each one after the question it answers."""
+        files: list[str] = []
+        for file in answers:
+            answer = self.message(run_id, file)
+            assert isinstance(answer, Answer)
+            files += self._out(run_id, "question.json", f"{answer.question_step:04d}-*")
+            files.append(file)
+        return files
+
+    def _out(self, run_id: str, name: str, step: str = "*") -> list[str]:
+        directory = self.root / run_id
+        found = directory.glob(f"{step}/out/{name}")
+        return sorted(str(file.relative_to(directory)) for file in found)
 
     def receive(self, run_id: str, files: list[str]) -> None:
         """Note what the step was given; a repeated attempt is given the same."""
@@ -171,6 +243,17 @@ def _read(folder: Path) -> Step:
 
 def _write(folder: Path, step: Step) -> None:
     _replace(folder / _RECORD, step.model_dump_json(indent=2) + "\n")
+
+
+def _put(folder: Path, message: Message, files: dict[str, str]) -> str:
+    out = folder / "out"
+    out.mkdir(exist_ok=True)
+    for name, content in files.items():
+        _replace(out / name, content)
+    # Written last: whoever finds the message finds what it names.
+    target = out / f"{message.type}.json"
+    _replace(target, write_message(message))
+    return str(target.relative_to(folder.parent))
 
 
 def _replace(target: Path, content: str) -> None:

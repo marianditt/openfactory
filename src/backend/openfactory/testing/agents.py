@@ -14,19 +14,27 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..agents.base import (
+    DELEGATES,
     AgentFailure,
     AgentResult,
     AgentSend,
-    ConflictReport,
     EmitFn,
-    HumanAnswer,
 )
 from ..agents.dossier import view_listing
 from ..agents.tools import complete
 from ..config import Settings
-from ..gate_reports import load_round, read_output
-from ..messages import Commit, InvalidMessage, Plan, Question, Result, Task, remarks_by_receiver
+from ..messages import (
+    Answer,
+    Commit,
+    InvalidMessage,
+    Plan,
+    Question,
+    Result,
+    Task,
+    remarks_by_receiver,
+)
 from ..models import AgentRole
+from ..steps import StepFolders, beside
 
 # What an agent hands in: the name of its tool, and the arguments of the call.
 Call = tuple[str, dict]
@@ -106,6 +114,32 @@ def hand_in(role: AgentRole, request: AgentSend, call: Call) -> AgentResult:
         return complete(role, *call, step=request.step, asked=request.open_question)
     except InvalidMessage as exc:
         return AgentFailure(status="invalid", agent=role, error="\n".join(exc.errors))
+
+
+def order_in(inp: AgentSend) -> str:
+    """What the human wants from the run, as they wrote it."""
+    (order,) = (
+        item
+        for item in inp.received.values()
+        if isinstance(item, Task) and item.from_ == "human"
+    )
+    return "\n".join([order.goal, *order.context])
+
+
+def answer_in(inp: AgentSend) -> str | None:
+    """What the human said since the agent's last round."""
+    said = [
+        "\n".join(item.text) for item in inp.received.values() if isinstance(item, Answer)
+    ]
+    return "\n\n".join(said) or None
+
+
+def conflict_in(inp: AgentSend) -> list[str] | None:
+    """The files that a stopped rebase could not merge."""
+    for item in inp.received.values():
+        if isinstance(item, Result) and any(command.name == "rebase" for command in item.commands):
+            return [problem.file for problem in item.problems]
+    return None
 
 
 def finished(summary: str) -> Call:
@@ -210,7 +244,7 @@ class _FakeRole:
 
     def _record(self, inp: AgentSend) -> None:
         self.sent_runs.append(inp.run_id)
-        self.sent_answers.append(inp.answer)
+        self.sent_answers.append(answer_in(inp))
         self.sent_corrections.append(inp.correction)
 
     async def _log(self, emit: EmitFn, message: str, **data) -> None:
@@ -232,12 +266,9 @@ class _FakeRole:
 
 
 def _assert_delegate_barrier(inp: AgentSend) -> None:
-    """Raw gate reports, conflict reports, verdicts, and
+    """Gate results, conflicts, verdicts, the human's answers, and
     another delegate's result never reach a delegate's session."""
-    assert inp.check_report is None
-    assert inp.conflict_report is None
     assert all(isinstance(message, Task) for message in inp.received.values())
-    assert inp.answer is None
 
 
 def _task_of(inp: AgentSend) -> Task | None:
@@ -258,14 +289,12 @@ class _FakeDelegate(_FakeRole):
         self.sent_orders: list[Task | None] = []
         self.sent_tasks: list[str] = []
         self.sent_views: list[str] = []
-        self.sent_conflicts: list[ConflictReport | None] = []
 
     def _record(self, inp: AgentSend) -> None:
         super()._record(inp)
         self.sent_orders.append(_task_of(inp))
-        self.sent_tasks.append(inp.task)
+        self.sent_tasks.append(order_in(inp))
         self.sent_views.append(view_listing(inp.workspace, self.agent, inp.checks))
-        self.sent_conflicts.append(inp.conflict_report)
 
 
 class FakeAgent(_FakeDelegate):
@@ -286,12 +315,6 @@ class FakeAgent(_FakeDelegate):
         agent: AgentRole = AgentRole.IMPLEMENTER,
     ) -> None:
         super().__init__(settings, agent, ask, rogue_files)
-        # Observability for tests: what the graph actually sent.
-        self.sent_reports: list[str | None] = []
-
-    def _record(self, inp: AgentSend) -> None:
-        super()._record(inp)
-        self.sent_reports.append(inp.check_report)
 
     async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
         inp = request.for_role(self.agent)
@@ -323,10 +346,10 @@ class FakeAgent(_FakeDelegate):
         report = inp.workspace / "src" / "demo" / "factory_report.py"
         await self._log(emit, "Writing src/demo/factory_report.py")
         report.parent.mkdir(parents=True, exist_ok=True)
-        report.write_text(_report_module(inp.task, _answer_in(_task_of(inp))), encoding="utf-8")
+        report.write_text(_report_module(order_in(inp), _answer_in(_task_of(inp))), encoding="utf-8")
         await self._write_rogue(inp.workspace, self.rogue_files, emit)
         await self._log(emit, "Change ready.")
-        summary = f"Added a generated report module for: {inp.task.strip()}"
+        summary = f"Added a generated report module for: {order_in(inp).strip()}"
         return hand_in(self.agent, inp, finished(summary))
 
 
@@ -369,7 +392,8 @@ class FakePlannerAgent(_FakeRole):
         self._record(inp)
         await self._log(emit, "Reading the repository and the idea…")
 
-        if self.ask and not inp.answer and not inp.received:
+        answer, verdict = answer_in(inp), inp.message_from(AgentRole.PLAN_REVIEWER)
+        if self.ask and not answer and not verdict:
             await self._log(emit, "One thing is unclear before I can plan this.")
             return hand_in(
                 self.agent,
@@ -377,8 +401,8 @@ class FakePlannerAgent(_FakeRole):
                 question_to_human("Which repository area should the issues target first?"),
             )
 
-        if inp.answer:
-            await self._log(emit, f"Using your answer: {inp.answer}")
+        if answer:
+            await self._log(emit, f"Using your answer: {answer}")
 
         await self._log(emit, "Drafting the plan…")
         return hand_in(self.agent, inp, ("send_plan", DEMO_PLAN))
@@ -410,15 +434,15 @@ class FakePlanReviewerAgent(_FakeRole):
 DEFAULT_FAKE_GOAL = "Write the falsifying tests for the requested report module."
 
 
-def _conflict_role(report: ConflictReport, round_number: int) -> str:
-    """The delegate the fake orchestrator picks for a conflict report.
+def _conflict_role(conflicts: list[str], round_number: int) -> str:
+    """The delegate the fake orchestrator picks for these conflicts.
 
     Test-path conflicts go to the tester, source conflicts to the implementer,
     and mixed conflicts go to both in sequence: the tester resolves the test
     side first, then the implementer resolves what remains.
     """
-    test_paths = [p for p in report.conflicts if p.startswith("tests/")]
-    source_paths = [p for p in report.conflicts if p not in test_paths]
+    test_paths = [p for p in conflicts if p.startswith("tests/")]
+    source_paths = [p for p in conflicts if p not in test_paths]
     if source_paths and not test_paths:
         return AgentRole.IMPLEMENTER
     if test_paths and not source_paths:
@@ -426,24 +450,32 @@ def _conflict_role(report: ConflictReport, round_number: int) -> str:
     return AgentRole.TESTER if round_number % 2 == 1 else AgentRole.IMPLEMENTER
 
 
-def _gate_output(request: AgentSend) -> dict[str, str]:
-    """What the orchestrator finds in the files of its failed gate round."""
-    if request.check_report is None:
+def _gate_output(settings: Settings, request: AgentSend) -> dict[str, str]:
+    """What the orchestrator finds in the files of its failed gate, by command."""
+    gate, steps = request.newest_result, StepFolders(settings.db_path.parent / "runs")
+    if gate is None or gate.from_ != "factory" or conflict_in(request) is not None:
         return {}
-    gate = load_round(request.workspace, request.check_report)
+    (file,) = (file for file, message in request.received.items() if message is gate)
     return {
-        step.name: read_output(request.workspace, gate, step)
-        for step in gate.steps
-        if not step.passed
+        command.name: steps.text(request.run_id, beside(file, command.output_file))
+        if command.output_file
+        else ""
+        for command in gate.commands
+        if not command.succeeded
     }
 
 
-def _quality_tasks(output: dict[str, str]) -> list[Call]:
+def _quality_tasks(gate: Result | None) -> list[Call]:
     """One task per role with findings: the tester first."""
-    roles = {"test-files": AgentRole.TESTER, "source-files": AgentRole.IMPLEMENTER}
+    found: dict[str, list[str]] = {}
+    for item in gate.problems if gate else ():
+        if item.kind == "quality":
+            role = AgentRole.TESTER if item.file.startswith("tests/") else AgentRole.IMPLEMENTER
+            found.setdefault(role, []).append(f"{item.file}:{item.line}: " + "\n".join(item.source))
     return [
-        task_for(roles[name], "Fix every quality finding below.", findings)
-        for name, findings in output.items()
+        task_for(role, "Fix every quality finding below.", "\n".join(found[role]))
+        for role in (AgentRole.TESTER, AgentRole.IMPLEMENTER)
+        if role in found
     ]
 
 
@@ -486,7 +518,7 @@ def _relay(inp: AgentSend) -> Call:
             "view according to the declared acceptance behavior; "
             "edit only files inside your view.",
         )
-    return commit_call(inp.task)
+    return commit_call(order_in(inp))
 
 
 def commit_call(task: str) -> Call:
@@ -537,7 +569,7 @@ class FakeOrchestratorAgent(_FakeRole):
         self.sent_views: list[str] = []
         # What it read about each failed gate, by step; empty without one.
         self.sent_reports: list[dict[str, str]] = []
-        self.sent_conflicts: list[ConflictReport | None] = []
+        self.sent_conflicts: list[list[str] | None] = []
         # The other agents' messages it was given.
         self.sent_verdicts: list[Result | None] = []
         self.sent_results: list[Result | None] = []
@@ -549,15 +581,15 @@ class FakeOrchestratorAgent(_FakeRole):
 
     def _record(self, inp: AgentSend) -> None:
         super()._record(inp)
-        self.sent_tasks.append(inp.task)
+        self.sent_tasks.append(order_in(inp))
         self.sent_views.append(view_listing(inp.workspace, self.agent, inp.checks))
-        self.sent_reports.append(_gate_output(inp))
-        self.sent_conflicts.append(inp.conflict_report)
+        self.sent_reports.append(_gate_output(self.settings, inp))
+        self.sent_conflicts.append(conflict_in(inp))
         self.sent_verdicts.append(inp.message_from(AgentRole.IMPLEMENTATION_REVIEWER))
         results = [
             item
             for item in inp.received.values()
-            if isinstance(item, Result) and item.from_ != AgentRole.IMPLEMENTATION_REVIEWER
+            if isinstance(item, Result) and item.from_ in DELEGATES
         ]
         self.sent_results.append(results[0] if results else None)
         self.sent_questions.append(inp.open_question)
@@ -567,7 +599,8 @@ class FakeOrchestratorAgent(_FakeRole):
         self._record(inp)
         await self._log(emit, "Reading the repository and the round's input…")
 
-        if self.ask and not self.asked and not inp.answer:
+        answer = answer_in(inp)
+        if self.ask and not self.asked and not answer:
             self.asked = True
             await self._log(emit, "One thing is unclear before I can delegate.")
             return hand_in(
@@ -576,13 +609,13 @@ class FakeOrchestratorAgent(_FakeRole):
                 question_to_human("Which agent should resolve the rebase conflict?"),
             )
 
-        if inp.answer:
-            await self._log(emit, f"Using your answer: {inp.answer}")
+        if answer:
+            await self._log(emit, f"Using your answer: {answer}")
 
         if self.call is not None:
             return hand_in(self.agent, inp, self.call)
 
-        if inp.open_question and not inp.answer:
+        if inp.open_question and not answer:
             await self._log(emit, "The repository does not settle the question.")
             asked = "\n".join(inp.open_question.text)
             return hand_in(self.agent, inp, question_to_human(asked))
@@ -596,19 +629,20 @@ class FakeOrchestratorAgent(_FakeRole):
     def _decide(self, inp: AgentSend, gate_output: dict[str, str]) -> Call:
         if inp.open_question:
             return task_for(
-                inp.open_question.from_, "Go on with the answer.", f"{_ANSWER_MARK}{inp.answer}"
+                inp.open_question.from_, "Go on with the answer.", f"{_ANSWER_MARK}{answer_in(inp)}"
             )
-        if inp.conflict_report:
-            return self._conflict_task(inp.conflict_report)
-        if {"test-files", "source-files"} & gate_output.keys():
-            # One task per file: the tester first, then the implementer.
-            first, *self.pending_quality = _quality_tasks(gate_output)
+        conflicts = conflict_in(inp)
+        if conflicts is not None:
+            return self._conflict_task(conflicts)
+        if tasks := _quality_tasks(inp.newest_result):
+            # One task per role: the tester first, then the implementer.
+            first, *self.pending_quality = tasks
             return first
         if self.pending_quality and self.sent_results[-1] is not None:
             return self.pending_quality.pop(0)
         if self.role:
             return task_for(self.role, f"Do this round's work in {_view_of(self.role)} only.")
-        if inp.check_report:
+        if gate_output:
             return task_for(
                 AgentRole.IMPLEMENTER,
                 "Fix the reported failing checks in the source view without "
@@ -618,7 +652,7 @@ class FakeOrchestratorAgent(_FakeRole):
             return _verdict_task(verdict)
         return _relay(inp)
 
-    def _conflict_task(self, report: ConflictReport) -> Call:
+    def _conflict_task(self, conflicts: list[str]) -> Call:
         """A stopped rebase: delegate the resolution, never commit — the graph
         rejects a commit while a conflict is unresolved, and the
         delegate's resolution round continues the rebase."""
@@ -627,7 +661,7 @@ class FakeOrchestratorAgent(_FakeRole):
             index = min(self.conflict_rounds - 1, len(self.conflict_roles) - 1)
             role = self.conflict_roles[index]
         else:
-            role = self.role or _conflict_role(report, self.conflict_rounds)
+            role = self.role or _conflict_role(conflicts, self.conflict_rounds)
         return task_for(
             role,
             "Resolve every reported rebase conflict in your view, "
@@ -717,6 +751,16 @@ class FakeTesterAgent(_FakeDelegate):
         return hand_in(self.agent, inp, finished(summary))
 
 
+def _answered(inp: AgentSend) -> list[tuple[str, str]]:
+    """Each question the human answered in this run, with their answer."""
+    messages = list(inp.received.values())
+    return [
+        ("\n".join(before.text), "\n".join(message.text))
+        for before, message in zip(messages, messages[1:], strict=False)
+        if isinstance(message, Answer) and isinstance(before, Question)
+    ]
+
+
 # The rejection a test uses when its content does not matter.
 DEFAULT_REJECTION = rejection(
     {AgentRole.IMPLEMENTER: "Cover the report module's error behavior in the change."}
@@ -750,15 +794,16 @@ class FakeImplementationReviewerAgent(_FakeRole):
         self.sent_tasks: list[str] = []
         self.sent_messages: list[dict] = []
         self.sent_diffs: list[str | None] = []
-        self.sent_human_answers: list[list[HumanAnswer]] = []
+        self.sent_human_answers: list[list[tuple[str, str]]] = []
         self.sent_views: list[str] = []
 
     def _record(self, inp: AgentSend) -> None:
         super()._record(inp)
-        self.sent_tasks.append(inp.task)
+        self.sent_tasks.append(order_in(inp))
         self.sent_messages.append(inp.received)
-        self.sent_diffs.append(inp.diff)
-        self.sent_human_answers.append(inp.human_answers)
+        steps = StepFolders(self.settings.db_path.parent / "runs")
+        self.sent_diffs.append(steps.text(inp.run_id, inp.diff) if inp.diff else None)
+        self.sent_human_answers.append(_answered(inp))
         self.sent_views.append(view_listing(inp.workspace, self.agent, inp.checks))
 
     async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
@@ -766,11 +811,9 @@ class FakeImplementationReviewerAgent(_FakeRole):
         self._record(inp)
         await self._log(emit, "Reading the change against the authoritative prompt…")
 
-        assert inp.check_report is None
-        assert inp.conflict_report is None
-        assert not inp.received
+        assert not any(isinstance(message, Result) for message in inp.received.values())
 
-        if self.ask and not inp.answer:
+        if self.ask and not answer_in(inp):
             await self._log(emit, "One thing is unclear before I can judge the change.")
             text = "Should the verdict also weigh the fixture's own tests?"
             return hand_in(self.agent, inp, question_to_human(text))

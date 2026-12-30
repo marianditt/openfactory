@@ -212,7 +212,7 @@ async def test_plan_run_revision_loop_closes_only_on_confirmation(
         assert planner.sent_answers == [
             None,
             "The demo area first",
-            "The human reviewed the proposed plan and said: Nothing, file as proposed",
+            "Nothing, file as proposed",
         ]
         # The confirmed plan was filed exactly once.
         assert len(FakeIssueTracker.filed) == 2

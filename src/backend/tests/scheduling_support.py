@@ -189,7 +189,7 @@ class Gate:
         if not passed:
             self.failures[run_id] -= 1
         return GateOutcome(
-            [CheckResult(c.name, c.command, passed=passed, output="scripted") for c in checks]
+            [CheckResult(c.name, c.command, "scripted", exit_code=int(not passed)) for c in checks]
         )
 
 

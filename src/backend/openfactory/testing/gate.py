@@ -68,7 +68,7 @@ class FakeGate:
                     CheckResult(
                         name=check.name,
                         command=check.command,
-                        passed=False,
+                        exit_code=1,
                         output=f"fake failure #{count}",
                     )
                     for check in checks
@@ -76,7 +76,7 @@ class FakeGate:
             )
         return GateOutcome(
             results=[
-                CheckResult(name=check.name, command=check.command, passed=True, output="")
+                CheckResult(name=check.name, command=check.command, exit_code=0, output="")
                 for check in checks
             ]
         )

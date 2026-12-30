@@ -129,23 +129,28 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import interrupt
 
 from ..agents.base import (
     AgentFailure,
     AgentResult,
     AgentRunner,
     AgentSend,
-    Blocked,
-    ConflictReport,
-    HumanAnswer,
 )
-from ..checks import PRECOMMIT, PREPUSH, SETUP, GateOutcome, GateRunner
+from ..checks import PRECOMMIT, PREPUSH, SETUP, GateRunner
 from ..config import Settings
 from ..connectors.github import GitHubError, issue_number
 from ..connectors.repos import GitError, RebaseResult, RepoProvider, get_repo_provider
 from ..events import EventRecorder
-from ..gate_reports import count_problems, save_round
+from ..factory_results import (
+    DIFF,
+    GATES,
+    checks_result,
+    conflict_result,
+    count_problems,
+    factory_result,
+    quality_result,
+    reference,
+)
 from ..languages import project_checks, unknown_apps
 from ..layout import load_layout, parse_layout
 from ..messages import (
@@ -157,36 +162,27 @@ from ..messages import (
     Result,
     Task,
     as_text,
+    human_task,
     remarks_by_receiver,
 )
-from ..models import (
-    GATE_CANCEL,
-    GATE_CONTINUE,
-    AgentRole,
-    CheckSpec,
-    GateRound,
-    GateStep,
-    InterruptKind,
-    InterruptStatus,
-    ViewViolation,
-)
-from ..quality import Finding, QualityGate, QualityOutcome, get_quality_gate
+from ..models import AgentRole, CheckSpec, ViewViolation
+from ..quality import QualityGate, QualityOutcome, get_quality_gate
 from ..quality_exceptions import remaining_findings
+from ..steps import ORDER, beside
 from ..store import Store
 from ..views import (
     inventory,
     inventory_changes,
     role_view,
 )
-from .escalation import continue_updates, escalation_case, escalation_payload
+from .escalation import Findings, continue_updates, escalation_case, escalation_payload
+from .human import Asking, ask, decide, hear, heard, wait_until_unblocked, waits
 from .nodes import (
-    RunCancelled,
-    choice_and_remark,
     failed_round,
     finish_prepare,
     guarded,
-    joined_remarks,
     prepare_workspace,
+    received,
     send_round,
 )
 from .state import RunState
@@ -198,17 +194,21 @@ from .state import RunState
 PR_REVIEW_APPROVE = "Approve and merge"
 PR_REVIEW_REJECT = "Reject and close"
 PR_REVIEW_CHOICES = [PR_REVIEW_APPROVE, PR_REVIEW_REJECT]
+_PR_REVIEW_EFFECTS = {
+    PR_REVIEW_APPROVE: "The pull request is merged.",
+    PR_REVIEW_REJECT: "The pull request is closed without merging.",
+}
 
 # Which listed choices perform a destructive action. The cockpit styles
 # exactly these as danger buttons — it never guesses from the label text.
 PR_REVIEW_DESTRUCTIVE = [PR_REVIEW_REJECT]
 
 # What every implementation review round consumes.
-_REVIEWED: RunState = {"answer": None, "question": None, "question_agent": None}
+_REVIEWED: RunState = {"answers": [], "question": None, "question_agent": None}
 
 
 def _gate_passed() -> RunState:
-    return {"check_report": None, "check_stage": None, "checks_unavailable": False}
+    return {"gate_result": None, "check_stage": None, "checks_unavailable": False}
 
 
 async def _log_layout(emit, run_id: str, layout) -> None:
@@ -230,7 +230,7 @@ async def _log_layout(emit, run_id: str, layout) -> None:
     )
 
 
-# What a delegate's round leaves in state. `answer` is not its to read: what the
+# What a delegate's round leaves in state. `answers` are not its to read: what the
 # human said waits there for the orchestrator.
 _DELIVERED: RunState = {
     "question": None,
@@ -239,7 +239,7 @@ _DELIVERED: RunState = {
     "delegate_task": None,
 }
 # What an orchestrator round that routes nowhere leaves in state.
-_UNROUTED: RunState = {"answer": None, **_DELIVERED}
+_UNROUTED: RunState = {"answers": [], **_DELIVERED}
 
 
 def _judge_routing(asked: Question | None) -> Callable[[Message], None]:
@@ -368,68 +368,20 @@ class GraphDeps:
     quality_gate: QualityGate | None = None
 
 
-def _save_quality(workspace: Path, outcome: QualityOutcome) -> GateRound:
-    """Keep the quality findings, split by the role whose view holds each file.
-
-    The orchestrator draws one role's task from one file, so neither a test path
-    nor its content reaches the implementer, and no source reaches the tester.
-    """
-    if outcome.unavailable:
-        step = GateStep(name="analyzers", passed=False)
-        return save_round(workspace, "quality", [(step, outcome.report)], unavailable=True)
-    view = role_view(AgentRole.TESTER, parse_layout(workspace))
-    steps = []
-    for name, owned in (("test-files", True), ("source-files", False)):
-        findings = [f for f in outcome.findings if (view.owns(f.file) is not None) is owned]
-        step = GateStep(name=name, passed=not findings, findings=len(findings))
-        steps.append((step, QualityOutcome(findings).report or "No findings."))
-    return save_round(workspace, "quality", steps)
-
-
-def _count_round(state: RunState, report: GateRound) -> RunState:
+def _count_round(state: RunState, gate: str, result: Result) -> RunState:
     """Count a failed gate round as an attempt, unless it made progress.
 
     Progress is fewer problems than this gate has ever had in this run, so it
     ends by itself: at some point nothing is left, or nothing gets better.
     """
     fewest = state.get("fewest_problems") or {}
-    problems = count_problems(report)
-    progress = problems < fewest.get(report.gate, 0)
+    problems = count_problems(result)
+    progress = problems < fewest.get(gate, 0)
     attempts = state.get("attempts") or 0
     return {
         "attempts": attempts if progress or state.get("gate_rerun") else attempts + 1,
-        "fewest_problems": {
-            **fewest,
-            report.gate: min(problems, fewest.get(report.gate, problems)),
-        },
+        "fewest_problems": {**fewest, gate: min(problems, fewest.get(gate, problems))},
     }
-
-
-def _save_checks(workspace: Path, phase: str, outcome: GateOutcome) -> GateRound:
-    return save_round(
-        workspace,
-        phase,
-        _check_steps(outcome),
-        unavailable=outcome.unavailable,
-        junit={result.name: result.junit for result in outcome.results},
-    )
-
-
-def _check_steps(outcome: GateOutcome) -> list[tuple[GateStep, str]]:
-    return [
-        (
-            GateStep(
-                name=result.name,
-                command=result.command,
-                passed=result.passed,
-                exit_code=result.exit_code,
-                seconds=result.seconds,
-                tests=result.tests,
-            ),
-            result.output,
-        )
-        for result in outcome.results
-    ]
 
 
 async def _apply_exceptions(
@@ -446,42 +398,9 @@ async def _apply_exceptions(
     return QualityOutcome(findings, unavailable=outcome.unavailable, error=outcome.error)
 
 
-def _finding_refs(findings: list[Finding]) -> list[dict]:
-    """Each distinct finding once, as a grant of exceptions names it."""
-    refs = {(item.rule, item.file, item.fingerprint): item.line for item in findings}
-    return [
-        {"rule": rule, "file": file, "fingerprint": fingerprint, "line": line}
-        for (rule, file, fingerprint), line in refs.items()
-    ]
-
-
 def _round_start(state: RunState, workspace: Path) -> dict[str, str]:
     """The workspace before this round, also when it is repeated."""
     return state.get("round_baseline") or inventory(workspace)
-
-
-async def wait_until_unblocked(store: Store, state: RunState, blocked: Blocked) -> str | None:
-    """Park the run until the user continues it; the round then repeats.
-
-    Returns the remark the user added.
-    """
-    run_id = state["run_id"]
-    decision = interrupt(
-        {
-            "kind": "blocked",
-            "title": "Waiting for an AI account",
-            "question": state["question"],
-            "agent": state["question_agent"],
-            "retry_at": blocked.retry_at.isoformat() if blocked.retry_at else None,
-            "choices": [GATE_CONTINUE, GATE_CANCEL],
-            "destructive": [GATE_CANCEL],
-        }
-    )
-    choice, remark = choice_and_remark(decision)
-    if choice == GATE_CANCEL:
-        await store.request_cancel(run_id)
-        raise RunCancelled("cancelled by user while waiting for an AI account")
-    return remark
 
 
 def _view_offenders(
@@ -498,6 +417,11 @@ def _view_offenders(
     offenders = [path for path in changed if view.owns(path) is None]
     bounds = view.include if role == AgentRole.TESTER else view.deny
     return offenders, bounds
+
+
+def _pr_title(state: RunState, order: Commit | None) -> str:
+    """The orchestrator's title; without its order the task's first line."""
+    return order.title if order else state["task"].strip().splitlines()[0][:72]
 
 
 def _pr_body(state: RunState, order: Commit | None) -> str:
@@ -520,27 +444,6 @@ def _pr_body(state: RunState, order: Commit | None) -> str:
         parts.append(f"Closes #{number}")
     parts.append("_Generated by OpenFactory._")
     return "\n\n".join(parts)
-
-
-async def _human_answers(store: Store, run_id: str) -> list[HumanAnswer]:
-    """Everything the human told this run's agents, oldest first.
-
-    That is every answered clarification and every remark beside a
-    decision an agent works on after: both can decide what the change has to do.
-    """
-    answers = []
-    for item in reversed(await store.list_interrupts(run_id, InterruptStatus.ANSWERED)):
-        if item.kind is InterruptKind.CLARIFY:
-            asker, answer = AgentRole(item.payload["agent"]).label, item.response
-        elif item.kind in (InterruptKind.ESCALATION, InterruptKind.BLOCKED):
-            asker, answer = "factory", item.prompt
-        else:
-            continue
-        if answer:
-            answers.append(
-                HumanAnswer(asker=asker, question=item.body or item.title, answer=answer)
-            )
-    return answers
 
 
 def _agent_round(fn):
@@ -573,14 +476,27 @@ class _Nodes:
     ):
         return await self.recorder.emit(run_id, type, message=message, data=data or {})
 
+    def _result(self, state: RunState, status: str, summary: str, **facts: list) -> Result:
+        number = self.store.steps.number(state["run_id"])
+        return factory_result(number, status, summary, **facts)
+
+    def _finish(self, state: RunState, status: str, summary: str, **facts: list) -> str:
+        """Leave the result of a step of the factory; its file."""
+        return self.store.steps.put(state["run_id"], self._result(state, status, summary, **facts))
+
+    def _finish_with(self, state: RunState, result: Result, diff: str) -> str | None:
+        """Leave a result with the run's whole diff beside it; the diff's file, if there is any."""
+        file = self.store.steps.put(state["run_id"], result, {DIFF: diff} if diff else None)
+        return beside(file, DIFF) if diff else None
+
     def _message(self, state: RunState, key: str) -> Message | None:
         """The message whose file `state` names under `key`."""
         file = state.get(key)
         return self.store.steps.message(state["run_id"], file) if file else None
 
-    def _received(self, state: RunState, *keys: str) -> dict[str, Message]:
-        files = [state.get(key) for key in keys]
-        return {file: self.store.steps.message(state["run_id"], file) for file in files if file}
+    def _received(self, state: RunState, *files: str | None) -> dict[str, Message]:
+        """What an agent works on: the human's order, and the messages in `files`."""
+        return received(self.store.steps, state["run_id"], ORDER, *files)
 
     def provider_for(self, state: RunState) -> RepoProvider:
         return get_repo_provider(self.settings, state.get("repo"))
@@ -601,24 +517,21 @@ class _Nodes:
         await _log_layout(self.emit, run_id, load_layout(workspace))
         # The issue entry point: the workflow — never the agent — pulls the
         # selected issue with the backend-owned token, and the content becomes
-        # the agent prompt. Only text crosses toward the session, and a
+        # the human's order. Only text crosses toward the session, and a
         # provider that cannot resolve the reference fails the run here
         # instead of silently downgrading it to the short task label.
-        issue_text = None
+        order = state["task"]
         if state.get("issue"):
-            issue_text = await provider.issue_content(state.get("repo"), state.get("issue"))
+            order = await provider.issue_content(state.get("repo"), state.get("issue"))
             await self.emit(
                 run_id,
                 "log",
                 "Loaded selected issue as prompt",
                 {"stream": "system", "phase": "prepare", "issue": state.get("issue")},
             )
-        updates: RunState = {
-            "workspace": str(workspace),
-            "base_sha": base_sha,
-            "issue_text": issue_text,
-        }
-        return await finish_prepare(self.store, self.emit, run_id, updates, provider)
+        updates: RunState = {"workspace": str(workspace), "base_sha": base_sha}
+        self.store.steps.order(run_id, human_task(order))
+        return await finish_prepare(self.store, self.emit, state, updates, provider)
 
     @_agent_round
     async def orchestrator(self, state: RunState) -> RunState:
@@ -651,7 +564,7 @@ class _Nodes:
             return self._not_routed(result)
         file = self.store.steps.put(run_id, result)
         if isinstance(result, Question):
-            return {**_UNROUTED, **await self._waiting(run_id, "orchestrator", result)}
+            return {**_UNROUTED, **await self._waiting(run_id, "orchestrator", result, file)}
         assert isinstance(result, Task | Commit)
         return await self._route(state, result, file)
 
@@ -662,20 +575,30 @@ class _Nodes:
         return updates if updates.get("blocked") else {**_UNROUTED, **updates}
 
     def _orchestrator_request(self, state: RunState) -> AgentSend:
-        workspace = Path(state["workspace"])
+        workspace, run_id = Path(state["workspace"]), state["run_id"]
+        steps = self.store.steps
+        # The work is about the last failed gate until one passes, so its files
+        # are listed for every round, also for a model that takes over.
+        gate = list(steps.results(run_id, *GATES).items())[-1:]
         return AgentSend(
-            task=state.get("issue_text") or state["task"],
-            received=self._received(state, "delegate_result", "open_question", "review_result"),
-            answer=state.get("answer"),
-            check_report=state.get("check_report"),
-            conflict_report=state.get("conflict_report"),
+            received=self._received(
+                state,
+                state.get("delegate_result"),
+                state.get("open_question"),
+                state.get("review_result"),
+                state.get("conflict"),
+                *(file for file, result in gate if result.status == "failed"),
+                *steps.with_questions(run_id, state.get("answers") or []),
+            ),
             changed_before_asking=state.get("changed_before_asking") or [],
             workspace=workspace,
-            run_id=state["run_id"],
+            run_id=run_id,
             checks=project_checks(workspace),
         )
 
-    async def _waiting(self, run_id: str, phase: str, question: Question) -> RunState:
+    async def _waiting(
+        self, run_id: str, phase: str, question: Question, file: str
+    ) -> RunState:
         """Close a phase on a role's question."""
         await self.emit(
             run_id,
@@ -683,7 +606,7 @@ class _Nodes:
             "Waiting for clarification",
             {"phase": phase, "status": "question"},
         )
-        return {"question": as_text(question), "question_agent": question.from_}
+        return {"question": file, "question_agent": question.from_}
 
     async def _route(self, state: RunState, message: Task | Commit, file: str) -> RunState:
         """Apply what the orchestrator decided."""
@@ -691,27 +614,27 @@ class _Nodes:
         asked = self._message(state, "open_question")
         answered = asked is not None and isinstance(message, Task) and asked.from_ == message.to
         updates: RunState = {
-            "answer": None,
+            "answers": [],
             "question": None,
             "question_agent": None,
             "delegate": message.to if isinstance(message, Task) else "commit",
             "delegate_task": file if isinstance(message, Task) else None,
             # What this round worked on is spent: the session keeps the
             # conversation, and only the task rides into the next delegate.
-            "check_report": None,
+            "gate_result": None,
             "check_stage": None,
             "review_result": None,
             "delegate_result": None,
             # A task for the asker is the answer to its question.
             "open_question": None if answered else state.get("open_question"),
             "view_violation": None,
-            # `conflict_report` stays in state through the delegate's resolution
+            # `conflict` stays in state through the delegate's resolution
             # round: `after_implementer` / `after_tester` use it to route back to
             # `rebase`, which continues the stopped rebase and clears it.
-            # Delegates never receive the report — only the task.
+            # Delegates never receive the result of the rebase — only the task.
         }
         if isinstance(message, Commit):
-            if state.get("conflict_report"):
+            if state.get("conflict"):
                 return await _refuse_commit(self.emit, run_id, updates)
             # The relay's completion signal: the per-role delegate counters
             # measured rounds since the last commit, so they reset here —
@@ -758,8 +681,7 @@ class _Nodes:
             functools.partial(self.emit, run_id),
             steps=self.store.steps,
             request=AgentSend(
-                task=state.get("issue_text") or state["task"],
-                received=self._received(state, "delegate_task"),
+                received=self._received(state, state.get("delegate_task")),
                 workspace=workspace,
                 run_id=run_id,
                 unfinished=inventory_changes(before, inventory(workspace)),
@@ -820,26 +742,27 @@ class _Nodes:
         to; the routing itself reads `question_agent`, which the checkpoint
         carries across the pause.
         """
-        question = state.get("question")
-        if not question:
-            return {"answer": None}
-        run_id = state["run_id"]
-        asker = str(state.get("question_agent") or AgentRole.IMPLEMENTER)
         if blocked := state.get("blocked"):
-            remark = await wait_until_unblocked(self.store, state, blocked)
-            return {"question": None, "answer": joined_remarks(state.get("answer"), remark)}
+            return await wait_until_unblocked(self.store, state, blocked)
+        run_id, steps = state["run_id"], self.store.steps
+        question = self._message(state, "question")
+        assert isinstance(question, Question)
+        steps.receive(run_id, [str(state["question"])])
         await self.emit(run_id, "phase.started", "Clarification needed", {"phase": "clarify"})
-        answer = interrupt(
+        file, answer = hear(
+            steps,
+            run_id,
+            question,
             {
                 "kind": "clarify",
-                "title": f"The {AgentRole(asker).label} needs a clarification",
-                "question": question,
-                "agent": asker,
-                "return_to": asker,
-            }
+                "title": f"The {AgentRole(question.from_).label} needs a clarification",
+                "question": as_text(question),
+                "agent": question.from_,
+                "return_to": question.from_,
+            },
         )
         await self.emit(run_id, "phase.finished", "Clarified", {"phase": "clarify"})
-        return {"answer": str(answer)}
+        return heard(state, file, answer)
 
     @_agent_round
     async def implementer(self, state: RunState) -> RunState:
@@ -852,22 +775,12 @@ class _Nodes:
         await self.emit(state["run_id"], "phase.started", "Implementing", {"phase": "implementer"})
         return await self._delegate_round(state, self.deps.agent, "Implementation ready", [])
 
-    @staticmethod
-    def _conflict_report_of(result: RebaseResult) -> ConflictReport:
-        return ConflictReport(
-            base_branch=result.base_branch,
-            base_sha=result.base_sha,
-            head_sha=result.head_sha,
-            conflicts=list(result.conflicts),
-            output=result.output,
-        )
-
     async def rebase(self, state: RunState) -> RunState:
         """Move the one run commit onto the latest base before the gates.
 
         Runs immediately after `commit`, always: the quality gate judges every
         project, with or without checks. A stopped rebase hands
-        its typed conflict report to `orchestrator`, which delegates resolution to the tester, the implementer, or both;
+        its result with the conflicts to `orchestrator`, which delegates resolution to the tester, the implementer, or both;
         each resolution round returns here to continue the rebase. A conflict
         is one automatic attempt on the shared `attempts` counter.
         """
@@ -875,7 +788,7 @@ class _Nodes:
         provider = self.provider_for(state)
         report = (
             await provider.continue_rebase(workspace, state.get("repo"))
-            if state.get("conflict_report")
+            if state.get("conflict")
             else await provider.rebase(workspace, state.get("repo"))
         )
         if report.status == "conflict":
@@ -897,19 +810,18 @@ class _Nodes:
                 "attempt": attempts,
             },
         )
-        return {
-            "conflict_report": self._conflict_report_of(report),
-            "attempts": attempts,
-        }
+        run_id, steps = state["run_id"], self.store.steps
+        result = conflict_result(steps.number(run_id), report)
+        return {"conflict": steps.put(run_id, result), "attempts": attempts}
 
     async def _rebase_landed(
         self, state: RunState, provider: RepoProvider, report: RebaseResult
     ) -> RunState:
         run_id = state["run_id"]
         phase = "rebase"
-        pending = state.get("conflict_report")
-        updates = await self._persist_move(state, provider, report)
-        updates["conflict_report"] = None
+        pending = state.get("conflict")
+        updates, diff, changes = await self._persist_move(state, provider, report)
+        updates["conflict"] = None
         if not pending:
             await self.emit(
                 run_id, "phase.started", "Rebasing onto latest base", {"phase": phase}
@@ -933,11 +845,21 @@ class _Nodes:
                 "head_sha": report.head_sha,
             },
         )
+        result = self._result(
+            state,
+            "skipped" if report.status == "noop" else "ok",
+            message,
+            changes=changes,
+            references=reference("base", report.base_sha) + reference("commit", report.head_sha),
+        )
+        file = self._finish_with(state, result, diff)
+        if "changed_files" in updates:
+            updates["diff"] = file
         return updates
 
     async def _persist_move(
         self, state: RunState, provider: RepoProvider, result: RebaseResult
-    ) -> RunState:
+    ) -> tuple[RunState, str, list[Change]]:
         """Record a landed move: refreshed base, rewritten commit, diff metadata.
 
         A landed rebase reports the base it moved onto and where the run
@@ -947,7 +869,7 @@ class _Nodes:
         rewrites the run commit: the stale `commit_sha` is replaced and the
         committed diff metadata is recomputed against the moved base, so
         nothing recorded about the run points at a commit that no longer
-        exists.
+        exists. The new diff and its changes are returned beside the updates.
         """
         run_id = state["run_id"]
         workspace = Path(state["workspace"])
@@ -957,8 +879,9 @@ class _Nodes:
         old_commit = state.get("commit_sha")
         base_moved = bool(base and base != old_base)
         rewritten = bool(old_commit and head and head != old_commit)
+        diff, changes = "", []
         if not base_moved and not rewritten:
-            return {}
+            return {}, diff, changes
         updates: RunState = {}
         store_fields: dict = {}
         if base_moved:
@@ -967,11 +890,11 @@ class _Nodes:
         if rewritten:
             updates["commit_sha"] = head
             store_fields["commit_sha"] = head
-            _, files = await provider.diff(workspace, base or old_base)
-            updates["changed_files"] = files
+            diff, changes = await provider.diff(workspace, base or old_base)
+            updates["changed_files"] = [change.path for change in changes]
         await self.store.update_run(run_id, **store_fields)
         # No log line here: the phase's finish reports the move with its SHAs.
-        return updates
+        return updates, diff, changes
 
     async def _repo_touched(self, state: RunState, provider: RepoProvider) -> bool:
         """Whether the run changed the repository, committed or not.
@@ -1000,6 +923,7 @@ class _Nodes:
                 "Quality skipped: no repository changes",
                 {"phase": "quality", "skipped": True, "reason": "repo_not_touched"},
             )
+            self._finish(state, "skipped", "The run changed nothing")
             return _gate_passed()
 
         await self.emit(run_id, "phase.started", "Checking code quality", {"phase": "quality"})
@@ -1007,43 +931,42 @@ class _Nodes:
             workspace, run_id=run_id, emit=functools.partial(self.emit, run_id)
         )
         outcome = await _apply_exceptions(self.store, state, outcome)
-        report = _save_quality(workspace, outcome)
+        result = quality_result(self.store.steps.number(run_id), outcome)
+        file = self.store.steps.put(run_id, result)
         if outcome.passed:
             await self.emit(
                 run_id,
                 "phase.finished",
                 "Quality passed",
-                {"phase": "quality", "passed": True, "failed": [], "report": report.id},
+                {"phase": "quality", "passed": True, "failed": [], "report": file},
             )
             return _gate_passed()
-        return await self._quality_failed(state, outcome, report)
+        return await self._quality_failed(state, result, file)
 
-    async def _quality_failed(
-        self, state: RunState, outcome: QualityOutcome, report: GateRound
-    ) -> RunState:
+    async def _quality_failed(self, state: RunState, result: Result, file: str) -> RunState:
         run_id = state["run_id"]
-        counted = {} if outcome.unavailable else _count_round(state, report)
+        unavailable = result.status == "unavailable"
+        counted = {} if unavailable else _count_round(state, "quality", result)
         attempts = counted.get("attempts", state.get("attempts") or 0)
         await self.emit(
             run_id,
             "phase.finished",
-            "Quality gate could not run" if outcome.unavailable else "Quality failed",
+            "Quality gate could not run" if unavailable else "Quality failed",
             {
                 "phase": "quality",
                 "passed": False,
                 "failed": ["quality"],
                 "attempts": attempts,
-                "report": report.id,
-                "findings": len(outcome.findings),
-                "unavailable": outcome.unavailable,
+                "report": file,
+                "findings": len(result.problems),
+                "unavailable": unavailable,
             },
         )
         return {
-            "check_report": report.id,
+            "gate_result": file,
             "check_stage": "quality",
-            "checks_unavailable": outcome.unavailable,
+            "checks_unavailable": unavailable,
             **counted,
-            "quality_findings": _finding_refs(outcome.findings),
         }
 
     async def _gate(self, state: RunState, phase: str, stage: str) -> RunState:
@@ -1062,6 +985,7 @@ class _Nodes:
         found = project_checks(workspace)
         names = [spec.name for spec in found if spec.stage == stage]
         if not names:
+            self._finish(state, "skipped", "OpenFactory found nothing to run")
             return await self._no_checks(run_id, phase)
 
         if not await self._repo_touched(state, self.provider_for(state)):
@@ -1071,6 +995,7 @@ class _Nodes:
                 "Checks skipped: no repository changes",
                 {"phase": phase, "skipped": True, "reason": "repo_not_touched"},
             )
+            self._finish(state, "skipped", "The run changed nothing")
             return _gate_passed()
 
         label = "checks" if stage == PRECOMMIT else "tests"
@@ -1087,16 +1012,17 @@ class _Nodes:
             run_id=run_id,
             emit=functools.partial(self.emit, run_id),
         )
-        report = _save_checks(workspace, phase, outcome)
+        result, files = checks_result(self.store.steps.number(run_id), outcome)
+        file = self.store.steps.put(run_id, result, files)
         if outcome.passed:
             await self.emit(
                 run_id,
                 "phase.finished",
                 "Checks passed",
-                {"phase": phase, "passed": True, "failed": [], "report": report.id},
+                {"phase": phase, "passed": True, "failed": [], "report": file},
             )
             return _gate_passed()
-        return await self._gate_failed(state, stage, outcome, report)
+        return await self._gate_failed(state, stage, result, file)
 
     async def _warn_of_unknown_apps(self, run_id: str, workspace: Path) -> None:
         """Say which apps nothing can check, instead of passing them in silence."""
@@ -1121,32 +1047,33 @@ class _Nodes:
         return _gate_passed()
 
     async def _gate_failed(
-        self, state: RunState, stage: str, outcome: GateOutcome, report: GateRound
+        self, state: RunState, stage: str, result: Result, file: str
     ) -> RunState:
         run_id = state["run_id"]
-        failed = [result.name for result in outcome.failures]
-        counted = {} if outcome.unavailable else _count_round(state, report)
+        phase = "checks" if stage == PRECOMMIT else "tests"
+        unavailable = result.status == "unavailable"
+        counted = {} if unavailable else _count_round(state, phase, result)
         attempts = counted.get("attempts", state.get("attempts") or 0)
         await self.emit(
             run_id,
             "phase.finished",
-            "Checks could not start" if outcome.unavailable else "Checks failed",
+            "Checks could not start" if unavailable else "Checks failed",
             {
-                "phase": report.gate,
+                "phase": phase,
                 "passed": False,
-                "failed": failed,
+                "failed": [item.name for item in result.commands if not item.succeeded],
                 "attempts": attempts,
-                "report": report.id,
+                "report": file,
             },
         )
-        # A failing gate loops back to the orchestrator, which reads the round's
-        # files. State names the round and never carries its content.
+        # A failing gate loops back to the orchestrator, which reads the step's
+        # files. State names the result and never carries its content.
         return {
-            "check_report": report.id,
+            "gate_result": file,
             # The stage, not the phase name: escalation uses it to name the
             # failing gate in its origin.
             "check_stage": stage,
-            "checks_unavailable": outcome.unavailable,
+            "checks_unavailable": unavailable,
             **counted,
         }
 
@@ -1179,8 +1106,8 @@ class _Nodes:
             return updates if updates.get("blocked") else {**_REVIEWED, **updates}
         file = self.store.steps.put(run_id, result)
         if isinstance(result, Question):
-            asked = await self._waiting(run_id, "implementation_reviewer", result)
-            return {"answer": None, **asked}
+            asked = await self._waiting(run_id, "implementation_reviewer", result, file)
+            return {"answers": [], **asked}
         assert isinstance(result, Result)
         if result.status == "ok":
             await self.emit(
@@ -1197,19 +1124,15 @@ class _Nodes:
         return await self._reject_review(state, result, file)
 
     async def _send_review(self, state: RunState) -> AgentResult:
-        run_id = state["run_id"]
-        diff, _files = await self.provider_for(state).diff(
-            Path(state["workspace"]), state.get("base_sha")
-        )
+        run_id, steps = state["run_id"], self.store.steps
+        said = steps.with_questions(run_id, steps.answers(run_id))
         return await send_round(
             self.deps.implementation_reviewer,
             functools.partial(self.emit, run_id),
-            steps=self.store.steps,
+            steps=steps,
             request=AgentSend(
-                task=state.get("issue_text") or state["task"],
-                answer=state.get("answer"),
-                diff=diff,
-                human_answers=await _human_answers(self.store, run_id),
+                received=self._received(state, *said),
+                diff=state.get("diff"),
                 workspace=Path(state["workspace"]),
                 run_id=run_id,
                 checks=project_checks(Path(state["workspace"])),
@@ -1246,32 +1169,17 @@ class _Nodes:
         what the answer changes live in `escalation`.
         """
         run_id = state["run_id"]
-        verdict = self._message(state, "review_result")
-        case = escalation_case(state, self.settings.attempts, as_text(verdict) if verdict else "")
-        origin = str(case.origin)
-        await self.emit(
-            run_id,
-            "phase.started",
-            "Waiting for a decision",
-            {"phase": "escalation", "origin": origin},
+        gate, conflict, verdict = (
+            self._message(state, key) for key in ("gate_result", "conflict", "review_result")
         )
-        answer = interrupt(escalation_payload(state, case))
-        choice, remark = choice_and_remark(answer)
-        if choice == GATE_CANCEL:
-            raise RunCancelled(
-                f"cancelled by user at the {origin} escalation: {case.cancel_detail}"
-            )
-        await self.emit(
-            run_id,
-            "phase.finished",
-            "Continuing",
-            {
-                "phase": "escalation",
-                "decision": choice,
-                "origin": origin,
-            },
+        case = escalation_case(
+            state, self.settings.attempts, Findings(gate, conflict, verdict)
         )
-        return continue_updates(state, case.origin, answer, remark)
+        about = [state.get(key) for key in ("gate_result", "conflict", "review_result")]
+        self.store.steps.receive(run_id, [file for file in about if file])
+        payload = escalation_payload(case, gate)
+        file, answer = await decide(self.store, self.emit, run_id, case, payload)
+        return {**heard(state, file, answer), **continue_updates(state, case.origin, answer)}
 
     async def commit(self, state: RunState) -> RunState:
         """Commit the relay's work — the tester's and the implementer's files.
@@ -1283,7 +1191,7 @@ class _Nodes:
         """
         run_id = state["run_id"]
         amend = bool(state.get("commit_sha"))
-        order = self._message(state, "commit_order")
+        order = self._commit_order(state)
         message = "\n".join(order.message) if order else f"OpenFactory: {state['task'][:60]}"
         await self.emit(
             run_id,
@@ -1298,7 +1206,16 @@ class _Nodes:
         workspace = Path(state["workspace"])
         provider = self.provider_for(state)
         branch, sha = await provider.commit(workspace, message, amend=amend)
-        diff, files = await provider.diff(workspace, state.get("base_sha"))
+        diff, changes = await provider.diff(workspace, state.get("base_sha"))
+        files = [change.path for change in changes]
+        result = self._result(
+            state,
+            "ok",
+            f"{'Amended' if amend else 'Committed'}: {message}",
+            changes=changes,
+            references=reference("branch", branch) + reference("commit", sha),
+        )
+        diff_file = self._finish_with(state, result, diff)
         await self.emit(
             run_id,
             "phase.finished",
@@ -1318,25 +1235,29 @@ class _Nodes:
             "branch": branch,
             "commit_sha": sha,
             "changed_files": files,
+            "diff": diff_file,
             # `publish` reads the order too, but no routing decision outlives
             # the node that executed it.
             "delegate": None,
         }
 
+    def _commit_order(self, state: RunState) -> Commit | None:
+        """How the orchestrator wants the work committed and proposed."""
+        order = self._message(state, "commit_order")
+        if not isinstance(order, Commit):
+            return None
+        self.store.steps.receive(state["run_id"], [str(state["commit_order"])])
+        return order
+
     async def publish(self, state: RunState) -> RunState:
         provider = self.provider_for(state)
         if not provider.supports_pull_requests or not state.get("repo"):
+            self._finish(state, "skipped", "The project has no pull requests")
             return {}
         run_id = state["run_id"]
         await self.emit(run_id, "phase.started", "Publishing branch", {"phase": "publish"})
-        # The orchestrator owns the pull request's title (the description rides
-        # in the body); without its order the task's first line is the title.
-        order = self._message(state, "commit_order")
-        title = (
-            order.title
-            if order
-            else state["task"].strip().splitlines()[0][:72] or "OpenFactory change"
-        )
+        order = self._commit_order(state)
+        title = _pr_title(state, order)
         pr = await provider.publish(
             Path(state["workspace"]),
             repo_ref=state.get("repo"),
@@ -1344,6 +1265,7 @@ class _Nodes:
             body=_pr_body(state, order),
         )
         if pr is None:
+            self._finish(state, "skipped", "No pull request was opened")
             return {}
         await self.store.update_run(
             run_id,
@@ -1362,6 +1284,14 @@ class _Nodes:
                 "pr_state": pr.state,
             },
         )
+        self._finish(
+            state,
+            "ok",
+            f"Opened pull request {pr.number}: {title}",
+            references=reference("branch", state.get("branch"))
+            + reference("commit", state.get("commit_sha"))
+            + reference("pull_request", pr.number, url=pr.url, state=pr.state),
+        )
         return {
             "pr_url": pr.url,
             "pr_number": pr.number,
@@ -1370,39 +1300,47 @@ class _Nodes:
 
     async def pr_review(self, state: RunState) -> RunState:
         if not state.get("pr_number"):
+            self._finish(state, "skipped", "There is no pull request")
             return {}
         if not self.settings.pr_review:
+            self._finish(state, "skipped", "Your settings merge without a review")
             return {"review_decision": PR_REVIEW_APPROVE}
         run_id = state["run_id"]
         await self.emit(
             run_id, "phase.started", "Waiting for review", {"phase": "pr_review"}
         )
-        answer = interrupt(
-            {
-                "kind": "pr_review",
-                "title": f"Review pull request #{state['pr_number']}",
-                "question": (
-                    f"PR #{state['pr_number']} is ready for review. Approve to merge "
-                    "it, or reject to close it."
-                ),
-                "pr_url": state.get("pr_url"),
-                "pr_number": state.get("pr_number"),
-                "branch": state.get("branch"),
-                "commit_sha": state.get("commit_sha"),
-                "summary": state.get("summary"),
-                "choices": list(PR_REVIEW_CHOICES),
-                "destructive": list(PR_REVIEW_DESTRUCTIVE),
-            }
+        _, answer = ask(
+            self.store.steps,
+            run_id,
+            Asking(
+                topic="pull_request",
+                question="Approve to merge it, or reject to close it.",
+                reason=f"PR #{state['pr_number']} is ready for review.",
+                choices=_PR_REVIEW_EFFECTS,
+                payload={
+                    "kind": "pr_review",
+                    "title": f"Review pull request #{state['pr_number']}",
+                    "pr_url": state.get("pr_url"),
+                    "pr_number": state.get("pr_number"),
+                    "branch": state.get("branch"),
+                    "commit_sha": state.get("commit_sha"),
+                    "summary": state.get("summary"),
+                    "destructive": list(PR_REVIEW_DESTRUCTIVE),
+                },
+            ),
         )
         await self.emit(
             run_id, "phase.finished", "Review received", {"phase": "pr_review"}
         )
-        choice, remark = choice_and_remark(answer)
-        return {"review_decision": choice, "review_remark": remark}
+        return {
+            "review_decision": answer.choice,
+            "review_remark": "\n".join(answer.text) or None,
+        }
 
     async def merge(self, state: RunState) -> RunState:
         number = state.get("pr_number")
         if not number:
+            self._finish(state, "skipped", "There is no pull request")
             return {}
         provider = self.provider_for(state)
         decision = str(state.get("review_decision") or "")
@@ -1444,6 +1382,13 @@ class _Nodes:
             f"Merged PR #{number}",
             {"phase": "merge", "merged": True, "pr_number": number, "merged_sha": merged_sha},
         )
+        self._finish(
+            state,
+            "ok",
+            f"Merged pull request {number}",
+            references=reference("commit", merged_sha)
+            + reference("pull_request", number, url=state.get("pr_url"), state="merged"),
+        )
         return {
             "pr_state": "merged",
             "merged_sha": merged_sha or None,
@@ -1460,6 +1405,14 @@ class _Nodes:
             "phase.finished",
             f"Rejected PR #{number}",
             {"phase": "merge", "merged": False, "closed": True, "pr_number": number},
+        )
+        self._finish(
+            state,
+            "ok",
+            f"Closed pull request {number} without merging",
+            references=reference(
+                "pull_request", number, url=state.get("pr_url"), state="closed"
+            ),
         )
         summary = state.get("summary") or "Change implemented"
         return {
@@ -1479,6 +1432,7 @@ class _Nodes:
                 "Could not delete run conversations; next start retries",
                 {"stream": "system"},
             )
+        self._finish(state, "ok", state.get("summary") or "The run is finished")
         await self.emit(run_id, "phase.finished", "Done", {"phase": "done"})
         return {}
 
@@ -1487,7 +1441,7 @@ class _Nodes:
         """The hub's exits: ask, either delegate, commit — or the commit the
         graph refused because a conflict is unresolved, or an unusable
         decision, both of which go straight to the human, uncounted."""
-        if state.get("question"):
+        if waits(state):
             return "clarify"
         if state.get("conflict_ignored") or state.get("protocol_breach"):
             return "escalation"
@@ -1512,7 +1466,7 @@ class _Nodes:
         if state.get("view_violation") or state.get("protocol_breach"):
             return "escalation"
         # Not the delegate's own question: no account can run its round.
-        if state.get("question"):
+        if waits(state):
             return "clarify"
         # The relay's own bound: too many delegate rounds since the last
         # commit parks the run on the human instead of looping forever.
@@ -1524,7 +1478,7 @@ class _Nodes:
         # comes first: nothing moves on while a delegate waits for its answer.
         if state.get("open_question"):
             return "orchestrator"
-        return "rebase" if state.get("conflict_report") else "orchestrator"
+        return "rebase" if state.get("conflict") else "orchestrator"
 
     def after_tester(self, state: RunState) -> str:
         return self._after_delegate(state)
@@ -1540,7 +1494,7 @@ class _Nodes:
     def after_gate(self, state: RunState, next_ok: str) -> str:
         if state.get("checks_unavailable"):
             return "escalation"
-        if state.get("check_report"):
+        if state.get("gate_result"):
             if state.get("gate_rerun") or (state.get("attempts") or 0) >= self.settings.attempts:
                 return "escalation"
             # A failed gate loops back to the orchestrator with its report.
@@ -1558,7 +1512,7 @@ class _Nodes:
 
     def after_implementation_reviewer(self, state: RunState) -> str:
         """The verdict's exits: ask, publish, orchestrator, or escalate."""
-        if state.get("question"):
+        if waits(state):
             return "clarify"
         if state.get("protocol_breach"):
             return "escalation"
@@ -1583,7 +1537,7 @@ class _Nodes:
         Every conflict is an automatic attempt: once `attempts` is reached,
         the human decides via `escalation` instead of another delegate round.
         """
-        if state.get("conflict_report"):
+        if state.get("conflict"):
             if (state.get("attempts") or 0) >= self.settings.attempts:
                 return "escalation"
             return "orchestrator"

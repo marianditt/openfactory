@@ -45,7 +45,8 @@ src/backend/       Python control plane
     views.py        role-specific workspace projections built from the manifest
     layout.py       the apps: layout contract — parsing, validation, classification
     checks.py       the static-checks gate: specs, discovery, containerized runner
-    gate_reports.py every gate round's complete output, as files of the run
+    steps.py        one folder per step of a run, with everything the step left
+    factory_results.py  what the factory's own steps report
     toolchain.py    the project's declared tools, installed once per list into an image
     testing/        test-only fake relay + planner agents, fixture provider, installer
     connectors/     repo providers, issue trackers, plugin loader

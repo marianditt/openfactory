@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, status
@@ -21,8 +20,9 @@ from ..config import settings_for
 from ..connectors.github import issue_number
 from ..connectors.repos import GitError, get_repo_provider
 from ..diagnostics import record
-from ..gate_reports import list_rounds, read_report
+from ..factory_results import GATES
 from ..harnesses import HARNESSES
+from ..messages import Result
 from ..models import (
     GATE_CHOICES,
     GATE_CONTINUE,
@@ -34,7 +34,6 @@ from ..models import (
     DiffResponse,
     Event,
     FactoryReadiness,
-    GateRound,
     HealthResponse,
     Interrupt,
     InterruptKind,
@@ -63,6 +62,7 @@ from ..setup import (
     disconnect_repository,
     factory_readiness,
 )
+from ..steps import with_named_files
 from ..system import UpgradeError, start_upgrade, version_status
 
 
@@ -697,60 +697,39 @@ async def get_diff(run_id: str, request: Request) -> DiffResponse:
         return DiffResponse(diff="", files=[])
     provider = get_repo_provider(await settings_for(request), run.repo)
     try:
-        diff, files = await provider.diff(workspace, run.base_sha)
+        diff, changes = await provider.diff(workspace, run.base_sha)
     except GitError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return DiffResponse(diff=diff, files=files)
+    return DiffResponse(diff=diff, files=[change.path for change in changes])
 
 
-async def _run_workspace(run_id: str, request: Request) -> Path:
-    if await _state(request).store.get_run(run_id) is None:
+async def _gate_results(run_id: str, request: Request) -> dict[str, Result]:
+    """The result of every gate step of the run by its file, oldest first."""
+    store = _state(request).store
+    if await store.get_run(run_id) is None:
         raise HTTPException(status_code=404, detail="run not found")
-    return (await settings_for(request)).workspaces_dir / run_id
+    return store.steps.results(run_id, *GATES)
 
 
-@router.get("/runs/{run_id}/reports", response_model=list[GateRound])
-async def get_reports(run_id: str, request: Request) -> list[GateRound]:
-    """Every gate round of the run, oldest first."""
-    return list_rounds(await _run_workspace(run_id, request))
+@router.get("/runs/{run_id}/reports", response_model=dict[str, Result])
+async def get_reports(run_id: str, request: Request) -> dict[str, Result]:
+    """What every checks, quality, and tests step of the run found, by its file."""
+    return await _gate_results(run_id, request)
 
 
-@router.get("/runs/{run_id}/reports/{round_id}/{name}", response_class=PlainTextResponse)
+@router.get("/runs/{run_id}/reports/{step}/{name}", response_class=PlainTextResponse)
 async def get_report_file(
-    run_id: str, round_id: str, name: str, request: Request
+    run_id: str, step: str, name: str, request: Request
 ) -> PlainTextResponse:
-    """One file of a gate round: a step's complete output, or its tests' results."""
-    content = read_report(await _run_workspace(run_id, request), round_id, name)
-    if content is None:
+    """The result of a gate step, or one of the files it names."""
+    results = await _gate_results(run_id, request)
+    file = f"{step}/out/{name}"
+    if file not in with_named_files(results):
         raise HTTPException(status_code=404, detail="report not found")
     return PlainTextResponse(
-        content,
-        headers={"Content-Disposition": f'attachment; filename="{round_id}-{name}"'},
+        _state(request).store.steps.text(run_id, file),
+        headers={"Content-Disposition": f'attachment; filename="{step}-{name}"'},
     )
-
-
-@router.post("/runs/{run_id}/pull-request/sync", response_model=Run)
-async def sync_pull_request(run_id: str, request: Request) -> Run:
-    """Refresh the stored PR state from the repository provider."""
-    state = _state(request)
-    run = await _run_with_pull_request(run_id, request)
-    provider = await _pull_request_provider(request, run)
-    try:
-        pr = await provider.sync_pull_request(run.repo, run.pr_number)
-    except GitError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
-    updated = await state.store.update_run(
-        run_id,
-        pr_state=pr.state,
-        merged_sha=pr.merge_commit_sha or run.merged_sha,
-    )
-    await state.recorder.emit(
-        run_id,
-        "run.pr",
-        message=f"PR #{pr.number} is {pr.state}",
-        data={"pr_url": pr.url, "pr_number": pr.number, "pr_state": pr.state},
-    )
-    return updated or run
 
 
 @router.post("/runs/{run_id}/pull-request/close", response_model=Run)

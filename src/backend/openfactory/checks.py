@@ -14,7 +14,7 @@ workspace to a throwaway directory and mounts the copy, so installers,
 caches, build outputs, and anything else a check writes dies with the copy.
 A check's only contract is its exit code and output — thumbs up or down,
 plus a reason for down. The output is kept whole, in the order it was written
-(see `openfactory.gate_reports`). The original stays exactly what the implementing
+(see `openfactory.factory_results`). The original stays exactly what the implementing
 agent made, so the commit guard (see `connectors/repos.py`) faces only the
 agent's own edits.
 
@@ -66,14 +66,18 @@ GATE_STAGE_DIR = ".gate"
 class CheckResult:
     name: str
     command: str
-    passed: bool
     output: str
-    # Neither is known for a step that never came to run.
+    # Neither is known for a step that never came to run. One that was stopped
+    # has no exit code.
     exit_code: int | None = None
     seconds: float | None = None
     # What its tests found, and the same as JUnit; None and '' without results.
     tests: TestCounts | None = None
     junit: str = ""
+
+    @property
+    def passed(self) -> bool:
+        return self.exit_code == 0
 
 
 @dataclass
@@ -230,11 +234,11 @@ class DockerGate:
                 round_.env["DOCKER_HOST"] = await dind.start()
             return await self._run_steps(round_, checks)
         except ToolsError as exc:
-            failure = CheckResult("tools", "install-tools", passed=False, output=str(exc))
+            failure = CheckResult("tools", "install-tools", output=str(exc))
             await self._emit_failure(round_, failure, "tools")
             return GateOutcome(results=[failure])
         except SandboxError as exc:
-            failure = CheckResult("docker", "docker", passed=False, output=str(exc))
+            failure = CheckResult("docker", "docker", output=str(exc))
             await self._emit_failure(round_, failure, round_.running or "docker")
             return GateOutcome(results=[*round_.results, failure], unavailable=True)
         finally:
@@ -321,7 +325,6 @@ class DockerGate:
             return CheckResult(
                 check.name,
                 check.command,
-                passed=False,
                 output=f"{exc.output}\n{exc}".strip(),
                 seconds=time.monotonic() - started,
             )
@@ -333,7 +336,6 @@ class DockerGate:
         return CheckResult(
             check.name,
             check.command,
-            passed=outcome.returncode == 0,
             output=output,
             exit_code=outcome.returncode,
             seconds=time.monotonic() - started,

@@ -1,7 +1,7 @@
 """LangGraph state for a run.
 
-What an agent handed in stays in its step's folder (`steps`), and state names
-the file, such as `0003-orchestrator/out/task.json`. Every other
+What came out of a step stays in its folder (`steps`), and state names the
+file, such as `0003-orchestrator/out/task.json`. Every other
 field is the domain model itself, never its dict shape: the
 checkpointer serializes Pydantic models natively, and a resumed thread
 reads exactly what the graph wrote. Runs checkpointed before a field became
@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import TypedDict
 
-from ..agents.base import Blocked, ConflictReport
+from ..agents.base import Blocked
 from ..models import IssueLink, ProtocolBreach, ViewViolation
 
 
@@ -23,26 +23,21 @@ class RunState(TypedDict, total=False):
     repo: str | None
     issue: str | None
     workspace: str
-    # The selected issue's full text, pulled by `prepare` with the
-    # backend-owned token. When set, it — not the short task label — is the
-    # agent prompt: selecting an issue is a dispatch entry point, and the
-    # agent never has the GitHub access that pulled it.
-    issue_text: str | None
     # The base the run's work is judged against: the commit `prepare` checked
     # out, refreshed by the gate whenever a rebase moves the run branch onto
     # a newer tip. Every later diff — the commit's, the API's — is computed from
     # the latest value.
     base_sha: str | None
-    # Pending question to the human: which role's session asked it, the question
-    # itself, and the human's answer once given. An answer always returns to
-    # the asking role's own session — the same `send`, the same
-    # conversation — so the checkpoint carries the routing across the pause.
-    # `question_agent` is both the role and the node: every agent node is
-    # named for the role that runs it. A remark beside a decision rides the
+    # Pending question to the human: its file, which role's session asked it,
+    # and the files of what the human said and no agent has read yet. An answer
+    # always returns to the asking role's own session — the same `send`, the
+    # same conversation — so the checkpoint carries the routing across the
+    # pause. `question_agent` is both the role and the node: every agent node
+    # is named for the role that runs it. A remark beside a decision rides the
     # same channel to the next agent that decides something; the delegates
     # never read it.
     question: str | None
-    answer: str | None
+    answers: list[str]
     question_agent: str | None
     # What the orchestrator decided: which role runs next (`tester`,
     # `implementer`), or `commit`.
@@ -69,6 +64,8 @@ class RunState(TypedDict, total=False):
     # rewrites the run commit refreshes them against the moved base so the
     # recorded diff metadata never points at commits that no longer exist.
     changed_files: list[str]
+    # The file with the whole change of the run, for the implementation reviewer.
+    diff: str | None
     branch: str | None
     # The run's head commit. The post-commit rebase replaces it with the
     # rewritten sha, so a moved run never leaves a stale commit SHA in the
@@ -85,23 +82,19 @@ class RunState(TypedDict, total=False):
     # Why the current round is paused without the agent having asked anything:
     # no account can run it. The round's inputs stay in state meanwhile.
     blocked: Blocked | None
-    # The failed gate round waiting for the orchestrator, by its id, and which
-    # stage ("precommit" | "quality" | "prepush") it judged. What the gate
-    # found stays in the round's files (`gate_reports`).
-    check_report: str | None
+    # The file of the failed gate's result, waiting for the orchestrator, and
+    # which stage ("precommit" | "quality" | "prepush") it judged.
+    gate_result: str | None
     check_stage: str | None
     # Docker could not run the checks: the report goes to the human instead
     # of the orchestrator.
     checks_unavailable: bool
-    # The unexcepted findings of the last failed quality gate, offered to the
-    # human at its escalation.
-    quality_findings: list[dict]
     # The gates run again after a grant of exceptions: a failure counts no
     # attempt and goes back to the human. The next agent round ends this.
     gate_rerun: bool
-    # A stopped rebase's conflict report, waiting for the orchestrator to
+    # The file of a stopped rebase's result, waiting for the orchestrator to
     # decide which delegate resolves it.
-    conflict_report: ConflictReport | None
+    conflict: str | None
     # The orchestrator chose commit while that conflict was unresolved.
     # The commit is never executed: the flag routes the round to the
     # escalation at once — first violation, nothing counted — and the
@@ -164,5 +157,3 @@ class RunState(TypedDict, total=False):
     # Plan reviewer rejections since the run began or the human last chose
     # Continue. Reaching `attempts` asks the human.
     plan_rejections: int
-    # The human's answers and revision notes, which the plan reviewer judges with.
-    interview_log: list[str]

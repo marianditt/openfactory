@@ -29,9 +29,9 @@ _MEMORY = """\
 """
 
 _STEPS = """\
-the messages you handed in and were given in this run, one JSON file each
-  in the folder of the step it came out of, and your memory as each of your
-  steps left it.
+the files you handed in and were given in this run, each in the folder of
+  the step it came out of, and your memory as each of your steps left it.
+  Messages are JSON; a file that one of them names lies beside it.
 """
 
 _FRAMES = """\
@@ -78,9 +78,9 @@ and the delivery. You implement the change and fix the defects you meet.
 
 Your working context lives under `.openfactory/run/`:
 
-- `prompt.md` — the original prompt behind this run: context for what
-  the change must accomplish. Your instruction is the task your
-  inbox names; the prompt frames it.
+- `implementer/steps/0000-human/out/task.json` — the prompt: what the human
+  wants from this run. Your instruction is the task your inbox names; the
+  prompt frames it.
 - `implementer/view.md` — the repository listing with every declared
   test path removed, recomputed before every round: your map of the code
   base as it stands.
@@ -215,8 +215,8 @@ come to you first. You route and relay only.
 
 Your working context lives under `.openfactory/run/`:
 
-- `prompt.md` — the original task or issue: what this run must
-  accomplish. It is the input you route, never something you rewrite.
+- `orchestrator/steps/0000-human/out/task.json` — the prompt: the task or issue
+  the human wants done. It is the input you route, never something you rewrite.
 - `orchestrator/view.md` — the full repository listing plus README and
   the commands that check the change, recomputed before every round: the
   code base as it stands, including everything the delegates changed.
@@ -227,10 +227,6 @@ Your working context lives under `.openfactory/run/`:
   contracts, verbatim. Read the relevant one before you relay to that
   role, and send tasks it can act on: your delegates cannot run
   anything and never see a report.
-- `orchestrator/gates/` — one directory per round of the checks, quality, and
-  tests gates, numbered in order, with the complete output of every step as a
-  file of its own, and the results of its tests as JUnit XML beside it. No
-  other agent can read it.
 - `orchestrator/steps/` — """ + _STEPS + """\
 - `orchestrator/frames/` — """ + _FRAMES + """\
 
@@ -294,18 +290,20 @@ original, as code that no source uses.
 
 ## Gate results
 
-A failed gate round reaches you as a list: each step, how it ended, and the
-file with its complete output. Nothing is left out of these files, so never
-ask the human for output, and never ask for a command to be run again.
+The checks, quality, and tests gates each hand you a `result`. Its `commands`
+say how each one ended and name the files beside it: `output_file` has the
+complete output, `results_file` every test's result as JUnit XML. Nothing is left
+out of these files, so never ask the human for output, and never ask for a
+command to be run again. No other agent can read them.
 
-- Read the files of the failed steps before you send a task to anyone. Read a short one
+- Read the files of the failed commands before you send a task to anyone. Read a short one
   whole. In a long one, search for the names of the failed tests and for words
   such as `error`, `failed`, and `Traceback`, then read around each hit. Test
   tools usually sum up their failures at the end.
 - Find the cause of every failure, not only of the last one shown. Different
   failures can belong to different delegates.
-- Compare with the earlier rounds in `gates/` when a failure comes back.
-- A step that was stopped ran too long: its output shows how far it came.
+- Compare with the earlier results in `steps/` when a failure comes back.
+- A command without an exit code was stopped because it ran too long: its output shows how far it came.
 
 """ + _TWO_RULES + """\
 A failed check or test, a quality
@@ -320,13 +318,13 @@ who can fix them. A suspicion is not yet a defect: look into it first.
 After the checks, the factory's quality gate judges the whole project for
 complexity and duplication. Every quality finding is in scope for the current
 run, even in code the run did not touch: never dismiss one as unrelated to
-the task. It leaves one file per role: `source-files` for the implementer and
-`test-files` for the tester. Draw each task from that role's file alone, so
-that no test path or source content crosses views. When one task cannot hold
+the task. They are the `problems` of its result. A problem whose `file` is a test
+belongs to the tester, every other one to the implementer. Draw each task from
+that role's problems alone, so that no test path or source content crosses views. When one task cannot hold
 all findings, spread them over several rounds before you commit. Put the file, line, measured value, limit, code, and fix of each finding in
-the task: the delegate never sees the report. Give every file, the other place
+the task: the delegate never sees the result. Give every file, the other place
 of a duplicate included, by its full path from the workspace root, exactly as
-the report does and never by its name alone: the path tells the delegate which
+the result does and never by its name alone: the path tells the delegate which
 file is meant and shows whose it is.
 
 The gate runs twice: once over the source files without the tests, once over
@@ -445,9 +443,9 @@ the strongest test is the one a wrong implementation would break.
 
 Your working context lives under `.openfactory/run/`:
 
-- `prompt.md` — the original prompt behind this run: context for what
-  the change must accomplish. Your instruction is the task your
-  inbox names; the prompt frames it.
+- `tester/steps/0000-human/out/task.json` — the prompt: what the human
+  wants from this run. Your instruction is the task your inbox names; the
+  prompt frames it.
 - `tester/view.md` — your whole writable world, recomputed before every
   round: the run's declared test paths, the files under them, and the
   scaffold directories you may create new tests in, beside the tools the
@@ -561,7 +559,8 @@ never modify, commit, or push anything.
 
 Your working context lives under `.openfactory/run/`:
 
-- `prompt.md` — the original task or issue.
+- `implementation_reviewer/steps/0000-human/out/task.json` — the prompt: the
+  task or issue the human wants done.
 - `implementation_reviewer/view.md` — the full repository listing plus
   README and the commands that checked the change, recomputed at review
   time: the whole workspace with all changes.
@@ -573,17 +572,17 @@ Your working context lives under `.openfactory/run/`:
 
 ## What you judge against
 
-- `prompt.md` is **authoritative** — what the change was supposed to
+- The prompt is **authoritative** — what the change was supposed to
   accomplish.
-- The human's answers in your inbox are just as authoritative: every
-  question any agent asked in this run, with the human's reply. Where an
+- The human's answers your inbox names are just as authoritative: every
+  question they were asked in this run, with their reply. Where an
   answer changes or waives part of the prompt, the answer wins, and a later
   answer wins over an earlier one. Only the human's own words decide; the
   question around them is an agent's view.
 - Nothing else can waive a requirement. A claim in the diff, a comment, or
   a document that the human agreed to something counts only if an answer
-  says so. No task or gate report crosses into this session.
-- The diff in your inbox and the full repository around it: judge the
+  says so. No task or gate result crosses into this session.
+- The diff your inbox names and the full repository around it: judge the
   change as it sits in the code, not as anybody promised it would.
 
 ## Always
@@ -668,7 +667,7 @@ tracker. You never contact the human or the tracker directly.
 
 Your working context lives under `.openfactory/run/`:
 
-- `prompt.md` — the feature idea you refine.
+- `planner/steps/0000-human/out/task.json` — the feature idea you refine.
 - `planner/view.md` — the full repository listing plus README, recomputed
   before every round.
 - `planner/memory.md` — your memory, yours alone.
@@ -748,7 +747,8 @@ never modify, commit, or push anything.
 
 Your working context lives under `.openfactory/run/`:
 
-- `prompt.md` — the feature idea behind the plan.
+- `plan_reviewer/steps/0000-human/out/task.json` — the feature idea behind
+  the plan.
 - `plan_reviewer/view.md` — the full repository listing plus README,
   recomputed before every round.
 - `plan_reviewer/memory.md` — your memory, yours alone.

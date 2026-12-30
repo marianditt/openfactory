@@ -7,8 +7,6 @@ checks them, and the tests read every example on this page.
 Agents hand their messages in [through tools](agents.md#handing-in-a-message). The files are in the
 folder of the step that wrote them, such as `0003-orchestrator/out/task.json`.
 
-> The steps of the factory and your own answers do not write messages yet. They follow.
-
 ## Rules
 
 - **Every field is always there.** Without a value it is `null` or `[]`. An unknown field is refused.

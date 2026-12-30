@@ -46,6 +46,23 @@ GitHub. **Leave open** is gone: approve or reject the pull request, or let the r
 
 - Finish or cancel running work before you upgrade.
 
+## To the release with one folder per step
+
+Every step of a run now leaves its result as files. See
+[ADR 0048](adr/0048-one-folder-per-step.md) and
+[ADR 0050](adr/0050-every-step-leaves-its-result.md).
+
+**What you do**
+
+- Finish or cancel running work before you upgrade. A run that an earlier release cancelled can be
+  retried, but its verification cannot be resumed.
+- If a script of yours reads `GET /api/runs/{run_id}/reports`, adapt it to the
+  [new response](api.md).
+
+**What changes**
+
+- Runs from earlier releases show no reports.
+
 ## To the release that knows languages
 
 OpenFactory chooses the commands for checks and tests itself. See

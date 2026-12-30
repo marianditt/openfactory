@@ -7,16 +7,26 @@ from pathlib import Path
 
 import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-from support import graph_runner, new_plan_run, new_store, pending_interrupts, register_fakes
+from support import (
+    GATE_CHECKS,
+    graph_runner,
+    new_plan_run,
+    new_store,
+    pending_interrupts,
+    register_fakes,
+)
 
 from openfactory.agents.base import AgentFailure, AgentSend
 from openfactory.automation.nodes import send_round
+from openfactory.checks import CheckResult, GateOutcome
 from openfactory.config import Settings
+from openfactory.factory_results import checks_result
 from openfactory.messages import InvalidMessage
-from openfactory.models import ModelChoice, RunCreate, RunStatus
-from openfactory.steps import StepFolders
+from openfactory.models import CheckSpec, ModelChoice, RunCreate, RunStatus
+from openfactory.steps import ORDER, StepFolders
 from openfactory.testing import (
     FakeAgent,
+    FakeGate,
     FakeImplementationReviewerAgent,
     FakeOrchestratorAgent,
     FakePlannerAgent,
@@ -31,11 +41,12 @@ register_fakes()
 
 
 def records(settings: Settings, run_id: str) -> dict[str, dict]:
-    """Each step's folder name with its record, in order."""
+    """Each step's folder name with its record, in order, without the human's order."""
     folders = sorted((settings.db_path.parent / "runs" / run_id).iterdir())
     return {
         folder.name: json.loads((folder / "step.json").read_text(encoding="utf-8"))
         for folder in folders
+        if folder.name != "0000-human"
     }
 
 
@@ -204,7 +215,7 @@ async def test_an_invalid_message_is_an_attempt_of_its_own(settings: Settings) -
         pass
 
     reviewer = Reviewer(settings, script=[approval(), plan_rejection("Too vague")])
-    request = AgentSend(task="Plan", workspace=settings.workspaces_dir, run_id="run_1")
+    request = AgentSend(workspace=settings.workspaces_dir, run_id="run_1")
     result = await send_round(
         reviewer, emit, steps=store.steps, request=request, judge=judge
     )
@@ -225,16 +236,18 @@ async def test_messages_lie_in_the_step_that_wrote_them(settings: Settings, driv
     received = {name: record["received"] for name, record in records(settings, run.id).items()}
     assert received == {
         "0001-prepare": [],
-        "0002-interview": [],
-        "0003-plan_reviewer": ["0002-interview/out/plan.json"],
-        "0004-interview": ["0003-plan_reviewer/out/result.json"],
-        "0005-plan_reviewer": ["0004-interview/out/plan.json"],
-        "0006-confirm": [],
+        "0002-interview": [ORDER],
+        "0003-plan_reviewer": [ORDER, "0002-interview/out/plan.json"],
+        "0004-interview": [ORDER, "0003-plan_reviewer/out/result.json"],
+        "0005-plan_reviewer": [ORDER, "0004-interview/out/plan.json"],
+        "0006-confirm": ["0004-interview/out/plan.json"],
     }
     root = settings.db_path.parent / "runs" / run.id
     written = {str(file.relative_to(root)) for file in root.glob("*/*/*")}
     assert written == {file for files in received.values() for file in files} | {
-        "0005-plan_reviewer/out/result.json"
+        "0001-prepare/out/result.json",
+        "0005-plan_reviewer/out/result.json",
+        "0006-confirm/out/question.json",
     }
 
 
@@ -251,3 +264,152 @@ def test_numbers_go_on_past_a_folder_without_a_record(tmp_path: Path) -> None:
         "0002-tester",
         "0003-commit",
     ]
+
+
+def _messages(settings: Settings, run_id: str) -> dict[str, dict]:
+    """Every message of a run by its file, in order."""
+    root = settings.db_path.parent / "runs" / run_id
+    return {
+        str(file.relative_to(root)): json.loads(file.read_text(encoding="utf-8"))
+        for file in sorted(root.glob("*/out/*.json"))
+    }
+
+
+async def test_every_step_of_the_factory_leaves_its_result(
+    settings: Settings, drive, gate_checks  # noqa: ARG001 - patches what the gates find
+) -> None:
+    GATE_CHECKS[:] = [CheckSpec(name="lint", command="make lint")]
+    store, runner = drive
+    run = await store.create_run(RunCreate(task="Add a report\n\nIt lists all runs."))
+    await _turn(store, runner(gate=FakeGate(settings, fail_times=1)))
+
+    messages = _messages(settings, run.id)
+    assert messages[ORDER]["goal"] == "Add a report"
+    assert messages[ORDER]["context"] == ["It lists all runs."]
+    steps = records(settings, run.id)
+    assert {file.split("/")[0] for file in messages} == {"0000-human", *steps}
+    outcomes = [
+        (steps[file.split("/")[0]]["phase"], message["status"])
+        for file, message in messages.items()
+        if message["from"] == "factory"
+    ]
+    assert outcomes == [
+        ("prepare", "ok"),
+        ("commit", "ok"),
+        ("rebase", "skipped"),
+        ("checks", "failed"),
+        ("commit", "ok"),
+        ("rebase", "skipped"),
+        ("checks", "ok"),
+        ("quality", "ok"),
+        ("tests", "skipped"),
+        ("done", "ok"),
+    ]
+
+
+async def test_what_a_step_left_is_given_to_the_next_and_kept_once(
+    settings: Settings, drive, gate_checks  # noqa: ARG001 - patches what the gates find
+) -> None:
+    GATE_CHECKS[:] = [CheckSpec(name="lint", command="make lint")]
+    store, runner = drive
+    run = await store.create_run(RunCreate(task="Add a report"))
+    await _turn(store, runner(gate=FakeGate(settings, fail_times=1)))
+
+    steps = records(settings, run.id)
+    failed = next(name for name in steps if name.endswith("-checks"))
+    after = [name for name in steps if name > failed]
+    log = f"{failed}/out/01-lint.log"
+    assert steps[after[0]]["received"] == [ORDER, f"{failed}/out/result.json", log]
+    # Only the orchestrator is given the output of a gate.
+    assert {steps[name]["phase"] for name in steps if log in steps[name]["received"]} == {
+        "orchestrator"
+    }
+
+
+async def test_the_reviewer_is_given_the_diff_of_the_last_commit(settings: Settings, drive) -> None:
+    store, runner = drive
+    run = await store.create_run(RunCreate(task="Add a report"))
+    await _turn(store, runner())
+
+    steps = records(settings, run.id)
+    commit = next(name for name in steps if name.endswith("-commit"))
+    review = next(name for name in steps if name.endswith("-implementation_reviewer"))
+    assert steps[review]["received"] == [ORDER, f"{commit}/out/changes.diff"]
+    assert "factory_report.py" in store.steps.text(run.id, f"{commit}/out/changes.diff")
+    changes = store.steps.message(run.id, f"{commit}/out/result.json").changes
+    assert ("src/demo/factory_report.py", "added") in [(c.path, c.change) for c in changes]
+    # The project's copy holds none of it.
+    assert not list((settings.workspaces_dir / run.id).rglob("*.log"))
+
+
+async def test_what_the_human_is_asked_and_answers_is_kept(settings: Settings, drive) -> None:
+    store, runner = drive
+    reviewer = FakePlanReviewerAgent(settings, script=[plan_rejection("Not yet")])
+    settings.attempts = 1
+    plan = runner(planner=FakePlannerAgent(settings, ask=True), plan_reviewer=reviewer)
+    run = await new_plan_run(store)
+    for choice, remark in ((None, None), ("The demo", None), ("Continue", "Make it short")):
+        if choice:
+            (asked,) = await pending_interrupts(store, run.id)
+            await store.answer_interrupt(run.id, asked.id, choice, prompt=remark)
+        await _turn(store, plan)
+
+    messages = _messages(settings, run.id)
+    answers = {file: item for file, item in messages.items() if item["type"] == "answer"}
+    assert [(item["question_step"], item["choice"], item["text"]) for item in answers.values()] == [
+        (2, None, ["The demo"]),
+        (6, "Continue", ["Make it short"]),
+    ]
+    # An agent's question lies in its own step, the factory's beside the answer.
+    assert list(answers) == ["0003-ask/out/answer.json", "0006-escalation/out/answer.json"]
+    question = messages["0006-escalation/out/question.json"]
+    assert (question["from"], question["topic"]) == ("factory", "limit_reached")
+    assert [option["choice"] for option in question["options"]] == ["Continue", "Cancel"]
+    assert all(option["effect"] for option in question["options"])
+    steps = records(settings, run.id)
+    assert steps["0003-ask"]["received"] == ["0002-interview/out/question.json"]
+    # The planner is given the answer, and what was asked.
+    assert steps["0007-interview"]["received"][-2:] == [
+        "0006-escalation/out/question.json",
+        "0006-escalation/out/answer.json",
+    ]
+
+
+async def test_a_step_that_fails_says_why(settings: Settings, drive) -> None:
+    class Broken(FakePlannerAgent):
+        async def send(self, *, request, emit):  # noqa: ARG002
+            raise RuntimeError("the disk is full")
+
+    store, runner = drive
+    run = await new_plan_run(store)
+    await _turn(store, runner(planner=Broken(settings)))
+
+    result = _messages(settings, run.id)["0002-interview/out/result.json"]
+    assert (result["from"], result["status"]) == ("factory", "unavailable")
+    assert result["summary"] == ["the disk is full"]
+
+
+async def test_the_api_lists_the_gates_and_serves_their_files(api_stack, api_client) -> None:
+    store = api_stack.store
+    run = await store.create_run(RunCreate(task="Report"))
+    url = f"/api/runs/{run.id}/reports"
+    assert (await api_client.get(url)).json() == {}
+
+    failed = GateOutcome([CheckResult("unit", "pytest", "full output", exit_code=1)])
+    store.steps.begin(run.id, "tests")
+    file = store.steps.put(run.id, *checks_result(1, failed))
+
+    listed = (await api_client.get(url)).json()
+    assert (list(listed), listed[file]["status"]) == (["0001-tests/out/result.json"], "failed")
+    output = await api_client.get(f"{url}/0001-tests/01-unit.log")
+    assert output.text == "full output\n"
+    assert "attachment" in output.headers["content-disposition"]
+    assert (await api_client.get(f"{url}/0001-tests/result.json")).json() == listed[file]
+
+    for missing in (
+        f"{url}/0001-tests/..%2Fstep.json",
+        f"{url}/0001-tests/02-unit.log",
+        f"{url}/0009-tests/01-unit.log",
+        "/api/runs/run_unknown/reports",
+    ):
+        assert (await api_client.get(missing)).status_code == 404

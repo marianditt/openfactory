@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-30
+- Superseded in part by: ADR 0050 (every step leaves its result)
 - Amends: ADR 0014 (the checks gate), ADR 0033 (the run dossier), ADR 0039 (the quality gate)
 
 ## Context

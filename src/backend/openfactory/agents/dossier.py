@@ -4,8 +4,6 @@ Everything an agent reads about its round lies under ``.openfactory/run/`` in
 its view (ADR 0033, ADR 0049). The prompt that rides argv is constant: the round
 number, one inbox path, and the tools that end the round. The files:
 
-- ``prompt.md`` — the original prompt behind the run, readable by every
-  role (context; a delegate's instruction is always its task).
 - ``<role>/view.md`` — the role's repository listing, recomputed from the
   live workspace before every round, projected exactly like the role's
   view: full for the read-only roles, minus every declared test path for
@@ -13,24 +11,20 @@ number, one inbox path, and the tools that end the round. The files:
 - ``<role>/memory.md`` — the role's own working state. Per run, strictly
   role-private, and fully replaced by the agent every round. It is the only
   file an agent may write.
-- ``<role>/steps/`` — the messages the role handed in and was given in this
-  run, unchanged, and its memory after each step. They are copied from the
-  run's step folders (`steps`) and exist in the view alone.
+- ``<role>/steps/`` — the files the role handed in and was given in this run,
+  unchanged, and its memory after each step. They are copied from the run's
+  step folders (`steps`) and exist in the view alone. The human's order is
+  among them in every view.
 - ``<role>/frames/<NNNN>-inbox.md`` — what a round is about, written by the
-  factory before the send: which messages it works on, and what no message
-  carries yet, such as a gate round, a conflict, the human's reply, or a
-  correction. Frames are immutable once written.
-- ``orchestrator/gates/`` — every gate round's results: the complete output
-  of each step, one file each (``gate_reports``). Inboxes name these files
-  and never repeat their content.
+  factory before the send: which files it works on, and what no message
+  carries, such as a correction. Frames are immutable once written.
 - ``orchestrator/peers/`` — the tester's and the implementer's own
   skills, verbatim, for the hub to read before relaying to them. The
   implementation reviewer is deliberately absent: how it judges is a black box in both
   directions.
 
 Privacy is structural: the dossier stays in the run's workspace, which no
-agent ever mounts. A send copies the shared prompt and the acting role's own
-files into that role's view (``publish_round``) and takes nothing but the
+agent ever mounts. A send copies the acting role's own files into that role's view (``publish_round``) and takes nothing but the
 memory file back (``collect_memory``), so a foreign role's messages, view, and
 memory do not exist inside the container. ``.openfactory/`` is a factory path in
 every existing sense — excluded from derived changes and view checks,
@@ -42,10 +36,9 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-from ..gate_reports import describe_round, list_rounds, load_round
 from ..layout import parse_layout
-from ..messages import Message, Plan, Question, Task
-from ..models import AgentRole, CheckSpec, GateRound
+from ..messages import Answer, Message, Plan, Question, Task
+from ..models import AgentRole, CheckSpec
 from ..paths import DOSSIER_DIR
 from ..plan_issues import issue_body
 from ..views import repo_listing, role_view, tester_listing
@@ -152,14 +145,12 @@ def prepare_round(
     """Write this round's dossier files; return the round number used.
 
     Called by the runner before every send, with the role-scoped input
-    (`AgentSend.for_role` already applied): the prompt, the recomputed
-    view, the seeded memory, the orchestrator's peer contracts, and the
+    (`AgentSend.for_role` already applied): the recomputed view, the seeded memory, the orchestrator's peer contracts, and the
     round's inbox. Only the acting role's directory is written. A `newcomer`
     starts a conversation: after another model took over, the inbox tells it
     where the role's earlier work is recorded.
     """
     round_no = next_round(workspace, agent)
-    write_prompt_md(workspace, request.task)
     write_view_md(workspace, agent, request.checks)
     seed_memory(workspace, agent)
     if agent == AgentRole.ORCHESTRATOR:
@@ -171,13 +162,12 @@ def prepare_round(
 def publish_round(workspace: Path, role: str, view: Path, history: dict[str, Path]) -> None:
     """Copy what the role reads into its view.
 
-    That is the skill, the shared prompt, its dossier, and its `history`: the
-    files of its steps so far (`StepFolders.seen_by`).
+    That is the skill, its dossier, and its `history`: the files of its steps so
+    far (`StepFolders.seen_by`).
     """
     source, target = workspace / DOSSIER_DIR, view / DOSSIER_DIR
     target.mkdir(parents=True)
     (view / SKILL_FILE).write_text(AGENT_SKILLS[AgentRole(role)], encoding="utf-8")
-    shutil.copy2(source / "prompt.md", target / "prompt.md")
     shutil.copytree(source / str(role), target / str(role))
     for name, file in history.items():
         copy = view / step_relpath(role, name)
@@ -192,13 +182,6 @@ def collect_memory(workspace: Path, role: str, view: Path) -> str:
     if written.is_file() and not written.is_symlink():
         shutil.copyfile(written, kept)
     return kept.read_text(encoding="utf-8", errors="replace")
-
-
-def write_prompt_md(workspace: Path, task: str) -> None:
-    """The original prompt behind the run — every role's context."""
-    target = workspace / DOSSIER_DIR / "prompt.md"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(f"# The prompt for this run\n\n{task.strip()}\n", encoding="utf-8")
 
 
 def view_listing(workspace: Path, role: str, checks: list[CheckSpec]) -> str:
@@ -258,27 +241,34 @@ def _section(title: str, body: str) -> str:
     return f"## {title}\n\n{body.strip()}\n"
 
 
-def _quote(text: str) -> str:
-    """Someone's words as a blockquote, so no heading in them opens a section."""
-    return "\n".join(f"> {line}".rstrip() for line in text.strip().splitlines())
-
-
 def _received_section(role: str, request: AgentSend) -> list[str]:
-    """The messages this round works on: their files, never their content."""
-    if not request.received:
-        return []
+    """The files this round works on, never their content."""
     lines = [
-        f"- `{step_relpath(role, file)}`: {_named(message)}"
+        f"- `{step_relpath(role, file)}`: {_named(message, role)}"
         for file, message in request.received.items()
     ]
+    if request.diff:
+        lines.append(f"- `{step_relpath(role, request.diff)}`: the change to judge")
     return [_section("Read these files first", "\n".join(lines))]
 
 
-def _named(message: Message) -> str:
+def _named(message: Message, role: str) -> str:
     if isinstance(message, Task):
-        return "your task"
-    kind = "open question" if isinstance(message, Question) else message.type
-    return f"the {AgentRole(message.from_).label}'s {kind}"
+        return "what the human wants from this run" if message.from_ == "human" else "your task"
+    if isinstance(message, Answer):
+        return f"the human's answer to step {message.question_step}"
+    if message.from_ == "factory":
+        return _named_step(message)
+    sender = "your own" if message.from_ == role else f"the {AgentRole(message.from_).label}'s"
+    return f"{sender} {message.type}"
+
+
+def _named_step(message: Message) -> str:
+    """What the factory found itself, or asked the human."""
+    if isinstance(message, Question):
+        return "what the factory asked the human"
+    beside = " The files that its commands name lie beside it." if message.commands else ""
+    return f"the factory's result of step {message.step}.{beside}"
 
 
 def _question_section(asker: str, changed_files: list[str]) -> str:
@@ -293,36 +283,24 @@ def _question_section(asker: str, changed_files: list[str]) -> str:
     )
 
 
-def _conflict_section(report) -> str:
-    paths = "\n".join(f"- {path}" for path in report.conflicts) or "- (none reported)"
-    output = report.output.strip() or "The rebase reported no further diagnostics."
-    return _section(
-        "Rebase conflict",
-        f"Base branch: {report.base_branch or 'the configured base branch'}\n"
-        f"Base sha: {report.base_sha or 'unknown'}\n"
-        f"Workspace head: {report.head_sha or 'unknown'}\n"
-        f"Conflicted paths:\n{paths}\n\n{output}",
-    )
-
-
 _QUALITY_FRAMING = (
-    "From: the quality gate. It found the problems below in the rebased "
-    "commit. Draw the tester's task from the file of the test files alone and "
-    "the implementer's from the file of the source files alone, as "
-    "'Quality findings' in your contract says. When both have findings, "
+    "From: the quality gate. Its result lists the problems it found in the "
+    "rebased commit. Draw the tester's task from the problems in test files alone "
+    "and the implementer's from those in source files alone, as "
+    "'Quality findings' in your contract says. When both have problems, "
     "delegate to both in sequence."
 )
 _CONFLICT_FRAMING = (
     "From: the rebase. The rebase onto the latest base stopped with "
-    "conflicts. Decide which delegate — the tester, the implementer, "
+    "conflicts, as the factory's result says. Decide which delegate — the tester, the implementer, "
     "or both — resolves them, and send its task to the delegate "
     "you choose now. Ask the human only when the delegation is "
     "unclear. Committing is not available until the conflicts are "
     "resolved and the rebase has continued."
 )
 _CHECKS_FRAMING = (
-    "From: the {gate} gate. The {subject} failed on the rebased "
-    "commit. Decide which delegate should fix the failure and send "
+    "From: the checks and tests. A command failed on the rebased "
+    "commit, as the factory's result says. Decide which delegate should fix the failure and send "
     "its task. Relay only what the chosen delegate needs. Give the "
     "tester interfaces, never the source behind them, and describe a "
     "failing test to the implementer only as behavior: expected and actual."
@@ -335,7 +313,7 @@ _REJECTION_FRAMING = (
     "needs, and tell the implementer nothing about the tests."
 )
 _START_FRAMING = (
-    "From: the run's start. Route the engineering task below: "
+    "From: the factory. Route what the human wants: "
     "delegate to the tester or the implementer with a task, or — "
     "once their work is complete — commit it. This continues your "
     "session: earlier questions and answers are already in it, and "
@@ -343,43 +321,26 @@ _START_FRAMING = (
 )
 
 
-def _latest_gate_section(workspace: Path) -> list[str]:
-    """The failed gate round the current work is about, for every round after its own."""
-    latest = list_rounds(workspace)[-1:]
-    return [
-        _section("The latest gate round", describe_round(gate))
-        for gate in latest
-        if not gate.passed
-    ]
-
-
-def _gate_frame(gate: GateRound) -> tuple[str, list[str]]:
-    """The framing and the files of a failed gate round."""
-    if gate.gate == "quality":
-        return _QUALITY_FRAMING, [_section("Quality report", describe_round(gate))]
-    subject = "tests" if gate.gate == "tests" else "static checks"
-    framing = _CHECKS_FRAMING.format(gate=gate.gate, subject=subject)
-    return framing, [_section("Check report", describe_round(gate))]
+def _orchestrator_framing(request: AgentSend) -> str:
+    """What the round is about: a conflict before anything else, then the newest result."""
+    result = request.newest_result
+    if result is None:
+        return _START_FRAMING
+    if result.from_ == AgentRole.IMPLEMENTATION_REVIEWER:
+        return _REJECTION_FRAMING
+    if result.from_ != "factory":
+        return _START_FRAMING
+    kinds = {problem.kind for problem in result.problems}
+    if "quality" in kinds:
+        return _QUALITY_FRAMING
+    stopped = "conflict" in kinds or any(item.name == "rebase" for item in result.commands)
+    return _CONFLICT_FRAMING if stopped else _CHECKS_FRAMING
 
 
 def _orchestrator_frame(request: AgentSend) -> tuple[str, list[str]]:
-    """The orchestrator's framing line and payload sections, by round type."""
-    if request.check_report:
-        framing, sections = _gate_frame(load_round(request.workspace, request.check_report))
-    elif request.conflict_report:
-        framing = _CONFLICT_FRAMING
-        sections = [_conflict_section(request.conflict_report)]
-    elif request.message_from(AgentRole.IMPLEMENTATION_REVIEWER):
-        framing = _REJECTION_FRAMING
-        sections = []
-    else:
-        framing = _START_FRAMING
-        sections = [_section("Task", request.task)]
-    if asked := request.open_question:
-        sections.append(_question_section(asked.from_, request.changed_before_asking))
-    if not request.check_report:
-        sections += _latest_gate_section(request.workspace)
-    return framing, sections
+    asked = request.open_question
+    sections = [_question_section(asked.from_, request.changed_before_asking)] if asked else []
+    return _orchestrator_framing(request), sections
 
 
 def _delegate_frame() -> tuple[str, list[str]]:
@@ -392,73 +353,54 @@ def _delegate_frame() -> tuple[str, list[str]]:
 
 
 def _implementation_reviewer_frame(request: AgentSend) -> tuple[str, list[str]]:
+    change = "The change as it sits" if request.diff else "The run changed nothing"
     framing = (
-        "From: the factory. The change as it sits — judge it against the "
-        "run's prompt as the human's answers below amend it. Both are "
-        "authoritative, and an answer outranks the prompt. No task or gate "
-        "report accompanies this round."
+        f"From: the factory. {change} — judge it against what the "
+        "human wants, as the human's answers amend it. Both are "
+        "authoritative, and an answer outranks the order. No task or gate "
+        "result accompanies this round."
     )
-    answers = "\n\n".join(
-        f"### {number}. Asked by the {item.asker}\n\n"
-        f"{_quote(item.question)}\n\nThe human answered:\n\n{_quote(item.answer)}"
-        for number, item in enumerate(request.human_answers, start=1)
-    )
-    diff = (request.diff or "").strip() or "(the run changed nothing)"
-    sections = [
-        _section(
-            "What the human answered in this run",
-            answers or "(nobody has asked the human anything yet)",
-        ),
-        _section("The run's diff", diff),
-    ]
-    return framing, sections
+    return framing, []
 
 
 def _planner_frame(request: AgentSend) -> tuple[str, list[str]]:
-    if request.received:
-        framing = (
+    if request.message_from(AgentRole.PLAN_REVIEWER):
+        return (
             "From: the plan reviewer's verdict. Your plan was rejected and "
             "the human has not seen it. Interview again: ask the human what "
             "only they can answer, and propose a revised plan once the "
             "feedback is resolved."
-        )
-        return framing, [_section("The idea", request.task)]
-    if request.answer:
-        framing = (
-            "From: the human's reply to your last question. Continue the "
+        ), []
+    if any(isinstance(message, Answer) for message in request.received.values()):
+        return (
+            "From: the human's reply. Continue the "
             "interview, or propose the plan when nothing material is "
             "missing. Earlier questions and answers are already in your "
             "session."
-        )
-    else:
-        framing = (
-            "From: the run's start. Refine the feature idea below into a "
-            "plan of issues. This begins your interview: ask where a plan "
-            "would otherwise rest on an implicit assumption."
-        )
-    sections = [_section("The idea", request.task)]
-    return framing, sections
+        ), []
+    return (
+        "From: the run's start. Refine the human's feature idea into a "
+        "plan of issues. This begins your interview: ask where a plan "
+        "would otherwise rest on an implicit assumption."
+    ), []
 
 
 def _plan_reviewer_frame(request: AgentSend) -> tuple[str, list[str]]:
     framing = (
         "From: the factory. Judge the proposed plan against the readiness "
-        "criteria of your contract. The issues below are shown exactly as "
-        "they would be filed."
+        "criteria of your contract and what the human said. The issues below are "
+        "shown exactly as they would be filed."
     )
-    sections = [_section("The idea", request.task)]
-    if request.interview:
-        sections.append(_section("What the human said", "\n\n".join(request.interview)))
     plan = request.message_from(AgentRole.PLANNER)
-    if isinstance(plan, Plan):
-        for index, task in enumerate(plan.tasks):
-            sections.append(
-                _section(
-                    f"Proposed issue {index + 1}: {task.goal}",
-                    f"~~~~~~markdown\n{issue_body(plan, index)}\n~~~~~~",
-                )
-            )
-    return framing, sections
+    if not isinstance(plan, Plan):
+        return framing, []
+    return framing, [
+        _section(
+            f"Proposed issue {index + 1}: {task.goal}",
+            f"~~~~~~markdown\n{issue_body(plan, index)}\n~~~~~~",
+        )
+        for index, task in enumerate(plan.tasks)
+    ]
 
 
 def write_inbox(
@@ -482,7 +424,7 @@ def write_inbox(
             _section(
                 "You are taking over",
                 "Another agent held your role in this run until now, and you do not have its "
-                f"conversation. Read `{memory_relpath(role)}`, the messages in "
+                f"conversation. Read `{memory_relpath(role)}`, the files in "
                 f"`{DOSSIER_DIR}/{role}/steps/`, and the earlier frames in "
                 f"`{DOSSIER_DIR}/{role}/frames/` first; they are your history.",
             )
@@ -507,8 +449,6 @@ def write_inbox(
         parts.append(_section("Correction", request.correction))
     parts.extend(_received_section(role, request))
     parts.extend(sections)
-    if request.answer:
-        parts.append(_section("The human's reply", request.answer))
 
     target = _inbox_path(workspace, role, round_no)
     target.parent.mkdir(parents=True, exist_ok=True)

@@ -17,7 +17,6 @@ import os
 import re
 import shutil
 import uuid
-from collections import Counter
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -46,36 +45,6 @@ class QualityOutcome:
     @property
     def passed(self) -> bool:
         return not self.findings and not self.unavailable
-
-    @property
-    def report(self) -> str:
-        """Every finding, or why there is no answer ('' when passed)."""
-        if self.passed:
-            return ""
-        if self.unavailable:
-            return f"The quality gate could not run:\n{self.error or '(no output)'}"
-        findings = sorted(self.findings, key=lambda item: (item.file, item.line, item.rule))
-        counts = sorted(Counter(finding.file for finding in findings).items())
-        lines = [
-            f"Quality gate: {len(findings)} finding(s) in {len(counts)} file(s). "
-            "Every path is the full path from the workspace root.",
-            *(f"- {file}: {count}" for file, count in counts),
-        ]
-        current = None
-        for finding in findings:
-            if finding.file != current:
-                current = finding.file
-                lines.append(f"\n== {current} ==")
-            lines.append(_entry(finding))
-        return "\n".join(lines)
-
-
-def _entry(finding: Finding) -> str:
-    return (
-        f"{finding.file}:{finding.line} [{finding.analyzer}/{finding.rule}] "
-        f"measured {finding.measured}, limit {finding.required}\n"
-        f"Fix: {finding.fix}\n```\n{finding.code}\n```"
-    )
 
 
 def _parse(output: str, scanned: set[str]) -> list[Finding]:

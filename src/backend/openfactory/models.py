@@ -383,7 +383,9 @@ class InterruptResponse(BaseModel):
     issues, or the pull request.
     """
 
-    response: str = Field(min_length=1, max_length=20_000)
+    response: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20_000)
+    ]
     prompt: str | None = Field(default=None, max_length=20_000)
     # Only for a quality escalation answered with Continue.
     exceptions: QualityGrant | None = None
@@ -404,35 +406,6 @@ class TestCounts(BaseModel):
     total: int = Field(ge=0)
     failed: int = Field(ge=0)
     skipped: int = Field(ge=0)
-
-
-class GateStep(BaseModel):
-    """How one step of a gate round ended, and the files that hold what it said."""
-
-    name: str
-    command: str = ""
-    passed: bool
-    exit_code: int | None = None
-    seconds: float | None = None
-    # The quality gate's steps count what they found.
-    findings: int = 0
-    output: str = ""
-    lines: int = 0
-    # Known when the step's tests wrote their results; `results` is their file.
-    tests: TestCounts | None = None
-    results: str = ""
-
-
-class GateRound(BaseModel):
-    """One round of the checks, quality, or tests gate."""
-
-    id: str
-    gate: str
-    passed: bool
-    # The gate could not judge the change, so nothing in it has failed.
-    unavailable: bool = False
-    finished_at: datetime
-    steps: list[GateStep]
 
 
 class CheckSpec(BaseModel):

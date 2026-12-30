@@ -39,16 +39,16 @@ The view contains, beside the repository's files:
 ```
 .openfactory/skill.md                 # the role's contract
 .openfactory/run/                     # the run dossier, kept in the workspace
-  prompt.md                           # the original task, for every role
   orchestrator/peers/{README,tester,implementer}.md   # hub only
   <role>/view.md                      # the role's file listing, per round
   <role>/memory.md                    # written by the agent, per run
   <role>/frames/NNNN-inbox.md         # what the round is about, and which messages to read
-  <role>/steps/NNNN-<step>/out/*.json # the messages the role handed in and was given
+  <role>/steps/0000-human/out/task.json # what you asked for, for every role
+  <role>/steps/NNNN-<step>/out/*      # what the role handed in and was given: messages, outputs, the diff
   <role>/steps/NNNN-<step>/memory.md  # its memory as each of its steps left it
 ```
 
-A view receives only `prompt.md` and the acting role's own directory, and only `memory.md` is
+A view receives only the acting role's own directory, and only `memory.md` is
 taken back. The files under `steps/` are copied unchanged from the run's
 [step folders](adr/0048-one-folder-per-step.md). The dossier never reaches git.
 
@@ -96,7 +96,7 @@ how a round ends last. Concretely:
   must never touch, and the standard for its own output: professional, concise,
   relevant only.
 - **The dossier (ADR 0033)** — "Your files": where the round arrives (the inbox file
-  the frame names), where the original prompt lives (`prompt.md` — every role's
+  the frame names), where the original order lives (`steps/0000-human/out/task.json` — every role's
   context; a delegate's instruction is always its task), the recomputed `view.md`,
   the immutable frames as the look-back record, and the **memory protocol**: one
   `memory.md` per role, per run, fully replaced every round — keep what matters,
@@ -222,8 +222,8 @@ own the files behind both. Only when Docker itself cannot run the checks are the
 The run then asks the user at once (`origin` `unavailable`), and no attempt is counted. **Try
 again** goes back through the rebase.
 
-A failed gate loops back to `orchestrator`. Its inbox lists every step, how it ended, and the file
-with its complete output, under `orchestrator/gates/`; no other role's view contains these files,
+A failed gate loops back to `orchestrator`. Its inbox names the gate's `result.json`, which lists
+every command and how it ended, and the files with the complete outputs; no other role's view contains these files,
 and the human finds them on the run's reports page. A test step also leaves its results as JUnit
 XML, and the round counts them. The orchestrator sends a fresh task to the
 delegate that should fix it, and the rounds amend the single run commit, re-rebase and

@@ -103,9 +103,9 @@ time, this is simple and adequate.
 - `quality` / `quality_scan` — the factory's quality gate (ADR 0039): the scanner that runs Lizard
   and jscpd in the `openfactory-quality` image without network, and the gate that stages one
   copy per role view (tests and source apart) and reports the findings.
-- `gate_reports` — every gate round as files in the orchestrator's part of the run dossier: the
-  complete output of each step and a record of how it ended (ADR 0043). State, events, and inboxes
-  only name the round.
+- `steps` — one folder per step of a run, with everything the step left (ADR 0048). State, events,
+  and inboxes only name these files.
+- `factory_results` — what the factory's own steps report, and the complete outputs beside it (ADR 0050).
 - `toolchain` — the project's own tools, installed once per list into an image for the checks.
 - `testing` — test-only FakeAgent, FakePlannerAgent, FakeOrchestratorAgent, FakeTesterAgent,
   FakeImplementationReviewerAgent, FakeGate, fixture repo
@@ -239,7 +239,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
     run's single commit — the tester's and the implementer's files in one commit; every
     failure-loop relay amends it, so the published branch always shows one commit.
 11. `rebase` moves that commit onto the latest selected base before either gate.
-    If conflicts occur, the stopped rebase is left in place and the raw `ConflictReport` goes
+    If conflicts occur, the stopped rebase is left in place and its `result` goes
     to `orchestrator`, which delegates resolution to the tester, the implementer, or both in
     sequence and writes each delegate's task — a `commit` decision is not an option while
     the conflict is unresolved: the skill and the conflict round's prompt say so, and a
@@ -451,8 +451,7 @@ Beside the database, `runs/<run>/` has one folder for each step of a run, such a
 
 ## 6. Human-in-the-loop protocol
 
-The format in which steps, agents, and people will pass everything on is in
-[messages](messages.md). Runs do not use it yet.
+The format in which steps, agents, and people pass everything on is in [messages](messages.md).
 
 All human input is an interrupt with a `kind`:
 

@@ -5,7 +5,8 @@ One graph per workflow. `build_graph` compiles the coding pipeline
 issues workflow (`plan` runs). The runner dispatches on `run.workflow`.
 """
 
-from .graph import GraphDeps, RunCancelled, build_graph
+from .graph import GraphDeps, build_graph
+from .nodes import RunCancelled
 from .plan import PLAN_CHOICES, PlanGraphDeps, build_plan_graph
 from .runner import GraphRunner
 from .state import RunState

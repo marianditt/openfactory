@@ -203,48 +203,6 @@ def test_a_finding_carries_everything_needed_to_fix_it(tmp_path: Path) -> None:
     assert finding.fix.strip()
 
 
-# ── report ──────────────────────────────────────────────────────────────────
-
-
-def _finding(file: str, index: int) -> Finding:
-    return Finding(
-        analyzer="lizard",
-        rule="complexity",
-        file=file,
-        line=index + 1,
-        code=f"def marker_{index}_(value):",
-        measured=11,
-        required=10,
-        fix="Split the function.",
-    )
-
-
-def _listed(report: str) -> list[int]:
-    return list(dict.fromkeys(int(n) for n in re.findall(r"marker_(\d+)_", report)))
-
-
-def test_a_large_report_counts_and_lists_everything() -> None:
-    findings = [_finding("lib/alpha.py", i) for i in range(1203)]
-    findings += [_finding("lib/beta.py", i) for i in range(1203, 2000)]
-
-    outcome = QualityOutcome(findings)
-
-    assert outcome.passed is False
-    assert "2000 finding(s) in 2 file(s)" in outcome.report
-    assert "- lib/alpha.py: 1203\n- lib/beta.py: 797\n" in outcome.report
-    assert _listed(outcome.report) == list(range(2000))
-
-
-def test_the_report_groups_findings_by_file() -> None:
-    findings = [_finding("a.py" if i % 2 == 0 else "b.py", i) for i in range(6)]
-
-    order = _listed(QualityOutcome(findings).report)
-
-    assert sorted(order) == list(range(6))
-    parities = [index % 2 for index in order]
-    assert parities in ([0, 0, 0, 1, 1, 1], [1, 1, 1, 0, 0, 0])
-
-
 # ── the gate ────────────────────────────────────────────────────────────────
 
 
@@ -382,7 +340,7 @@ async def _judge(
 async def test_a_test_may_repeat_the_source(tmp_path: Path) -> None:
     outcome = await _judge(tmp_path, ["cart.js", "cart.test.js"])
 
-    assert outcome.passed, outcome.report
+    assert outcome.passed, outcome.findings
 
 
 @pytest.mark.parametrize(
@@ -409,12 +367,26 @@ async def test_a_duplicate_within_one_view_names_its_other_place(
         assert f"{other}:2" in finding.fix
 
 
+def _finding(file: str, index: int) -> Finding:
+    return Finding(
+        analyzer="lizard",
+        rule="complexity",
+        file=file,
+        line=index + 1,
+        code=f"def marker_{index}_(value):",
+        measured=11,
+        required=10,
+        fix="Split the function.",
+    )
+
+
 async def test_files_of_one_name_are_told_apart_by_their_full_paths(tmp_path: Path) -> None:
     outcome = await _judge(tmp_path, ["cart/index.js", "order/index.js"])
 
     places = {"src/shop/cart/index.js", "src/shop/order/index.js"}
     assert {finding.file for finding in outcome.findings} == places
-    assert set(re.findall(r"\S*index\.js", outcome.report)) == places
+    named = " ".join(finding.fix for finding in outcome.findings)
+    assert set(re.findall(r"\S*index\.js(?=:)", named)) == places
 
 
 @pytest.mark.parametrize("file", ["index.js", "/workspace/src/shop/index.js", "./src/shop/index.js"])

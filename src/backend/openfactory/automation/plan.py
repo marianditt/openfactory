@@ -32,7 +32,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import interrupt
 
 from ..agents.base import (
     AgentFailure,
@@ -43,26 +42,26 @@ from ..config import Settings
 from ..connectors.issues import IssueTrackerError, get_issue_tracker
 from ..connectors.repos import get_repo_provider
 from ..events import EventRecorder
-from ..messages import Message, Plan, Question, Result, as_text, remarks_by_receiver
+from ..factory_results import factory_result, reference
+from ..messages import Message, Plan, Question, Result, as_text, human_task, remarks_by_receiver
 from ..models import (
     GATE_CANCEL,
-    GATE_CHOICES,
-    GATE_DESTRUCTIVE,
+    GATE_CONTINUE,
     AgentRole,
     EscalationOrigin,
     IssueLink,
 )
 from ..plan_issues import issue_body
+from ..steps import ORDER
 from ..store import Store
-from .graph import wait_until_unblocked
+from .escalation import EscalationCase, breach_case, escalation_payload
+from .human import Asking, ask, decide, hear, heard, wait_until_unblocked, waits
 from .nodes import (
-    RunCancelled,
-    choice_and_remark,
     failed_round,
     finish_prepare,
     guarded,
-    joined_remarks,
     prepare_workspace,
+    received,
     send_round,
 )
 from .state import RunState
@@ -75,9 +74,10 @@ PLAN_FILE = "File the issues"
 PLAN_REVISE = "Keep refining"
 PLAN_CHOICES = [PLAN_FILE, PLAN_REVISE]
 PLAN_DESTRUCTIVE: list[str] = []
-
-# How the planner hears what the human said about its proposal.
-_FEEDBACK = "The human reviewed the proposed plan and said: "
+_PLAN_EFFECTS = {
+    PLAN_FILE: "Each task becomes an issue.",
+    PLAN_REVISE: "The planner works on the plan again, with what you add.",
+}
 
 # How much of each issue's scope the confirm question carries.
 _BODY_IN_QUESTION = 400
@@ -94,8 +94,8 @@ class PlanGraphDeps:
     plan_reviewer: AgentRunner
 
 
-def _plan_question(plan: Plan, repo: str | None) -> str:
-    """Render the proposed plan for the confirm decision (plain text)."""
+def _described(plan: Plan) -> str:
+    """The proposed plan for the confirm decision, as plain text."""
     lines = [
         f"Goal: {plan.goal}",
         "",
@@ -108,51 +108,27 @@ def _plan_question(plan: Plan, repo: str | None) -> str:
         lines.append(f"{index}. {task.goal}")
         if task.context:
             lines.append("   " + "\n".join(task.context)[:_BODY_IN_QUESTION])
-    where = repo or "the default repository"
-    lines.append("")
-    lines.append(f"File them on {where}?")
     return "\n".join(lines)
 
 
-def _escalation_case(state: RunState, verdict: str) -> tuple[EscalationOrigin, str, str, str]:
-    """What the human decides about: origin, title, question, and, should
-    they cancel, why the run ended. `verdict` is the plan reviewer's rejection."""
+def _escalation_case(state: RunState, verdict: Result | None) -> EscalationCase:
+    """What the human decides about; `verdict` is the plan reviewer's rejection."""
     breach = state.get("protocol_breach")
     if breach is not None:
-        role = AgentRole(breach.role).label
-        detail = breach.detail[:_DETAIL_IN_QUESTION]
-        return (
-            EscalationOrigin.PROTOCOL_BREACH,
-            f"The {role} handed in nothing valid",
-            f"The {role} handed in nothing valid, not even when it was asked "
-            "again. Nothing was guessed. Continue with "
-            f"the {role}, or cancel the run?\n\n{detail}",
-            f"the {role} handed in nothing valid:\n{detail}",
-        )
+        return breach_case(breach)
     rejections = state.get("plan_rejections") or 0
-    detail = verdict[:_DETAIL_IN_QUESTION]
-    return (
-        EscalationOrigin.PLAN_REVIEWER,
-        "The plan reviewer keeps rejecting",
-        f"The plan reviewer rejected the plan {rejections} time(s). "
-        f"Continue with the planner, or cancel the run?\n\n{detail}",
-        f"the plan reviewer rejected the plan {rejections} time(s):\n{detail}",
+    detail = as_text(verdict)[:_DETAIL_IN_QUESTION] if verdict else ""
+    return EscalationCase(
+        origin=EscalationOrigin.PLAN_REVIEWER,
+        title="The plan reviewer keeps rejecting",
+        question="Continue with the planner, or cancel the run?",
+        reason=f"The plan reviewer rejected the plan {rejections} time(s).\n\n{detail}",
+        cancel_detail=f"the plan reviewer rejected the plan {rejections} time(s):\n{detail}",
+        choices={
+            GATE_CONTINUE: "The planner goes on with all attempts available again.",
+            GATE_CANCEL: "The run ends.",
+        },
     )
-
-
-def _logged(state: RunState, entry: str) -> list[str]:
-    """The interview so far with one more entry, for the plan reviewer."""
-    return [*(state.get("interview_log") or []), entry]
-
-
-def _heard(state: RunState, remark: str | None) -> RunState:
-    """A remark beside a decision: for the next agent, and for the plan reviewer."""
-    if remark is None:
-        return {}
-    return {
-        "answer": joined_remarks(state.get("answer"), remark),
-        "interview_log": _logged(state, f"Remark: {remark}"),
-    }
 
 
 class _Filing:
@@ -231,7 +207,8 @@ class _PlanNodes:
         provider = get_repo_provider(self.settings, state.get("repo"))
         workspace, base_sha = await prepare_workspace(self.settings, self.emit, state, provider)
         updates: RunState = {"workspace": str(workspace), "base_sha": base_sha}
-        return await finish_prepare(self.store, self.emit, state["run_id"], updates, provider)
+        self.store.steps.order(state["run_id"], human_task(state["task"]))
+        return await finish_prepare(self.store, self.emit, state, updates, provider)
 
     async def interview(self, state: RunState) -> RunState:
         """One interview round: a question, or the plan."""
@@ -242,9 +219,11 @@ class _PlanNodes:
             functools.partial(self.emit, run_id),
             steps=self.store.steps,
             request=AgentSend(
-                task=state["task"],
-                received=self._received(state, "plan_review"),
-                answer=state.get("answer"),
+                received=self._received(
+                    state,
+                    state.get("plan_review"),
+                    *self.store.steps.with_questions(run_id, state.get("answers") or []),
+                ),
                 workspace=Path(state["workspace"]),
                 run_id=run_id,
             ),
@@ -254,9 +233,9 @@ class _PlanNodes:
         file = self.store.steps.put(run_id, result)
         # The answer and the verdict were consumed by this round; the
         # session keeps every earlier question and answer in context.
-        spent: RunState = {"blocked": None, "answer": None, "plan_review": None}
+        spent: RunState = {"blocked": None, "answers": [], "plan_review": None}
         if isinstance(result, Question):
-            return {**spent, "plan": None, **await self._waiting(run_id, "interview", result)}
+            return {**spent, "plan": None, **await self._waiting(run_id, "interview", result, file)}
         assert isinstance(result, Plan)
         await self.emit(
             run_id,
@@ -278,15 +257,20 @@ class _PlanNodes:
         file = state.get(key)
         return self.store.steps.message(state["run_id"], file) if file else None
 
-    def _received(self, state: RunState, key: str) -> dict[str, Message]:
-        message = self._message(state, key)
-        return {str(state.get(key)): message} if message else {}
+    def _received(self, state: RunState, *files: str | None) -> dict[str, Message]:
+        """What an agent works on: the human's idea, and the messages in `files`."""
+        return received(self.store.steps, state["run_id"], ORDER, *files)
 
-    def _plan(self, state: RunState) -> Plan | None:
+    def _plan(self, state: RunState) -> Plan:
+        """The proposed plan, which the step is about."""
         plan = self._message(state, "plan")
-        return plan if isinstance(plan, Plan) else None
+        assert isinstance(plan, Plan)
+        self.store.steps.receive(state["run_id"], [str(state["plan"])])
+        return plan
 
-    async def _waiting(self, run_id: str, phase: str, question: Question) -> RunState:
+    async def _waiting(
+        self, run_id: str, phase: str, question: Question, file: str
+    ) -> RunState:
         await self.emit(
             run_id,
             "phase.finished",
@@ -294,28 +278,27 @@ class _PlanNodes:
             {"phase": phase, "status": "question"},
         )
         # Who asked: the answer goes back into that role's session.
-        return {"question": as_text(question), "question_agent": question.from_}
+        return {"question": file, "question_agent": question.from_}
 
     async def review(self, state: RunState) -> RunState:
         """One plan review round: the binary verdict on the plan."""
         run_id = state["run_id"]
         await self.emit(run_id, "phase.started", "Plan review", {"phase": "plan_reviewer"})
+        steps = self.store.steps
+        said = steps.with_questions(run_id, steps.answers(run_id))
         result = await send_round(
             self.deps.plan_reviewer,
             functools.partial(self.emit, run_id),
-            steps=self.store.steps,
+            steps=steps,
             request=AgentSend(
-                task=state["task"],
-                received=self._received(state, "plan"),
-                answer=state.get("answer"),
-                interview=state.get("interview_log") or [],
+                received=self._received(state, state.get("plan"), *said),
                 workspace=Path(state["workspace"]),
                 run_id=run_id,
             ),
         )
         spent: RunState = {
             "blocked": None,
-            "answer": None,
+            "answers": [],
             "question": None,
             "question_agent": None,
         }
@@ -324,7 +307,7 @@ class _PlanNodes:
             return updates if updates.get("blocked") else {**spent, **updates}
         file = self.store.steps.put(run_id, result)
         if isinstance(result, Question):
-            return {**spent, **await self._waiting(run_id, "plan_reviewer", result)}
+            return {**spent, **await self._waiting(run_id, "plan_reviewer", result, file)}
         assert isinstance(result, Result)
         return {**spent, **await self._verdict(state, result, file)}
 
@@ -358,128 +341,93 @@ class _PlanNodes:
 
     async def ask(self, state: RunState) -> RunState:
         """Relay one agent's question to the human."""
-        question = state.get("question")
-        if not question:
-            return {"answer": None}
-        run_id = state["run_id"]
-        asker = str(state.get("question_agent") or AgentRole.PLANNER)
+        run_id, steps = state["run_id"], self.store.steps
         await self.emit(run_id, "phase.started", "Interview question", {"phase": "clarify"})
         if blocked := state.get("blocked"):
-            remark = await wait_until_unblocked(self.store, state, blocked)
-            return {"question": None, **_heard(state, remark)}
-        answer = interrupt(
+            return await wait_until_unblocked(self.store, state, blocked)
+        question = self._message(state, "question")
+        assert isinstance(question, Question)
+        steps.receive(run_id, [str(state["question"])])
+        file, answer = hear(
+            steps,
+            run_id,
+            question,
             {
                 "kind": "agent_question",
-                "title": f"The {asker.replace('_', ' ')} has a question",
-                "question": question,
-            }
+                "title": f"The {AgentRole(question.from_).label} has a question",
+                "question": as_text(question),
+            },
         )
         await self.emit(run_id, "phase.finished", "Answered", {"phase": "clarify"})
-        return {
-            "answer": str(answer),
-            "interview_log": _logged(state, f"Question: {question}\nAnswer: {answer}"),
-        }
+        return heard(state, file, answer)
 
     async def escalation(self, state: RunState) -> RunState:
         """The plan reviewer's verdict stayed unusable, or its rejections
         reached the bound: the human decides."""
         run_id = state["run_id"]
         breach = state.get("protocol_breach")
-        verdict = self._message(state, "plan_review")
-        origin, title, question, cancel_detail = _escalation_case(
-            state, as_text(verdict) if verdict else ""
-        )
-        await self.emit(
-            run_id,
-            "phase.started",
-            "Waiting for a decision",
-            {"phase": "escalation", "origin": str(origin)},
-        )
-        answer = interrupt(
-            {
-                "kind": "escalation",
-                "origin": str(origin),
-                "title": title,
-                "question": question,
-                "choices": list(GATE_CHOICES),
-                "destructive": list(GATE_DESTRUCTIVE),
-                "prompt": True,
-            }
-        )
-        choice, remark = choice_and_remark(answer)
-        if choice == GATE_CANCEL:
-            raise RunCancelled(
-                f"cancelled by user at the {origin} escalation: {cancel_detail}"
-            )
-        await self.emit(
-            run_id,
-            "phase.finished",
-            "Continuing",
-            {"phase": "escalation", "decision": choice, "origin": str(origin)},
-        )
+        case = _escalation_case(state, self._message(state, "plan_review"))
+        if verdict := state.get("plan_review"):
+            self.store.steps.receive(run_id, [verdict])
+        payload = escalation_payload(case)
+        file, answer = await decide(self.store, self.emit, run_id, case, payload)
         if breach is not None:
             return {
                 "protocol_breach": None,
                 "escalation_return": (
                     "plan_reviewer" if breach.role == AgentRole.PLAN_REVIEWER else "interview"
                 ),
-                **_heard(state, remark),
+                **heard(state, file, answer),
             }
         # Continue buys a full cycle; the feedback stays for the planner.
         return {
             "plan_rejections": 0,
             "escalation_return": "interview",
-            **_heard(state, remark),
+            **heard(state, file, answer),
         }
 
     async def confirm(self, state: RunState) -> RunState:
         """Both sides agree there is nothing more to refine — or not yet."""
-        plan = self._plan(state)
-        if plan is None:
-            return {}
-        run_id = state["run_id"]
+        run_id, plan = state["run_id"], self._plan(state)
         await self.emit(
             run_id,
             "phase.started",
             "Waiting for your confirmation",
             {"phase": "confirm"},
         )
-        answer = interrupt(
-            {
-                "kind": "plan_confirm",
-                "title": "Confirm the issue plan",
-                "question": _plan_question(plan, state.get("repo")),
-                "goal": plan.goal,
-                "repo": state.get("repo"),
-                # Each issue exactly as it would be filed, for the cockpit.
-                "issues": [
-                    {"title": task.goal, "body": issue_body(plan, index)}
-                    for index, task in enumerate(plan.tasks)
-                ],
-                "choices": list(PLAN_CHOICES),
-                "destructive": list(PLAN_DESTRUCTIVE),
-            }
+        file, answer = ask(
+            self.store.steps,
+            run_id,
+            Asking(
+                topic="plan",
+                question=f"File these issues on {state.get('repo') or 'the default repository'}?",
+                reason=_described(plan),
+                choices=_PLAN_EFFECTS,
+                payload={
+                    "kind": "plan_confirm",
+                    "title": "Confirm the issue plan",
+                    "goal": plan.goal,
+                    "repo": state.get("repo"),
+                    # Each issue exactly as it would be filed, for the cockpit.
+                    "issues": [
+                        {"title": task.goal, "body": issue_body(plan, index)}
+                        for index, task in enumerate(plan.tasks)
+                    ],
+                    "destructive": list(PLAN_DESTRUCTIVE),
+                },
+            ),
         )
-        choice, remark = choice_and_remark(answer)
-        files = choice == PLAN_FILE
+        files = answer.choice == PLAN_FILE
         await self.emit(
             run_id,
             "phase.finished",
             "Confirmed" if files else "Refining further",
-            {"phase": "confirm", "decision": choice},
+            {"phase": "confirm", "decision": answer.choice},
         )
-        updates: RunState = {"plan_decision": choice, "plan_remark": remark if files else None}
-        if remark and not files:
-            updates |= self._feedback(state, remark)
-        return updates
-
-    @staticmethod
-    def _feedback(state: RunState, feedback: str) -> RunState:
-        """What should change about the plan, for the planner and its reviewer."""
-        return {
-            "answer": f"{_FEEDBACK}{feedback}",
-            "interview_log": _logged(state, f"Feedback on a proposed plan: {feedback}"),
-        }
+        updates: RunState = {"plan_decision": answer.choice}
+        if files:
+            return {**updates, "plan_remark": "\n".join(answer.text) or None}
+        return {**updates, "plan_remark": None, **heard(state, file, answer)}
 
     async def revise(self, state: RunState) -> RunState:
         """The human wants changes: collect the feedback, re-enter the interview."""
@@ -487,27 +435,27 @@ class _PlanNodes:
         await self.emit(
             run_id, "phase.started", "Waiting for revision feedback", {"phase": "clarify"}
         )
-        feedback = interrupt(
-            {
-                "kind": "agent_question",
-                "title": "What should change about the plan?",
-                "question": (
-                    "What should change about the proposed plan? Your answer "
-                    "goes back to the planner; answer \"nothing\" to file it "
+        file, answer = ask(
+            self.store.steps,
+            run_id,
+            Asking(
+                topic="plan",
+                question="What should change about the proposed plan?",
+                reason=(
+                    "Your answer goes back to the planner; answer \"nothing\" to file it "
                     "as proposed."
                 ),
-            }
+                payload={"kind": "agent_question", "title": "What should change about the plan?"},
+            ),
         )
         await self.emit(run_id, "phase.finished", "Revision received", {"phase": "clarify"})
-        return self._feedback(state, str(feedback))
+        return heard(state, file, answer)
 
     async def file(self, state: RunState) -> RunState:
         """File the confirmed plan on the work tracker, once: one issue per
         task, all carrying the goal as their grouping label."""
         run_id = state["run_id"]
         plan = self._plan(state)
-        if plan is None:
-            raise RuntimeError("there is no plan to file")
         await self.emit(
             run_id,
             "phase.started",
@@ -523,6 +471,10 @@ class _PlanNodes:
         # be able to see exactly which issues exist now.
         await self.store.update_run(run_id, issue_links=links)
         filing.check(len(plan.tasks))
+        issues = [ref for link in links for ref in reference("issue", link.number or link.url, url=link.url)]
+        step = self.store.steps.number(run_id)
+        filed = factory_result(step, "ok", f"Filed {len(links)} issue(s)", references=issues)
+        self.store.steps.put(run_id, filed)
         await self.emit(
             run_id,
             "phase.finished",
@@ -540,6 +492,8 @@ class _PlanNodes:
         await self.emit(run_id, "phase.started", "Finishing", {"phase": "done"})
         await self.deps.planner.close_run(run_id)
         await self.deps.plan_reviewer.close_run(run_id)
+        steps, summary = self.store.steps, state.get("summary") or "The run is finished"
+        steps.put(run_id, factory_result(steps.number(run_id), "ok", summary))
         await self.emit(run_id, "phase.finished", "Done", {"phase": "done"})
         return {}
 
@@ -547,10 +501,10 @@ class _PlanNodes:
     def after_interview(state: RunState) -> str:
         if state.get("protocol_breach"):
             return "escalation"
-        return "ask" if state.get("question") else "plan_reviewer"
+        return "ask" if waits(state) else "plan_reviewer"
 
     def after_review(self, state: RunState) -> str:
-        if state.get("question"):
+        if waits(state):
             return "ask"
         if state.get("protocol_breach"):
             return "escalation"
@@ -580,7 +534,7 @@ class _PlanNodes:
         if decision == PLAN_FILE:
             return "file"
         # A remark beside "Keep refining" already says what should change.
-        return "interview" if state.get("answer") else "revise"
+        return "interview" if state.get("answers") else "revise"
 
 
 def build_plan_graph(deps: PlanGraphDeps, checkpointer):

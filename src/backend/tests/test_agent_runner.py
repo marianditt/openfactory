@@ -154,9 +154,7 @@ class Fixture:
         self.events.append((kind, message, data or {}))
 
     async def send(self, **fields):
-        request = AgentSend(
-            task="Raise x", workspace=self.workspace, run_id="run_1", **fields
-        )
+        request = AgentSend(workspace=self.workspace, run_id="run_1", **fields)
         call = task_for("implementer", "Raise x.")
         task = hand_in(AgentRole.ORCHESTRATOR, request, call)
         request.received.setdefault(TASK_FILE, task)
@@ -326,7 +324,7 @@ async def test_the_agent_finds_its_messages_and_earlier_memory(factory: Fixture)
     steps = factory.store.steps
     await factory.store.init()
     steps.begin("run_1", "orchestrator")
-    request = AgentSend(task="Raise x", workspace=factory.workspace)
+    request = AgentSend(workspace=factory.workspace)
     task = hand_in(AgentRole.ORCHESTRATOR, request, task_for("implementer", "Raise x."))
     file = steps.put("run_1", task)
     steps.end("run_1", "done")
@@ -350,7 +348,7 @@ async def test_the_agent_finds_its_messages_and_earlier_memory(factory: Fixture)
 async def test_rounds_continue_one_conversation(factory: Fixture, choice: ModelChoice) -> None:
     await factory.start(choice, script=[answer(choice)] * 3)
     await factory.send()
-    await factory.send(answer="Yes")
+    await factory.send()
     await factory.send()
     assert [session_of(call) for call in factory.sandbox.rounds] == [
         None, "conversation-1", "conversation-1",

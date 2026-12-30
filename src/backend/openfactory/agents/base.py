@@ -25,8 +25,9 @@ from typing import Literal, Protocol
 from pydantic import BaseModel, Field
 
 from ..config import Settings
-from ..messages import Message, Question, Task
+from ..messages import Answer, Message, Question, Result, Task
 from ..models import AgentRole, CheckSpec
+from ..steps import with_named_files
 
 EmitFn = Callable[..., Awaitable[None]]
 
@@ -34,51 +35,36 @@ EmitFn = Callable[..., Awaitable[None]]
 class Blocked(BaseModel):
     """A paused round: no connected account can run it at the moment."""
 
+    reason: str
     # When the first model is available again, if only an allowance is missing.
     retry_at: datetime | None = None
 
 
-class ConflictReport(BaseModel):
-    """A rebase onto the latest base that stopped with conflicts.
-
-    The stopped rebase is left in place, so the workspace files already carry
-    both sides of every conflict; this report is everything the orchestrator
-    needs to delegate the resolution: the base the run was moving onto
-    (``base_branch`` / ``base_sha``), where the run branch still sits
-    (``head_sha``), the conflicted paths, and the mover's own message. The
-    delegate resolves by editing files alone — the automation owns staging
-    and continuing the rebase once the session replies.
-    """
-
-    base_branch: str | None = None
-    base_sha: str | None = None
-    head_sha: str | None = None
-    conflicts: list[str] = Field(default_factory=list)
-    output: str = ""
-
-
-class HumanAnswer(BaseModel):
-    """What the human told one agent of the run, and what they were asked."""
-
-    asker: str
-    question: str
-    answer: str
-
-
-# Whose messages each agent is given. The implementation reviewer gets none: it
-# judges the change by the task and the human's own words.
-_READS: dict[AgentRole, tuple[AgentRole, ...]] = {
+# Whose results and plans each agent is given.
+_READS: dict[AgentRole, tuple[str, ...]] = {
     AgentRole.ORCHESTRATOR: (
+        "factory",
         AgentRole.TESTER,
         AgentRole.IMPLEMENTER,
         AgentRole.IMPLEMENTATION_REVIEWER,
     ),
-    AgentRole.TESTER: (AgentRole.ORCHESTRATOR,),
-    AgentRole.IMPLEMENTER: (AgentRole.ORCHESTRATOR,),
+    # It judges the change by the task and the human's own words.
     AgentRole.IMPLEMENTATION_REVIEWER: (),
     AgentRole.PLANNER: (AgentRole.PLAN_REVIEWER,),
     AgentRole.PLAN_REVIEWER: (AgentRole.PLANNER,),
 }
+# They work on the orchestrator's tasks alone, and only it answers them.
+DELEGATES = (AgentRole.TESTER, AgentRole.IMPLEMENTER)
+
+
+def _may_read(role: AgentRole, message: Message) -> bool:
+    if isinstance(message, Task):
+        return message.from_ == "human" or message.to == role
+    if role in DELEGATES:
+        return False
+    if isinstance(message, Question):
+        return role == AgentRole.ORCHESTRATOR or message.from_ not in DELEGATES
+    return isinstance(message, Answer) or message.from_ in _READS[role]
 
 
 class AgentSend(BaseModel):
@@ -90,21 +76,13 @@ class AgentSend(BaseModel):
     orchestrator alone.
     """
 
-    task: str
-    # The messages of earlier steps this round works on, by their files.
+    # The messages of earlier steps this round works on, by their files, oldest first.
     received: dict[str, Message] = Field(default_factory=dict)
-    answer: str | None = None
-    # The failed gate round to act on; its report stays in files (`gate_reports`).
-    check_report: str | None = None
-    conflict_report: ConflictReport | None = None
     # Orchestrator: what a delegate changed before it asked its open question.
     changed_before_asking: list[str] = Field(default_factory=list)
+    # Implementation reviewer: the file with the whole change of the run; None
+    # when it changed nothing.
     diff: str | None = None
-    # Implementation reviewer: everything the human answered in this run, oldest first,
-    # whichever agent asked. Their decisions can change what the prompt asks.
-    human_answers: list[HumanAnswer] = Field(default_factory=list)
-    # Plan reviewer: what the human said so far.
-    interview: list[str] = Field(default_factory=list)
     # The commands that judge the change. The implementer never learns them:
     # it works to its task, not to its measurement.
     checks: list[CheckSpec] = Field(default_factory=list)
@@ -124,35 +102,41 @@ class AgentSend(BaseModel):
         return max(found, key=lambda item: item.step, default=None)
 
     @property
+    def newest_result(self) -> Result | None:
+        """How the last step ended that this round follows on."""
+        found = [item for item in self.received.values() if isinstance(item, Result)]
+        return max(found, key=lambda item: item.step, default=None)
+
+    @property
     def open_question(self) -> Question | None:
         """What a delegate asked the orchestrator and still waits for."""
-        asked = [item for item in self.received.values() if isinstance(item, Question)]
+        asked = [
+            item
+            for item in self.received.values()
+            if isinstance(item, Question) and item.from_ in DELEGATES
+        ]
         return asked[0] if asked else None
+
+    @property
+    def files(self) -> list[str]:
+        """Everything the agent is given, by its place among the run's steps."""
+        return [*with_named_files(self.received), *([self.diff] if self.diff else [])]
 
     def for_role(self, role: AgentRole) -> AgentSend:
         """The view of this input allowed to cross into `role`'s session."""
-        received = {
-            file: message
-            for file, message in self.received.items()
-            if message.from_ in _READS[role]
-            and not (isinstance(message, Task) and message.to != role)
-        }
-        update: dict = {"received": received}
-        if role != AgentRole.ORCHESTRATOR:
-            update |= {
-                "check_report": None,
-                "conflict_report": None,
-                "changed_before_asking": [],
+        update: dict = {
+            "received": {
+                file: message
+                for file, message in self.received.items()
+                if _may_read(role, message)
             }
-        if role in (AgentRole.TESTER, AgentRole.IMPLEMENTER):
-            # The human's words reach a delegate only through its task.
-            update["answer"] = None
+        }
+        if role != AgentRole.ORCHESTRATOR:
+            update["changed_before_asking"] = []
         if role in (AgentRole.IMPLEMENTER, AgentRole.PLANNER):
             update["checks"] = []
         if role != AgentRole.IMPLEMENTATION_REVIEWER:
-            update |= {"diff": None, "human_answers": []}
-        if role != AgentRole.PLAN_REVIEWER:
-            update["interview"] = []
+            update["diff"] = None
         return self.model_copy(update=update)
 
 

@@ -20,6 +20,7 @@ from openfactory.testing import (
     FakePlanReviewerAgent,
     FakeTesterAgent,
 )
+from openfactory.testing.agents import answer_in
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RETRY_AT = datetime(2030, 1, 1, tzinfo=UTC)
@@ -99,7 +100,7 @@ def _note_who_hears(agent, role: AgentRole, remark: str, heard: list[AgentRole])
     send = agent.send
 
     async def noting(*, request, emit):
-        if request.answer == remark:
+        if answer_in(request.for_role(role)) == remark:
             heard.append(role)
         return await send(request=request, emit=emit)
 
@@ -121,7 +122,7 @@ async def test_every_agent_waits_and_repeats_its_round(settings: Settings, role:
         waiting = await proceed(store, runner, run.id)
         assert waiting is not None
         assert waiting.kind.value == "blocked"
-        assert waiting.body == "Out of allowance."
+        assert waiting.body.endswith("Out of allowance.")
         assert waiting.payload["agent"] == role
         assert datetime.fromisoformat(waiting.payload["retry_at"]) == RETRY_AT
         assert waiting.payload["choices"] == ["Continue", "Cancel"]

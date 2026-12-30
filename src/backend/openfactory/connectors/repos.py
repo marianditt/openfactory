@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from ..config import Settings
+from ..messages import Change
 from .github import (
     GitHubClient,
     GitHubError,
@@ -122,6 +123,16 @@ def _slug(value: str, limit: int = 48) -> str:
 def _split_nul(raw: str) -> list[str]:
     """Split NUL-separated git output (`-z`) into paths, tolerating padding."""
     return [part for part in raw.split("\x00") if part]
+
+
+def _changes(name_status: str) -> list[Change]:
+    """What `git diff --name-status -z` lists; a renamed file is a new one and a deleted one."""
+    words = {"A": "added", "D": "deleted"}
+    parts = _split_nul(name_status)
+    return [
+        Change(path=path, change=words.get(status, "modified"))
+        for status, path in zip(parts[::2], parts[1::2], strict=True)
+    ]
 
 
 def _format_bytes(size: int) -> str:
@@ -337,8 +348,8 @@ class RepoProvider(Protocol):
     ) -> tuple[str, str]:
         """Stage everything and commit (or amend HEAD); return `(branch, sha)`."""
 
-    async def diff(self, workspace: Path, base_sha: str | None = None) -> tuple[str, list[str]]:
-        """Return `(unified diff, changed file paths)` for the whole run."""
+    async def diff(self, workspace: Path, base_sha: str | None = None) -> tuple[str, list[Change]]:
+        """Return `(unified diff, changed files)` for the whole run."""
 
     async def has_uncommitted_changes(self, workspace: Path) -> bool:
         """Whether the workspace has uncommitted/staged/untracked changes."""
@@ -501,17 +512,16 @@ class DirectoryRepoProvider:
 
     async def diff(
         self, workspace: Path, base_sha: str | None = None
-    ) -> tuple[str, list[str]]:
+    ) -> tuple[str, list[Change]]:
         home = self.settings.workspaces_dir / ".git-home"
         base = base_sha or await _git(
             workspace, "rev-list", "--max-parents=0", "HEAD", home=home
         )
         diff = await _git(workspace, "diff", "--no-color", base, "HEAD", home=home)
         names = await _git(
-            workspace, "diff", "--name-only", base, "HEAD", home=home
+            workspace, "diff", "--name-status", "--no-renames", "-z", base, "HEAD", home=home
         )
-        files = [line for line in names.splitlines() if line.strip()]
-        return diff, files
+        return diff, _changes(names)
 
     async def has_uncommitted_changes(self, workspace: Path) -> bool:
         home = self.settings.workspaces_dir / ".git-home"
@@ -1123,13 +1133,17 @@ class GitHubRepoProvider:
         sha = await self._wgit(workspace, "rev-parse", "HEAD")
         return branch, sha
 
-    async def diff(self, workspace: Path, base_sha: str | None = None) -> tuple[str, list[str]]:
+    async def diff(
+        self, workspace: Path, base_sha: str | None = None
+    ) -> tuple[str, list[Change]]:
         base = base_sha
         if not base:
             base = await self._wgit(workspace, "rev-list", "--max-parents=0", "HEAD")
         diff = await self._wgit(workspace, "diff", "--no-color", base, "HEAD")
-        names = await self._wgit(workspace, "diff", "--name-only", base, "HEAD")
-        return diff, [line for line in names.splitlines() if line.strip()]
+        names = await self._wgit(
+            workspace, "diff", "--name-status", "--no-renames", "-z", base, "HEAD"
+        )
+        return diff, _changes(names)
 
     async def has_uncommitted_changes(self, workspace: Path) -> bool:
         status = await self._wgit(workspace, "status", "--porcelain")

@@ -10,6 +10,7 @@ from langgraph.errors import GraphInterrupt
 from ..agents.base import AgentFailure, AgentResult, AgentRunner, AgentSend, Blocked
 from ..config import Settings
 from ..connectors.repos import RepoProvider
+from ..factory_results import factory_result, reference
 from ..messages import InvalidMessage, Message
 from ..models import ProtocolBreach
 from ..steps import StepFolders
@@ -21,27 +22,12 @@ class RunCancelled(Exception):
     """Raised on node entry (or at escalation) when the user cancels a run."""
 
 
-def choice_and_remark(answer: object) -> tuple[str, str | None]:
-    """A decision's answer: its choice, and the human's remark beside it.
-
-    The runner resumes with the bare choice, or with a dict carrying both. The
-    choice is only ever compared with the listed ones, never parsed as prose.
-    """
-    if not isinstance(answer, dict):
-        return str(answer), None
-    return str(answer.get("choice") or ""), str(answer.get("prompt") or "").strip() or None
-
-
-def joined_remarks(*remarks: str | None) -> str | None:
-    """What the human said and no agent has read yet, oldest first."""
-    return "\n\n".join(remark for remark in remarks if remark) or None
-
-
 def guarded(store: Store, name: str, fn):
     """One step of the run: its folder, and no start after a cancellation.
 
     A node that asks the human runs again from its beginning with the answer.
-    A node that raises leaves its step open: the run ends with it and closes it.
+    A node that raises says why in its result and leaves its step open: the run
+    ends with it and closes it.
     """
 
     async def node(state: RunState) -> RunState:
@@ -53,6 +39,13 @@ def guarded(store: Store, name: str, fn):
             updates = await fn(state)
         except GraphInterrupt:
             store.steps.wait(run_id)
+            raise
+        except RunCancelled:
+            raise
+        except Exception as exc:
+            reason = str(exc).strip() or type(exc).__name__
+            step = store.steps.number(run_id)
+            store.steps.put(run_id, factory_result(step, "unavailable", reason))
             raise
         # Such a round did not get through; it is repeated in a later step.
         repeated = updates.get("blocked") or updates.get("protocol_breach")
@@ -78,7 +71,7 @@ async def send_round(
     now. An `invalid` failure means that the second attempt was not either.
     """
     run_id = request.run_id
-    steps.receive(run_id, list(request.received))
+    steps.receive(run_id, request.for_role(runner.agent).files)
     request = request.model_copy(update={"step": steps.number(run_id)})
     result = await _judged(runner, emit, steps, request, judge)
     if not isinstance(result, AgentFailure) or result.status != "invalid":
@@ -124,11 +117,18 @@ def failed_round(failure: AgentFailure, baseline: dict[str, str] | None = None) 
             "round_baseline": baseline,
         }
     return {
-        "question": failure.error,
+        "question": None,
         "question_agent": str(failure.agent),
-        "blocked": Blocked(retry_at=failure.retry_at),
+        "blocked": Blocked(reason=failure.error, retry_at=failure.retry_at),
         "round_baseline": baseline,
     }
+
+
+def received(steps: StepFolders, run_id: str, *files: str | None) -> dict[str, Message]:
+    """The messages in these files, oldest first; a missing file is none."""
+    messages = {file: steps.message(run_id, file) for file in files if file}
+    # A step can hold both a question and its answer.
+    return dict(sorted(messages.items(), key=lambda item: (item[1].step, item[1].time)))
 
 
 async def prepare_workspace(
@@ -142,10 +142,17 @@ async def prepare_workspace(
 
 
 async def finish_prepare(
-    store: Store, emit, run_id: str, updates: RunState, provider: RepoProvider
+    store: Store, emit, state: RunState, updates: RunState, provider: RepoProvider
 ) -> RunState:
-    """Record the base commit and report the workspace ready."""
-    base_sha = updates["base_sha"]
+    """Record the base commit, and report the workspace ready."""
+    run_id, base_sha = state["run_id"], updates["base_sha"]
+    result = factory_result(
+        store.steps.number(run_id),
+        "ok",
+        f"Checked out {state.get('repo') or 'the project'}",
+        references=reference("base", base_sha) + reference("issue", state.get("issue")),
+    )
+    store.steps.put(run_id, result)
     await store.update_run(run_id, base_sha=base_sha)
     await emit(
         run_id,

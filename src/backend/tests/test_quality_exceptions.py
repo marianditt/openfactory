@@ -14,7 +14,6 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from openfactory.automation.runner import GraphRunner
 from openfactory.connectors.repos import register_repo_provider
-from openfactory.gate_reports import list_rounds, read_output
 from openfactory.models import InterruptStatus, RunCreate, RunStatus
 from openfactory.quality import Finding, QualityOutcome, scan
 from openfactory.testing import (
@@ -143,10 +142,8 @@ async def _pending(stack, run_id: str):
 
 def _findings(stack, run_id: str) -> str:
     """What the latest quality round of a run reported."""
-    workspace = stack.settings.workspaces_dir / run_id
-    latest = list_rounds(workspace)[-1]
-    assert latest.gate == "quality"
-    return "".join(read_output(workspace, latest, step) for step in latest.steps)
+    latest = list(stack.store.steps.results(run_id, "quality").values())[-1]
+    return "\n".join(line for item in latest.problems for line in item.source)
 
 
 async def _gated(stack, gate, repo: str = ALPHA) -> tuple[str, int]:

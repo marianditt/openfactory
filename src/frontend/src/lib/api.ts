@@ -4,7 +4,6 @@ import type {
   AgentInfo,
   DiffResponse,
   FactoryReadiness,
-  GateRound,
   Interrupt,
   IssueInfo,
   ModelChoice,
@@ -16,6 +15,7 @@ import type {
   Run,
   RunEvent,
   RunWorkflow,
+  StepResult,
   SystemUpgrade,
   SystemVersion,
 } from "./types";
@@ -121,7 +121,7 @@ export const api = {
   resumeVerification: (id: string) =>
     request<Run>(`/runs/${id}/resume-verification`, { method: "POST" }),
   diff: (id: string) => request<DiffResponse>(`/runs/${id}/diff`),
-  reports: (id: string) => request<GateRound[]>(`/runs/${id}/reports`),
+  reports: (id: string) => request<Record<string, StepResult>>(`/runs/${id}/reports`),
   syncPullRequest: (id: string) =>
     request<Run>(`/runs/${id}/pull-request/sync`, { method: "POST" }),
   closePullRequest: (id: string) =>
@@ -134,8 +134,8 @@ export const api = {
     }),
 };
 
-export function reportUrl(id: string, round: string, name: string): string {
-  return `${BASE}/runs/${id}/reports/${round}/${encodeURIComponent(name)}`;
+export function reportUrl(id: string, step: string, name: string): string {
+  return `${BASE}/runs/${id}/reports/${step}/${encodeURIComponent(name)}`;
 }
 
 export function runEventUrl(id: string, after = 0): string {

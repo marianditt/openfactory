@@ -168,4 +168,4 @@ def test_defects_are_never_out_of_scope_and_features_never_grow() -> None:
 def test_the_orchestrator_reads_the_files_instead_of_asking_for_output() -> None:
     skill = " ".join(AGENT_SKILLS[AgentRole.ORCHESTRATOR].split())
     assert "never ask the human for output" in skill
-    assert "`orchestrator/gates/`" in skill
+    assert "`output_file` has the complete output" in skill

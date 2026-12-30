@@ -24,8 +24,20 @@ from pydantic import (
     model_validator,
 )
 
-from .gate_reports import LINE_LENGTH, to_lines
-from .models import AgentRole, TestCounts
+from .models import AgentRole, TestCounts, utcnow
+
+# Agents read files by lines and cannot page through a single endless one.
+LINE_LENGTH = 1500
+
+
+def to_lines(text: str) -> list[str]:
+    """The text as lines of a length that every agent can read."""
+    plain = text.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    return [
+        line[start : start + LINE_LENGTH]
+        for line in plain.split("\n")
+        for start in range(0, len(line) or 1, LINE_LENGTH)
+    ]
 
 
 def _as_lines(value: object) -> object:
@@ -449,6 +461,26 @@ def write_message(message: Message) -> str:
     return message.model_dump_json(by_alias=True, indent=2) + "\n"
 
 
+def human_task(text: str) -> Task:
+    """What the human wants, in their words: the first line is the goal."""
+    goal, *context = to_lines(text.strip())
+    return Task.model_validate(
+        {
+            "type": "task",
+            "step": 0,
+            "from": "human",
+            "time": utcnow(),
+            "to": None,
+            "goal": goal,
+            "context": "\n".join(context),
+            "requirements": [],
+            "interfaces": [],
+            "problems": [],
+            "answers": None,
+        }
+    )
+
+
 # ── messages as people read them ────────────────────────────────────────────
 
 
@@ -461,6 +493,11 @@ def as_text(message: Task | Question | Result) -> str:
     else:
         parts = [_joined(message.summary), *(remark_text(item) for item in _remarks(message))]
     return "\n\n".join(part for part in parts if part)
+
+
+def asked_text(question: Question) -> str:
+    """A question whose options the human sees as buttons."""
+    return f"{_joined(question.text)}\n\n{_joined(question.reason)}"
 
 
 def remarks_by_receiver(result: Result) -> dict[str, str]:

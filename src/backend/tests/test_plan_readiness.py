@@ -13,7 +13,13 @@ from openfactory.messages import as_text
 from openfactory.models import AgentRole, InterruptKind, RunStatus
 from openfactory.store import Store
 from openfactory.testing import FakeIssueTracker, FakePlannerAgent, FakePlanReviewerAgent
-from openfactory.testing.agents import approval, hand_in, plan_rejection, question_to_human
+from openfactory.testing.agents import (
+    answer_in,
+    approval,
+    hand_in,
+    plan_rejection,
+    question_to_human,
+)
 
 register_fakes()
 
@@ -105,7 +111,7 @@ class RecordingPlanner(FakePlannerAgent):
         self.feedback: list[object] = []
 
     async def send(self, *, request, emit):  # noqa: ARG002
-        self.answers.append(request.for_role(AgentRole.PLANNER).answer)
+        self.answers.append(answer_in(request))
         rejected = request.message_from(AgentRole.PLAN_REVIEWER)
         self.feedback.append(as_text(rejected) if rejected else None)
         call = self.calls[min(len(self.answers), len(self.calls)) - 1]
@@ -352,9 +358,7 @@ async def test_a_remark_with_keep_refining_is_the_feedback(settings, store, chec
     )
 
     assert again.kind is InterruptKind.PLAN_CONFIRM, "it asked for the feedback again"
-    assert planner.answers[-1] == (
-        "The human reviewed the proposed plan and said: Split the second step"
-    )
+    assert planner.answers[-1] == "Split the second step"
     # Filing without a remark does not repeat the one that was feedback.
     await _answer(store, runner, run.id, again, "File the issues")
     assert not any("## Remark" in issue["body"] for issue in FakeIssueTracker.filed)

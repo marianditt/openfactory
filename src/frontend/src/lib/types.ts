@@ -208,29 +208,27 @@ export interface TestCounts {
   skipped: number;
 }
 
-/** How one step of a gate round ended, and the files with what it said. */
-export interface GateStep {
+/** A command and how it ended; without an exit code it was stopped or never ran. */
+export interface Command {
   name: string;
   command: string;
-  passed: boolean;
   exit_code: number | null;
   seconds: number | null;
-  findings: number;
-  output: string;
-  lines: number;
-  // Known when the tests wrote their results; `results` is their file.
+  // Files beside the message: the complete output, and every test's result.
+  output_file: string | null;
+  results_file: string | null;
   tests: TestCounts | null;
-  results: string;
 }
 
-/** One round of the checks, quality, or tests gate. */
-export interface GateRound {
-  id: string;
-  gate: "checks" | "quality" | "tests";
-  passed: boolean;
-  unavailable: boolean;
-  finished_at: string;
-  steps: GateStep[];
+/** How a step of the factory ended. */
+export interface StepResult {
+  type: "result";
+  step: number;
+  time: string;
+  status: "ok" | "failed" | "unavailable" | "skipped";
+  summary: string[];
+  problems: { id: string }[];
+  commands: Command[];
 }
 
 /** One model of one AI account. */
