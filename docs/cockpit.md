@@ -166,8 +166,8 @@ Rules:
   and a **Run** entry for what belongs to no step. One entry is open at a time. The newest step opens by
   itself until the reader scrolls or opens a step; **Jump to current** follows the run again.
 - `steps/StepDetails` — the open step:
-  - **Input**: the files it was given, each with a link to the step it came from. A file that the activity
-    of a finished agent never names is marked "possibly not read".
+  - **Input**: the files it was given, each with a link to the step it came from. A file that
+    a finished agent never opened is marked "possibly not read".
   - **Activity**: one block per attempt, with a tool's result behind its call.
   - **Output**: its message and the files beside it, with links to the steps that received them.
   - **Memory**: what the step added to and removed from its agent's memory.

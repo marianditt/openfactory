@@ -33,24 +33,12 @@ OpenFactory's own repositories.
 Nothing is removed by force. A removal that Docker refuses is listed, with everything removed, in
 the diagnostics entry `backend.upgrade_cleanup`.
 
-## To the release where agents ask each other
-
-The tester and the implementer now ask the orchestrator instead of you. See
-[ADR 0045](adr/0045-delegates-ask-the-orchestrator.md).
-
-Every decision now takes a remark, also the pull request review, where it becomes a comment on
-GitHub. **Leave open** is gone: approve or reject the pull request, or let the run wait. See
-[ADR 0046](adr/0046-every-decision-takes-a-remark.md).
-
-**What you do**
-
-- Finish or cancel running work before you upgrade.
-
 ## To the release with one folder per step
 
-Every step of a run now leaves its result as files. See
-[ADR 0048](adr/0048-one-folder-per-step.md) and
-[ADR 0050](adr/0050-every-step-leaves-its-result.md).
+Every step of a run now leaves its messages, files, and activity in a folder of its own, and the run
+page shows them all. See [ADR 0048](adr/0048-one-folder-per-step.md),
+[ADR 0050](adr/0050-every-step-leaves-its-result.md), and
+[ADR 0052](adr/0052-activity-is-a-file-of-its-step.md).
 
 **What you do**
 
@@ -66,6 +54,12 @@ Every step of a run now leaves its result as files. See
 - Runs from earlier releases show "Not recorded".
 - The event stream has no agent output and no check output any more. It is the
   [activity](messages.md#activity-what-happened-while-a-step-ran) of a step.
+- The tester and the implementer ask the orchestrator instead of you. See
+  [ADR 0045](adr/0045-delegates-ask-the-orchestrator.md).
+- Every decision takes a remark, also the pull request review, where it becomes a comment on GitHub.
+  **Leave open** is gone: approve or reject the pull request, or let the run wait. See
+  [ADR 0046](adr/0046-every-decision-takes-a-remark.md).
+- An `@` with an agent's name in your words, such as `@tester`, makes sure that this agent gets them.
 
 ## To the release that knows languages
 

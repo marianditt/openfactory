@@ -101,6 +101,7 @@ time, this is simple and adequate.
   filesystem tool enforces.
 - `checks` — the static-checks gate: spec resolution, per-repo discovery, and
   the containerized gate runner. Plan runs skip it entirely.
+- `lint_output` — reads the findings from what a failed static check printed.
 - `quality` / `quality_scan` — the factory's quality gate (ADR 0039): the scanner that runs Lizard
   and jscpd in the `openfactory-quality` image without network, and the gate that stages one
   copy per role view (tests and source apart) and reports the findings.
