@@ -212,9 +212,7 @@ class Accounts:
             write_config(config, harness, _READ_ONLY)
             result = await self.run(
                 harness,
-                harness.command(
-                    model=choice.model, session=str(uuid.uuid4()), resume=False, prompt="Say OK."
-                ),
+                harness.command(model=choice.model, session="", prompt="Say OK."),
                 volumes=[(f"{self.settings.host_path_for(config)}", f"{FACTORY}:ro")],
                 on_line=on_line,
             )

@@ -87,6 +87,8 @@ class Event:
     # The login is missing, expired, or revoked.
     signed_out: bool = False
     usage: tuple[Usage, ...] = ()
+    # The conversation this line belongs to.
+    session: str = ""
 
 
 @dataclass(frozen=True)
@@ -125,8 +127,12 @@ class Harness(Protocol):
     def files(self, access: Access) -> dict[str, str]:
         """The configuration files of one round, by name below FACTORY."""
 
-    def command(self, *, model: str, session: str, resume: bool, prompt: str) -> list[str]:
-        """Run one round. ``session`` is a UUID; ``resume`` continues it."""
+    def command(self, *, model: str, session: str, prompt: str) -> list[str]:
+        """Run one round in a conversation, or in a new one when ``session`` is empty.
+
+        The program names a new conversation itself, and its output says how:
+        OpenCode's gateway refuses its free models to a name it did not make.
+        """
 
     def forget_command(self, session: str) -> list[str] | None:
         """Delete one conversation stored together with the login."""

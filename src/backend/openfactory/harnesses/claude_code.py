@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, ClassVar
 
@@ -126,10 +127,10 @@ class ClaudeCode:
             TOOLS: json.dumps({"mcpServers": servers}),
         }
 
-    def command(self, *, model: str, session: str, resume: bool, prompt: str) -> list[str]:
+    def command(self, *, model: str, session: str, prompt: str) -> list[str]:
         return [
             "claude", "-p", prompt,
-            "--resume" if resume else "--session-id", session,
+            *(["--resume", session] if session else []),
             "--model", model,
             "--output-format", "stream-json", "--verbose",
             # Only the factory's settings and tools count, never a repository's.
@@ -146,6 +147,9 @@ class ClaudeCode:
 
     def read(self, line: str) -> Event:
         payload = json_object(line)
+        return replace(self._event(payload), session=str(payload.get("session_id") or ""))
+
+    def _event(self, payload: dict) -> Event:
         kind = payload.get("type")
         if kind == "rate_limit_event":
             return self._allowance(payload.get("rate_limit_info") or {})

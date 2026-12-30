@@ -13,7 +13,6 @@ import asyncio
 import json
 import logging
 import re
-import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -208,7 +207,7 @@ class SandboxedAgent:
 
         role = str(self.agent)
         round_no = dossier.prepare_round(
-            request.workspace, role, request, newcomer=not session.started
+            request.workspace, role, request, newcomer=not session.id
         )
         # The container mounts the role's materialized view, never the
         # workspace: what the view hides does not exist for the agent.
@@ -216,26 +215,21 @@ class SandboxedAgent:
         view = project(request.workspace, layout, self.agent, directory / "view")
         dossier.publish_round(request.workspace, role, view.view)
         volumes = self._configure(harness, layout, request.run_id)
-        await self._announce(emit, choice, round_no, session.started)
+        await self._announce(emit, choice, round_no, bool(session.id))
 
         reading = Reading()
         command = harness.command(
             model=choice.model,
             session=session.id,
-            resume=session.started,
             prompt=dossier.frame_prompt(role, round_no),
         )
-        # Recorded before the start: a harness refuses to create a conversation
-        # twice, and continues one it has barely begun.
-        session.started = True
-        self.sessions.save(request.run_id, self.agent, session)
         try:
             outcome = await self.accounts.sandbox.run(
                 view.view,
                 command,
                 run_id=request.run_id,
                 image=image,
-                on_line=self._line_handler(choice, reading, emit),
+                on_line=self._line_handler(request.run_id, session, reading, emit),
                 labels={"openfactory.role": "agent", "openfactory.agent": role},
                 volumes=volumes,
                 extra_env=await self.accounts.environment(harness),
@@ -258,9 +252,7 @@ class SandboxedAgent:
             if session.continues(choice, login):
                 return session
             await self.sessions.forget(self.accounts, run_id, self.agent, session)
-        return Session(
-            id=str(uuid.uuid4()), account=choice.account, model=choice.model, login=login
-        )
+        return Session(account=choice.account, model=choice.model, login=login)
 
     def _configure(
         self, harness: Harness, layout: Layout, run_id: str
@@ -313,16 +305,20 @@ class SandboxedAgent:
         )
 
     def _line_handler(
-        self, choice: ModelChoice, reading: Reading, emit: EmitFn
+        self, run_id: str, session: Session, reading: Reading, emit: EmitFn
     ) -> Callable[[str], Awaitable[None]]:
         """What happens to each line of the harness's output."""
-        harness = HARNESSES[choice.account]
+        harness = HARNESSES[session.account]
 
         async def on_line(line: str) -> None:
             event = harness.read(line)
             gather(reading, event)
+            if event.session and event.session != session.id:
+                # Saved at once, so that an interrupted round can be continued.
+                session.id = event.session
+                self.sessions.save(run_id, self.agent, session)
             if event.usage:
-                await self._record_usage(choice.account, event.usage)
+                await self._record_usage(session.account, event.usage)
             await _log_event(emit, event)
 
         return on_line

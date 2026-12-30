@@ -42,11 +42,11 @@ logger = logging.getLogger(__name__)
 class Session:
     """One conversation: an agent, on one model, under one sign-in."""
 
-    id: str
     account: str
     model: str
     login: str
-    started: bool = False
+    # What the program calls it; empty until its first output says so.
+    id: str = ""
 
     def continues(self, choice: ModelChoice, login: str) -> bool:
         return (self.account, self.model, self.login) == (choice.account, choice.model, login)
@@ -87,6 +87,7 @@ class Sessions:
 
     async def forget(self, accounts: Accounts, run_id: str, agent: str, session: Session) -> None:
         """Delete one conversation, wherever its harness keeps it."""
+        (self.agent_dir(run_id, agent) / "session.json").unlink(missing_ok=True)
         shutil.rmtree(self.agent_dir(run_id, agent) / "conversation", ignore_errors=True)
         command = HARNESSES[session.account].forget_command(session.id)
         logins = await accounts.store.get_logins()

@@ -116,14 +116,14 @@ def test_the_account_storage_and_hidden_files_are_denied(harness: Harness) -> No
 
 
 def test_a_round_starts_and_continues_one_conversation(harness: Harness) -> None:
-    session = "0b0e3c1e-7a64-4c55-9d0c-2f8f7a1f5a10"
-    arguments = {"model": "m", "session": session, "prompt": "go"}
-    first = harness.command(resume=False, **arguments)
-    again = harness.command(resume=True, **arguments)
-    marker = next(item for item in first if session in item or item.startswith("ses_"))
-    assert marker in again
-    assert "m" in first
-    assert "go" in first
+    """The program names it, because one gateway refuses names that others made."""
+    first = harness.command(model="m", session="", prompt="go")
+    assert not [item for item in first if "session" in item or item == "--resume"]
+    assert {"m", "go"} <= set(first)
+    key = {"opencode": "sessionID", "claude-code": "session_id"}[harness.name]
+    named = harness.read(json.dumps({**json.loads(ANSWERS[harness.name]), key: "ses_1"})).session
+    again = harness.command(model="m", session=named, prompt="go")
+    assert [item for item in again if item not in first][-1] == "ses_1"
 
 
 def test_every_program_only_reaches_its_own_hosts(harness: Harness) -> None:
@@ -134,7 +134,7 @@ def test_every_program_only_reaches_its_own_hosts(harness: Harness) -> None:
 def test_no_program_updates_itself_or_reads_the_repositorys_settings(harness: Harness) -> None:
     assert harness.repo_files <= REPO_FILES
     everything = json.dumps([harness.environment, harness.files(WRITER)])
-    everything += " ".join(harness.command(model="m", session="s", resume=False, prompt="p"))
+    everything += " ".join(harness.command(model="m", session="s", prompt="p"))
     assert {
         "opencode": '"OPENCODE_CONFIG_PROJECT_DISABLE": "1"',
         "claude-code": "--strict-mcp-config",
@@ -144,7 +144,7 @@ def test_no_program_updates_itself_or_reads_the_repositorys_settings(harness: Ha
 
 def test_claude_never_asks_and_loads_no_other_settings() -> None:
     harness = HARNESSES["claude-code"]
-    command = harness.command(model="opus", session="s", resume=False, prompt="p")
+    command = harness.command(model="opus", session="s", prompt="p")
     assert command[command.index("--setting-sources") + 1] == ""
     assert command[command.index("--tools") + 1] == "Read,Edit,Write,Glob,Grep"
     settings = json.loads(harness.files(READER)["settings.json"])

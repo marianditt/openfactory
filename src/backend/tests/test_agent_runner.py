@@ -57,6 +57,13 @@ def limited(choice: ModelChoice, seconds: float | None = 3600) -> tuple[int, lis
     return 1, [*lines, json.dumps({**failed, "message": {"content": []}})]
 
 
+def _in_conversation(line: str, command: list[str], number: int) -> str:
+    """Every line names its conversation: the continued one, or a new one."""
+    key, flag = ("session_id", "--resume") if command[0] == "claude" else ("sessionID", "--session")
+    named = command[command.index(flag) + 1] if flag in command else f"conversation-{number}"
+    return json.dumps({**json.loads(line), key: named})
+
+
 class ScriptedSandbox:
     """Plays one scripted program run after another, and records them."""
 
@@ -80,6 +87,7 @@ class ScriptedSandbox:
         if callable(step):
             step = step(workspace)
         returncode, lines = step
+        lines = [_in_conversation(line, command, len(self.rounds)) for line in lines]
         for line in lines:
             await on_line(line)
         return SandboxResult(returncode, "\n".join(lines), "", lines)
@@ -148,11 +156,11 @@ def model_of(call: dict) -> str:
     return call["command"][call["command"].index("--model") + 1]
 
 
-def session_of(call: dict) -> str:
+def session_of(call: dict) -> str | None:
+    """The conversation a round continues; None when it starts one."""
+    command = call["command"]
     flags = ("--session", "--session-id", "--resume")
-    return next(
-        call["command"][i + 1] for i, item in enumerate(call["command"]) if item in flags
-    )
+    return next((command[i + 1] for i, item in enumerate(command) if item in flags), None)
 
 
 # ── the view ────────────────────────────────────────────────────────────────
@@ -254,12 +262,22 @@ async def test_a_broken_layout_stops_a_writer_but_not_the_orchestrator(factory: 
 
 @pytest.mark.parametrize("choice", [GO, OPUS], ids=["opencode", "claude-code"])
 async def test_rounds_continue_one_conversation(factory: Fixture, choice: ModelChoice) -> None:
-    await factory.start(choice, script=[answer(choice), answer(choice)])
+    await factory.start(choice, script=[answer(choice)] * 3)
     await factory.send()
     await factory.send(answer="Yes")
-    first, second = factory.sandbox.rounds
-    assert session_of(first) == session_of(second)
+    await factory.send()
+    assert [session_of(call) for call in factory.sandbox.rounds] == [
+        None, "conversation-1", "conversation-1",
+    ]  # fmt: skip
     assert "You are taking over" not in factory.inbox(2)
+
+
+async def test_a_round_without_any_output_leaves_no_conversation(factory: Fixture) -> None:
+    await factory.start(GO, script=[(1, []), answer(GO)])
+    await factory.send()
+    await factory.send()
+    assert session_of(factory.sandbox.rounds[1]) is None
+    assert "You are taking over" in factory.inbox(2)
 
 
 async def test_a_new_sign_in_starts_a_new_conversation(factory: Fixture) -> None:
@@ -268,19 +286,16 @@ async def test_a_new_sign_in_starts_a_new_conversation(factory: Fixture) -> None
     await factory.send()
     await factory.store.set_login("claude-code", "another-login")
     await factory.send()
-    first, second = factory.sandbox.rounds
-    assert session_of(first) != session_of(second)
-    assert "--session-id" in second["command"]
+    assert session_of(factory.sandbox.rounds[1]) is None
     assert "You are taking over" in factory.inbox(2)
 
 
 async def test_closing_a_run_deletes_its_conversations(factory: Fixture) -> None:
     await factory.start(GO, script=[answer(GO)])
     await factory.send()
-    session = session_of(factory.sandbox.rounds[0])
     await factory.agent.close_run("run_1")
     assert factory.sandbox.calls[-1]["command"][:3] == ["opencode", "session", "delete"]
-    assert session in factory.sandbox.calls[-1]["command"]
+    assert "conversation-1" in factory.sandbox.calls[-1]["command"]
     assert not Sessions(factory.settings).run_dir("run_1").exists()
     await factory.agent.close_run("run_1")  # closing twice is harmless
 
@@ -314,7 +329,7 @@ async def test_a_used_up_model_hands_the_round_to_the_next(factory: Fixture) -> 
 
     assert result.status == "done"
     assert [model_of(call) for call in factory.sandbox.rounds] == [FREE.model, GO.model, "opus"]
-    assert len({session_of(call) for call in factory.sandbox.rounds}) == 3
+    assert [session_of(call) for call in factory.sandbox.rounds] == [None] * 3
     last = factory.sandbox.rounds[-1]
     assert last["seen"]["src/demo/app.py"] == "x = half"
     assert "- `src/demo/app.py`" in factory.inbox(3)

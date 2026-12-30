@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, ClassVar
 
@@ -33,10 +34,6 @@ FREE_MODEL_NOTE = (
 _TOO_MANY_REQUESTS = 429
 _OVERLOADED = 529
 _UNAUTHORIZED = 401
-
-
-def _session(session: str) -> str:
-    return f"ses_{session.replace('-', '')[:26]}"
 
 
 def _part_event(kind: object, part: dict) -> Event | None:
@@ -128,24 +125,20 @@ class OpenCode:
             config["mcp"] = {"servers": {"factory": {"type": "local", "command": command}}}
         return {CONFIG: json.dumps(config, indent=2)}
 
-    def command(
-        self,
-        *,
-        model: str,
-        session: str,
-        resume: bool,  # noqa: ARG002 - one flag creates or continues a session
-        prompt: str,
-    ) -> list[str]:
+    def command(self, *, model: str, session: str, prompt: str) -> list[str]:
         return [
             "opencode", "run", "--standalone", "--archived", "--auto", "--format", "json",
-            "--session", _session(session), "--model", model, prompt,
+            *(["--session", session] if session else []), "--model", model, prompt,
         ]  # fmt: skip
 
     def forget_command(self, session: str) -> list[str] | None:
-        return ["opencode", "session", "delete", "--standalone", _session(session)]
+        return ["opencode", "session", "delete", "--standalone", session]
 
     def read(self, line: str) -> Event:
         payload = json_object(line)
+        return replace(self._event(payload), session=str(payload.get("sessionID") or ""))
+
+    def _event(self, payload: dict) -> Event:
         part = payload.get("part")
         if isinstance(part, dict):
             event = _part_event(payload.get("type"), part)
