@@ -128,7 +128,7 @@ The cockpit is the single place to set up and work with OpenFactory:
 - **Runs** — submit work and follow its progress. The composer picks the workflow:
   **Implement** (code the change, tested before you review it) or **Plan** (interview
   the idea, file one issue per planned step).
-- **Run detail** — see live activity, changes, and the resulting pull request; for a plan
+- **Run detail** — see every step live with its files, the changes, and the resulting pull request; for a plan
   run, the issues the planner filed with links back to your tracker; cancel
   the run from here if it goes off the rails, even mid-phase.
 - **Inbox** — answer questions and review decisions that are waiting on you.

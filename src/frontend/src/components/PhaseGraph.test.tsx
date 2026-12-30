@@ -236,7 +236,7 @@ describe("PhaseGraph", () => {
     // the rejection goes back to the orchestrator, which decides the next
     // delegate: the routing round is the run's focus.
     expect(screen.getByRole("button", { name: /^Orchestrator — running/ })).toBeTruthy();
-    expect(screen.getByText("running — round 4 · Routing the round")).toBeTruthy();
+    expect(screen.getByText("running — visit 4 · Routing the round")).toBeTruthy();
     // the verdict is spent, its card holds the rejection
     fireEvent.click(screen.getByRole("button", { name: /^Implementation reviewer — done/ }));
     expect(screen.getByText("Agent review → Rejected — routing the round")).toBeTruthy();
@@ -400,10 +400,10 @@ describe("PhaseGraph", () => {
 
     // the fix round is the run's focus, at round 2
     expect(screen.getByRole("button", { name: /^Implementer — running/ })).toBeTruthy();
-    expect(screen.getByText("running — round 2 · Implementing fixes")).toBeTruthy();
-    expect(screen.getByText("Round 1")).toBeTruthy();
+    expect(screen.getByText("running — visit 2 · Implementing fixes")).toBeTruthy();
+    expect(screen.getByText("Visit 1")).toBeTruthy();
     expect(screen.getByText("Implementing → Implementation ready")).toBeTruthy();
-    expect(screen.getByText("Round 2")).toBeTruthy();
+    expect(screen.getByText("Visit 2")).toBeTruthy();
     expect(screen.getByText("Implementing fixes")).toBeTruthy();
     // the gate that sent the run back stays at its failure
     expect(screen.getByRole("button", { name: /^Checks — failed/ })).toBeTruthy();

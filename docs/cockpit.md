@@ -18,7 +18,7 @@ Pages, reachable from a persistent navigation shell:
 | AI accounts | `/settings/accounts` | Connect accounts and see how much of each limit is used. |
 | Repository | `/settings/repository` | Connect the repository and define its checks. |
 | Agents | `/settings/agents` | Quality level, and the models of each agent under Customize. |
-| Run detail | `/runs/:id` | One run: status, phases, live stream, changes, attention. |
+| Run detail | `/runs/:id` | One run: status, phases, steps with their files, changes, attention. |
 
 - **Mobile (< lg)** — a fixed bottom tab bar with Runs / Inbox / Settings.
 - **Desktop (>= lg)** — a left rail with the same destinations; the page content
@@ -71,8 +71,8 @@ task · issue · branch · sha
 [ filed issues card ]                   ← plan runs: #number, title, plan-label chip, Open link
 [ attention card + answer form ]        ← only while pending, else omitted
 phase timeline (implement: prepare → orchestrator ⇄ {tester, implementer} → commit → rebase → checks → tests → implementation_reviewer → publish → pr_review → merge → done; plan: prepare → interview → clarify → confirm → file → done)
-[ Stream | Changes ]                    ← segmented tabs
-  stream: live SSE event log (filterable)
+[ Steps | Changes ]                     ← segmented tabs
+  steps: one entry per step, live; the open one shows its input, activity, output, and memory
   changes: unified diff with per-file stats
 ```
 
@@ -95,7 +95,7 @@ buttons. The card's **Sync** button refreshes PR state from GitHub without resum
 the run, and its **Reject** button closes the PR without merging — through the pending
 review when there is one, or directly when the run already ended with the PR still open.
 
-The stream and diff live in a bounded, internally scrolling region so the page keeps
+The steps and the diff live in a bounded, internally scrolling region so the page keeps
 its place on mobile.
 
 ## Design language
@@ -157,16 +157,22 @@ Rules:
   change until the reader scrolls manually (wheel, touch, or a navigation key);
   from then on a compact sticky bar shows the current phase with
   `Jump to current`, which hands control back to the run.
-- `ReportsPage` — behind the run page's one **Reports** button: every round of the checks,
-  quality, and tests, newest first, each step with its result and a download of its output.
 - `PullRequestCard` — PR number/state/branch/merged sha, an external link, a destructive
   reject action (close without merging), and a state sync action. Implement runs only.
 - `IssuesCard` — the issues a plan run filed: tracker number, title, the plan's
   label chip in the header, and an
   external link per issue. Plan runs only.
-- `LogStream` — SSE-backed, filterable, auto-scrolls only when pinned to the bottom.
-  Shows one entry per phase, check, stretch of agent activity, or message, with technical
-  details collapsed, and jumps between phases, decisions, errors, and the latest entry.
+- `steps/StepTimeline` — every step in order with its number, state, and duration, your task as step 0,
+  and a **Run** entry for what belongs to no step. One entry is open at a time. The newest step opens by
+  itself until the reader scrolls or opens a step; **Jump to current** follows the run again.
+- `steps/StepDetails` — the open step:
+  - **Input**: the files it was given, each with a link to the step it came from. A file that the activity
+    of a finished agent never names is marked "possibly not read".
+  - **Activity**: one block per attempt, with a tool's result behind its call.
+  - **Output**: its message and the files beside it, with links to the steps that received them.
+  - **Memory**: what the step added to and removed from its agent's memory.
+- `steps/StepFiles` — one display per file type: a message as labelled fields, JUnit as failed tests, a
+  diff, and Markdown. Everything else, also an invalid file, is plain text.
 - `InterruptPanel` — typed interrupt cards: choice buttons for decisions (styled from the
   payload's `destructive` list), a free-text answer for the question kinds — a
   role-tagged `clarify` names its asker ("Answer the orchestrator…"), and a plan interview's
@@ -188,6 +194,10 @@ Rules:
 replays stored events, then streams live ones. Reconnects use the browser's
 `Last-Event-ID`; the hook also dedupes by event id. Relevant events invalidate the run,
 inbox, and diff queries so the UI converges even if a stream is interrupted.
+
+A step's files are never part of the stream, which only says that a step has something new. The page then
+asks for the steps, or for the activity after the last entry it has, so a reconnect neither loses nor
+repeats anything.
 
 ## Stack
 

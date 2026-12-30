@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import asdict
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, status
@@ -12,6 +13,7 @@ from starlette.requests import HTTPConnection
 
 from .. import __version__, terminal
 from ..accounts import AccountError, Accounts
+from ..activity import Activity
 from ..agents.base import AgentRole
 from ..agents.skills import AGENT_DESCRIPTIONS, AGENT_SKILLS
 from ..automation.graph import PR_REVIEW_CHOICES, PR_REVIEW_REJECT
@@ -20,9 +22,8 @@ from ..config import settings_for
 from ..connectors.github import issue_number
 from ..connectors.repos import GitError, get_repo_provider
 from ..diagnostics import record
-from ..factory_results import GATES
+from ..events import StepChanged
 from ..harnesses import HARNESSES
-from ..messages import Result
 from ..models import (
     GATE_CHOICES,
     GATE_CONTINUE,
@@ -62,7 +63,7 @@ from ..setup import (
     disconnect_repository,
     factory_readiness,
 )
-from ..steps import with_named_files
+from ..steps import RecordedStep, StepFolders
 from ..system import UpgradeError, start_upgrade, version_status
 
 
@@ -498,9 +499,12 @@ async def list_events(run_id: str, request: Request, after_id: int = 0) -> list[
     return await _state(request).store.list_events(run_id, after_id=after_id)
 
 
-def _sse(event: Event) -> str:
-    data = json.dumps(event.model_dump(mode="json"))
-    return f"id: {event.id}\nevent: {event.type}\ndata: {data}\n\n"
+def _sse(news: Event | StepChanged) -> str:
+    """One entry of the stream; only an event can be asked for again by its id."""
+    if isinstance(news, StepChanged):
+        return f"event: step\ndata: {json.dumps(asdict(news))}\n\n"
+    data = json.dumps(news.model_dump(mode="json"))
+    return f"id: {news.id}\nevent: {news.type}\ndata: {data}\n\n"
 
 
 @router.get("/runs/{run_id}/events")
@@ -526,14 +530,17 @@ async def stream_events(run_id: str, request: Request) -> StreamingResponse:
                 if await request.is_disconnected():
                     break
                 try:
-                    event = await asyncio.wait_for(queue.get(), timeout=15)
+                    news = await asyncio.wait_for(queue.get(), timeout=15)
                 except TimeoutError:
                     yield ": heartbeat\n\n"
                     continue
-                if event.id <= last:
-                    continue
-                last = event.id
-                yield _sse(event)
+                if news is None:
+                    break
+                if isinstance(news, Event):
+                    if news.id <= last:
+                        continue
+                    last = news.id
+                yield _sse(news)
 
     return StreamingResponse(
         generate(),
@@ -703,32 +710,36 @@ async def get_diff(run_id: str, request: Request) -> DiffResponse:
     return DiffResponse(diff=diff, files=[change.path for change in changes])
 
 
-async def _gate_results(run_id: str, request: Request) -> dict[str, Result]:
-    """The result of every gate step of the run by its file, oldest first."""
+async def _steps_of(run_id: str, request: Request) -> StepFolders:
     store = _state(request).store
     if await store.get_run(run_id) is None:
         raise HTTPException(status_code=404, detail="run not found")
-    return store.steps.results(run_id, *GATES)
+    return store.steps
 
 
-@router.get("/runs/{run_id}/reports", response_model=dict[str, Result])
-async def get_reports(run_id: str, request: Request) -> dict[str, Result]:
-    """What every checks, quality, and tests step of the run found, by its file."""
-    return await _gate_results(run_id, request)
+@router.get("/runs/{run_id}/steps", response_model=list[RecordedStep])
+async def list_steps(run_id: str, request: Request) -> list[RecordedStep]:
+    """The steps of the run in order; none when it was not recorded in steps."""
+    return (await _steps_of(run_id, request)).every(run_id)
 
 
-@router.get("/runs/{run_id}/reports/{step}/{name}", response_class=PlainTextResponse)
-async def get_report_file(
-    run_id: str, step: str, name: str, request: Request
-) -> PlainTextResponse:
-    """The result of a gate step, or one of the files it names."""
-    results = await _gate_results(run_id, request)
-    file = f"{step}/out/{name}"
-    if file not in with_named_files(results):
-        raise HTTPException(status_code=404, detail="report not found")
+@router.get("/runs/{run_id}/steps/{number}/activity", response_model=list[Activity])
+async def list_activity(
+    run_id: str, number: int, request: Request, after: Annotated[int, Query(ge=0)] = 0
+) -> list[Activity]:
+    """What happened in one step, without the first `after` entries."""
+    return (await _steps_of(run_id, request)).activity(run_id, number, after)
+
+
+@router.get("/runs/{run_id}/files/{file:path}", response_class=PlainTextResponse)
+async def get_step_file(run_id: str, file: str, request: Request) -> PlainTextResponse:
+    """A file that a step wrote, by its place, such as `0003-orchestrator/out/task.json`."""
+    steps = await _steps_of(run_id, request)
+    if not any(file in step.files for step in steps.every(run_id)):
+        raise HTTPException(status_code=404, detail="file not found")
+    # Never a page of its own: agents and checks write these files.
     return PlainTextResponse(
-        _state(request).store.steps.text(run_id, file),
-        headers={"Content-Disposition": f'attachment; filename="{step}-{name}"'},
+        steps.text(run_id, file), headers={"X-Content-Type-Options": "nosniff"}
     )
 
 

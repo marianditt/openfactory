@@ -5,7 +5,6 @@ import {
   ArrowLeft,
   CheckCircle2,
   ClipboardCopy,
-  FileText,
   GitBranch,
   GitCompareArrows,
   Hash,
@@ -22,7 +21,6 @@ import {
   useCancel,
   useCanResumeVerification,
   useDiff,
-  useReports,
   useResumeVerification,
   useRetry,
   useRun,
@@ -33,7 +31,7 @@ import { relativeTime, shortId, shortSha } from "../lib/format";
 import { cn } from "../lib/cn";
 import type { Run, RunEvent } from "../lib/types";
 import { PhaseGraph } from "../components/PhaseGraph";
-import { LogStream } from "../components/LogStream";
+import { StepTimeline } from "../components/steps/StepTimeline";
 import { DiffPanel } from "../components/DiffPanel";
 import { InterruptPanel } from "../components/InterruptPanel";
 import { IssuesCard } from "../components/IssuesCard";
@@ -42,7 +40,7 @@ import { StatusBadge } from "../components/StatusBadge";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 
-type Tab = "stream" | "changes";
+type Tab = "steps" | "changes";
 type Connection = ReturnType<typeof useRunEvents>["connection"];
 
 function CopyIdButton({ runId }: { runId: string }) {
@@ -275,19 +273,14 @@ function ConnectionStatus({ connection }: { connection: Connection }) {
 }
 
 function PipelineCard({
-  runId,
   run,
   events,
   connection,
 }: {
-  runId: string;
   run: Run | undefined;
   events: RunEvent[];
   connection: Connection;
 }) {
-  const finishedGates = events.filter((event) => event.data.report).length;
-  const reports = useReports(runId, finishedGates);
-
   return (
     <div className="surface shrink-0 px-3 py-3">
       <div className="mb-2 flex items-center gap-2 px-1">
@@ -297,15 +290,6 @@ function PipelineCard({
         <ConnectionStatus connection={connection} />
       </div>
       <PhaseGraph events={events} run={run} />
-      {Object.keys(reports.data ?? {}).length > 0 && (
-        <Link
-          to={`/runs/${runId}/reports`}
-          className="mt-2 flex w-fit items-center gap-1.5 rounded-lg border border-midnight-700/60 px-3 py-2 text-xs font-medium text-ink-muted transition hover:text-ink"
-        >
-          <FileText className="h-3.5 w-3.5" />
-          Reports
-        </Link>
-      )}
     </div>
   );
 }
@@ -344,9 +328,9 @@ function TabBar({
 }) {
   return (
     <div className="flex items-center gap-1 rounded-xl border border-midnight-700/60 bg-midnight-950/50 p-1">
-      <TabButton selected={tab === "stream"} onSelect={() => onSelect("stream")}>
+      <TabButton selected={tab === "steps"} onSelect={() => onSelect("steps")}>
         <ListTree className="h-3.5 w-3.5" />
-        Stream
+        Steps
       </TabButton>
       <TabButton selected={tab === "changes"} onSelect={() => onSelect("changes")}>
         <GitCompareArrows className="h-3.5 w-3.5" />
@@ -396,8 +380,8 @@ function RunView({ runId }: { runId: string }) {
   const runQuery = useRun(runId);
   const interrupts = useRunInterrupts(runId);
   const diff = useDiff(runId);
-  const { events, connection } = useRunEvents(runId);
-  const [tab, setTab] = useState<Tab>("stream");
+  const { events, connection, activitySignal } = useRunEvents(runId);
+  const [tab, setTab] = useState<Tab>("steps");
 
   const run = runQuery.data;
   const pending = (interrupts.data ?? []).filter((item) => item.status === "pending");
@@ -422,13 +406,13 @@ function RunView({ runId }: { runId: string }) {
         </div>
       )}
 
-      <PipelineCard runId={runId} run={run} events={events} connection={connection} />
+      <PipelineCard run={run} events={events} connection={connection} />
 
       <TabBar tab={tab} onSelect={setTab} changedFiles={diff.data?.files.length ?? 0} />
 
-      <div className="flex h-[58vh] min-h-[340px] flex-col">
-        {tab === "stream" ? (
-          <LogStream events={events} connection={connection} />
+      <div className="flex h-[75vh] min-h-[340px] flex-col">
+        {tab === "steps" ? (
+          <StepTimeline runId={runId} run={run} events={events} signal={activitySignal} />
         ) : (
           <DiffPanel diff={diff.data} run={run} loading={diff.isLoading} />
         )}

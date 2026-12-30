@@ -53,7 +53,7 @@ tomorrow, and the graph must not care which.
 - **Tracker-native labels are best-effort.** The goal title is a grouping key, not a valid
   GitHub label by construction: names over 50 characters are derived into a readable prefix
   plus a short stable hash, and a label that still cannot be created never blocks filing —
-  the issue lands without it and an `issue.label_warning` event says why.
+  the issue lands without it and the step's activity says why.
 
 ## Consequences
 

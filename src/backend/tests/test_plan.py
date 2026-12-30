@@ -177,11 +177,10 @@ async def test_plan_run_reports_label_warning_without_failing(settings: Settings
         finished = await status_of(store, run.id, RunStatus.SUCCEEDED)
         assert len(finished.issue_links) == 2
 
-        events = await store.list_events(run.id)
-        warnings = [event for event in events if event.type == "issue.label_warning"]
-        assert len(warnings) == 1
-        assert "injected label warning" in (warnings[0].message or "")
-        assert warnings[0].data["warning"]
+        (filing,) = [step for step in store.steps.every(run.id) if step.phase == "file"]
+        noted = store.steps.activity(run.id, filing.number)
+        (warning,) = [entry.text for entry in noted if entry.kind == "error"]
+        assert "injected label warning" in warning
 
 
 async def test_plan_run_revision_loop_closes_only_on_confirmation(

@@ -2,7 +2,7 @@ import { vi } from "vitest";
 
 export type Entry = Record<string, unknown> & { id: string };
 
-export type Call = { method: string; path: string; repo: string | null; body: unknown };
+export type Call = { method: string; path: string; search: string; repo: string | null; body: unknown };
 
 const EXCEPTIONS = "/api/quality-exceptions";
 
@@ -19,6 +19,7 @@ function stubFetch(answer: (call: Call) => unknown): Call[] {
     const call = {
       method: (init?.method ?? "GET").toUpperCase(),
       path: url.pathname,
+      search: url.search,
       repo: url.searchParams.get("repo"),
       body: typeof text === "string" && text ? (JSON.parse(text) as unknown) : null,
     };
@@ -60,12 +61,14 @@ class SilentStream {
   close(): void {}
 }
 
-/** The API behind one run's page; every other collection is empty. */
-export function stubRun(run: { id: string }): Call[] {
+/** The API behind one run's page; `answer` may serve more, and every other collection is empty. */
+export function stubRun(run: { id: string }, answer: (path: string) => unknown = () => undefined): Call[] {
   vi.stubGlobal("EventSource", SilentStream);
   Element.prototype.scrollIntoView = vi.fn();
   Element.prototype.scrollTo = vi.fn();
-  return stubFetch(({ method, path }) => {
+  return stubFetch(({ method, path, search }) => {
+    const answered = answer(path + search);
+    if (answered !== undefined) return answered;
     if (path === `/api/runs/${run.id}`) return run;
     // Cancel, retry and resume all answer with a run.
     if (method === "POST" && /\/(cancel|retry|resume-verification)$/.test(path)) return run;

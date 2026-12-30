@@ -56,12 +56,16 @@ Every step of a run now leaves its result as files. See
 
 - Finish or cancel running work before you upgrade. A run that an earlier release cancelled can be
   retried, but its verification cannot be resumed.
-- If a script of yours reads `GET /api/runs/{run_id}/reports`, adapt it to the
-  [new response](api.md).
+- If a script of yours reads `GET /api/runs/{run_id}/reports`, use
+  [`GET /api/runs/{run_id}/steps`](api.md#get-apirunsrun_idsteps) and `GET /api/runs/{run_id}/files/{file}`
+  instead.
 
 **What changes**
 
-- Runs from earlier releases show no reports.
+- The run page shows the steps of a run with all their files. The log and the **Reports** page are gone.
+- Runs from earlier releases show "Not recorded".
+- The event stream has no agent output and no check output any more. It is the
+  [activity](messages.md#activity-what-happened-while-a-step-ran) of a step.
 
 ## To the release that knows languages
 

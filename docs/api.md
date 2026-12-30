@@ -266,6 +266,10 @@ data: <json>
 - Replays stored events first (respecting `Last-Event-ID`), then streams live events.
 - Sends a comment heartbeat periodically.
 - Client reconnects automatically and resends `Last-Event-ID`.
+- Sends `event: step` without an id when a step has something new in its files:
+  `{"step": 9, "activity": true}`, or `false` when more than its activity changed. It is not stored. After
+  a reconnect, ask for the steps and for the activity after the last entry you have.
+- Ends the stream of a client that is 1000 entries behind. It reconnects like after any interruption.
 
 ### `GET /api/runs/{run_id}/events.json`
 Same events as a JSON array (useful for tests/debugging).
@@ -324,41 +328,37 @@ It excepts those findings and runs the gates again without an agent round or a c
 Refresh `pr_state`/`merged_sha` from the repository provider (GitHub). Response: `200` + `Run`.
 `409` if the run has no PR or the provider has no pull requests; `502` if GitHub rejects the call.
 
-### `GET /api/runs/{run_id}/reports`
-What the checks, quality, and tests of a run found, oldest first: each `result`
-[message](messages.md) by its file. `404` unknown run.
+### `GET /api/runs/{run_id}/steps`
+The [steps](messages.md) of a run in order, the human's order first. `[]` for a run of a release
+without step folders. `404` unknown run.
 
 ```json
-{
-  "0009-tests/out/result.json": {
-    "type": "result",
-    "step": 9,
-    "from": "factory",
-    "time": "2026-12-30T10:37:00Z",
-    "status": "failed",
-    "summary": ["unit: 2 of 412 test(s) failed"],
-    "commands": [
-      {
-        "name": "unit",
-        "command": "gotestsum … ./...",
-        "exit_code": 1,
-        "seconds": 308.8,
-        "output_file": "01-unit.log",
-        "results_file": "01-unit.xml",
-        "tests": { "total": 412, "failed": 2, "skipped": 0 }
-      }
-    ]
+[
+  {
+    "number": 9,
+    "phase": "tests",
+    "status": "done",
+    "outcome": "failed",
+    "started_at": "2026-12-30T10:32:00Z",
+    "ended_at": "2026-12-30T10:37:00Z",
+    "received": [],
+    "attempts": [],
+    "files": ["0009-tests/out/01-unit.log", "0009-tests/out/01-unit.xml", "0009-tests/out/result.json"]
   }
-}
+]
 ```
 
-`status` is `unavailable` when the gate could not run. `exit_code` is `null` when a command was
-stopped or never started.
+`status` is `running`, `waiting` (for the human), `done`, `failed`, or `cancelled`, and says whether the
+step ran through. `outcome` is the `status` of its [`result`](messages.md#result-how-a-step-ended), or
+`null`. An agent's `attempts` name the `account`, the `model`, and the `outcome` of each try.
 
-### `GET /api/runs/{run_id}/reports/{step}/{name}`
-One file of a step as a download, such as `0009-tests/01-unit.log`: the `result.json` itself, or an
-`output_file` or `results_file` that it names. `404` when the run, the step, or the file does not
-exist.
+### `GET /api/runs/{run_id}/steps/{number}/activity`
+The step's [activity](messages.md#activity-what-happened-while-a-step-ran) so far. `?after=20` leaves out
+the first 20 entries.
+
+### `GET /api/runs/{run_id}/files/{file}`
+One file of a step as plain text, by its place in `files`, such as `0009-tests/out/01-unit.log`. `404`
+when the run or the file does not exist.
 
 ### `POST /api/runs/{run_id}/pull-request/close`
 Reject the run's pull request: close it without merging. While a `pr_review` interrupt is

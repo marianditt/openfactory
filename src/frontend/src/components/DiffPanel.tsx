@@ -97,7 +97,7 @@ function FileChips({ files }: { files: string[] }) {
   );
 }
 
-function FileSection({ file }: { file: FileDiff }) {
+export function FileSection({ file }: { file: FileDiff }) {
   return (
     <details open className="border-b border-midnight-700/40 last:border-0">
       <summary className="sticky top-0 z-10 flex cursor-pointer list-none items-center gap-2 border-b border-midnight-700/50 bg-midnight-900/95 px-3 py-2 backdrop-blur">

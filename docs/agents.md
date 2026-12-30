@@ -145,7 +145,7 @@ every fact exactly once.
 
 ## Handing in a message
 
-An agent ends its round by calling a tool. What it only writes as an answer is shown in the log and
+An agent ends its round by calling a tool. What it only writes as an answer is shown in the step's activity and
 never read as a result.
 
 1. **The tool checks the format at once.** A wrong call is refused with every field at fault, such as
@@ -230,7 +230,7 @@ again** goes back through the rebase.
 
 A failed gate loops back to `orchestrator`. Its inbox names the gate's `result.json`, which lists
 every command and how it ended, and the files with the complete outputs; no other role's view contains these files,
-and the human finds them on the run's reports page. A test step also leaves its results as JUnit
+and the human finds them in the step that wrote them. A test step also leaves its results as JUnit
 XML, and the round counts them. The orchestrator sends a fresh task to the
 delegate that should fix it, and the rounds amend the single run commit, re-rebase and
 re-run both gates. Every check runs (no early exit), and the

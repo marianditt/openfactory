@@ -195,7 +195,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    stays in place for the orchestrator to delegate properly. A fresh change delegates to the tester
    first, then to the implementer, on TDD order; when both delegates' work is
    complete, the orchestrator commits it. Raw reports and delegate results
-   reach only the orchestrator, the human's decision, and the event stream.
+   reach only the orchestrator, the human's decision, and the files of the step.
 6. `tester` — the **tester** writes, from the orchestrator's task alone and before any
    implementation exists, the tests that would falsify a buggy implementation of it: it
    creates, updates, and deletes test files at the paths the manifest declares as tests, and
@@ -234,7 +234,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    next prompt, and later in the implementation reviewer's (ADR 0040). A clarify never escalates and never counts as an attempt.
 10. `commit` records branch/sha and diff, reached only through the orchestrator's `commit`
     decision. Its instruction is the automation's to apply: the commit message rides the git
-    commit, the version impact is recorded in the event stream and the PR body, and the
+    commit, the version impact is recorded in the `commit` message and the PR body, and the
     merge-request title and description ride on to `publish`. The first decision creates the
     run's single commit — the tester's and the implementer's files in one commit; every
     failure-loop relay amends it, so the published branch always shows one commit.
@@ -264,7 +264,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       last chose Continue). A failing
       report loops back to `orchestrator` alone, which reads it and delegates the next round
       with a fresh task. The complete output is kept as files that only the orchestrator's view
-      contains; the human finds the same files on the run's reports page.
+      contains; the human finds the same files in the step that wrote them.
     - When the shared `attempts` counter reaches `OPENFACTORY_ATTEMPTS` (default 5), an
       `escalation` node — a real phase with its own events — raises an interrupt carrying the loop's `origin` —
       `checks`, `quality`, `tests`, `implementation_reviewer`, `conflicts`, `delegates`,
@@ -465,14 +465,14 @@ pull request stays untouched and the run fails, and an escalation continues. A q
 `clarify` or `agent_question` — is answered with free text, which the asking agent reads.
 
 Every decision takes an optional **remark** beside its choice (ADR 0046). It never changes what the
-choice does, is saved on the interrupt, and is shown in the run's log. Where it goes:
+choice does, is saved on the interrupt, and is shown in the step that asked. Where it goes:
 
 | Decision | The remark |
 | --- | --- |
 | `escalation`, `blocked`: go on | waits for the next orchestrator, planner, or reviewer round, also when the gates run first. The tester and the implementer get it only through the orchestrator's task. The implementation reviewer reads all of them |
 | `plan_confirm`: File the issues | is added to every filed issue, as the section **Remark** |
 | `plan_confirm`: Keep refining | is the feedback for the planner, so nothing more is asked |
-| `pr_review` | is posted as a comment on the pull request before it is merged or closed. If GitHub refuses the comment, the log says so and the decision still counts |
+| `pr_review` | is posted as a comment on the pull request before it is merged or closed. If GitHub refuses the comment, the step's activity says so and the decision still counts |
 | Cancel | is kept with the run |
 
 An `@` with an agent's name says who else has to know an answer or a remark

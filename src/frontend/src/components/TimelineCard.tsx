@@ -70,7 +70,7 @@ function VisitList({ visits }: { visits: PhaseVisit[] }) {
       <p className="text-xs font-semibold uppercase tracking-[0.18em] text-ink-faint">Visits</p>
       {visits.map((visit) => (
         <p key={visit.round} className="flex gap-1.5 text-xs leading-relaxed text-ink-muted">
-          <span className="shrink-0 font-medium text-ink-faint">Round {visit.round}</span>
+          <span className="shrink-0 font-medium text-ink-faint">Visit {visit.round}</span>
           <span className="min-w-0 break-words">{visitText(visit)}</span>
         </p>
       ))}

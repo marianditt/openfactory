@@ -219,14 +219,58 @@ export interface Command {
   tests: TestCounts | null;
 }
 
-/** How a step of the factory ended. */
-export interface StepResult {
-  type: "result";
-  step: number;
+/** How a step's work ended: a gate that found problems ran through all the same. */
+export type StepOutcome = "ok" | "failed" | "unavailable" | "skipped";
+
+/** One try of an agent at its step, on one model. */
+export interface StepAttempt {
+  account: string;
+  model: string;
+  started_at: string;
+  ended_at: string | null;
+  outcome: "ok" | "invalid_result" | "limit" | "signed_out" | "crashed" | "interrupted" | null;
+}
+
+/** One visit of the run to a phase, numbered across the run. */
+export interface Step {
+  number: number;
+  phase: string;
+  status: "running" | "waiting" | "done" | "failed" | "cancelled";
+  outcome: StepOutcome | null;
+  started_at: string;
+  ended_at: string | null;
+  /** Files of earlier steps it was given, such as `0003-orchestrator/out/task.json`. */
+  received: string[];
+  attempts: StepAttempt[];
+  /** Files it wrote itself. */
+  files: string[];
+}
+
+/** One entry of what happened while a step ran; a field without a value is null, "" or false. */
+export interface Activity {
   time: string;
-  status: "ok" | "failed" | "unavailable" | "skipped";
-  summary: string[];
-  problems: { id: string }[];
+  kind:
+    | "thought"
+    | "message"
+    | "tool_call"
+    | "tool_result"
+    | "usage"
+    | "action"
+    | "output"
+    | "asked"
+    | "answered"
+    | "error";
+  text: string;
+  attempt: number | null;
+  call: string | null;
+  tool: string | null;
+  input: Record<string, unknown> | null;
+  failed: boolean;
+}
+
+/** The parts of a `result` message that have a display of their own. */
+export interface StepResult {
+  status: StepOutcome;
   commands: Command[];
 }
 
@@ -327,7 +371,6 @@ export const EVENT_TYPES = [
   "run.pr",
   "run.issues",
   "issue.created",
-  "issue.label_warning",
   "run.resumed_verification",
   "run.yielded",
   "run.continued",

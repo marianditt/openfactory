@@ -26,6 +26,8 @@ export function useRunEvents(runId: string | null) {
   const queryClient = useQueryClient();
   const [events, setEvents] = useState<RunEvent[]>([]);
   const [connection, setConnection] = useState<ConnectionState>("idle");
+  // Changes whenever a step may have new activity, also after a reconnect.
+  const [activitySignal, setActivitySignal] = useState(0);
   const lastIdRef = useRef(0);
 
   useEffect(() => {
@@ -68,13 +70,26 @@ export function useRunEvents(runId: string | null) {
       }
     };
 
+    // Steps are read from their files: the stream only says that there is more.
+    const onStep = (message: MessageEvent<string>) => {
+      setActivitySignal((count) => count + 1);
+      const { activity } = JSON.parse(message.data) as { step: number; activity: boolean };
+      if (!activity) void queryClient.invalidateQueries({ queryKey: ["steps", runId] });
+    };
+    const onOpen = () => {
+      setConnection("live");
+      setActivitySignal((count) => count + 1);
+      void queryClient.invalidateQueries({ queryKey: ["steps", runId] });
+    };
+
     const connect = () => {
       if (disposed) return;
       source = new EventSource(runEventUrl(runId, lastIdRef.current));
       for (const type of EVENT_TYPES) {
         source.addEventListener(type, handler as EventListener);
       }
-      source.onopen = () => setConnection("live");
+      source.addEventListener("step", onStep as EventListener);
+      source.onopen = onOpen;
       source.onerror = () => {
         if (disposed) return;
         if (source?.readyState === EventSource.CLOSED) {
@@ -99,5 +114,5 @@ export function useRunEvents(runId: string | null) {
     };
   }, [runId, queryClient]);
 
-  return { events, connection };
+  return { events, connection, activitySignal };
 }

@@ -20,7 +20,7 @@ const NAVIGATION_KEYS = new Set([
  * — means the reader is browsing; the run stops moving the page for them until
  * they ask to follow again.
  */
-function useStopOnBrowsing(setAutoFollow: (follow: boolean) => void) {
+export function useStopOnBrowsing(setAutoFollow: (follow: boolean) => void) {
   useEffect(() => {
     const stop = () => setAutoFollow(false);
     const onKey = (event: KeyboardEvent) => {

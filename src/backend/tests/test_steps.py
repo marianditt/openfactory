@@ -16,11 +16,13 @@ from support import (
     register_fakes,
 )
 
+from openfactory.activity import Activity
 from openfactory.agents.base import AgentFailure, AgentSend, Violation
 from openfactory.automation.nodes import send_round
 from openfactory.checks import CheckResult, GateOutcome
 from openfactory.config import Settings
 from openfactory.factory_results import checks_result
+from openfactory.messages import human_task
 from openfactory.models import AgentRole, CheckSpec, ModelChoice, RunCreate, RunStatus
 from openfactory.steps import ORDER, StepFolders
 from openfactory.testing import (
@@ -393,28 +395,43 @@ async def test_a_step_that_fails_says_why(settings: Settings, drive) -> None:
     assert result["summary"] == ["the disk is full"]
 
 
-async def test_the_api_lists_the_gates_and_serves_their_files(api_stack, api_client) -> None:
+async def test_the_api_serves_the_steps_their_activity_and_their_files(
+    api_stack, api_client
+) -> None:
     store = api_stack.store
     run = await store.create_run(RunCreate(task="Report"))
-    url = f"/api/runs/{run.id}/reports"
-    assert (await api_client.get(url)).json() == {}
+    url = f"/api/runs/{run.id}"
+    assert (await api_client.get(f"{url}/steps")).json() == []
 
+    store.steps.order(run.id, human_task("Report"))
     failed = GateOutcome([CheckResult("unit", "pytest", "full output", exit_code=1)])
     store.steps.begin(run.id, "tests")
-    file = store.steps.put(run.id, *checks_result(1, failed))
+    for text in ("Running", "Failed"):
+        store.steps.note(run.id, Activity(kind="action", text=text))
+    store.steps.put(run.id, *checks_result(1, failed))
+    store.steps.end(run.id, "done")
 
-    listed = (await api_client.get(url)).json()
-    assert (list(listed), listed[file]["status"]) == (["0001-tests/out/result.json"], "failed")
-    output = await api_client.get(f"{url}/0001-tests/01-unit.log")
+    order, tests = (await api_client.get(f"{url}/steps")).json()
+    assert (order["number"], order["phase"], order["files"]) == (0, "human", [ORDER])
+    # The step ran through, and what it found is something else.
+    assert (tests["number"], tests["status"], tests["outcome"]) == (1, "done", "failed")
+    assert tests["files"] == ["0001-tests/out/01-unit.log", "0001-tests/out/result.json"]
+
+    activity = await api_client.get(f"{url}/steps/1/activity")
+    assert [entry["text"] for entry in activity.json()] == ["Running", "Failed"]
+    rest = await api_client.get(f"{url}/steps/1/activity?after=1")
+    assert [entry["text"] for entry in rest.json()] == ["Failed"]
+    assert (await api_client.get(f"{url}/steps/9/activity")).json() == []
+
+    output = await api_client.get(f"{url}/files/0001-tests/out/01-unit.log")
     assert output.text == "full output\n"
-    assert "attachment" in output.headers["content-disposition"]
-    assert (await api_client.get(f"{url}/0001-tests/result.json")).json() == listed[file]
+    assert output.headers["content-type"].startswith("text/plain")
 
     for missing in (
-        f"{url}/0001-tests/..%2Fstep.json",
-        f"{url}/0001-tests/02-unit.log",
-        f"{url}/0009-tests/01-unit.log",
-        "/api/runs/run_unknown/reports",
+        f"{url}/files/0001-tests/step.json",
+        f"{url}/files/0001-tests/out/..%2Fstep.json",
+        f"{url}/files/0001-tests/out/02-unit.log",
+        "/api/runs/run_unknown/steps",
     ):
         assert (await api_client.get(missing)).status_code == 404
 

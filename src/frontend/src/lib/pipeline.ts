@@ -743,7 +743,7 @@ function nodeRuntime(fold: EventFold, id: string): PhaseRuntime | null {
   const start = fold.started[id];
   const lastFinish = fold.finished[id];
   if (start && (!lastFinish || lastFinish.at < start.at)) {
-    const round = (fold.counts[id] ?? 1) > 1 ? `round ${fold.counts[id]} · ` : "";
+    const round = (fold.counts[id] ?? 1) > 1 ? `visit ${fold.counts[id]} · ` : "";
     return { state: "active", at: start.at, meta: truncate(round + start.message, 34) };
   }
   if (!lastFinish) return null;

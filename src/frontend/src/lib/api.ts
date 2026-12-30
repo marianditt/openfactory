@@ -1,6 +1,7 @@
 import type {
   Account,
   AccountModel,
+  Activity,
   AgentInfo,
   DiffResponse,
   FactoryReadiness,
@@ -15,7 +16,7 @@ import type {
   Run,
   RunEvent,
   RunWorkflow,
-  StepResult,
+  Step,
   SystemUpgrade,
   SystemVersion,
 } from "./types";
@@ -121,7 +122,15 @@ export const api = {
   resumeVerification: (id: string) =>
     request<Run>(`/runs/${id}/resume-verification`, { method: "POST" }),
   diff: (id: string) => request<DiffResponse>(`/runs/${id}/diff`),
-  reports: (id: string) => request<Record<string, StepResult>>(`/runs/${id}/reports`),
+  steps: (id: string) => request<Step[]>(`/runs/${id}/steps`),
+  /** What happened in a step, without the first `after` entries. */
+  activity: (id: string, step: number, after: number) =>
+    request<Activity[]>(`/runs/${id}/steps/${step}/activity?after=${after}`),
+  stepFile: async (id: string, file: string) => {
+    const response = await fetch(stepFileUrl(id, file));
+    if (!response.ok) throw new Error(`The file could not be opened (${response.status})`);
+    return await response.text();
+  },
   syncPullRequest: (id: string) =>
     request<Run>(`/runs/${id}/pull-request/sync`, { method: "POST" }),
   closePullRequest: (id: string) =>
@@ -134,8 +143,8 @@ export const api = {
     }),
 };
 
-export function reportUrl(id: string, step: string, name: string): string {
-  return `${BASE}/runs/${id}/reports/${step}/${encodeURIComponent(name)}`;
+export function stepFileUrl(id: string, file: string): string {
+  return `${BASE}/runs/${id}/files/${file.split("/").map(encodeURIComponent).join("/")}`;
 }
 
 export function runEventUrl(id: string, after = 0): string {

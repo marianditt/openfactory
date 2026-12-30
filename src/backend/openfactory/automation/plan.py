@@ -182,16 +182,14 @@ class _Filing:
         )
 
 
-async def _emit_filed(emit, run_id: str, link: IssueLink, warning: str | None) -> None:
-    data = {"phase": "file", "issue": link.model_dump(mode="json")}
+async def _announce_filed(
+    recorder: EventRecorder, run_id: str, link: IssueLink, warning: str | None
+) -> None:
+    await recorder.note(run_id, "action", f"Filed: {link.title}")
     if warning:
-        await emit(
-            run_id,
-            "issue.label_warning",
-            f"{link.title}: {warning}",
-            {**data, "warning": warning},
-        )
-    await emit(run_id, "issue.created", f"Filed: {link.title}", data)
+        await recorder.note(run_id, "error", f"{link.title}: {warning}")
+    data = {"phase": "file", "issue": link.model_dump(mode="json")}
+    await recorder.emit(run_id, "issue.created", message=f"Filed: {link.title}", data=data)
 
 
 class _PlanNodes:
@@ -482,7 +480,7 @@ class _PlanNodes:
         filing = _Filing(get_issue_tracker(self.settings), state, plan, remark)
         for index in range(len(plan.tasks)):
             if link := await filing.file(index):
-                await _emit_filed(self.emit, run_id, link, filing.warning)
+                await _announce_filed(self.deps.recorder, run_id, link, filing.warning)
         links = filing.links
         # Persist what was filed even if a later issue failed: the human must
         # be able to see exactly which issues exist now.

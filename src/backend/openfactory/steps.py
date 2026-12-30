@@ -10,7 +10,7 @@ is step 0.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -60,6 +60,17 @@ class Step(BaseModel):
         return self.status in ("running", "waiting")
 
 
+class RecordedStep(Step):
+    """A step with what it left, as the cockpit shows it."""
+
+    number: int
+    # How its work ended, when it says so: a step of a gate runs through (`done`)
+    # also when it finds problems (`failed`).
+    outcome: Literal["ok", "failed", "unavailable", "skipped"] | None = None
+    # What it wrote, by place, such as `0003-orchestrator/out/task.json`.
+    files: list[str] = []
+
+
 def beside(file: str, name: str) -> str:
     """The place of a file that the message in `file` names."""
     return str(Path(file).with_name(name))
@@ -81,13 +92,15 @@ class StepFolders:
 
     def __init__(self, root: Path) -> None:
         self.root = root
+        # Told the run, the step, and whether only the step's activity grew.
+        self.on_change: Callable[[str, int, bool], None] = lambda *_: None
 
     def order(self, run_id: str, task: Task) -> None:
         """Keep what the human wants from the run, as the step before the first."""
         folder = self.root / run_id / _ORDER
         folder.mkdir(parents=True, exist_ok=True)
         _put(folder, task, {})
-        _write(
+        self._write(
             folder, Step(phase="human", status="done", started_at=task.time, ended_at=task.time)
         )
 
@@ -97,18 +110,18 @@ class StepFolders:
         if folder is not None:
             step = _read(folder)
             if step.status == "waiting":
-                _write(folder, step.model_copy(update={"status": "running"}))
+                self._write(folder, step.model_copy(update={"status": "running"}))
                 self.note(run_id, Activity(kind="answered"))
                 return
         number = _number(folder) + 1 if folder else 1
         folder = self.root / run_id / f"{number:04d}-{phase}"
         folder.mkdir(parents=True, exist_ok=True)
-        _write(folder, Step(phase=phase, status="running", started_at=utcnow()))
+        self._write(folder, Step(phase=phase, status="running", started_at=utcnow()))
 
     def wait(self, run_id: str) -> None:
         """The step asked the human and goes on with the answer."""
         folder = self._current(run_id)
-        _write(folder, _read(folder).model_copy(update={"status": "waiting"}))
+        self._write(folder, _read(folder).model_copy(update={"status": "waiting"}))
         self.note(run_id, Activity(kind="asked"))
 
     def end(self, run_id: str, status: Literal["done", "failed", "cancelled"]) -> None:
@@ -126,7 +139,7 @@ class StepFolders:
             else attempt.model_copy(update={"ended_at": now, "outcome": "interrupted"})
             for attempt in step.attempts
         ]
-        _write(
+        self._write(
             folder,
             step.model_copy(update={"status": status, "ended_at": now, "attempts": attempts}),
         )
@@ -135,7 +148,7 @@ class StepFolders:
         folder = self._current(run_id)
         step = _read(folder)
         attempt = Attempt(account=choice.account, model=choice.model, started_at=utcnow())
-        _write(folder, step.model_copy(update={"attempts": [*step.attempts, attempt]}))
+        self._write(folder, step.model_copy(update={"attempts": [*step.attempts, attempt]}))
 
     def end_attempt(self, run_id: str, outcome: AttemptOutcome) -> None:
         """How the last attempt ended; its result can still prove invalid later."""
@@ -144,7 +157,7 @@ class StepFolders:
         for attempt in step.attempts[-1:]:
             attempt.ended_at = attempt.ended_at or utcnow()
             attempt.outcome = outcome
-        _write(folder, step)
+        self._write(folder, step)
 
     def note(self, run_id: str, activity: Activity) -> None:
         """Add what just happened to the step that is going on."""
@@ -152,11 +165,30 @@ class StepFolders:
         attempt = len(_read(folder).attempts) or None
         with (folder / _ACTIVITY).open("a", encoding="utf-8") as file:
             file.write(activity.model_copy(update={"attempt": attempt}).line())
+        self.on_change(run_id, _number(folder), True)
 
-    def activity(self, run_id: str, step: int) -> list[Activity]:
-        """What happened in this step so far."""
+    def activity(self, run_id: str, step: int, after: int = 0) -> list[Activity]:
+        """What happened in this step so far, without its first `after` entries."""
         files = (self.root / run_id).glob(f"{step:04d}-*/{_ACTIVITY}")
-        return [entry for file in files for entry in read_activity(file.read_text("utf-8"))]
+        entries = [entry for file in files for entry in read_activity(file.read_text("utf-8"))]
+        return entries[after:]
+
+    def every(self, run_id: str) -> list[RecordedStep]:
+        """All steps of the run in order; none for a run from before there were steps."""
+        directory = self.root / run_id
+        folders = directory.glob(f"*/{_RECORD}")
+        return [self._recorded(record.parent) for record in sorted(folders)]
+
+    def _recorded(self, folder: Path) -> RecordedStep:
+        result = folder / "out" / "result.json"
+        message = read_message(result.read_text("utf-8")) if result.is_file() else None
+        own = [folder / _MEMORY, *sorted(folder.glob("out/[!.]*"))]
+        return RecordedStep(
+            **_read(folder).model_dump(),
+            number=_number(folder),
+            outcome=message.status if isinstance(message, Result) else None,
+            files=[str(file.relative_to(folder.parent)) for file in own if file.is_file()],
+        )
 
     def number(self, run_id: str) -> int:
         """The number of the step that is going on."""
@@ -167,7 +199,10 @@ class StepFolders:
 
         `files` are the ones the message names, by name.
         """
-        return _put(self._current(run_id), message, files or {})
+        folder = self._current(run_id)
+        file = _put(folder, message, files or {})
+        self.on_change(run_id, _number(folder), False)
+        return file
 
     def ask(self, run_id: str, question: Question) -> str:
         """Store the step's question once: the step asks it again when it goes on."""
@@ -229,7 +264,7 @@ class StepFolders:
     def receive(self, run_id: str, files: list[str]) -> None:
         """Note what the step was given; a repeated attempt is given the same."""
         folder = self._current(run_id)
-        _write(folder, _read(folder).model_copy(update={"received": files}))
+        self._write(folder, _read(folder).model_copy(update={"received": files}))
 
     def remember(self, run_id: str, memory: str) -> None:
         """Keep the agent's memory as this step left it."""
@@ -246,6 +281,10 @@ class StepFolders:
             own = [folder / _MEMORY, *folder.glob("out/*.json")]
             found.update(str(file.relative_to(directory)) for file in own if file.is_file())
         return {name: directory / name for name in sorted(found)}
+
+    def _write(self, folder: Path, step: Step) -> None:
+        _replace(folder / _RECORD, step.model_dump_json(indent=2) + "\n")
+        self.on_change(folder.parent.name, _number(folder), False)
 
     def _last(self, run_id: str) -> Path | None:
         directory = self.root / run_id
@@ -267,10 +306,6 @@ def _number(folder: Path) -> int:
 
 def _read(folder: Path) -> Step:
     return Step.model_validate_json((folder / _RECORD).read_text(encoding="utf-8"))
-
-
-def _write(folder: Path, step: Step) -> None:
-    _replace(folder / _RECORD, step.model_dump_json(indent=2) + "\n")
 
 
 def _put(folder: Path, message: Message, files: dict[str, str]) -> str:

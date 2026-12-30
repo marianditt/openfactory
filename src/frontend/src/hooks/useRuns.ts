@@ -1,5 +1,4 @@
 import {
-  keepPreviousData,
   useMutation,
   useQuery,
   useQueryClient,
@@ -159,15 +158,6 @@ export function useDiff(runId: string | null) {
     queryKey: ["diff", runId],
     queryFn: () => api.diff(runId!),
     enabled: Boolean(runId),
-  });
-}
-
-/** What the run's checks, quality, and tests found, by file; `finished` is how many the page has seen end. */
-export function useReports(runId: string, finished: number) {
-  return useQuery({
-    queryKey: ["reports", runId, finished],
-    queryFn: () => api.reports(runId),
-    placeholderData: keepPreviousData,
   });
 }
 
