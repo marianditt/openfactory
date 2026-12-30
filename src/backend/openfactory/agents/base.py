@@ -25,6 +25,7 @@ from typing import Literal, Protocol
 from pydantic import BaseModel, Field
 
 from ..config import Settings
+from ..mentions import DELEGATES, mentioned
 from ..messages import Answer, Message, Question, Result, Task
 from ..models import AgentRole, CheckSpec
 from ..steps import with_named_files
@@ -53,8 +54,6 @@ _READS: dict[AgentRole, tuple[str, ...]] = {
     AgentRole.PLANNER: (AgentRole.PLAN_REVIEWER,),
     AgentRole.PLAN_REVIEWER: (AgentRole.PLANNER,),
 }
-# They work on the orchestrator's tasks alone, and only it answers them.
-DELEGATES = (AgentRole.TESTER, AgentRole.IMPLEMENTER)
 
 
 def _may_read(role: AgentRole, message: Message) -> bool:
@@ -101,6 +100,15 @@ class AgentSend(BaseModel):
         found = [item for item in self.received.values() if item.from_ in senders]
         return max(found, key=lambda item: item.step, default=None)
 
+    def result_from(self, sender: AgentRole) -> Result | None:
+        """The newest result of this agent; a question it asked is none."""
+        found = [
+            item
+            for item in self.received.values()
+            if isinstance(item, Result) and item.from_ == sender
+        ]
+        return max(found, key=lambda item: item.step, default=None)
+
     @property
     def newest_result(self) -> Result | None:
         """How the last step ended that this round follows on."""
@@ -116,6 +124,19 @@ class AgentSend(BaseModel):
             if isinstance(item, Question) and item.from_ in DELEGATES
         ]
         return asked[0] if asked else None
+
+    @property
+    def to_pass_on(self) -> dict[AgentRole, list[str]]:
+        """The files with what the human said to each delegate, which only a task can tell it."""
+        said = {
+            role: [
+                file
+                for file, item in self.received.items()
+                if isinstance(item, Answer) and role in mentioned(item)
+            ]
+            for role in DELEGATES
+        }
+        return {role: files for role, files in said.items() if files}
 
     @property
     def files(self) -> list[str]:

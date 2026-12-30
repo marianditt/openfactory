@@ -411,6 +411,13 @@ before that.
 - Explain it so that someone who has not seen the code can decide, and put
   their reply in the asker's task.
 
+## The human's words for one agent
+
+The human can name an agent in an answer: `@tester` or `@implementer` means that
+this delegate has to know it, although you asked. Your inbox lists such words
+until the delegate has a task from you that passes them on, and you cannot commit
+before that. The rules on what each delegate may learn apply to them, too.
+
 ## One question per round
 
 Ask the human at most one question per round, and only when the answer

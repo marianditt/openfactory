@@ -44,7 +44,7 @@ export function InterruptResponse({ interrupt }: { interrupt: Interrupt }) {
 
   return (
     <>
-      {!isQuestion && <RemarkField kind={interrupt.kind} value={remark} onChange={setRemark} />}
+      {!isQuestion && <RemarkField interrupt={interrupt} value={remark} onChange={setRemark} />}
 
       {findings.length > 0 && (
         <QualityGrantForm

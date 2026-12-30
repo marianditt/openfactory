@@ -41,6 +41,16 @@ class AgentRole(StrEnum):
         """The role as people read it, for every text a user or an agent sees."""
         return self.value.replace("_", " ")
 
+    @property
+    def phase(self) -> str:
+        """The state of the workflow in which the agent works."""
+        return "interview" if self is AgentRole.PLANNER else self.value
+
+
+# Whom the human can speak to in each workflow, as plain names for the cockpit.
+PLAN_AGENTS = ["planner", "plan_reviewer"]
+IMPLEMENT_AGENTS = ["orchestrator", "tester", "implementer", "implementation_reviewer"]
+
 
 class RunStatus(StrEnum):
     QUEUED = "queued"

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 
+from .mentions import quoted
 from .messages import Plan
 
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
@@ -102,4 +103,4 @@ def issue_body(plan: Plan, index: int, remark: str | None = None) -> str:
     else:
         parts.append("This issue has no dependencies.")
     parts.append("_Drafted by OpenFactory._")
-    return "\n\n".join(parts)
+    return quoted("\n\n".join(parts))

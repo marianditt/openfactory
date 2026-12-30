@@ -43,10 +43,12 @@ from ..connectors.issues import IssueTrackerError, get_issue_tracker
 from ..connectors.repos import get_repo_provider
 from ..events import EventRecorder
 from ..factory_results import factory_result, reference
+from ..mentions import open_mentions
 from ..messages import Message, Plan, Question, Result, as_text, human_task, remarks_by_receiver
 from ..models import (
     GATE_CANCEL,
     GATE_CONTINUE,
+    PLAN_AGENTS,
     AgentRole,
     EscalationOrigin,
     IssueLink,
@@ -222,7 +224,9 @@ class _PlanNodes:
                 received=self._received(
                     state,
                     state.get("plan_review"),
-                    *self.store.steps.with_questions(run_id, state.get("answers") or []),
+                    *self.store.steps.with_questions(
+                        run_id, [*(state.get("answers") or []), *self._unheard(run_id)]
+                    ),
                 ),
                 workspace=Path(state["workspace"]),
                 run_id=run_id,
@@ -252,6 +256,10 @@ class _PlanNodes:
             # The goal names the plan; it is the run's summary line.
             "summary": result.goal,
         }
+
+    def _unheard(self, run_id: str) -> list[str]:
+        """What the human said to the planner and it does not know yet."""
+        return open_mentions(self.store.steps, run_id, AgentRole.PLANNER)
 
     def _message(self, state: RunState, key: str) -> Message | None:
         file = state.get(key)
@@ -354,6 +362,7 @@ class _PlanNodes:
             question,
             {
                 "kind": "agent_question",
+                "agents": PLAN_AGENTS,
                 "title": f"The {AgentRole(question.from_).label} has a question",
                 "question": as_text(question),
             },
@@ -369,7 +378,7 @@ class _PlanNodes:
         case = _escalation_case(state, self._message(state, "plan_review"))
         if verdict := state.get("plan_review"):
             self.store.steps.receive(run_id, [verdict])
-        payload = escalation_payload(case)
+        payload = {**escalation_payload(case), "agents": PLAN_AGENTS}
         file, answer = await decide(self.store, self.emit, run_id, case, payload)
         if breach is not None:
             return {
@@ -405,6 +414,8 @@ class _PlanNodes:
                 choices=_PLAN_EFFECTS,
                 payload={
                     "kind": "plan_confirm",
+                    # Only when it is refined; filing ends their work.
+                    "agents": PLAN_AGENTS,
                     "title": "Confirm the issue plan",
                     "goal": plan.goal,
                     "repo": state.get("repo"),
@@ -445,7 +456,11 @@ class _PlanNodes:
                     "Your answer goes back to the planner; answer \"nothing\" to file it "
                     "as proposed."
                 ),
-                payload={"kind": "agent_question", "title": "What should change about the plan?"},
+                payload={
+                    "kind": "agent_question",
+                    "title": "What should change about the plan?",
+                    "agents": PLAN_AGENTS,
+                },
             ),
         )
         await self.emit(run_id, "phase.finished", "Revision received", {"phase": "clarify"})
@@ -509,7 +524,7 @@ class _PlanNodes:
         if state.get("protocol_breach"):
             return "escalation"
         if state.get("review_approved"):
-            return "confirm"
+            return "interview" if self._unheard(state["run_id"]) else "confirm"
         if (state.get("plan_rejections") or 0) >= self.settings.attempts:
             return "escalation"
         return "interview"

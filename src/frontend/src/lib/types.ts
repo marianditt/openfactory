@@ -92,6 +92,8 @@ export interface PlanConfirmPayload {
   repo: string | null;
   /** Each proposed issue with its full markdown body, as it would be filed. */
   issues: { title: string; body: string }[];
+  /** Whom an @ in the remark can name; missing in older rows. */
+  agents?: string[];
   choices: string[];
   destructive: string[];
 }

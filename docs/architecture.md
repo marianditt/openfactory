@@ -468,7 +468,7 @@ Deterministic actions are answered **only** with the interrupt's defined `choice
 buttons in the cockpit and enforced by the respond API, which refuses any other answer. The graph
 compares choices by equality; an unrecognized value never merges, closes, or cancels anything: a
 pull request stays untouched and the run fails, and an escalation continues. A question —
-`clarify` or `agent_question` — is answered with free text, which only the asking agent reads.
+`clarify` or `agent_question` — is answered with free text, which the asking agent reads.
 
 Every decision takes an optional **remark** beside its choice (ADR 0046). It never changes what the
 choice does, is saved on the interrupt, and is shown in the run's log. Where it goes:
@@ -480,6 +480,10 @@ choice does, is saved on the interrupt, and is shown in the run's log. Where it 
 | `plan_confirm`: Keep refining | is the feedback for the planner, so nothing more is asked |
 | `pr_review` | is posted as a comment on the pull request before it is merged or closed. If GitHub refuses the comment, the log says so and the decision still counts |
 | Cancel | is kept with the run |
+
+An `@` with an agent's name says who else has to know an answer or a remark
+([messages](messages.md#answer-what-you-decided-said-or-both)). The payload's `agents` are those the
+cockpit suggests. It warns when a named agent has no more steps.
 
 The escalation decision is the one place the implement workflow hands the loop to the human.
 Failed gates, implementation reviewer rejections, and stopped rebases all spend one attempt on the same counter;

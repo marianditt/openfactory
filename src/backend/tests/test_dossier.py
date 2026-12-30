@@ -451,6 +451,16 @@ def test_a_conflict_comes_before_the_question_it_raised(tmp_path: Path) -> None:
     assert "The tester's open question" in body
 
 
+def test_the_inbox_says_whom_the_human_speaks_to(tmp_path: Path) -> None:
+    given = _human_said(3, "@tester cover the empty cart. @planner be brief.")
+    body = _inbox(tmp_path, given)
+    assert "## The human's words for the tester" in body
+    assert "Committing is not available until the tester has that task" in body
+
+    planner = dossier.write_inbox(tmp_path, "planner", 1, _request(tmp_path, received=given))
+    assert "step 3, which speaks to you" in planner.read_text(encoding="utf-8")
+
+
 def test_a_delegate_question_reaches_the_orchestrator_alone(tmp_path: Path) -> None:
     given = _received(tmp_path, 4, AgentRole.TESTER, question("Which props?"))
     given |= _human_said(5, "Any")
@@ -507,6 +517,8 @@ def test_planner_inbox_says_where_the_interview_stands(tmp_path: Path) -> None:
     assert "begins your interview" in first.read_text(encoding="utf-8")
 
     said = _request(tmp_path, received=_human_said(3, "Target the demo area"))
+    asked = _received(tmp_path, 3, AgentRole.PLAN_REVIEWER, question_to_human("Which area?"))
+    said.received = {**asked, **said.received}
     second = dossier.write_inbox(tmp_path, "planner", 2, said).read_text(encoding="utf-8")
     assert "From: the human's reply" in second
     assert "out/answer.json`: the human's answer to step 3" in second

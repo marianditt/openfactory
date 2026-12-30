@@ -37,6 +37,7 @@ import shutil
 from pathlib import Path
 
 from ..layout import parse_layout
+from ..mentions import mentioned
 from ..messages import Answer, Message, Plan, Question, Task
 from ..models import AgentRole, CheckSpec
 from ..paths import DOSSIER_DIR
@@ -256,7 +257,8 @@ def _named(message: Message, role: str) -> str:
     if isinstance(message, Task):
         return "what the human wants from this run" if message.from_ == "human" else "your task"
     if isinstance(message, Answer):
-        return f"the human's answer to step {message.question_step}"
+        to_you = ", which speaks to you" if role in mentioned(message) else ""
+        return f"the human's answer to step {message.question_step}{to_you}"
     if message.from_ == "factory":
         return _named_step(message)
     sender = "your own" if message.from_ == role else f"the {AgentRole(message.from_).label}'s"
@@ -280,6 +282,16 @@ def _question_section(asker: str, changed_files: list[str]) -> str:
         "task that contains it. Ask the human only when the repository and the "
         "prompt cannot settle it. The question stays open, and committing is not "
         f"available, until the {asker} has its next task.",
+    )
+
+
+def _words_section(role: str, agent: str, files: list[str]) -> str:
+    listed = "\n".join(f"- `{step_relpath(role, file)}`" for file in files)
+    return _section(
+        f"The human's words for the {agent}",
+        f"{listed}\n\nThe human speaks to the {agent} there. Pass on what it says in the "
+        f"{agent}'s next task, without what the {agent} must not learn. Committing is not "
+        f"available until the {agent} has that task.",
     )
 
 
@@ -340,6 +352,10 @@ def _orchestrator_framing(request: AgentSend) -> str:
 def _orchestrator_frame(request: AgentSend) -> tuple[str, list[str]]:
     asked = request.open_question
     sections = [_question_section(asked.from_, request.changed_before_asking)] if asked else []
+    sections += [
+        _words_section(AgentRole.ORCHESTRATOR, role.label, files)
+        for role, files in request.to_pass_on.items()
+    ]
     return _orchestrator_framing(request), sections
 
 
@@ -364,7 +380,7 @@ def _implementation_reviewer_frame(request: AgentSend) -> tuple[str, list[str]]:
 
 
 def _planner_frame(request: AgentSend) -> tuple[str, list[str]]:
-    if request.message_from(AgentRole.PLAN_REVIEWER):
+    if request.result_from(AgentRole.PLAN_REVIEWER):
         return (
             "From: the plan reviewer's verdict. Your plan was rejected and "
             "the human has not seen it. Interview again: ask the human what "

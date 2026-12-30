@@ -183,6 +183,18 @@ class StepFolders:
             file for file, message in found.items() if isinstance(message, Answer) and message.text
         ]
 
+    def finished_with(self, run_id: str, phase: str, file: str) -> list[Message]:
+        """What the finished steps of a phase handed in that had been given this file."""
+        found: list[Message] = []
+        for folder in sorted((self.root / run_id).glob(f"*-{phase}")):
+            step = _read(folder)
+            if step.status == "done" and file in step.received:
+                found += [
+                    read_message(path.read_text(encoding="utf-8"))
+                    for path in sorted(folder.glob("out/*.json"))
+                ]
+        return found
+
     def with_questions(self, run_id: str, answers: list[str]) -> list[str]:
         """The files of these answers, each one after the question it answers."""
         files: list[str] = []

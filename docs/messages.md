@@ -99,6 +99,12 @@ From you, or from the orchestrator to the tester or the implementer.
 | `choice`, `text` | the chosen option, and what you add in your own words; at least one of them |
 | `accepted_problems` | quality problems you let pass: `id`, `reason`, and `expires_on` or `null` |
 
+`@tester` in the `text` says whom it is for, as do the names of the other agents of the workflow:
+`@orchestrator`, `@implementer`, `@implementation_reviewer`, `@planner`, and `@plan_reviewer`. Such an
+agent gets the answer in its next step. The tester and the implementer get it through the
+orchestrator's next task, and nothing is committed or published before that. An unknown name is only
+text. On GitHub an agent's name is posted as code, so that it notifies nobody.
+
 ```json
 {
   "type": "answer", "step": 18, "from": "human", "time": "2026-12-30T18:20:00Z",

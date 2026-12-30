@@ -15,7 +15,7 @@ from langgraph.types import interrupt
 
 from ..agents.base import Blocked
 from ..messages import Answer, Question, asked_text, read_message
-from ..models import GATE_CANCEL, GATE_CONTINUE, utcnow
+from ..models import GATE_CANCEL, GATE_CONTINUE, IMPLEMENT_AGENTS, PLAN_AGENTS, utcnow
 from ..steps import StepFolders
 from ..store import Store
 from .escalation import EscalationCase
@@ -144,6 +144,8 @@ async def wait_until_unblocked(store: Store, state: RunState, blocked: Blocked) 
             retry_at=blocked.retry_at,
             payload={
                 "kind": "blocked",
+                # Whom an @ in the answer can name.
+                "agents": PLAN_AGENTS if state["question_agent"] in PLAN_AGENTS else IMPLEMENT_AGENTS,
                 "title": "Waiting for an AI account",
                 "agent": state["question_agent"],
                 "retry_at": blocked.retry_at.isoformat() if blocked.retry_at else None,

@@ -53,6 +53,28 @@ function aPrReview(overrides: Partial<Interrupt> = {}): Interrupt {
   });
 }
 
+it("says before sending who will not read a mention", () => {
+  const plan = anInterrupt({
+    kind: "plan_confirm",
+    payload: {
+      goal: "Show statistics",
+      repo: null,
+      issues: [],
+      choices: ["File the issues"],
+      destructive: [],
+      agents: ["planner", "plan_reviewer"],
+    },
+  });
+  renderPanel([aPrReview(), plan]);
+  const [review, confirm] = screen.getAllByLabelText("Remark");
+  fireEvent.change(review, { target: { value: "@tester thanks" } });
+  expect(screen.getByRole("status").textContent).toMatch(/tester has no more steps/);
+  fireEvent.change(review, { target: { value: "Thanks" } });
+  expect(screen.queryByRole("status")).toBeNull();
+  fireEvent.change(confirm, { target: { value: "@planner fewer steps" } });
+  expect(screen.getByRole("status").textContent).toMatch(/only when you keep refining/);
+});
+
 function renderPanel(interrupts: Interrupt[], scope: "run" | "inbox" = "run") {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },

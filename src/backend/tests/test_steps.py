@@ -22,7 +22,7 @@ from openfactory.checks import CheckResult, GateOutcome
 from openfactory.config import Settings
 from openfactory.factory_results import checks_result
 from openfactory.messages import InvalidMessage
-from openfactory.models import CheckSpec, ModelChoice, RunCreate, RunStatus
+from openfactory.models import AgentRole, CheckSpec, ModelChoice, RunCreate, RunStatus
 from openfactory.steps import ORDER, StepFolders
 from openfactory.testing import (
     FakeAgent,
@@ -33,7 +33,13 @@ from openfactory.testing import (
     FakePlanReviewerAgent,
     FakeTesterAgent,
 )
-from openfactory.testing.agents import approval, plan_rejection
+from openfactory.testing.agents import (
+    approval,
+    commit_call,
+    hand_in,
+    plan_rejection,
+    question_to_human,
+)
 
 MODEL = ModelChoice(account="claude-code", model="opus")
 
@@ -413,3 +419,73 @@ async def test_the_api_lists_the_gates_and_serves_their_files(api_stack, api_cli
         "/api/runs/run_unknown/reports",
     ):
         assert (await api_client.get(missing)).status_code == 404
+
+
+async def _say(store, runner, run_id: str, *answers: str) -> None:
+    """Give each answer to the question that waits, and go on."""
+    for text in answers:
+        (asked,) = await pending_interrupts(store, run_id)
+        await store.answer_interrupt(run_id, asked.id, text)
+        await _turn(store, runner)
+
+
+async def test_words_for_a_delegate_are_passed_on_before_the_commit(
+    settings: Settings, drive
+) -> None:
+    """The orchestrator tries to commit first and has to correct itself."""
+
+    class Hasty(FakeOrchestratorAgent):
+        async def send(self, *, request, emit):
+            result = await super().send(request=request, emit=emit)
+            if AgentRole.IMPLEMENTER in request.to_pass_on and not request.correction:
+                return hand_in(self.agent, request, commit_call("Commit it"))
+            return result
+
+    store, runner = drive
+    orchestrator = Hasty(settings, ask=True)
+    graph = runner(orchestrator=orchestrator)
+    run = await store.create_run(RunCreate(task="Add a report"))
+    await _turn(store, graph)
+    await _say(store, graph, run.id, "Yes. @implementer keep the old names.")
+
+    assert (await store.get_run(run.id)).status is RunStatus.SUCCEEDED
+    (refused,) = [text for text in orchestrator.sent_corrections if text]
+    assert "the implementer does not know yet" in refused
+    said = "0003-clarify/out/answer.json"
+    given = [
+        name.split("-")[1]
+        for name, step in records(settings, run.id).items()
+        if said in step["received"]
+    ]
+    # Afterwards only the reviewer reads it, as it reads everything the human said.
+    assert given == ["orchestrator", "implementation_reviewer"]
+
+
+async def test_nothing_is_published_while_words_wait(settings: Settings, drive) -> None:
+    """The reviewer asks and approves; what the human said to the tester still gets there."""
+    store, runner = drive
+    reviewer = FakeImplementationReviewerAgent(settings, script=[question_to_human("Fine?")])
+    graph = runner(implementation_reviewer=reviewer)
+    run = await store.create_run(RunCreate(task="Add a report"))
+    await _turn(store, graph)
+    await _say(store, graph, run.id, "Yes. @tester, cover the empty report.")
+
+    phases = [step["phase"] for step in records(settings, run.id).values()]
+    after = phases[phases.index("clarify") + 1 :]
+    assert after[:3] == ["implementation_reviewer", "orchestrator", "tester"]
+    assert after[-2:] == ["implementation_reviewer", "done"]
+
+
+async def test_words_for_the_planner_come_before_the_plan_is_shown(
+    settings: Settings, drive
+) -> None:
+    store, runner = drive
+    reviewer = FakePlanReviewerAgent(settings, script=[question_to_human("Which area?")])
+    planner = FakePlannerAgent(settings, ask=False)
+    run = await new_plan_run(store)
+    graph = runner(planner=planner, plan_reviewer=reviewer)
+    await _turn(store, graph)
+    await _say(store, graph, run.id, "The demo. @planner use fewer steps. @tester is only text.")
+
+    phases = [step["phase"] for step in records(settings, run.id).values()]
+    assert phases[-5:] == ["ask", "plan_reviewer", "interview", "plan_reviewer", "confirm"]

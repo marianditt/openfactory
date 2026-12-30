@@ -396,7 +396,7 @@ class FakePlannerAgent(_FakeRole):
         self._record(inp)
         await self._log(emit, "Reading the repository and the idea…")
 
-        answer, verdict = answer_in(inp), inp.message_from(AgentRole.PLAN_REVIEWER)
+        answer, verdict = answer_in(inp), inp.result_from(AgentRole.PLAN_REVIEWER)
         if self.ask and not answer and not verdict:
             await self._log(emit, "One thing is unclear before I can plan this.")
             return hand_in(
@@ -500,6 +500,8 @@ def _verdict_task(verdict: Result) -> Call:
 
 def _relay(inp: AgentSend) -> Call:
     """The default chain: tests, then the implementation, then the commit."""
+    for role in inp.to_pass_on:
+        return task_for(role, "Do what the human says.", answer_in(inp) or "")
     if inp.message_from(AgentRole.TESTER):
         # TDD follow-through: the tester's round just changed the test suite,
         # so the implementation follows before anything is committed. (The
@@ -589,7 +591,7 @@ class FakeOrchestratorAgent(_FakeRole):
         self.sent_views.append(view_listing(inp.workspace, self.agent, inp.checks))
         self.sent_reports.append(_gate_output(self.settings, inp))
         self.sent_conflicts.append(conflict_in(inp))
-        self.sent_verdicts.append(inp.message_from(AgentRole.IMPLEMENTATION_REVIEWER))
+        self.sent_verdicts.append(inp.result_from(AgentRole.IMPLEMENTATION_REVIEWER))
         results = [
             item
             for item in inp.received.values()

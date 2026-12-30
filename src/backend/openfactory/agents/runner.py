@@ -68,8 +68,6 @@ _WORK_TOOLS = {
     AgentRole.TESTER: (BULK_TOOL,),
     AgentRole.ORCHESTRATOR: (LAYOUT_TOOL,),
 }
-# The states of the workflow that are not called like the agent working in them.
-_PHASES = {AgentRole.PLANNER: "interview"}
 _NOTHING_SENT = (
     "nothing was handed in: end the round by calling one of your tools for it; "
     "what you only write as an answer is lost"
@@ -225,7 +223,7 @@ class SandboxedAgent:
         # workspace: what the view hides does not exist for the agent.
         directory = self.sessions.agent_dir(request.run_id, self.agent)
         view = project(request.workspace, layout, self.agent, directory / "view")
-        history = self.store.steps.seen_by(request.run_id, _PHASES.get(self.agent, role))
+        history = self.store.steps.seen_by(request.run_id, self.agent.phase)
         dossier.publish_round(request.workspace, role, view.view, history)
         volumes = self._configure(harness, layout, request.run_id)
         out = self._empty_out(request.run_id)
