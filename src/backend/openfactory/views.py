@@ -278,6 +278,10 @@ def projected_paths(root: Path, layout: Layout, role: str) -> list[str]:
     ]
 
 
+# The files a listing names; an agent searches for the others.
+_LISTED = 120
+
+
 def repo_listing(workspace: Path, hidden: tuple[str, ...] = ()) -> str:
     """The repository listing and README shared into an agent's view file.
 
@@ -287,13 +291,15 @@ def repo_listing(workspace: Path, hidden: tuple[str, ...] = ()) -> str:
     Factory-injected artifacts (the bundle, the run dossier, git scratch)
     are never listed: they are the machinery around the run, not content.
     """
-    files: list[str] = []
-    for path in sorted(workspace.rglob("*")):
-        if len(files) >= 120:
-            break
-        if _is_listed(workspace, path, hidden):
-            files.append(str(path.relative_to(workspace)))
-    listing = "\n".join(files)
+    files = [
+        str(path.relative_to(workspace))
+        for path in sorted(workspace.rglob("*"))
+        if _is_listed(workspace, path, hidden)
+    ]
+    more = len(files) - _LISTED
+    listing = "\n".join(files[:_LISTED])
+    if more > 0:
+        listing += f"\n({more} more files are not listed here; search for them)"
     return f"Files:\n{listing}\n\nREADME:\n{_readme(workspace)}".strip()
 
 
@@ -309,9 +315,9 @@ def _is_listed(workspace: Path, path: Path, hidden: tuple[str, ...]) -> bool:
     if not path.is_file() or not _stays_inside(workspace, path):
         return False
     rel = str(path.relative_to(workspace))
-    # Machinery is not content; the layout manifest is the repository's own
-    # file, and naming it (never reading it) is allowed for every role.
-    if is_factory_path(rel) and rel != MANIFEST_NAME:
+    # Machinery is not content. The layout manifest is the repository's own
+    # file, but only in the views that hide nothing it names.
+    if is_factory_path(rel) and (hidden or rel != MANIFEST_NAME):
         return False
     return not any(glob_matches(glob, rel) for glob in hidden)
 

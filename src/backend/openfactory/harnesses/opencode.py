@@ -50,7 +50,7 @@ def _tool_event(part: dict) -> Event:
     """A tool call, which is reported when it has ended, together with its result."""
     given = part.get("state")
     state = given if isinstance(given, dict) else {}
-    call = str(part.get("callID") or "")
+    call = str(part.get("id") or "")
     tool = ToolUse(call, str(part.get("tool") or "tool"), state.get("input") or {})
     failed = state.get("status") == "error"
     said = state.get("error" if failed else "output")

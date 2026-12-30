@@ -183,6 +183,8 @@ describe("the files of a step", () => {
 
   it.each([
     ["an unread file", [], true],
+    ["a file that only the inbox names", [did("tool_result", `Read ${TASK}`, { attempt: 1 })], true],
+    ["a searched folder", [did("tool_call", "", { attempt: 1, tool: "grep", input: { pattern: "x", path: "/workspace/x/0001-orchestrator/out" } })], false],
     ["a read file", [did("tool_call", "", { attempt: 1, tool: "read", input: { path: `/workspace/x/${TASK}` } })], false],
   ])("marks %s of a finished agent", async (_, entries, marked) => {
     renderSteps(aRelay({ 2: entries }));

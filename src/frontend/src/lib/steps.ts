@@ -77,7 +77,7 @@ export function joinResults(entries: Activity[]): ShownActivity[] {
   return shown;
 }
 
-const TARGETS = ["file_path", "filePath", "path", "pattern", "command"];
+const TARGETS = ["file_path", "path", "pattern", "command"];
 
 /** What a tool works on, such as the file it reads. */
 export function toolTarget(input: Record<string, unknown> | null): string {
@@ -85,9 +85,19 @@ export function toolTarget(input: Record<string, unknown> | null): string {
   return typeof target === "string" ? target.replace(/^\/workspace\//, "") : "";
 }
 
-/** Whether an agent's activity names a file it was given; it may still have searched it. */
-export function mentions(entries: Activity[], file: string): boolean {
-  return entries.some((entry) => `${entry.text}${JSON.stringify(entry.input)}`.includes(file));
+/**
+ * Whether an agent used a tool on a file it was given, or on a folder around it.
+ * What a tool answered says nothing: the inbox names every file.
+ */
+export function opened(entries: Activity[], file: string): boolean {
+  const [step, out] = file.split("/");
+  const folders = [`/${step}`, `/${step}/${out}`];
+  return entries
+    .flatMap((entry) => Object.values(entry.input ?? {}))
+    .some((value) => {
+      if (typeof value !== "string") return false;
+      return value.includes(file) || folders.some((folder) => value.replace(/\/$/, "").endsWith(folder));
+    });
 }
 
 /** The step that the same agent did before, whose memory this one began with. */

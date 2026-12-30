@@ -18,7 +18,7 @@ def _claude(kind: str, *blocks: dict) -> Event:
 
 
 def _opencode(**state) -> Event:
-    part = {"type": "tool", "callID": "c1", "tool": "read", "state": state}
+    part = {"type": "tool", "id": "c1", "tool": "read", "state": state}
     return HARNESSES["opencode"].read(json.dumps({"type": "tool_use", "part": part}))
 
 
@@ -62,8 +62,8 @@ def test_claude_tool_calls_and_results_belong_together() -> None:
     ],
 )
 def test_opencode_reports_a_call_with_its_result(state: dict, result: ToolResult) -> None:
-    event = _opencode(input={"filePath": "a.py"}, **state)
-    assert event.tools == (ToolUse("c1", "read", {"filePath": "a.py"}),)
+    event = _opencode(input={"path": "a.py"}, **state)
+    assert event.tools == (ToolUse("c1", "read", {"path": "a.py"}),)
     assert event.results == (result,)
 
 

@@ -26,7 +26,7 @@ func layoutFixture(t *testing.T, manifest string) (func(string) (string, error),
 	t.Helper()
 	ws, state := fixture(t, "", "",
 		"src/api/main.py", "src/api/credit_check.py", "src/api/tests/test_main.py", "src/api/tests/conftest.py",
-		"src/web/app.ts", "src/web/app.test.ts", ".openfactory/run/prompt.md", manifestName)
+		"src/web/app.ts", "src/web/app.test.ts", ".openfactory/run/README.md", manifestName)
 	if err := ws.root.WriteFile(manifestName, []byte(manifest), 0o644); err != nil {
 		t.Fatal(err)
 	}

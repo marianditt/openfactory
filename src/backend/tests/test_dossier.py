@@ -226,13 +226,21 @@ def test_who_learns_about_tools_and_checks(tmp_path: Path) -> None:
     assert "mise.toml" in views[AgentRole.IMPLEMENTER]
 
 
+def test_a_long_listing_says_what_it_leaves_out(tmp_path: Path) -> None:
+    for number in range(123):
+        (tmp_path / f"{number:03d}.py").touch()
+    listing = repo_listing(tmp_path)
+    assert "119.py\n(3 more files are not listed here; search for them)" in listing
+    assert "120.py" not in listing
+
+
 def test_repo_listing_skips_factory_artifacts_but_keeps_the_manifest(
     tmp_path: Path,
 ) -> None:
     """The dossier's accumulating frames would crowd the 120-entry listing
     until the repository disappeared from it; the listing names repository
-    content only. The manifest is the repository's own file — naming it is
-    allowed for every role, reading it is gated by the role views."""
+    content only. The manifest is the repository's own file, and only a view
+    that hides files does not have it."""
     workspace = tmp_path
     (workspace / "src").mkdir()
     (workspace / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
@@ -249,6 +257,7 @@ def test_repo_listing_skips_factory_artifacts_but_keeps_the_manifest(
     listing = repo_listing(workspace)
     assert "src/app.py" in listing
     assert "openfactory.yaml" in listing
+    assert "openfactory.yaml" not in repo_listing(workspace, ("tests/**",))
     assert "AGENTS.md" not in listing
     assert "opencode.json" not in listing
     assert "SKILL.md" not in listing

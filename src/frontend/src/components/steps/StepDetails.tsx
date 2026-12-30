@@ -2,7 +2,7 @@
 // and what its agent remembers.
 import { useEffect, type ReactNode } from "react";
 import { isOpenStep, useActivity } from "../../hooks/useSteps";
-import { mentions, phaseLabel, placeOf } from "../../lib/steps";
+import { opened, phaseLabel, placeOf } from "../../lib/steps";
 import type { Activity, Run, Step } from "../../lib/types";
 import { ErrorText } from "../ui/section";
 import { ActivityList } from "./ActivityList";
@@ -50,7 +50,7 @@ function Input({ context, step, entries }: { context: StepContext; step: Step; e
       context={context}
       step={step}
       file={file}
-      note={judged && !mentions(judged, file) ? "possibly not read" : ""}
+      note={judged && !opened(judged, file) ? "possibly not read" : ""}
     >
       <StepLink context={context} number={placeOf(file).step} prefix="from step" />
     </FileRow>
