@@ -259,15 +259,16 @@ async def test_a_continuing_run_interrupted_mid_step_fails_on_restart(
         assert restarted.stage.rounds(first.id) == []
 
 
-@pytest.mark.parametrize("asking_step", ["implementer", "gate"])
+@pytest.mark.parametrize("asking_step", ["orchestrator", "gate"])
 async def test_a_question_or_decision_is_raised_without_yielding(
     settings: Settings, asking_step: str
 ) -> None:
-    """The implementer's question, or the decision after the last failed check."""
-    asks = asking_step == "implementer"
+    """The orchestrator's question, or the decision after the last failed check."""
+    asks = asking_step == "orchestrator"
     if not asks:
         with_checks(settings, attempts=1)
-    async with factory(settings, ask=asks) as backend:
+    async with factory(settings) as backend:
+        backend.orchestrator.ask = asks
         first, rival, held = await held_with_rival(backend, role=asking_step)
         backend.gate.failures[first.id] = 99
         rival_held = backend.stage.hold("orchestrator", rival.id)
@@ -359,8 +360,9 @@ async def test_an_answer_is_applied_once_across_yields(settings: Settings) -> No
 
         assert "run.yielded" in (await restarted.turns(run.id))[seen:]
         agent = restarted.implementer
-        sent = zip(agent.sent_runs, agent.sent_answers, strict=True)
-        assert [answer for owner, answer in sent if owner == run.id] == ["Yes, add a test"]
+        sent = zip(agent.sent_runs, agent.sent_briefs, strict=True)
+        (brief,) = [brief for owner, brief in sent if owner == run.id]
+        assert "Yes, add a test" in brief
         assert await restarted.store.list_interrupts(run.id, InterruptStatus.PENDING) == []
 
 

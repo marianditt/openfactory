@@ -36,6 +36,11 @@ the run it escalates to the human at once, uncounted. A question pauses
 through `clarify` and the human's answer returns to the orchestrator's
 own session; only one question per round is allowed.
 
+A delegate never asks the human. Its question goes to the orchestrator, which
+knows the code, and stays open until the asker has its next brief: a `commit`
+before that is refused like any other invalid decision. A question the
+orchestrator cannot settle it asks the human itself.
+
 Both delegates always report back: `tester` and `implementer` run only
 when the orchestrator delegates to them, and every completed round returns
 to `orchestrator` carrying a `DelegateResult` — the role, the summary the
@@ -63,9 +68,9 @@ human just as well. Both delegate views are frozen at `prepare`; the orchestrato
 own listing is the full view, recomputed at every round so it sees the
 code base as it stands, including the delegates' changes.
 
-The relay is bounded per role: each completed tester / implementer round
-increments its role's counter, and passing the same `OPENFACTORY_ATTEMPTS`
-bound on either counter — above it, on the call past the bound's worth of
+The relay is bounded per role: each finished tester / implementer round, one
+that ended with a question included, increments its role's counter, and passing
+the same `OPENFACTORY_ATTEMPTS` bound on either counter — above it, on the call past the bound's worth of
 rounds — escalates rather than looping forever. The counters reset the
 moment the orchestrator chooses `commit` (and when the human chooses
 Continue at an escalation).
@@ -79,7 +84,7 @@ which delegates resolution to the tester, the implementer, or both in
 sequence, asking a human only when the delegation is unclear. Every
 automatic loop-back — a conflicted rebase, a failed checks gate, a failed
 tests gate, or an implementation reviewer rejection — counts as one attempt on the same
-`attempts` counter; a `clarify` never counts. Once `attempts` is reached
+`attempts` counter; a question never does. Once `attempts` is reached
 the `escalation` node — a real phase with its own events — raises an
 interrupt carrying the loop's `origin` (a gate's stage label, the
 implementation reviewer, the conflicts, the relay that never commits, an orchestrator
@@ -127,6 +132,7 @@ so restarts, interrupts, and idle waits are harmless.
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -145,6 +151,7 @@ from ..agents.base import (
     AgentSend,
     Blocked,
     ConflictReport,
+    DelegateQuestion,
     DelegateResult,
     HumanAnswer,
 )
@@ -286,6 +293,7 @@ async def send_validated_round(
     *,
     phase: str,
     request: AgentSend,
+    judge: Callable[[AgentDone], object] = validated_decision,
 ) -> tuple[AgentResult, str | None]:
     """One decision round, with a single in-session correction on breach.
 
@@ -294,13 +302,14 @@ async def send_validated_round(
     decision from partial wire data. The correction prompt states the
     exact contract violation and the closed set of valid options; if the
     second round still fails the contract, the caller parks the run on
-    the human instead of failing it.
+    the human instead of failing it. `judge` raises on a decision that is
+    not valid now.
     """
     result = await runner.send(request=request, emit=emit_fn)
     if not isinstance(result, AgentDone):
         return result, None
     try:
-        validated_decision(result)
+        judge(result)
         return result, None
     except RuntimeError as exc:
         detail = str(exc)
@@ -325,7 +334,7 @@ async def send_validated_round(
         if not isinstance(retried, AgentDone):
             return retried, None
         try:
-            validated_decision(retried)
+            judge(retried)
         except RuntimeError as breach:
             return retried, str(breach)
         return retried, None
@@ -378,6 +387,21 @@ _UNROUTED: RunState = {
 }
 
 
+def _judge_routing(state: RunState) -> Callable[[AgentDone], object]:
+    """What makes a routing decision valid in this state of the run."""
+
+    def judge(result: AgentDone) -> None:
+        decision = validated_decision(result).delegate
+        asked = state.get("open_question")
+        if asked is not None and decision is not None and decision.role == "commit":
+            raise RuntimeError(
+                f"the {asked.role}'s question is still open, so nothing can be committed: "
+                f"answer it with a brief for the {asked.role}, or ask the human"
+            )
+
+    return judge
+
+
 def _orchestrator_request(state: RunState, checks: list[CheckSpec]) -> AgentSend:
     feedback = state.get("review_feedback")
     return AgentSend(
@@ -386,6 +410,7 @@ def _orchestrator_request(state: RunState, checks: list[CheckSpec]) -> AgentSend
         check_report=state.get("check_report"),
         conflict_report=state.get("conflict_report"),
         delegate_result=state.get("delegate_result"),
+        open_question=state.get("open_question"),
         review_feedback=feedback.render() if feedback else None,
         workspace=Path(state["workspace"]),
         run_id=state["run_id"],
@@ -394,6 +419,7 @@ def _orchestrator_request(state: RunState, checks: list[CheckSpec]) -> AgentSend
 
 
 def _routed_updates(state: RunState, result: AgentDone, decision) -> RunState:
+    asked = state.get("open_question")
     return {
         "answer": None,
         "question": None,
@@ -407,6 +433,8 @@ def _routed_updates(state: RunState, result: AgentDone, decision) -> RunState:
         "check_stage": None,
         "review_feedback": None,
         "delegate_result": None,
+        # A brief for the asker is the answer to its question.
+        "open_question": None if asked and asked.role == decision.role else asked,
         "view_violation": None,
         # `conflict_report` stays in state through the delegate's resolution
         # round: `after_implementer` / `after_tester` use it to route back to
@@ -450,7 +478,6 @@ def _delegate_request(
     extra = {} if checks is None else {"checks": checks}
     return AgentSend(
         task=state.get("issue_text") or state["task"],
-        answer=state.get("answer"),
         brief=state.get("brief"),
         workspace=workspace,
         run_id=state["run_id"],
@@ -496,20 +523,44 @@ async def _refuse_outside_view(
     }
 
 
+def _counted(state: RunState, role: AgentRole) -> RunState:
+    """One more round of this delegate since the last commit decision.
+
+    The count is reset by the orchestrator's commit decision (or a human
+    Continue).
+    """
+    counter = f"{role}_rounds"
+    return {counter: (state.get(counter) or 0) + 1}
+
+
 def _delegate_report(
     state: RunState, role: AgentRole, summary: str, changed: list[str]
 ) -> RunState:
     """The round's report-back and its count.
 
     The role, the summary and the derived paths are all the orchestrator sees
-    of a round — the session's conversation never crosses roles. The count is
-    reset by the orchestrator's commit decision (or a human Continue).
+    of a round — the session's conversation never crosses roles.
     """
-    counter = f"{role}_rounds"
     return {
         "delegate_result": DelegateResult(role=role, summary=summary, changed_files=changed),
-        counter: (state.get(counter) or 0) + 1,
+        **_counted(state, role),
     }
+
+
+async def _delegate_asked(
+    emit, state: RunState, result: AgentQuestion, changed: list[str]
+) -> RunState:
+    """A delegate's question: the orchestrator's to answer, never the human's."""
+    await emit(
+        state["run_id"],
+        "phase.finished",
+        "Asked the orchestrator",
+        {"phase": str(result.agent), "status": "question", "question": result.question},
+    )
+    asked = DelegateQuestion(
+        role=result.agent, question=result.question, changed_files=changed
+    )
+    return {**_UNROUTED, "open_question": asked, **_counted(state, result.agent)}
 
 
 async def _tests_ready(
@@ -530,19 +581,16 @@ async def _tests_ready(
     return {**_UNROUTED, **_delegate_report(state, AgentRole.TESTER, summary, changed)}
 
 
-async def _emit_implemented(
-    emit, run_id: str, result: AgentResult, question: str | None
-) -> None:
-    data = {"phase": "implementer", "status": "question" if question else "done"}
-    if isinstance(result, AgentDone) and result.payload.summary:
-        data["summary"] = result.payload.summary
-    message = "Implementation ready" if question is None else "Waiting for clarification"
-    await emit(run_id, "phase.finished", message, data)
-
-
-def _implemented(state: RunState, done: AgentResultDone, changed: list[str]) -> RunState:
+async def _implemented(
+    emit, state: RunState, done: AgentResultDone, changed: list[str]
+) -> RunState:
+    data = {"phase": "implementer", "status": "done"}
+    if done.summary:
+        data["summary"] = done.summary
+    await emit(state["run_id"], "phase.finished", "Implementation ready", data)
     summary = done.summary or "the change is implemented"
     return {
+        **_UNROUTED,
         **_delegate_report(state, AgentRole.IMPLEMENTER, summary, changed),
         "summary": done.summary or state.get("summary") or "Change implemented",
     }
@@ -853,6 +901,7 @@ class _Nodes:
             functools.partial(self.emit, run_id),
             phase="orchestrator",
             request=_orchestrator_request(state, project_checks(Path(state["workspace"]))),
+            judge=_judge_routing(state),
         )
         if breach is not None:
             # Neither round produced a decision from the closed set. No
@@ -913,14 +962,14 @@ class _Nodes:
         of the orchestrator's brief — before any implementation exists, from
         that brief alone, at the paths the layout manifest declares as tests.
         Its context is frozen at `prepare` and carries only those paths.
-        A question pauses through `clarify` and the human's answer returns to
+        A question goes to the orchestrator, whose next brief answers it in
         this same session. The round's changed files are never the agent's
         to report: the node diffs the workspace before and after the round,
         validates every derived change against the declared test globs — a
         path outside them is never accepted and escalates to the human at
         once, with nothing counted, naming it — and a round that only asks
         is guarded the same way, so a rogue write before the question cannot
-        slip through unattributed. Every done round reports
+        slip through unattributed. Every round reports
         back to the orchestrator: its summary — the context the hub and any
         follow-up round need — beside the derived changed paths.
         """
@@ -938,18 +987,7 @@ class _Nodes:
         if refused := await _refuse_outside_view(self.emit, state, AgentRole.TESTER, changed):
             return refused
         if isinstance(result, AgentQuestion):
-            await self.emit(
-                run_id,
-                "phase.finished",
-                "Waiting for clarification",
-                {"phase": "tester", "status": "question"},
-            )
-            return {
-                "answer": None,
-                "question": result.question,
-                "question_agent": str(AgentRole.TESTER),
-            }
-
+            return await _delegate_asked(self.emit, state, result, changed)
         return await _tests_ready(self.emit, state, _validate_done(result), changed)
 
     async def clarify(self, state: RunState) -> RunState:
@@ -992,7 +1030,7 @@ class _Nodes:
         the round, and a derived change at a declared test path (or any
         path outside the implementer's view) is never accepted and
         escalates to the human at once, with nothing counted; a round
-        that only asks is guarded the same way. Every done round reports
+        that only asks the orchestrator is guarded the same way. Every round reports
         back to the orchestrator — its summary, the context the hub and
         any follow-up round need, beside the derived changed paths — and
         the round always returns there so the orchestrator can decide what
@@ -1008,24 +1046,12 @@ class _Nodes:
         )
         if isinstance(result, AgentFailure):
             return failed_round(result, before)
-        question = (
-            result.question
-            if isinstance(result, AgentQuestion)
-            else None
-        )
         changed = _derived_changes(workspace, AgentRole.IMPLEMENTER, before)
         if refused := await _refuse_outside_view(self.emit, state, AgentRole.IMPLEMENTER, changed):
             return refused
-        await _emit_implemented(self.emit, run_id, result, question)
-        updates: RunState = {
-            "question": question,
-            "question_agent": str(AgentRole.IMPLEMENTER) if question else None,
-            "brief": None,
-            "delegate": None,
-        }
-        if question is None:
-            updates.update(_implemented(state, _validate_done(result), changed))
-        return updates
+        if isinstance(result, AgentQuestion):
+            return await _delegate_asked(self.emit, state, result, changed)
+        return await _implemented(self.emit, state, _validate_done(result), changed)
 
     @staticmethod
     def _conflict_report_of(result: RebaseResult) -> ConflictReport:
@@ -1684,10 +1710,9 @@ class _Nodes:
 
         The per-role counters are the relay's own bound: an orchestrator
         that never chooses commit cannot loop the delegates forever. Each
-        role gets the full bound's worth of rounds — the escalation fires
-        only above it, on the call that past it. A clarifying question
-        never counted, and the counters reset the moment the orchestrator
-        chose commit.
+        role gets the full bound's worth of rounds, one that ended with a
+        question included — the escalation fires only above it. The counters
+        reset the moment the orchestrator chose commit.
         """
         return max(
             state.get("tester_rounds") or 0,
@@ -1698,6 +1723,7 @@ class _Nodes:
         """Both delegates leave their round the same way."""
         if state.get("view_violation"):
             return "escalation"
+        # Not the delegate's own question: no account can run its round.
         if state.get("question"):
             return "clarify"
         # The relay's own bound: too many delegate rounds since the last
@@ -1706,7 +1732,10 @@ class _Nodes:
             return "escalation"
         # A conflict resolution round continues the rebase — a commit can
         # never bypass an unresolved conflict; the normal flow returns to
-        # the orchestrator, carrying the round's report-back.
+        # the orchestrator, carrying the round's report-back. An open question
+        # comes first: nothing moves on while a delegate waits for its answer.
+        if state.get("open_question"):
+            return "orchestrator"
         return "rebase" if state.get("conflict_report") else "orchestrator"
 
     def after_tester(self, state: RunState) -> str:

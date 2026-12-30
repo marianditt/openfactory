@@ -21,6 +21,7 @@ from ..agents.base import (
     AgentRole,
     AgentSend,
     ConflictReport,
+    DelegateQuestion,
     DelegateResult,
     EmitFn,
     HumanAnswer,
@@ -115,6 +116,16 @@ async def _resolve_visible_conflicts(
     )
 
 
+# How the fake orchestrator marks its answer to a delegate's question.
+_ANSWER_MARK = "Answer to your question: "
+
+
+def _answer_in(brief: str | None) -> str | None:
+    """The answer the orchestrator's brief carries, if a question preceded it."""
+    _, mark, answer = (brief or "").partition(_ANSWER_MARK)
+    return answer if mark else None
+
+
 def _report_module(task: str, answer: str | None) -> str:
     """The source of the module the fake implementer writes."""
     return textwrap.dedent(
@@ -188,6 +199,8 @@ def _assert_delegate_barrier(inp: AgentSend) -> None:
     assert inp.conflict_report is None
     assert inp.review_feedback is None
     assert inp.delegate_result is None
+    assert inp.open_question is None
+    assert inp.answer is None
 
 
 class _FakeDelegate(_FakeRole):
@@ -254,7 +267,8 @@ class FakeAgent(_FakeDelegate):
         if resolution is not None:
             return resolution
 
-        if self.ask and not inp.answer:
+        answer = _answer_in(inp.brief)
+        if self.ask and not answer:
             await self._log(emit, "I need one clarification before writing code.")
             return AgentQuestion(
                 agent=self.agent,
@@ -263,15 +277,15 @@ class FakeAgent(_FakeDelegate):
             )
 
         await self._log(emit, "Applying the change…")
-        if inp.answer:
-            await self._log(emit, f"Using your answer: {inp.answer}")
+        if answer:
+            await self._log(emit, f"Using the answer: {answer}")
         return await self._apply_change(inp, emit)
 
     async def _apply_change(self, inp: AgentSend, emit: EmitFn) -> AgentResult:
         report = inp.workspace / "src" / "demo" / "factory_report.py"
         await self._log(emit, "Writing src/demo/factory_report.py")
         report.parent.mkdir(parents=True, exist_ok=True)
-        report.write_text(_report_module(inp.task, inp.answer), encoding="utf-8")
+        report.write_text(_report_module(inp.task, _answer_in(inp.brief)), encoding="utf-8")
         await self._write_rogue(inp.workspace, self.rogue_files, emit)
         await self._log(emit, "Change ready.")
         summary = f"Added a generated report module for: {inp.task.strip()}"
@@ -539,7 +553,9 @@ class FakeOrchestratorAgent(_FakeRole):
     Follows the orchestrator's result protocol: optionally one question while
     no answer has arrived, then one validated routing decision — a delegate
     round for the tester or the implementer, or the commit decision with its
-    structured commit instruction. It never writes a file. Its default chain
+    structured commit instruction. It never writes a file. It passes a
+    delegate's question on to the human, and the reply back in the asker's
+    next brief. Its default chain
     is TDD then completion: the tester writes the tests, the implementer
     codes, and once both artifacts exist the relay commits. A test can
     inject an unshaped `delegate` to exercise the orchestrator node's loud
@@ -561,6 +577,7 @@ class FakeOrchestratorAgent(_FakeRole):
         self.sent_conflicts: list[ConflictReport | None] = []
         self.sent_feedback: list[str | None] = []
         self.sent_delegate_results: list[DelegateResult | None] = []
+        self.sent_questions: list[DelegateQuestion | None] = []
         self.decisions: list[dict] = []
         self.conflict_rounds = 0
         self.asked = False
@@ -574,6 +591,7 @@ class FakeOrchestratorAgent(_FakeRole):
         self.sent_conflicts.append(inp.conflict_report)
         self.sent_feedback.append(inp.review_feedback)
         self.sent_delegate_results.append(inp.delegate_result)
+        self.sent_questions.append(inp.open_question)
 
     async def send(self, *, request: AgentSend, emit: EmitFn) -> AgentResult:
         inp = request.for_role(self.agent)
@@ -594,6 +612,10 @@ class FakeOrchestratorAgent(_FakeRole):
 
         if self.delegate is not None:
             return await self._injected(emit)
+
+        if inp.open_question and not inp.answer:
+            await self._log(emit, "The repository does not settle the question.")
+            return AgentQuestion(agent=self.agent, question=inp.open_question.question)
 
         decision = self._decide(inp, self.sent_reports[-1])
         self.decisions.append(decision.model_dump())
@@ -618,6 +640,10 @@ class FakeOrchestratorAgent(_FakeRole):
         return self._delegated(decision, "Delegated the round")
 
     def _decide(self, inp: AgentSend, gate_output: dict[str, str]) -> DelegateDecision:
+        if inp.open_question:
+            return DelegateDecision(
+                role=inp.open_question.role, brief=f"{_ANSWER_MARK}{inp.answer}"
+            )
         if inp.conflict_report:
             return self._conflict_decision(inp.conflict_report)
         if {"test-files", "source-files"} & gate_output.keys():
@@ -685,8 +711,8 @@ _FALSIFYING_TEST = textwrap.dedent(
 class FakeTesterAgent(_FakeDelegate):
     """Deterministic tester for the test factory.
 
-    Follows the tester's result protocol: optionally one question while
-    no answer has arrived, then the falsifying tests written from the
+    Follows the tester's result protocol: optionally one question until a
+    brief carries the answer, then the falsifying tests written from the
     orchestrator's brief alone — before any implementation exists. The fake's
     one test asserts ``describe()`` mentions OpenFactory, which a buggy
     implementation of the task fails. It writes its tests for real and never
@@ -719,7 +745,8 @@ class FakeTesterAgent(_FakeDelegate):
         if resolution is not None:
             return resolution
 
-        if self.ask and not inp.answer:
+        answer = _answer_in(inp.brief)
+        if self.ask and not answer:
             await self._log(emit, "One thing is unclear before I can write the tests.")
             return AgentQuestion(
                 agent=self.agent,
@@ -727,8 +754,8 @@ class FakeTesterAgent(_FakeDelegate):
                 text="Question: Should the tests import the module through its public package path?",
             )
 
-        if inp.answer:
-            await self._log(emit, f"Using your answer: {inp.answer}")
+        if answer:
+            await self._log(emit, f"Using the answer: {answer}")
         return await self._write_tests(inp, emit)
 
     async def _write_tests(self, inp: AgentSend, emit: EmitFn) -> AgentResult:

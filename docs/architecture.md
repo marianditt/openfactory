@@ -222,8 +222,10 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    once, uncounted, the mirror of the tester's guard. Like the tester, every completed round returns to
    `orchestrator` with its summary and the derived changed paths — the implementer never
    commits its own work; the orchestrator decides when the relay's work is complete.
-8. Any relay agent — orchestrator, tester, implementer, or implementation reviewer — may ask **at most one
-   question per round**. The `clarify` node calls LangGraph `interrupt()` with `kind: clarify`, the
+8. Any relay agent may ask **at most one question per round**. The tester and the implementer ask
+   the orchestrator: the question stays open in its inbox, through everything else that happens,
+   until the asker has its next brief, and no commit is accepted before that (ADR 0045). The
+   orchestrator and the implementation reviewer ask the human. For them the `clarify` node calls LangGraph `interrupt()` with `kind: clarify`, the
    question, `agent` (who asked), and `return_to` (the asking role's node); the run becomes
    `needs_input` and the interrupt is stored/emitted. The worker stops.
 9. Cockpit shows the card; user answers → `POST /api/runs/{id}/interrupts/{iid}/respond`.
@@ -445,7 +447,7 @@ All human input is an interrupt with a `kind`:
 
 | kind | Raised by | Payload | Cockpit affordance |
 | --- | --- | --- | --- |
-| `clarify` | any relay agent — orchestrator, tester, implementer, or implementation reviewer — via the `clarify` node | question, `agent` (who asked), `return_to` (the asking role's node) | free-text answer, returned to the asking agent's own session |
+| `clarify` | the orchestrator or the implementation reviewer, via the `clarify` node | question, `agent` (who asked), `return_to` (the asking role's node) | free-text answer, returned to the asking agent's own session |
 | `agent_question` | the planner (plan workflow's interview) | question text | free-text answer (consumed by the agent) |
 | `escalation` | the implement workflow's `escalation` node | the failing loop's `origin` (`checks`, `tests`, `unavailable`, `implementation_reviewer`, `conflicts`, `delegates`, `conflict_ignored`, `view_violation`, or `protocol_breach`) with its failure feedback, and the optional-note flag | choice buttons + optional note (none for `unavailable`) |
 | `plan_confirm` | the plan workflow's `confirm` node | the proposed plan, rendered as the question | choice buttons only |
@@ -471,7 +473,7 @@ choice itself. A clarify never counts.
 Checks that Docker cannot run raise the same decision with the origin `unavailable`, at once and
 uncounted, with the choices **Try again** and **Cancel** (see [agents.md](agents.md#the-checks-gate)).
 The relay carries its own bound on the same threshold: each delegate role counts
-its completed rounds since the last commit decision, and more calls to either than the bound
+its finished rounds since the last commit decision, also those that ended with a question, and more calls to either than the bound
 escalate with origin `delegates` — an orchestrator that never commits cannot loop the relay
 forever. A `commit` decision that ignores an unresolved rebase conflict is never executed
 and never fails the run: the first violation escalates at once with origin
@@ -553,7 +555,7 @@ The agents are untrusted. Layered controls:
     question rounds alike, failing the run loudly by name. Gate reports
     never cross the barrier: only the orchestrator reads them, and its contract has it describe
     a failed test to the implementer as behavior. Nothing one agent says is visible to another,
-    except its questions to the human, which the implementation reviewer reads with the answers —
+    except a delegate's question, which the orchestrator answers, and the questions to the human, which the implementation reviewer reads with the answers —
     sessions are per (run, agent), a delegate's report-back reaches only the orchestrator, and
     implementation reviewer feedback reaches the relay as one actionable section per role.
 7. **Tool rules** — an allow-list: everything is denied, then reading, listing, and searching

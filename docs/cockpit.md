@@ -170,7 +170,7 @@ Rules:
   details collapsed, and jumps between phases, decisions, errors, and the latest entry.
 - `InterruptPanel` — typed interrupt cards: choice buttons for decisions (styled from the
   payload's `destructive` list), a free-text answer for the question kinds — a
-  role-tagged `clarify` names its asker ("Answer the tester…"), and a plan interview's
+  role-tagged `clarify` names its asker ("Answer the orchestrator…"), and a plan interview's
   `agent_question` keeps the generic form — and a PR link for
   review. A `blocked` card says when a used-up account works again and links to AI accounts;
   inbox cards link back to their run. The plan workflow's confirm decision rides

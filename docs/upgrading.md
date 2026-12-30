@@ -33,6 +33,15 @@ OpenFactory's own repositories.
 Nothing is removed by force. A removal that Docker refuses is listed, with everything removed, in
 the diagnostics entry `backend.upgrade_cleanup`.
 
+## To the release where agents ask each other
+
+The tester and the implementer now ask the orchestrator instead of you. See
+[ADR 0045](adr/0045-delegates-ask-the-orchestrator.md).
+
+**What you do**
+
+- Finish or cancel running work before you upgrade.
+
 ## To the release that knows languages
 
 OpenFactory chooses the commands for checks and tests itself. See

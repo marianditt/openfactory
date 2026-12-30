@@ -207,16 +207,18 @@ class Factory:
     def build(self, checkpointer, *, ask: bool) -> None:
         settings, stage = self.settings, self.stage
         self.implementer = _Implementer(settings, ask=ask)
-        orchestrator, tester = _Orchestrator(settings), _Tester(settings)
+        self.orchestrator, tester = _Orchestrator(settings), _Tester(settings)
         self.planner, self.plan_reviewer = _Planner(settings), _PlanReviewer(settings)
-        for agent in (self.implementer, orchestrator, tester, self.planner, self.plan_reviewer):
+        for agent in (
+            self.implementer, self.orchestrator, tester, self.planner, self.plan_reviewer
+        ):
             agent.stage = stage
         runner = graph_runner(
             settings,
             self.store,
             checkpointer,
             self.implementer,
-            orchestrator=orchestrator,
+            orchestrator=self.orchestrator,
             tester=tester,
             planner=self.planner,
             plan_reviewer=self.plan_reviewer,

@@ -118,11 +118,12 @@ the exact `OPENFACTORY_RESULT:` shapes last. Concretely:
   per-role brief, or `commit` — the relay's completion signal, carrying the commit
   message, the version impact, and the merge request's title and description. Both
   delegates work only from that brief (never raw reports, never another delegate's
-  result), always report back to the hub, and ask at most one
-  question per round — only when the answer would change what they do.
-  Questions are unlimited across rounds — asking ends the round and the
-  answer begins the next — so no agent rations its questions, and no
-  agent ever forces a solution to something it cannot solve. A rebase-conflict
+  result) and always report back to the hub. Every role asks at most one
+  question per round, only when the answer would change what it does, and never
+  forces a solution to something it cannot solve. **The delegates ask the
+  orchestrator, never the human**: it knows the code and answers with the asker's
+  next brief (ADR 0045). The orchestrator asks the human only what the repository
+  and the prompt cannot settle. A rebase-conflict
   round is delegated by the orchestrator; the human is asked only when the delegation
   is unclear, and committing is not an option while the conflict is unresolved — a
   decision that ignores that escalates to the human instead of executing. The
@@ -214,7 +215,12 @@ second round also fails, the run escalates with origin `protocol_breach` — unc
 surgical on Continue, which returns to the role that breached with the human's optional
 note rather than failing the run.
 
-The graph maps `status=question` from any agent into a LangGraph `interrupt()`. On
+A question of the tester or the implementer goes to the orchestrator's inbox and stays open
+until that delegate has its next brief; a `commit` before that is an invalid decision and gets
+the correction round above. A round that ended with a question counts towards the delegate's
+round limit.
+
+The graph maps `status=question` from every other agent into a LangGraph `interrupt()`. On
 resume the answer is passed back into the **asking agent's own session** — the
 `clarify` node routes on the role tag the interrupt carries, so the answer joins the
 next round's inbox as its "The human's reply" section and
@@ -270,7 +276,7 @@ implementer as behavior, expected and actual, and never names the test.
 
 Implementation reviewer rejections and stopped rebases spend one attempt on the shared
 `OPENFACTORY_ATTEMPTS` counter (default 5). A failed gate does too, unless it made progress: fewer
-problems than this gate ever had in the run. A clarifying question never counts. When the bound
+problems than this gate ever had in the run. A question never counts as an attempt. When the bound
 is reached, the `escalation` node pauses on an `escalation` interrupt whose payload names
 the failing loop's `origin` — `checks`, `tests`, `unavailable`, `implementation_reviewer`, `conflicts`, `delegates`,
 `conflict_ignored`, `view_violation`, or `protocol_breach` — and offers

@@ -63,6 +63,7 @@ from .base import (
     AgentResult,
     AgentRole,
     AgentSend,
+    DelegateQuestion,
 )
 from .skills import AGENT_SKILLS
 
@@ -279,6 +280,19 @@ def _delegate_result_section(result) -> str:
     )
 
 
+def _question_section(asked: DelegateQuestion) -> str:
+    changed = "\n".join(f"- {path}" for path in asked.changed_files) or "- (none)"
+    return _section(
+        f"The {asked.role}'s open question",
+        f"{_quote(asked.question)}\n\n"
+        f"Files it changed before asking:\n{changed}\n\n"
+        f"Look the answer up in the repository and send the {asked.role} a complete "
+        "brief that contains it. Ask the human only when the repository and the "
+        "prompt cannot settle it. The question stays open, and committing is not "
+        f"available, until the {asked.role} has its next brief.",
+    )
+
+
 def _conflict_section(report) -> str:
     paths = "\n".join(f"- {path}" for path in report.conflicts) or "- (none reported)"
     output = report.output.strip() or "The rebase reported no further diagnostics."
@@ -363,6 +377,8 @@ def _orchestrator_frame(request: AgentSend) -> tuple[str, list[str]]:
         sections = [_section("Task", request.task)]
     if request.delegate_result is not None:
         sections.append(_delegate_result_section(request.delegate_result))
+    if request.open_question is not None:
+        sections.append(_question_section(request.open_question))
     if not request.check_report:
         sections += _latest_gate_section(request.workspace)
     return framing, sections
@@ -539,7 +555,7 @@ def _result_line(result: AgentResult) -> str:
 def _delivery_target(role: str, result: AgentResult) -> str:
     if isinstance(result, AgentFailure):
         return "the factory — the round failed"
-    if isinstance(result, AgentQuestion):
+    if isinstance(result, AgentQuestion) and role not in _DELEGATES:
         return "the human — the factory relays the question"
     if role == AgentRole.ORCHESTRATOR:
         return _routed_target(result.payload.delegate)
@@ -550,6 +566,9 @@ def _delivery_target(role: str, result: AgentResult) -> str:
         return "the plan reviewer — the next round's inbox"
     return "the orchestrator — the next round's inbox"
 
+
+# Everything these send, a question included, goes to the orchestrator.
+_DELEGATES = (AgentRole.TESTER, AgentRole.IMPLEMENTER)
 
 # Where a reviewer's verdict goes: when it approves, and when it rejects.
 _VERDICT_TARGETS = {

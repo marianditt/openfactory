@@ -115,8 +115,8 @@ Non-secret information for the cockpit.
 `attempts` is the `OPENFACTORY_ATTEMPTS` bound: every automatic loop-back (a failed gate
 without progress, implementation reviewer rejection, stopped rebase) spends one attempt and the `escalation`
 interrupt asks the human once it is reached; the same bound also limits the relay — more
-calls to either delegate than this without a commit decision escalates; a clarifying
-question never counts.
+calls to either delegate than this without a commit decision escalates, calls that ended with
+a question included.
 `ready` is true only when a repository and an AI account are both connected; `missing` names what
 is not (`ai_account`, `repository`).
 
@@ -285,7 +285,8 @@ Request:
 Response: `200` + updated `Interrupt`. `409` if not pending.
 
 The question kinds — `clarify` (implement runs: role-tagged, the payload's `agent`
-names who asked and `return_to` where the answer goes) and `agent_question` (plan
+names who asked, the orchestrator or the implementation reviewer, and `return_to` where the
+answer goes) and `agent_question` (plan
 interviews) — take any free-text answer; it is consumed by the asking agent.
 Decision interrupts (`pr_review`, `escalation`, `plan_confirm`, `blocked`) take **only one of their listed
 `choices`** (exactly, e.g. `"Reject and close"`, the escalation's `"Continue"` /

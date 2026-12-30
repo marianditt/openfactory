@@ -110,6 +110,18 @@ class DelegateResult(BaseModel):
     changed_files: list[str] = Field(default_factory=list)
 
 
+class DelegateQuestion(BaseModel):
+    """What a delegate asked instead of finishing its round.
+
+    The orchestrator answers it with the asker's next brief. Until then the
+    question stays open, whatever else happens in the run.
+    """
+
+    role: Literal["tester", "implementer"]
+    question: str = Field(min_length=1, max_length=20_000)
+    changed_files: list[str] = Field(default_factory=list)
+
+
 class HumanAnswer(BaseModel):
     """What the human told one agent of the run, and what they were asked."""
 
@@ -138,6 +150,8 @@ class AgentSend(BaseModel):
     # The previous delegate round's report-back — the only trace of that
     # round the orchestrator receives, and one no other role may see.
     delegate_result: DelegateResult | None = None
+    # Orchestrator: the delegate's question it still has to answer.
+    open_question: DelegateQuestion | None = None
     diff: str | None = None
     # Implementation reviewer: everything the human answered in this run, oldest first,
     # whichever agent asked. Their decisions can change what the prompt asks.
@@ -170,18 +184,20 @@ class AgentSend(BaseModel):
                 "brief": None,
                 "review_feedback": None,
                 "delegate_result": None,
+                "open_question": None,
             }
             if role == AgentRole.IMPLEMENTATION_REVIEWER:
                 update |= {"proposal": None, "interview": []}
             else:
                 update["human_answers"] = []
             return self.model_copy(update=update)
-        # Delegates (tester, implementer) and the planner receive only the
-        # relayed brief and their clarification answer — never raw reports
-        # and never another delegate's result. The tester also learns how its
-        # tests are run, and the planner the plan reviewer's feedback.
+        # Delegates (tester, implementer) receive only the relayed brief: never
+        # raw reports, another delegate's result, or the human's own words. The
+        # tester also learns how its tests are run. The planner receives the
+        # human's answer and the plan reviewer's feedback.
         return self.model_copy(
             update={
+                "answer": self.answer if role == AgentRole.PLANNER else None,
                 "checks": self.checks if role == AgentRole.TESTER else [],
                 "check_report": None,
                 "conflict_report": None,
@@ -189,6 +205,7 @@ class AgentSend(BaseModel):
                     self.review_feedback if role == AgentRole.PLANNER else None
                 ),
                 "delegate_result": None,
+                "open_question": None,
                 "diff": None,
                 "proposal": None,
                 "interview": [],
@@ -237,10 +254,11 @@ class AgentResultDone(BaseModel):
 
 
 class AgentQuestion(BaseModel):
-    """One agent round that ends asking the human exactly one question.
+    """One agent round that ends asking exactly one question.
 
-    The question is the round's whole payload: the answer returns to this
-    agent's own session through the role-tagged clarify interrupt.
+    The question is the round's whole payload. A delegate asks the
+    orchestrator, which answers with its next brief. Every other role asks the
+    human, whose answer returns to that role's own session.
     """
 
     status: Literal["question"] = "question"

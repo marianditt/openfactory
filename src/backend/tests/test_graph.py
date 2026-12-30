@@ -424,14 +424,16 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
     agent = FakeAgent(settings)
 
     async with _paused(settings, agent) as (store, runner, run):
-        pending = await _clarify(store, run.id, "implementer")
+        # The implementer asked the orchestrator, which passed it on.
+        pending = await _clarify(store, run.id, "orchestrator")
         assert pending.body
 
-        # The checkpoint carries the routing across the pause: which role
-        # asked.
+        # The checkpoint carries the routing across the pause: who gets the
+        # human's answer, and which delegate still waits for its own.
         values = await _state(runner, run.id)
         assert values["question"] == "Should I add a unit test for the new module?"
-        assert values["question_agent"] == "implementer"
+        assert values["question_agent"] == "orchestrator"
+        assert values["open_question"].role == "implementer"
 
         await store.answer_interrupt(run.id, pending.id, "Yes, add a test")
         assert (await _execute_next(store, runner)).resume is True
@@ -440,13 +442,15 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         assert finished.commit_sha
         assert finished.summary
 
-        # The answer returned to the asking role's session: the same fake
-        # session took the task, asked, and took the answer — and the
-        # routing is spent once the round completes.
+        # The answer reached the asker's own session in its next brief, and
+        # the routing is spent once the round completes.
         assert agent.sent_runs == [run.id, run.id]
-        assert agent.sent_answers == [None, "Yes, add a test"]
+        assert agent.sent_answers == [None, None]
+        assert "Yes, add a test" in agent.sent_briefs[-1]
         assert agent.closed_runs == [run.id]
-        assert (await _state(runner, run.id))["question_agent"] is None
+        values = await _state(runner, run.id)
+        assert values["question_agent"] is None
+        assert values["open_question"] is None
 
         workspace = settings.workspaces_dir / run.id
         diff, files = await FixtureRepoProvider(settings).diff(workspace)
@@ -735,41 +739,148 @@ async def test_the_tester_changes_ride_the_single_commit(settings: Settings) -> 
     assert "src/demo/factory_report.py" in files
 
 
-async def test_tester_question_round_returns_to_the_tester(settings: Settings) -> None:
-    """A tester question resumes the tester's own session at `tester`.
+class _KnowingOrchestrator(FakeOrchestratorAgent):
+    """Finds every answer in the repository, once its `first` decisions are spent."""
 
-    The question pauses through the shared clarify tagged with its
-    routing — the tester asked, the answer returns to `tester` — and the
-    resumed round delivers the answer to the tester's session alone: no
-    other agent receives the question or its answer, and the tests are
-    written only once the tester is satisfied.
-    """
-    tester = FakeTesterAgent(settings, ask=True)
-    agent = FakeAgent(settings, ask=False)
-    answer = "Import it through the public package path"
+    def __init__(self, settings: Settings, *first: dict) -> None:
+        super().__init__(settings)
+        self.first = list(first)
 
-    async with _paused(settings, agent, tester=tester) as (store, runner, run):
-        pending = await _clarify(store, run.id, "tester")
+    async def send(self, *, request, emit):
+        asked = request.open_question
+        if asked is None:
+            return await super().send(request=request, emit=emit)
+        self._record(request)
+        answer = {"role": asked.role, "brief": "Answer to your question: yes"}
+        decision = DelegateDecision.model_validate(self.first.pop(0) if self.first else answer)
+        return self._delegated(decision, "Answered the question")
 
-        # The checkpoint carries the routing across the pause: the tester
-        # asked, and no tests exist yet.
-        assert (await _state(runner, run.id))["question_agent"] == "tester"
-        workspace = settings.workspaces_dir / run.id
-        assert not (workspace / "tests" / "test_factory_report.py").exists()
 
-        await store.answer_interrupt(run.id, pending.id, answer)
-        assert (await _execute_next(store, runner)).resume is True
+class _AlwaysAskingTester(FakeTesterAgent):
+    async def send(self, *, request, emit):  # noqa: ARG002
+        self._record(request)
+        return AgentQuestion(agent=self.agent, question="Which module?")
 
+
+_EARLY_COMMIT = {
+    "role": "commit",
+    "commit": {"message": "m", "version": "patch", "mr_title": "t", "mr_description": "d"},
+}
+
+
+def _asking(settings: Settings, role: AgentRole):
+    """Both delegates, of which the given one asks before it works."""
+    tester = FakeTesterAgent(settings, ask=role == AgentRole.TESTER)
+    agent = FakeAgent(settings, ask=role == AgentRole.IMPLEMENTER)
+    return tester, agent, tester if role == AgentRole.TESTER else agent
+
+
+@pytest.mark.parametrize("role", [AgentRole.TESTER, AgentRole.IMPLEMENTER])
+async def test_a_delegate_asks_the_orchestrator_not_the_human(
+    settings: Settings, role: AgentRole
+) -> None:
+    """The question reaches the orchestrator whole, and its brief answers it."""
+    tester, agent, asker = _asking(settings, role)
+    orchestrator = _KnowingOrchestrator(settings)
+
+    async with _started(
+        settings, agent, tester=tester, orchestrator=orchestrator
+    ) as (store, _runner, run):
         await status_of(store, run.id, RunStatus.SUCCEEDED)
 
-        # The answer returned to the asking role's session: the same fake
-        # tester session asked, then took the answer and wrote the tests.
-        assert tester.sent_runs == [run.id, run.id]
-        assert tester.sent_answers == [None, answer]
-        assert (workspace / "tests" / "test_factory_report.py").exists()
-        # The implementer never saw the tester's Q&A: its single round
-        # carried the plan, not the answer.
-        assert agent.sent_answers == [None]
+        assert await store.list_interrupts(run.id) == []
+        (asked,) = [item for item in orchestrator.sent_questions if item]
+        assert asked.role == role
+        events = await store.list_events(run.id)
+        assert asked.question in [event.data.get("question") for event in events]
+        assert asker.sent_runs == [run.id, run.id]
+        assert asker.sent_briefs[-1] == "Answer to your question: yes"
+
+
+async def test_an_open_question_blocks_the_commit(settings: Settings) -> None:
+    """An early commit is corrected once in the same session; then the answer goes out."""
+    tester, agent, _ = _asking(settings, AgentRole.TESTER)
+    orchestrator = _KnowingOrchestrator(settings, _EARLY_COMMIT)
+
+    async with _started(
+        settings, agent, tester=tester, orchestrator=orchestrator
+    ) as (store, _runner, run):
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
+
+    (correction,) = [text for text in orchestrator.sent_corrections if text]
+    assert "the tester's question is still open" in correction
+    assert len(tester.sent_runs) == 2
+
+
+async def test_insisting_on_a_commit_past_a_question_asks_the_human(settings: Settings) -> None:
+    tester, agent, _ = _asking(settings, AgentRole.TESTER)
+    orchestrator = _KnowingOrchestrator(settings, _EARLY_COMMIT, _EARLY_COMMIT)
+
+    async with _paused(
+        settings, agent, tester=tester, orchestrator=orchestrator
+    ) as (store, runner, run):
+        await _escalation(store, run.id, "protocol_breach")
+        assert (await _state(runner, run.id)).get("commit_sha") is None
+
+        # The question survives the escalation, and Continue gets it answered.
+        await _answer(store, runner, run.id, "Continue")
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
+        assert len(tester.sent_runs) == 2
+
+
+async def test_questions_count_as_rounds_of_the_delegate(settings: Settings) -> None:
+    """A delegate that only asks cannot keep the orchestrator busy forever."""
+    settings.attempts = 2
+    tester = _AlwaysAskingTester(settings)
+
+    async with _paused(
+        settings,
+        FakeAgent(settings, ask=False),
+        tester=tester,
+        orchestrator=_KnowingOrchestrator(settings),
+    ) as (store, runner, run):
+        await _escalation(store, run.id, "delegates")
+        assert len(tester.sent_runs) == settings.attempts + 1
+        assert (await _state(runner, run.id))["open_question"].question == "Which module?"
+
+
+async def test_a_question_during_a_conflict_keeps_the_conflict(settings: Settings) -> None:
+    """The rebase goes on only when the question is answered, even if the other
+    delegate worked in between."""
+
+    class AsksAboutConflict(FakeTesterAgent):
+        async def send(self, *, request, emit):
+            conflicted = "<<<<<<<" in (
+                request.workspace / "tests" / "test_greeting.py"
+            ).read_text(encoding="utf-8")
+            if conflicted and "Answer" not in (request.brief or ""):
+                self._record(request)
+                return AgentQuestion(agent=self.agent, question="Which side wins?")
+            return await super().send(request=request, emit=emit)
+
+    GATE_CHECKS[:] = [CheckSpec(name="static", command="make lint")]
+    provider = _scripted(settings)
+    provider.rebases = [_mixed_conflict]
+    provider.continues = [RebaseResult(status="complete", base_branch="main")]
+    tester = AsksAboutConflict(settings)
+    orchestrator = _KnowingOrchestrator(
+        settings, {"role": "implementer", "brief": "Resolve the source side."}
+    )
+
+    async with _started(
+        settings,
+        FakeAgent(settings, ask=False),
+        tester=tester,
+        orchestrator=orchestrator,
+        gate=RecordingGate(settings, provider.order),
+    ) as (store, _runner, run):
+        await status_of(store, run.id, RunStatus.SUCCEEDED)
+
+    # Asked, relayed to the implementer first, still open, then answered.
+    questions = zip(orchestrator.sent_questions, orchestrator.sent_conflicts, strict=True)
+    during = [conflict for asked, conflict in questions if asked]
+    assert len(during) == 2 and all(during)
+    assert provider.order == ["rebase", "continue", "gate:precommit"]
 
 
 async def test_tester_changes_outside_the_declared_globs_escalate(
@@ -861,7 +972,7 @@ async def test_a_rogue_write_before_a_question_escalates_too(
     class RogueBeforeQuestion(FakeTesterAgent):
         async def send(self, *, request, emit):
             inp = request.for_role(self.agent)
-            if not inp.answer:
+            if not inp.brief.startswith("Answer"):
                 target = inp.workspace / "src" / "demo" / "rogue.py"
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("rogue\n", encoding="utf-8")
@@ -3239,8 +3350,9 @@ async def test_the_implementation_reviewer_sees_what_the_human_answered_every_ag
         for answers in implementation_reviewer.sent_human_answers
     ]
     assert {asker for asker, _, _ in expected} == {
-        "orchestrator", "tester", "implementer", "implementation reviewer", "factory",
+        "orchestrator", "implementation reviewer", "factory",
     }
-    assert {asker for asker, _, _ in seen[0]} == {"orchestrator", "tester", "implementer"}
+    # The orchestrator's own question, and one it passed on for each delegate.
+    assert len({question for _, question, _ in seen[0]}) >= 3
     # Oldest first, and complete by the last review.
     assert seen[-1] == expected

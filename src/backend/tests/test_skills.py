@@ -115,7 +115,10 @@ def test_the_relay_skills_set_their_role_contracts() -> None:
     assert "only at the run's declared test paths" in tester
     assert "bulk_files" in tester
     assert "would falsify" in tester
-    assert "one question per round" in tester
+    for delegate in (tester, AGENT_SKILLS[AgentRole.IMPLEMENTER]):
+        assert "Ask the **orchestrator**, never the human" in delegate
+        assert "one question" in delegate
+    assert "The tester and the implementer ask you, never the human" in orchestrator
     # The tester never reports changed files: the factory derives them.
     assert '"changed_files"' not in tester
     assert "you never report them" in tester

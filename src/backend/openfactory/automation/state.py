@@ -14,6 +14,7 @@ from typing import TypedDict
 from ..agents.base import (
     Blocked,
     ConflictReport,
+    DelegateQuestion,
     DelegateResult,
 )
 from ..models import (
@@ -43,7 +44,7 @@ class RunState(TypedDict, total=False):
     # a newer tip. Every later diff — the commit's, the API's — is computed from
     # the latest value.
     base_sha: str | None
-    # Pending clarification: which role's session asked it, the question
+    # Pending question to the human: which role's session asked it, the question
     # itself, and the human's answer once given. An answer always returns to
     # the asking role's own session — the same `send`, the same
     # conversation — so the checkpoint carries the routing across the pause.
@@ -74,6 +75,10 @@ class RunState(TypedDict, total=False):
     # `implementer`, consumed and cleared by the next `orchestrator` round;
     # no role other than the orchestrator ever receives it.
     delegate_result: DelegateResult | None
+    # What a delegate asked the orchestrator. It stays until that delegate gets
+    # its next brief: through questions to the human, rounds of the other
+    # delegate, and escalations. No commit is accepted meanwhile.
+    open_question: DelegateQuestion | None
     summary: str | None
     # Files the run changed, as of its latest commit. A gate rebase that
     # rewrites the run commit refreshes them against the moved base so the
@@ -140,12 +145,12 @@ class RunState(TypedDict, total=False):
     # The fewest problems each gate has found so far, by its name.
     fewest_problems: dict[str, int]
     # Delegate rounds per role since the orchestrator last chose commit (or
-    # the human last chose Continue at an escalation): each completed
-    # tester / implementer round increments its role's counter. Passing the
-    # same `attempts` bound on either counter — above it — escalates: the
-    # orchestrator that never commits cannot loop the relay forever. A
-    # clarifying question never counts; the counters reset the moment the
-    # orchestrator chooses commit.
+    # the human last chose Continue at an escalation): each finished
+    # tester / implementer round increments its role's counter, also one that
+    # ended with a question. Passing the same `attempts` bound on either
+    # counter — above it — escalates: the orchestrator that never commits
+    # cannot loop the relay forever, and neither can a delegate that keeps
+    # asking. The counters reset the moment the orchestrator chooses commit.
     tester_rounds: int
     implementer_rounds: int
     # The `implementation_reviewer`'s binary verdict on the run's diff:

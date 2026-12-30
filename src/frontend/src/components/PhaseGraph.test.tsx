@@ -143,31 +143,10 @@ describe("PhaseGraph", () => {
     expectTexts(
       "writes the code, then reports back",
       "running — Implementing",
-      "result returns → Orchestrator",
-      "implementer asks → Clarify",
+      "result or question returns → Orchestrator",
       "conflict → continue rebase → Rebase",
       "rounds ×N → Escalate",
     );
-  });
-
-  it("parks a waiting run on the clarify card, its return edge following return_to", () => {
-    renderGraph(
-      [
-        ...walkToCode(),
-        asked("Should the report write to stdout?", "int_1", "implementer"),
-      ],
-      aRun({ status: "needs_input" }),
-    );
-
-    expectOpen(/^Clarify — waiting/);
-    // the implementer asked, so the card discloses the one return edge the
-    // answer will actually take — never the orchestrator's.
-    expectTexts(
-      "an agent has a question — your answer goes back to whoever asked",
-      "waiting — waiting for your answer",
-      "answered → the implementer → Implementer",
-    );
-    expect(screen.queryByText("answered → the orchestrator → Orchestrator")).toBeNull();
   });
 
   it("shows that a run waits for an AI account, not for an answer", () => {
@@ -199,7 +178,10 @@ describe("PhaseGraph", () => {
     );
 
     expectOpen(/^Clarify — waiting/);
-    expectTexts("waiting — waiting for your answer");
+    expectTexts(
+      "an agent has a question — your answer goes back to whoever asked",
+      "waiting — waiting for your answer",
+    );
     // the routing round stays open while the human answers — the run
     // parks on the question, mid-round, never past it.
     expect(screen.getByRole("button", { name: /^Orchestrator — running/ })).toBeTruthy();
@@ -209,7 +191,7 @@ describe("PhaseGraph", () => {
     expect(screen.queryByText("answered → the implementer → Implementer")).toBeNull();
   });
 
-  it("parks a tester's question with the answer returning to Tester", () => {
+  it("sends a tester's question to the orchestrator, not to the human", () => {
     renderGraph(
       [
         started("prepare", "Preparing workspace"),
@@ -217,20 +199,16 @@ describe("PhaseGraph", () => {
         started("orchestrator", "Routing the round"),
         finished("orchestrator", "Routed to tester"),
         started("tester", "Writing the tests"),
-        asked("Should the tests import through the package?", "int_5", "tester"),
+        finished("tester", "Asked the orchestrator"),
+        started("orchestrator", "Routing the round"),
       ],
-      aRun({ status: "needs_input" }),
+      aRun({ status: "running" }),
     );
 
-    expectOpen(/^Clarify — waiting/);
-    expectTexts("waiting — waiting for your answer");
-    // the testing round stays open while the human answers — the run
-    // parks on the question, mid-test, never past it.
-    expect(screen.getByRole("button", { name: /^Tester — running/ })).toBeTruthy();
-    // the answer resumes the tester's own session at Tester — the only
-    // return edge the card discloses.
-    expect(screen.getByText("answered → the tester → Tester")).toBeTruthy();
-    expect(screen.queryByText("answered → the implementer → Implementer")).toBeNull();
+    expect(screen.getByRole("button", { name: /^Orchestrator — running/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Clarify — waiting/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Tester — done/ }));
+    expectTexts("Writing the tests → Asked the orchestrator");
   });
 
   it("parks a reviewer's question with the answer returning to the implementation reviewer", () => {
@@ -461,8 +439,7 @@ describe("PhaseGraph", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /^Tester — done/ }));
     const testerPanel = panelOf(screen.getByRole("button", { name: /^Tester — done/ }));
-    expect(testerPanel?.textContent).toContain("result returns → Orchestrator");
-    expect(testerPanel?.textContent).toContain("tester asks → Clarify");
+    expect(testerPanel?.textContent).toContain("result or question returns → Orchestrator");
     expect(testerPanel?.textContent).toContain("conflict → continue rebase → Rebase");
     expect(testerPanel?.textContent).toContain("rounds ×N → Escalate");
 
@@ -471,7 +448,7 @@ describe("PhaseGraph", () => {
     const implementerPanel = panelOf(
       screen.getByRole("button", { name: /^Implementer — running/ }),
     );
-    expect(implementerPanel?.textContent).toContain("result returns → Orchestrator");
+    expect(implementerPanel?.textContent).toContain("result or question returns → Orchestrator");
     expect(implementerPanel?.textContent).toContain("conflict → continue rebase → Rebase");
     expect(implementerPanel?.textContent).toContain("rounds ×N → Escalate");
   }

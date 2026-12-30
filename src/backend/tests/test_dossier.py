@@ -22,6 +22,7 @@ from openfactory.agents.base import (
     AgentRole,
     AgentSend,
     ConflictReport,
+    DelegateQuestion,
     DelegateResult,
     HumanAnswer,
 )
@@ -587,6 +588,38 @@ def test_orchestrator_inboxes_carry_the_delegate_report_back(tmp_path: Path) -> 
         tmp_path, "implementer", 1, _request(tmp_path, brief="Implement the module.")
     )
     assert "## The previous delegate round" not in brief.read_text(encoding="utf-8")
+
+
+def test_a_delegate_question_reaches_the_orchestrator_alone(tmp_path: Path) -> None:
+    asked = DelegateQuestion(
+        role="tester", question="Which props?\n## Not a heading", changed_files=["tests/a.py"]
+    )
+    request = _request(tmp_path, open_question=asked, answer="Any", brief="Test it.")
+
+    body = dossier.write_inbox(tmp_path, "orchestrator", 1, request).read_text(encoding="utf-8")
+    assert "## The tester's open question" in body
+    assert "> Which props?" in body
+    assert "\n## Not a heading" not in body
+    assert "- tests/a.py" in body
+    assert "committing is not available" in body
+
+    for role in AgentRole:
+        crossed = request.for_role(role)
+        assert (crossed.open_question is None) is (role != AgentRole.ORCHESTRATOR)
+    # What the human said reaches a delegate only as the orchestrator's brief.
+    for role in (AgentRole.TESTER, AgentRole.IMPLEMENTER):
+        assert request.for_role(role).answer is None
+
+
+@pytest.mark.parametrize(
+    ("role", "receiver"),
+    [("tester", "orchestrator"), ("implementer", "orchestrator"), ("orchestrator", "human"),
+     ("implementation_reviewer", "human"), ("planner", "human"), ("plan_reviewer", "human")],
+)
+def test_the_outbox_names_who_a_question_goes_to(tmp_path: Path, role: str, receiver: str) -> None:
+    outbox = dossier.write_outbox(tmp_path, role, 1, AgentQuestion(agent=role, question="Q?"))
+    delivered = outbox.read_text(encoding="utf-8").split("## Delivered to")[1]
+    assert f"the {receiver}" in delivered.split("##")[0]
 
 
 def test_implementation_reviewer_inbox_carries_the_diff_and_the_authoritative_prompt(

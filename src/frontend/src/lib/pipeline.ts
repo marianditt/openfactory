@@ -222,13 +222,13 @@ const IMPLEMENT: PipelineSpec = {
     { id: "merge-done", from: "merge", to: "done", kind: "rail" },
     // Every other transition, drawn through the gutter.
     // Both delegates always report back to the orchestrator: the result of
-    // each round is what the hub decides the next step from.
+    // each round, or a question, is what the hub decides the next step from.
     {
       id: "tester-orchestrator",
       from: "tester",
       to: "orchestrator",
       kind: "curve",
-      condition: "result returns",
+      condition: "result or question returns",
       labeled: true,
     },
     {
@@ -236,7 +236,7 @@ const IMPLEMENT: PipelineSpec = {
       from: "implementer",
       to: "orchestrator",
       kind: "curve",
-      condition: "result returns",
+      condition: "result or question returns",
       labeled: true,
     },
     {
@@ -260,34 +260,6 @@ const IMPLEMENT: PipelineSpec = {
       to: "orchestrator",
       kind: "curve",
       condition: "answered → the orchestrator",
-    },
-    {
-      id: "tester-clarify",
-      from: "tester",
-      to: "clarify",
-      kind: "curve",
-      condition: "tester asks",
-    },
-    {
-      id: "clarify-tester",
-      from: "clarify",
-      to: "tester",
-      kind: "curve",
-      condition: "answered → the tester",
-    },
-    {
-      id: "implementer-clarify",
-      from: "implementer",
-      to: "clarify",
-      kind: "curve",
-      condition: "implementer asks",
-    },
-    {
-      id: "clarify-implementer",
-      from: "clarify",
-      to: "implementer",
-      kind: "curve",
-      condition: "answered → the implementer",
     },
     {
       id: "implementation_reviewer-clarify",
