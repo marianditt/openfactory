@@ -23,17 +23,22 @@ _TERMINAL_CODES = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
 )
 # Agents read files by lines and cannot page through a single endless one.
-_LINE_LENGTH = 1500
+LINE_LENGTH = 1500
+
+
+def to_lines(text: str) -> list[str]:
+    """The text as lines of a length that every agent can read."""
+    plain = text.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    return [
+        line[start : start + LINE_LENGTH]
+        for line in plain.split("\n")
+        for start in range(0, len(line) or 1, LINE_LENGTH)
+    ]
 
 
 def _readable(output: str) -> str:
-    """The output as plain lines of a length that every agent can read."""
-    plain = _TERMINAL_CODES.sub("", output).replace("\r\n", "\n").replace("\r", "\n")
-    lines = [
-        line[start : start + _LINE_LENGTH]
-        for line in plain.strip("\n").split("\n")
-        for start in range(0, len(line) or 1, _LINE_LENGTH)
-    ]
+    """The output without terminal codes, in lines that every agent can read."""
+    lines = to_lines(_TERMINAL_CODES.sub("", output))
     return "\n".join(lines) + "\n" if any(lines) else "(no output)\n"
 
 

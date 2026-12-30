@@ -521,10 +521,11 @@ class TestCounts(BaseModel):
 
     # Not a test class, whatever pytest makes of the name.
     __test__ = False
+    model_config = ConfigDict(extra="forbid", strict=True)
 
-    total: int
-    failed: int
-    skipped: int
+    total: int = Field(ge=0)
+    failed: int = Field(ge=0)
+    skipped: int = Field(ge=0)
 
 
 class GateStep(BaseModel):

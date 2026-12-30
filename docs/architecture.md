@@ -444,6 +444,9 @@ interrupts(id, run_id, kind, title, body, payload, status, response, created_at,
 
 ## 6. Human-in-the-loop protocol
 
+The format in which steps, agents, and people will pass everything on is in
+[messages](messages.md). Runs do not use it yet.
+
 All human input is an interrupt with a `kind`:
 
 | kind | Raised by | Payload | Cockpit affordance |
