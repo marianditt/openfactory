@@ -1,6 +1,6 @@
 """The checks and tests of a project, found from its own files (ADR 0044).
 
-OpenFactory knows the common languages. Each one says which native file makes
+OpenFactory knows the languages it is written in itself. Each one says which native file makes
 a directory a project, and builds the commands from what that file declares:
 nothing is configured a second time, in OpenFactory or in the repository. To
 support another language, add a module like the ones here and list it below.
@@ -14,35 +14,11 @@ from pathlib import Path
 from ..layout import parse_layout
 from ..models import CheckSpec
 from .base import Language, Project, upwards
-from .cpp import CPP
-from .dotnet import DOTNET
 from .go import GO
-from .java import GRADLE, MAVEN
 from .javascript import JAVASCRIPT
 from .python import PYTHON
-from .ros import ROS
-from .rust import RUST
 
-LANGUAGES: tuple[Language, ...] = (
-    ROS,
-    PYTHON,
-    GO,
-    JAVASCRIPT,
-    RUST,
-    MAVEN,
-    GRADLE,
-    DOTNET,
-    CPP,
-)
-
-
-def _directory(root: Path, project: Path, language: Language) -> Path:
-    """Where a language's commands for this project run."""
-    if language.scope == "project":
-        return project
-    if language.scope == "repository":
-        return root
-    return [parent for parent in upwards(root, project) if language.claims(parent)][-1]
+LANGUAGES: tuple[Language, ...] = (PYTHON, GO, JAVASCRIPT)
 
 
 def _app_projects(root: Path, path: str) -> list[tuple[Language, Path]]:
@@ -54,8 +30,7 @@ def _app_projects(root: Path, path: str) -> list[tuple[Language, Path]]:
     for project in upwards(root, root / path):
         found = [language for language in LANGUAGES if language.claims(project)]
         if found:
-            alone = [language for language in found if language.exclusive]
-            return [(item, _directory(root, project, item)) for item in alone or found]
+            return [(language, project) for language in found]
     return []
 
 

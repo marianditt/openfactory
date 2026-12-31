@@ -7,7 +7,6 @@ import tomllib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
 
 # Where a test command leaves its results when the language has no place of its
 # own for them. The gate runs in a throwaway copy, so the name cannot collide.
@@ -62,11 +61,6 @@ class Language:
     # A directory with one of these files, given as globs, is a project.
     files: tuple[str, ...]
     commands: Callable[[Project], Commands]
-    # Where the commands run: in the project itself, in the outermost project
-    # around it, which builds the ones inside, or at the repository's root.
-    scope: Literal["project", "outermost", "repository"] = "project"
-    # Only this language can build its projects, whatever else they look like.
-    exclusive: bool = False
 
     def claims(self, directory: Path) -> bool:
         return any(any(directory.glob(pattern)) for pattern in self.files)

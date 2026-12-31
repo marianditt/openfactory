@@ -19,22 +19,21 @@ _WARNING = "warning"
 _COLONS = re.compile(
     r"^\s*(?P<file>[^\s:][^:]*):(?P<line>\d+)(?::\d+)?(?::| -)\s+(?P<text>\S.*)$"
 )
-# The same by TypeScript and .NET: "a.ts(1,8): error TS2304: …"
-_BRACKETS = re.compile(r"^\s*(?P<file>\S.*?)\((?P<line>\d+)(?:,\d+)*\)\s*:\s+(?P<text>\S.*)$")
+# The same by TypeScript: "a.ts(1,8): error TS2304: …"
+_BRACKETS = re.compile(r"^\s*(?P<file>\S.*?)\((?P<line>\d+)(?:,\d+)?\)\s*:\s+(?P<text>\S.*)$")
 # ESLint: the file alone, and below it "  1:8  error  …  no-undef"
 _BELOW_FILE = re.compile(
     r"^\s+(?P<line>\d+):\d+\s+(?P<text>(?:error|warning)\s+\S.*?(?:\s{2,}(?P<rule>\S+))?)\s*$"
 )
-# Rust and Ruff: the message, and below it " --> a.rs:1:8"
-_HEADLINE = re.compile(r"^(?:(?:error|warning)(?:\[\w+\])?:|[A-Z]+\d+)\s+\S.*$")
+# Ruff: the message, and below it " --> a.py:1:8"
+_HEADLINE = re.compile(r"^[A-Z]+\d+\s+\S.*$")
 _ARROW = re.compile(r"^\s*-->\s+(?P<file>\S.*?):(?P<line>\d+):\d+\s*$")
 # Biome: "a.ts:1:8 lint/style/useConst ━━━", and its cross or "!" below it
 _BIOME = re.compile(r"^(?P<file>\S.*?):(?P<line>\d+):\d+ (?P<rule>[a-z]+/\S+)")
 _BIOME_TEXT = re.compile(r"^\s+(?P<sign>[\u00d7!])\s+(?P<text>\S.*)$")
 
-_SEVERITY = re.compile(r"^(?P<word>fatal error|error|warning|note|info|information|hint)\b")
+_SEVERITY = re.compile(r"^(?P<word>error|warning|note|info|information|hint)\b")
 _RULES = (
-    re.compile(r"^(?:error|warning)\[(\w+)\]"),
     # Before the message: "F401 …", "error TS2304: …"
     re.compile(r"^(?:(?:error|warning)\s+)?([A-Z]+\d+)\b"),
     # Behind it: "… [arg-type]", "… (SA4006)", "… (reportMissingImports)"
@@ -76,7 +75,7 @@ def _finding(file: str, line: str, text: str, rule: str | None = None) -> _Print
 def _is_remark(text: str) -> bool:
     """Whether the line explains the finding before it."""
     said = _SEVERITY.match(text)
-    return bool(said) and said["word"] not in (_WARNING, "error", "fatal error")
+    return bool(said) and said["word"] not in (_WARNING, "error")
 
 
 class _Reader:

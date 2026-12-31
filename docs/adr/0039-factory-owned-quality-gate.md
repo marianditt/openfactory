@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-28
+- Superseded in part by: ADR 0054 (complexity only in the factory's own languages)
 - Amends: ADR 0021 (the rebase before the gates)
 
 ## Context

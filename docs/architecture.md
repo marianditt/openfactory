@@ -256,7 +256,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
     cannot answer escalate uncounted with origin `unavailable`.
     - **Repo-touched (static, no agent).** The gate checks for committed diff against `base_sha`
       (and uncommitted workspace changes). If no files are touched, checks are skipped.
-    - **Run the project's checks.** The factory knows common languages and builds the commands from
+    - **Run the project's checks.** The factory knows Python, Go, JavaScript, and TypeScript, and builds the commands from
       the project's own files ([agents.md](agents.md#where-the-checks-come-from)). A failed round
       without progress increments the shared `attempts` counter (since the run began or the human
       last chose Continue). A failing

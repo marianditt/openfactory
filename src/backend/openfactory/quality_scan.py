@@ -34,15 +34,9 @@ _MARKERS = (
     (re.compile(rb"lizard(\s+)forgiv"), rb"lizard_\1forgiv"),
     (re.compile(rb"GENERATED CODE"), rb"GENERATED_CODE"),
 )
-# Lizard reads any file it is handed as C, so it is handed only what it knows.
+# The languages OpenFactory knows. Lizard reads any other file it is handed as C.
 _LIZARD_SUFFIXES = frozenset(
-    {
-        ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".mm", ".m", ".cs", ".gd", ".go", ".java",
-        ".js", ".cjs", ".mjs", ".jsx", ".ts", ".tsx", ".vue", ".kt", ".kts", ".lua",
-        ".f", ".f70", ".f90", ".f95", ".f03", ".f08", ".for", ".ftn", ".php", ".pl", ".pm",
-        ".py", ".r", ".rb", ".rs", ".scala", ".sbl", ".swift", ".tnsdl", ".ttcn", ".ttcn3",
-        ".zig", ".st", ".sol", ".erl", ".hrl", ".es", ".escript",
-    }
+    {".py", ".go", ".js", ".cjs", ".mjs", ".jsx", ".ts", ".tsx"}
 )
 _LIZARD_BATCH = 200
 _LIZARD_COLUMNS = 11
@@ -52,7 +46,7 @@ _TIMEOUT = 1800
 _LISTED_ENTRIES = 10
 # What jscpd prints once its detection has run to the end.
 _DETECTION_FINISHED = "Detection time"
-_HASH_COMMENTS = frozenset({"python", "ruby", "bash", "perl", "r", "yaml", "toml", "makefile"})
+_HASH_COMMENTS = frozenset({"python", "bash", "yaml", "toml", "makefile"})
 _STRING = r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`'
 _TOKEN = re.compile(
     _STRING + r"|\w+"

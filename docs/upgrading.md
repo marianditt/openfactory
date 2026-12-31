@@ -33,6 +33,12 @@ OpenFactory's own repositories.
 Nothing is removed by force. A removal that Docker refuses is listed, with everything removed, in
 the diagnostics entry `backend.upgrade_cleanup`.
 
+## To the release with only its own languages
+
+OpenFactory knows Python, Go, JavaScript, and TypeScript. It no longer finds the checks and tests of
+Rust, Java, Kotlin, .NET, C, C++, and ROS 2 projects, and does not measure their functions. A run says
+which apps it cannot check. See [ADR 0054](adr/0054-only-the-factorys-own-languages.md).
+
 ## To the release with one folder per step
 
 Every step of a run now leaves its messages, files, and activity in a folder of its own, and the run

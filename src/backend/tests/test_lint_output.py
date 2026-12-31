@@ -37,16 +37,6 @@ OUTPUTS = {
         "# example.com/app\n./a.py:1:8: result of Sprintf call not used\n",
         ("result of Sprintf call not used", None),
     ),
-    "clippy": (
-        "error: unneeded `return` statement\n --> a.py:1:8\n  |\nnote: the lint level is here\n --> a.py:9:1\n\n"
-        "error: could not compile `app` due to 1 previous error\n",
-        ("error: unneeded `return` statement", None),
-    ),
-    "rustc": ("error[E0308]: mismatched types\n --> a.py:1:8\n", ("error[E0308]: mismatched types", "E0308")),
-    "gcc": (
-        "a.py: In function 'main':\na.py:1:8: warning: unused\na.py:1:8: error: 'x' undeclared\n",
-        ("error: 'x' undeclared", None),
-    ),
 }
 
 

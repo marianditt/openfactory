@@ -7,9 +7,8 @@
 # image derived from this one; every container that runs project commands is
 # non-root with a read-only root filesystem.
 #
-# The exceptions are gotestsum and nextest: OpenFactory runs the tests of every
-# Go and Rust project with them, because `go test` and `cargo test` cannot write
-# their results as JUnit.
+# The exception is gotestsum: OpenFactory runs the tests of every Go project
+# with it, because `go test` cannot write its results as JUnit.
 #
 # Docker ships here for e2e suites: the backend pairs every gate round with
 # a throwaway privileged docker:dind sidecar and points DOCKER_HOST at it,
@@ -24,8 +23,6 @@ LABEL openfactory.managed=true
 ARG MISE_VERSION=v2026.12.19
 ARG GOTESTSUM_VERSION=1.13.0
 ARG GOTESTSUM_SHA256=11ccddeaf708ef228889f9fe2f68291a75b27013ddfc3b18156e094f5f40e8ee
-ARG NEXTEST_VERSION=0.9.155
-ARG NEXTEST_SHA256=57a03a92e0777006803c182d1008645f63970ee1a6ccba205f06ae9971d3ded3
 
 RUN set -eux; \
     export DEBIAN_FRONTEND=noninteractive; \
@@ -43,27 +40,20 @@ RUN set -eux; \
     curl -fsSL https://mise.run | MISE_VERSION="$MISE_VERSION" MISE_INSTALL_PATH=/usr/local/bin/mise sh; \
     curl -fsSL -o /tmp/gotestsum.tar.gz \
         "https://github.com/gotestyourself/gotestsum/releases/download/v$GOTESTSUM_VERSION/gotestsum_${GOTESTSUM_VERSION}_linux_amd64.tar.gz"; \
-    curl -fsSL -o /tmp/nextest.tar.gz \
-        "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-gnu.tar.gz"; \
     echo "$GOTESTSUM_SHA256  /tmp/gotestsum.tar.gz" | sha256sum -c -; \
-    echo "$NEXTEST_SHA256  /tmp/nextest.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/gotestsum.tar.gz -C /usr/local/bin gotestsum; \
-    tar -xzf /tmp/nextest.tar.gz -C /usr/local/bin cargo-nextest; \
-    rm /tmp/gotestsum.tar.gz /tmp/nextest.tar.gz; \
+    rm /tmp/gotestsum.tar.gz; \
     # The sandbox user matches the backend's default sandbox_uid/sandbox_gid.
     userdel --remove ubuntu; \
     useradd --create-home --uid 1000 --shell /bin/bash agent
 
 COPY install-tools /usr/local/bin/install-tools
-COPY nextest.toml /opt/openfactory/nextest.toml
 
 # Installed tools are part of the image. What a project's own commands
 # download goes to the home that one round's containers share.
 ENV HOME=/home/agent \
-    PATH=/home/agent/.local/bin:/opt/tools/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    PATH=/home/agent/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     MISE_DATA_DIR=/opt/tools \
-    MISE_RUSTUP_HOME=/opt/tools/rustup \
-    MISE_CARGO_HOME=/home/agent/.cargo \
     NPM_CONFIG_PREFIX=/home/agent/.local \
     MISE_ENV=test \
     MISE_TRUSTED_CONFIG_PATHS=/workspace \

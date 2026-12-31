@@ -4,7 +4,7 @@
 # the project's checks run in.
 set -euo pipefail
 
-export HOME=/root MISE_CARGO_HOME=/opt/tools/cargo
+export HOME=/root
 unset NPM_CONFIG_PREFIX
 
 mise bootstrap --only packages

@@ -1,8 +1,7 @@
 """What the tests of one step found, as one JUnit file whatever ran them.
 
-Most tools write JUnit themselves, often one file per class or package. .NET
-and Jest have formats of their own, which are translated. Everything is read
-from the gate's copy of the workspace, where a project's commands can leave
+Most tools write JUnit themselves. Jest has a format of its own, which is
+translated. Everything is read from the gate's copy of the workspace, where a project's commands can leave
 anything: links are not followed, and what cannot be read counts as no result.
 """
 
@@ -16,7 +15,6 @@ from .models import TestCounts
 
 # Far beyond any real report; reading must not fill the memory.
 _SIZE_LIMIT = 50_000_000
-_TRX = "{http://microsoft.com/schemas/VisualStudio/TeamTest/2010}"
 
 
 def _result_files(directory: Path, patterns: list[str], since: float) -> list[Path]:
@@ -37,21 +35,6 @@ def _case(suite: ET.Element, name: str, outcome: str, details: str) -> None:
     case = ET.SubElement(suite, "testcase", name=name, classname=suite.get("name", ""))
     if outcome:
         ET.SubElement(case, outcome).text = details
-
-
-def _from_trx(root: ET.Element, name: str) -> ET.Element:
-    suite = ET.Element("testsuite", name=name)
-    outcomes = {"Passed": "", "NotExecuted": "skipped"}
-    for result in root.iter(f"{_TRX}UnitTestResult"):
-        details = "\n".join(
-            text.strip()
-            for error in result.iter(f"{_TRX}ErrorInfo")
-            for text in error.itertext()
-            if text.strip()
-        )
-        outcome = outcomes.get(result.get("outcome", ""), "failure")
-        _case(suite, result.get("testName", ""), outcome, details)
-    return suite
 
 
 def _from_jest(report: dict) -> ET.Element:
@@ -75,8 +58,6 @@ def _suites(path: Path) -> list[ET.Element]:
     else:
         # The parser limits how far entities may expand.
         root = ET.parse(path).getroot()  # noqa: S314
-        if root.tag == f"{_TRX}TestRun":
-            root = _from_trx(root, path.stem)
     if root.tag == "testsuites":
         return list(root)
     return [root] if root.tag == "testsuite" else []

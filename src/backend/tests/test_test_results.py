@@ -15,12 +15,6 @@ _JUNIT = (
     '<testcase name="broken"><error/></testcase>'
     '<testcase name="later"><skipped/></testcase></testsuite></testsuites>'
 )
-_TRX = """<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010"><Results>
-<UnitTestResult testName="A.Ok" outcome="Passed"/>
-<UnitTestResult testName="A.Later" outcome="NotExecuted"/>
-<UnitTestResult testName="A.Bad" outcome="Failed"><Output><ErrorInfo>
-<Message>expected 1</Message><StackTrace>at A.Bad()</StackTrace></ErrorInfo></Output>
-</UnitTestResult></Results></TestRun>"""
 _JEST = {
     "testResults": [
         {
@@ -53,14 +47,12 @@ def test_junit_files_are_merged_into_one(tmp_path: Path) -> None:
     assert junit.count("expected 1") == 2
 
 
-def test_other_formats_are_translated(tmp_path: Path) -> None:
-    (tmp_path / "x.trx").write_text(_TRX, encoding="utf-8")
+def test_the_format_of_jest_is_translated(tmp_path: Path) -> None:
     (tmp_path / "jest.json").write_text(json.dumps(_JEST), encoding="utf-8")
-    assert _counts(tmp_path, "*.trx") == (3, 1, 1)
     assert _counts(tmp_path, "jest.json") == (4, 2, 1)
-    found = read_results(tmp_path, ["*.trx", "jest.json"], 0)
+    found = read_results(tmp_path, ["jest.json"], 0)
     assert found is not None
-    for text in ("at A.Bad()", "no such module", 'name="A.Bad"'):
+    for text in ("expected 1", "no such module", 'name="bad"'):
         assert text in found[1]
 
 

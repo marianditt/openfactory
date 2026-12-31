@@ -180,7 +180,7 @@ def test_view_md_says_which_files_a_role_may_change(tmp_path: Path) -> None:
 def test_who_learns_about_tools_and_checks(tmp_path: Path) -> None:
     """The tester learns how its tests run; the implementer, nothing of it."""
     (tmp_path / "mise.toml").write_text(
-        '[tools]\nnode = "24"\nrust = { version = "1.90", profile = "minimal" }\n',
+        '[tools]\nnode = "24"\npython = { version = "3.13", virtualenv = ".venv" }\n',
         encoding="utf-8",
     )
     (tmp_path / "mise.test.toml").write_text('[tools]\nninja = "1"\n', encoding="utf-8")
@@ -197,7 +197,7 @@ def test_who_learns_about_tools_and_checks(tmp_path: Path) -> None:
 
     assert "- unit (in `.`): `make test`" in views[AgentRole.ORCHESTRATOR]
     assert "- unit (in `.`): `make test`" in views[AgentRole.TESTER]
-    assert "- node 24\n- rust 1.90" in views[AgentRole.TESTER]
+    assert "- node 24\n- python 3.13" in views[AgentRole.TESTER]
     assert "make test" not in views[AgentRole.IMPLEMENTER]
     assert "node" not in views[AgentRole.IMPLEMENTER]
 

@@ -145,51 +145,12 @@ def test_a_package_that_only_carries_tools_has_nothing_to_check(tmp_path: Path) 
     assert _commands(_repository(tmp_path, {"package.json": package}, "web")) == {}
 
 
-@pytest.mark.parametrize(
-    ("file", "steps"),
-    [
-        ("Cargo.toml", ["install", "clippy", "nextest"]),
-        ("pom.xml", ["compile", "verify"]),
-        ("settings.gradle.kts", ["check", "test"]),
-        ("App.sln", ["install", "build", "test"]),
-        ("CMakeLists.txt", ["build", "ctest"]),
-    ],
-)
-def test_a_project_around_several_apps_is_checked_once(
-    tmp_path: Path, file: str, steps: list[str]
-) -> None:
-    files = {file: "", f"src/one/{file}": "", f"src/two/{file}": ""}
-    specs = project_checks(_repository(tmp_path, files, "one", "two"))
-    assert [spec.name for spec in specs] == [f"one-{step}" for step in steps]
-    assert {spec.directory for spec in specs} == {"."}
-
-
-def test_wrappers_doctests_and_clang_tidy_are_used_when_present(tmp_path: Path) -> None:
-    files = {
-        "src/jvm/pom.xml": "",
-        "src/jvm/mvnw": "",
-        "src/crate/Cargo.toml": "",
-        "src/crate/src/lib.rs": "",
-        "src/native/CMakeLists.txt": "",
-        "src/native/.clang-tidy": "",
-    }
-    commands = _commands(_repository(tmp_path, files, "jvm", "crate", "native"))
-    assert commands["jvm-verify"] == "sh ./mvnw -B -ntp verify"
-    assert commands["crate-doctest"] == "cargo test --workspace --doc"
-    assert "native-clang-tidy" in commands
-
-
-def test_a_ros_package_is_built_by_colcon_alone(tmp_path: Path) -> None:
-    files = {
-        "src/driver/package.xml": "",
-        "src/driver/CMakeLists.txt": "",
-        "src/planner/package.xml": "",
-        "src/planner/pyproject.toml": "",
-    }
-    specs = project_checks(_repository(tmp_path, files, "driver", "planner"))
+def test_apps_in_one_project_are_checked_once(tmp_path: Path) -> None:
+    specs = project_checks(_repository(tmp_path, {"go.mod": "module x\n"}, "one", "two"))
     assert [(spec.name, spec.directory) for spec in specs] == [
-        ("driver-build", "."),
-        ("driver-test", "."),
+        ("one-install", "."),
+        ("one-vet", "."),
+        ("one-test", "."),
     ]
 
 

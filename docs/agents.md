@@ -308,11 +308,6 @@ which language builds it, and OpenFactory runs that language's commands
 | Python | `pyproject.toml` | ruff, mypy, pyright, if declared | pytest |
 | Go | `go.mod` | `go vet`; staticcheck, golangci-lint, if a `tool` in `go.mod` | `go test`, through gotestsum |
 | JavaScript, TypeScript | `package.json` | the scripts `lint` and `typecheck`, else ESLint, Biome, `tsc`, if declared | Vitest, Jest, else the script `test` |
-| Rust | `Cargo.toml` | clippy | cargo-nextest, documentation tests |
-| Java, Kotlin | `pom.xml`, `build.gradle(.kts)` | compilation; Gradle's `check` without the tests | `mvn verify`, `gradle test` |
-| .NET | solution or project file | build | `dotnet test` |
-| C, C++ | `CMakeLists.txt` | build; clang-tidy, if configured | CTest |
-| ROS 2 | `package.xml` | `colcon build` | `colcon test` |
 
 Nothing is stored or configured: the commands are read from the commit that is checked. An app in no
 known language is not checked, and the run says so. See

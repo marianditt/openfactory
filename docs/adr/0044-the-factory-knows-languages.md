@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-30
+- Superseded in part by: ADR 0054 (only the languages of the factory itself)
 - Amends: ADR 0014 (the checks gate and its attempts), ADR 0038 (projects declare their tools),
   ADR 0043 (gate results as files)
 
