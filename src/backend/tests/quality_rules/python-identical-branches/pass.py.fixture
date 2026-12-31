@@ -1,0 +1,6 @@
+def pick(flag, value, other):
+    if flag:
+        result = value + 1
+    else:
+        result = value + 2
+    return result, value == other

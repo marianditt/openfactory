@@ -1,0 +1,10 @@
+import fs from "fs";
+
+export function head(path, buffer) {
+  const handle = fs.openSync(path, "r");
+  try {
+    fs.readSync(handle, buffer);
+  } finally {
+    fs.closeSync(handle);
+  }
+}

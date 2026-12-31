@@ -1,0 +1,22 @@
+rules:
+  - id: js-unreachable-or-constant
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: A statement is unreachable, or a condition is a fixed value.
+    metadata:
+      fix: Remove what cannot happen, or test the value you meant to test.
+    pattern-either:
+      - pattern-regex: \bif\s*\(\s*(true|false|null|undefined|\d+)\s*\)
+      - pattern-regex: \bwhile\s*\(\s*(false|null|undefined|0)\s*\)
+      - patterns:
+          - pattern-either:
+              - pattern: |
+                  return $RESULT;
+                  $AFTER;
+              - pattern: |
+                  return;
+                  $AFTER;
+              - pattern: |
+                  throw $REASON;
+                  $AFTER;
+          - focus-metavariable: $AFTER

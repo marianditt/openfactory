@@ -57,7 +57,7 @@ const IMPLEMENT: PipelineSpec = {
     },
     { id: "rebase", label: "Rebase", hint: "combine it with the latest version of the main branch" },
     { id: "checks", label: "Checks", hint: "run the repository's checks" },
-    { id: "quality", label: "Quality", hint: "check the code for complexity and duplication" },
+    { id: "quality", label: "Quality", hint: "check the code for complexity, duplication, and source rules" },
     {
       id: "escalation",
       label: "Escalate",

@@ -36,12 +36,15 @@ loosen them.
   `src/backend/analyzers`: `requirements.txt` (SHA-256, `pip --require-hashes`) and
   `package-lock.json` (npm's SHA-512 integrity, `npm ci`). A file that does not
   match fails the image build. No package's install script runs.
+- **Opengrep is pinned by version alone.** Release 1.11.5 runs the source rules
+  ([source rules](../source-rules.md)). The human decided against a checksum for it. A file that
+  Opengrep parses only in part makes the gate unavailable.
 - **Isolation.** The analyzers get a throwaway copy of the tracked and non-ignored files, and no
   network.
 - **Nothing in the project silences them.** The factory writes all analyzer configuration and runs
   the analyzers outside the project's directory. In the copy, suppression markers are defused and
   `.gitignore` files removed.
-- **One finding format** (analyzer, rule, file, line, code, measured, required, fix), so later
+- **One finding format** (analyzer, rule, file, line, code, message, fix), so later
   analyzers join the same report. A duplicate yields a finding for each of its two places, and each
   names the other: both are in the same role's view.
 - **Failures are the other gates' failures:** the shared attempt counter, then escalation. An
@@ -55,8 +58,8 @@ loosen them.
 
 - The first run on an existing codebase may report many findings. All are in scope.
 - There are no exceptions yet; humans granting them is a later step.
-- An analyzer update needs new checksums, and with them network access that the agents do not have:
-  `npm install --package-lock-only --ignore-scripts` in `src/backend/analyzers` writes the lock file, and
+- An update of Lizard or jscpd needs new checksums, and with them network access that the agents do
+  not have (Opengrep needs only its new version): `npm install --package-lock-only --ignore-scripts` in `src/backend/analyzers` writes the lock file, and
   PyPI lists the SHA-256 of each wheel. The versions in `mise.toml` follow.
 - Lizard's parsers decide what the gate can see. Version 1.17.31 lost track of functions in
   TypeScript: it skipped some, and reported code outside functions as one at line 0. An update

@@ -68,8 +68,7 @@ def _finding(name: str = "too_complex", line: int = 1) -> Finding:
         file="app.py",
         line=line,
         code=f"def {name}(value):",
-        measured=12,
-        required=10,
+        message="Complexity is 12, the limit is 10.",
         fix="Split the function.",
         fingerprint=name,
     )

@@ -1,0 +1,8 @@
+import ssl
+
+import requests
+
+
+def fetch(url):
+    context = ssl._create_unverified_context()
+    return context, requests.get(url, verify=False, timeout=5)

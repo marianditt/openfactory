@@ -1,0 +1,6 @@
+import axios from "axios";
+
+export async function call(url) {
+  await fetch(url);
+  await axios.get(url);
+}

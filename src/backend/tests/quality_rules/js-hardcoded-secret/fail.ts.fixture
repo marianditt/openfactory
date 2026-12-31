@@ -1,0 +1,7 @@
+const password: string = "Wm4-rT8!qLz2-vB6n";
+const API_KEY: string = "h7Gd3KpS9wQe5RtY1uIo8AsD";
+const clientSecret: string = "c4Vb8Nm2Xz6Lk0Jh3Gf7Ds1";
+const authToken: string = "tk_2sD4fG6hJ8kL0zX3cV5bN7mQ";
+const awsId: string = "AKIAV5N8RQ2LT7HJ4MCP";
+const pem: string = "-----BEGIN PRIVATE KEY-----\nbm90LWEtcmVhbC1rZXk=";
+export default [password, API_KEY, clientSecret, authToken, awsId, pem];

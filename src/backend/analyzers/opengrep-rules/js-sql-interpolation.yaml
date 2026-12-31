@@ -1,0 +1,21 @@
+rules:
+  - id: js-sql-interpolation
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: A query is assembled from text and values.
+    metadata:
+      fix: Use placeholders and hand the values over separately.
+    mode: taint
+    pattern-sources:
+      - pattern: '`...${$X}...`'
+      - patterns:
+          - pattern-either:
+              - pattern: '"..." + $X'
+              - pattern: $X + "..."
+          - pattern-not: '"..." + "..."'
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.query($SQL, ...)
+              - pattern: $DB.execute($SQL, ...)
+          - focus-metavariable: $SQL

@@ -1,0 +1,9 @@
+rules:
+  - id: python-broad-handling
+    languages: [python]
+    severity: ERROR
+    message: Every error is caught and not raised again.
+    metadata:
+      fix: Catch the errors you expect, or end the handler with `raise`.
+    # The match is the clause and its block, found by their indentation.
+    pattern-regex: (?m)^([ \t]*)except\*?([ \t]*:|[ \t]+[^:\n]*\b(Exception|BaseException)\b[^:\n]*:)(?![^\n#]*\braise\b)(?!(\n(\1[ \t]+[^\n]*|(?=\n)))*?\n\1[ \t]+([^\n#]*[:;][ \t]*)?raise\b)[^\n]*(\n(\1[ \t]+[^\n]*|(?=\n)))*

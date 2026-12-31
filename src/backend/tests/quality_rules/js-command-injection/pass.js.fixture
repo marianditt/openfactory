@@ -1,0 +1,7 @@
+import { execFile, execSync } from "child_process";
+
+export function run(folder) {
+  execSync("ls -l");
+  execFile("ls", [folder]);
+  return /a+/.exec(folder);
+}

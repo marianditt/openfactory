@@ -1,0 +1,5 @@
+import subprocess
+
+
+def listing(folder):
+    subprocess.run(["ls", folder], timeout=5, check=True)

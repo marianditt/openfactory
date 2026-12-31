@@ -1,0 +1,8 @@
+import random
+import secrets
+
+
+def credentials():
+    token = secrets.token_hex(32)
+    dice = random.randint(1, 6)
+    return token, dice

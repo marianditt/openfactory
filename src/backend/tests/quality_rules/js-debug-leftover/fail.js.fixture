@@ -1,0 +1,5 @@
+export function inspect(value) {
+  console.log(value);
+  console.debug(value);
+  debugger;
+}

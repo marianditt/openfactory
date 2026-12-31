@@ -1,0 +1,10 @@
+def load(read, log):
+    try:
+        read(1)
+    except ValueError:
+        log("one")
+    try:
+        read(2)
+    except Exception as error:
+        log(error)
+        raise

@@ -1,0 +1,7 @@
+export function compare(left: number, right: number, ready: boolean) {
+  const loose = left != right;
+  const strict = left !== right;
+  const tight = left!=right || left!==right;
+  const open = !ready
+  return [loose, strict, tight, open, !(left > right)];
+}

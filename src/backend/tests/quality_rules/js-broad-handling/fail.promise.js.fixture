@@ -1,0 +1,8 @@
+export function load(read, send) {
+  read().catch((first) => {
+    console.log(first);
+  });
+  send().catch(function (second) {
+    console.error(second);
+  });
+}

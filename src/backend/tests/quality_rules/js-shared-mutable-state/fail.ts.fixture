@@ -1,0 +1,6 @@
+export let counter: number = 0;
+var cache: string[] = [];
+
+export function track(name: string): void {
+  cache.push(name);
+}

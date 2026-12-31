@@ -1,0 +1,25 @@
+rules:
+  - id: js-xss
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: A value is inserted into the page as HTML.
+    metadata:
+      fix: Set `textContent`, render the value as a child, or sanitize it first.
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: $NODE.innerHTML = $HTML
+              - pattern: $NODE.outerHTML = $HTML
+              - pattern: $NODE.innerHTML += $HTML
+          - pattern-not: $NODE.innerHTML = "..."
+          - pattern-not: $NODE.outerHTML = "..."
+          - pattern-not: $NODE.innerHTML += "..."
+      - patterns:
+          - pattern-either:
+              - pattern: document.write($HTML)
+              - pattern: document.writeln($HTML)
+          - pattern-not: document.write("...")
+          - pattern-not: document.writeln("...")
+      - patterns:
+          - pattern: '{..., __html: $HTML, ...}'
+          - pattern-not: '{..., __html: "...", ...}'

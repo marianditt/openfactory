@@ -1,0 +1,8 @@
+export function load(read) {
+  try {
+    read();
+  } catch (error) {
+    console.error(error);
+    throw error;
+  }
+}

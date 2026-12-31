@@ -1,0 +1,7 @@
+from pathlib import Path
+
+
+def settings():
+    with open("static/settings.json") as handle:
+        first = handle.read()
+    return first + Path("static/other.json").read_text()

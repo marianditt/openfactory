@@ -1,0 +1,6 @@
+def early(value):
+    if value:
+        return value
+    if not value:
+        raise ValueError("no")
+    return None

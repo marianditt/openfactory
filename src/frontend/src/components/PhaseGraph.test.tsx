@@ -310,7 +310,7 @@ describe("PhaseGraph", () => {
     fireEvent.click(quality);
     const qualityPanel = panelOf(quality)!;
     expect(
-      within(qualityPanel).getByText("check the code for complexity and duplication"),
+      within(qualityPanel).getByText("check the code for complexity, duplication, and source rules"),
     ).toBeTruthy();
     const transitions = [
       "quality passes → Tests",

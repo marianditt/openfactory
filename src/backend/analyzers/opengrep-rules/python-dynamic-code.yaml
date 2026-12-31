@@ -1,0 +1,10 @@
+rules:
+  - id: python-dynamic-code
+    languages: [python]
+    severity: ERROR
+    message: '`eval` and `exec` run text as code.'
+    metadata:
+      fix: Parse the data, for example with `ast.literal_eval`, or call a function chosen from a table.
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)

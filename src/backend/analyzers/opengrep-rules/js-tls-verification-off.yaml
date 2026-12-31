@@ -1,0 +1,10 @@
+rules:
+  - id: js-tls-verification-off
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: TLS certificate checks are switched off.
+    metadata:
+      fix: Remove the switch, and pass the authority's certificate as `ca` if it is private.
+    pattern-either:
+      - pattern-regex: \brejectUnauthorized["']?\s*[:=]\s*false\b
+      - pattern-regex: \bNODE_TLS_REJECT_UNAUTHORIZED["'\]]*\s*[:=](?!=)\s*["'`]?0

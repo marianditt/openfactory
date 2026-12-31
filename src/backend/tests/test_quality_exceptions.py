@@ -287,6 +287,20 @@ async def test_a_single_finding_is_bound_to_its_file(stack, api_client, tmp_path
     assert "tangled" in await _report(stack, tmp_path, moved)
 
 
+@pytest.mark.parametrize("scope", SCOPES)
+async def test_a_human_exception_suppresses_a_source_rule_finding(
+    stack, api_client, tmp_path: Path, scope: str
+) -> None:
+    files = {"src/app.py": "def run(text):\n    return eval(text)\n"}
+    (finding,) = _scan(tmp_path, files)
+    assert finding.rule == "python-dynamic-code"
+    await _grant(api_client, _request(scope, finding))
+
+    body, excepted = await _gated(stack, _ScanGate(tmp_path, files))
+
+    assert (body, excepted) == ("", 1)
+
+
 @pytest.mark.parametrize("scope", ["finding", "rule"])
 async def test_one_rule_excepted_leaves_the_other_rule_reported(
     stack, api_client, tmp_path: Path, scope: str

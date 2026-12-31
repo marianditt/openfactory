@@ -172,8 +172,9 @@ outside your view, change nothing for it and hand it in as one of the `problems`
 
 The factory's quality gate judges the whole project: complexity at most 10,
 functions of at most 50 non-comment lines and 5 parameters, and no duplicated
-block of 50 tokens or more. Every quality finding is in scope for the current
-run, even in code the run did not touch. Fix every one among the `problems` of
+block of 50 tokens or more. It also applies the factory's source rules to
+Python, JavaScript and TypeScript. Every quality finding is in scope for the
+current run, even in code the run did not touch. Fix every one among the `problems` of
 your task, as the gate measured it: `line` and `source` are from the last commit,
 so look the code up by its content. Comments
 and configuration files cannot silence them. The gate compares source with
@@ -321,12 +322,12 @@ who can fix them. A suspicion is not yet a defect: look into it first.
 ## Quality findings
 
 After the checks, the factory's quality gate judges the whole project for
-complexity and duplication. Every quality finding is in scope for the current
+complexity, duplication, and source rules. Every quality finding is in scope for the current
 run, even in code the run did not touch: never dismiss one as unrelated to
 the task. They are the `problems` of its result. A problem whose `file` is a test
 belongs to the tester, every other one to the implementer. Name the ids of a role's
 own problems as the `problems` of its task: the factory copies each one into it,
-with its file, line, measured value, limit, code, and fix. Do not repeat them in
+with its file, line, rule, message, code, and fix. Do not repeat them in
 your own words. A problem in a file that the delegate cannot see is refused. When
 one task would hold too many, spread them over several rounds before you commit.
 

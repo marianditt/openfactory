@@ -1,0 +1,7 @@
+let counter = 0;
+var cache = {};
+
+export function bump(key) {
+  counter += 1;
+  cache[key] = counter;
+}

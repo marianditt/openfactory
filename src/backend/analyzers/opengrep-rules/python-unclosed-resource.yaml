@@ -1,0 +1,32 @@
+rules:
+  - id: python-unclosed-resource
+    languages: [python]
+    severity: ERROR
+    message: A file is opened and may stay open.
+    metadata:
+      fix: Open it in a `with` statement.
+    patterns:
+      - pattern: open(...)
+      - pattern-not-inside: |
+          with open(...) as $HANDLE:
+              ...
+      - pattern-not-inside: |
+          with open(...):
+              ...
+      - pattern-not-inside: |
+          $HANDLE = open(...)
+          ...
+          $HANDLE.close()
+      - pattern-not-inside: |
+          $HANDLE = open(...)
+          ...
+          with $HANDLE:
+              ...
+      - pattern-not-inside: |
+          $HANDLE = open(...)
+          ...
+          try:
+              ...
+          finally:
+              ...
+              $HANDLE.close()

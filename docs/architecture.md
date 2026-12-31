@@ -102,8 +102,8 @@ time, this is simple and adequate.
 - `checks` — the static-checks gate: spec resolution, per-repo discovery, and
   the containerized gate runner. Plan runs skip it entirely.
 - `lint_output` — reads the findings from what a failed static check printed.
-- `quality` / `quality_scan` — the factory's quality gate (ADR 0039): the scanner that runs Lizard
-  and jscpd in the `openfactory-quality` image without network, and the gate that stages one
+- `quality` / `quality_scan` — the factory's quality gate (ADR 0039): the scanner that runs Lizard,
+  jscpd, and Opengrep with the factory's [source rules](source-rules.md) in the `openfactory-quality` image without network, and the gate that stages one
   copy per role view (tests and source apart) and reports the findings.
 - `steps` — one folder per step of a run, with everything the step left (ADR 0048). State, events,
   and inboxes only name these files.
@@ -251,8 +251,8 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
     offers **Continue** or **Cancel** with origin `conflicts`.
 12. `checks` (precommit) and `tests` (prepush) are static-check gates over the rebased commit,
     and `quality`, between them, is the factory's own gate (ADR 0039). It runs on every project:
-    Lizard and jscpd judge throwaway copies of the tracked and non-ignored files without network
-    access, tests and source apart, so a duplicate counts only within one of them. Its findings spend an attempt and escalate with origin `quality`; analyzers that
+    Lizard, jscpd, and Opengrep with the factory's [source rules](source-rules.md) judge throwaway
+    copies of the tracked and non-ignored files without network access, tests and source apart, so a duplicate counts only within one of them. Its findings spend an attempt and escalate with origin `quality`; analyzers that
     cannot answer escalate uncounted with origin `unavailable`.
     - **Repo-touched (static, no agent).** The gate checks for committed diff against `base_sha`
       (and uncommitted workspace changes). If no files are touched, checks are skipped.

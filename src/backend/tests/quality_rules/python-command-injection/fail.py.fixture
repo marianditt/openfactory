@@ -1,0 +1,8 @@
+import os
+import subprocess
+
+
+def run(command):
+    os.system(command)
+    subprocess.run(command, shell=True, timeout=5)
+    subprocess.check_output(command, shell=True, timeout=5)

@@ -1,0 +1,11 @@
+def first_line(path):
+    with open(path) as handle:
+        return handle.readline()
+
+
+def everything(path):
+    handle = open(path)
+    try:
+        return handle.read()
+    finally:
+        handle.close()

@@ -1,0 +1,10 @@
+import pickle
+
+import yaml
+
+
+def decode(blob, first, second):
+    return pickle.loads(blob), [
+        yaml.load(first),
+        yaml.load(second, Loader=yaml.Loader),
+    ]

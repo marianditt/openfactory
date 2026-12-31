@@ -1,0 +1,11 @@
+export function walk(rows, use) {
+  if (rows) {
+    for (const row of rows) {
+      while (row.open) {
+        if (row.ready) {
+          use(row);
+        }
+      }
+    }
+  }
+}

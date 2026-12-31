@@ -1,0 +1,6 @@
+import cp from "node:child_process";
+
+export function run(folder) {
+  cp.execSync("ls -l");
+  cp.execFile("ls", [folder]);
+}

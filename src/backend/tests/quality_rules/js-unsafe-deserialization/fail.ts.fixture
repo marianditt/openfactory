@@ -1,0 +1,9 @@
+import serialize from "node-serialize";
+import yaml from "js-yaml";
+
+export function decode(cookie: string, document: string): unknown[] {
+  return [
+    serialize.unserialize(cookie),
+    yaml.load(document, { schema: yaml.DEFAULT_FULL_SCHEMA }),
+  ];
+}

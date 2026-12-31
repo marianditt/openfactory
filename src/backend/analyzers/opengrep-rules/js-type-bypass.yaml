@@ -1,0 +1,14 @@
+rules:
+  - id: js-type-bypass
+    languages: [typescript]
+    severity: ERROR
+    message: TypeScript's type checking is overridden here.
+    metadata:
+      fix: Declare the actual type, or check the value before using it.
+    pattern-either:
+      # Strings, comments, and the text of template literals are passed over, so
+      # that only code is matched. In order: an `any` in a type position, a
+      # non-null `!`, and a double cast.
+      - pattern-regex: |-
+          (?m)(?:"(?:[^"\\\n]++|\\.)*+"|'(?:[^'\\\n]++|\\.)*+'|//[^\n]*+|/\*[\s\S]*?\*/|`(?:[^`\\$]++|\\.|\$(?!\{))*+(?:`|\$\{)|\}(?:[^`\\$\n{};/]++|\\.|/(?!/))*+(?:`|\$\{))(*SKIP)(*FAIL)|(?:(?:[:<=|&,]|=>|\b(?:as|extends|keyof|readonly))\s*\Kany\b(?=[ \t]*(?:[\[\]<>),;|&={}]|//|/\*|\r?$))|(?<=[\w$\)\]])(?<!\breturn)(?<!\btypeof)!(?!=)(?=[ \t]*+(?:\r?$|[^\w\s$]|(?:as|in|instanceof|satisfies)\b))(?![ \t]*+(?:\r?\n\s*+)?<[/A-Za-z])|\bas\s+unknown\s+as\b)
+      - pattern-regex: '@ts-(ignore|nocheck)\b'

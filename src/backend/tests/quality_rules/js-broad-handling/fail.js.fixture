@@ -1,0 +1,12 @@
+export function load(read) {
+  try {
+    read(1);
+  } catch (first) {
+    console.log(first);
+  }
+  try {
+    read(2);
+  } catch (second) {
+    console.error("failed", second);
+  }
+}

@@ -128,15 +128,16 @@ def quality_result(step: int, outcome: QualityOutcome) -> Result:
     if outcome.unavailable:
         return factory_result(step, "unavailable", outcome.error or "The analyzers said nothing")
     findings = sorted(outcome.findings, key=lambda item: (item.file, item.line, item.rule))
+    unruled = ", ".join(outcome.unruled_languages)
+    note = f". No source rules for: {unruled}" if unruled else ""
     if not findings:
-        return factory_result(step, "ok", "No code exceeds a limit")
+        return factory_result(step, "ok", f"No quality findings{note}")
     problems = [
         {
             "kind": "quality",
             "id": f"{step}.{number}",
-            "metric": item.rule,
-            "measured": item.measured,
-            "limit": item.required,
+            "rule": item.rule,
+            "message": item.message,
             "file": item.file,
             "line": item.line,
             "source": item.code,
@@ -146,7 +147,7 @@ def quality_result(step: int, outcome: QualityOutcome) -> Result:
         for number, item in enumerate(findings, start=1)
     ]
     files = len({item.file for item in findings})
-    summary = f"{len(findings)} finding(s) in {files} file(s)"
+    summary = f"{len(findings)} finding(s) in {files} file(s){note}"
     return factory_result(step, "failed", summary, problems=problems)
 
 

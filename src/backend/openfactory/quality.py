@@ -1,4 +1,4 @@
-"""The factory-owned quality gate: complexity and duplication (ADR 0039).
+"""The factory-owned quality gate: limits and source rules (ADR 0039).
 
 The analyzers run in the `openfactory-quality` image over throwaway copies of
 the workspace, without network access. Nothing of the project configures them:
@@ -17,14 +17,14 @@ import os
 import re
 import shutil
 import uuid
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from .agents.base import AgentRole
 from .checks import GATE_STAGE_DIR
 from .config import Settings
 from .layout import parse_layout
-from .quality_scan import Finding, scan
+from .quality_scan import Finding, limit_message, scan
 from .sandbox import DockerSandbox, SandboxError
 from .views import all_files, role_view
 
@@ -41,6 +41,8 @@ class QualityOutcome:
     # The analyzers did not give a readable answer, so nothing is known.
     unavailable: bool = False
     error: str = ""
+    # The project's languages that no source rule covers, by name.
+    unruled_languages: list[str] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -60,7 +62,19 @@ def _parse(output: str, scanned: set[str]) -> list[Finding]:
     return [_finding(item, expected, scanned) for item in data["findings"]]
 
 
+def _current(item: object) -> object:
+    """A finding in the earlier format as one of today's; anything else as it is."""
+    if not isinstance(item, dict) or "message" in item or not isinstance(item.get("rule"), str):
+        return item
+    if not all(type(item.get(name)) is int for name in ("measured", "required")):
+        return item
+    rest = {name: value for name, value in item.items() if name not in ("measured", "required")}
+    message = limit_message(item["rule"], item["measured"], item["required"])
+    return {**rest, "message": message}
+
+
 def _finding(item: object, expected: dict, scanned: set[str]) -> Finding:
+    item = _current(item)
     if not isinstance(item, dict) or set(item) | {"fingerprint"} != set(expected):
         raise ValueError("a finding lacks fields or carries unknown ones")
     for name, kind in ((name, expected[name]) for name in item):
@@ -112,7 +126,7 @@ class QualityGate:
             if outcome.unavailable:
                 return outcome
             findings += outcome.findings
-        return QualityOutcome(findings)
+        return QualityOutcome(findings, unruled_languages=_unruled_languages(workspace, files))
 
     async def _scan(self, copy: Path, scanned: set[str], run_id: str) -> QualityOutcome:
         result = await self.sandbox.run(
@@ -167,6 +181,11 @@ class QualityGate:
             raise SandboxError(f"could not list the files to scan: {detail}")
         names = {os.fsdecode(name) for name in stdout.split(b"\0") if name}
         return sorted(name for name in names if not name.startswith(".openfactory/"))
+
+
+def _unruled_languages(workspace: Path, files: list[str]) -> list[str]:
+    go = any(rel.lower().endswith(".go") and (workspace / rel).is_file() for rel in files)
+    return ["Go"] if go else []
 
 
 def _stage(workspace: Path, copy: Path, files: list[str]) -> None:

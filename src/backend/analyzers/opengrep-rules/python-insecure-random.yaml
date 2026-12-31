@@ -1,0 +1,25 @@
+rules:
+  - id: python-insecure-random
+    languages: [python]
+    severity: ERROR
+    message: '`random` is predictable and must not create secrets.'
+    metadata:
+      fix: Use the `secrets` module.
+    patterns:
+      - pattern-either:
+          - patterns:
+              - pattern: $NAME = <... random.$DRAW(...) ...>
+              - metavariable-regex:
+                  metavariable: $NAME
+                  regex: (?i).*(token|password|passwd|secret|otp|nonce|salt|session|api_?key)
+          - patterns:
+              - pattern-inside: |
+                  def $MAKER(...):
+                      ...
+              - pattern: random.$DRAW(...)
+              - metavariable-regex:
+                  metavariable: $MAKER
+                  regex: (?i).*(token|password|passwd|secret|otp|nonce|salt|session|api_?key)
+      - metavariable-regex:
+          metavariable: $DRAW
+          regex: ^(random|randint|randrange|choice|choices|sample|getrandbits|randbytes|uniform)$

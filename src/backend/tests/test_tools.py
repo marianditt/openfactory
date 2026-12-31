@@ -100,8 +100,7 @@ def _gate(source: str, test: str) -> AgentSend:
             file=file,
             line=3,
             code="def total(cart):\n    ...",
-            measured=14,
-            required=10,
+            message="Complexity is 14, the limit is 10.",
             fix="Split it.",
             fingerprint=file,
         )

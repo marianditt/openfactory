@@ -1,0 +1,12 @@
+export function sync(push: (step: number) => void): void {
+  try {
+    push(10);
+  } catch (first: unknown) {
+    console.log(first);
+  }
+  try {
+    push(20);
+  } catch (second) {
+    console.warn(second);
+  }
+}

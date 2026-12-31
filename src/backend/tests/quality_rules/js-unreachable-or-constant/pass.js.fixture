@@ -1,0 +1,9 @@
+export function early(value) {
+  if (value) {
+    return value;
+  }
+  if (!value) {
+    throw new Error("no");
+  }
+  return null;
+}

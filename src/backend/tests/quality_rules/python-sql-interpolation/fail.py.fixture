@@ -1,0 +1,4 @@
+def find(cursor, name):
+    cursor.execute(f"select * from users where name = '{name}'")
+    cursor.execute("select * from pets where name = '{}'".format(name))
+    cursor.execute("select * from cars where name = " + name)

@@ -1,0 +1,12 @@
+rules:
+  - id: python-tls-verification-off
+    languages: [python]
+    severity: ERROR
+    message: The server's certificate is not verified.
+    metadata:
+      fix: Keep verification on, and name a private certificate authority where one is needed.
+    pattern-either:
+      - pattern: $CALL(..., verify=False, ...)
+      - pattern: ssl._create_unverified_context
+      - pattern: $CONTEXT.verify_mode = ssl.CERT_NONE
+      - pattern: $CONTEXT.check_hostname = False

@@ -1,0 +1,7 @@
+LIMITS = (1, 2)
+
+
+def collect(item, items=None):
+    result = [] if items is None else list(items)
+    result.append(item)
+    return result

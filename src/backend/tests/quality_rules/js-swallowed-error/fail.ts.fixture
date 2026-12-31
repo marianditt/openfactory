@@ -1,0 +1,6 @@
+export function store(write: () => void, sync: () => Promise<void>): void {
+  try {
+    write();
+  } catch {}
+  sync().catch((error: Error) => {});
+}
