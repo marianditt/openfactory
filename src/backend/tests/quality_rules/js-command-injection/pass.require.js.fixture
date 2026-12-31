@@ -1,0 +1,6 @@
+const shell = require("node:child_process");
+
+export function run(folder) {
+  shell.exec("du -s");
+  shell.execFileSync("du", [folder]);
+}

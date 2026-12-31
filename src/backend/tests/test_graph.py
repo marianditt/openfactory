@@ -1806,8 +1806,7 @@ def _quality_finding(file: str, marker: str, line: int = 1) -> Finding:
         file=file,
         line=line,
         code=f"def {marker}(value):",
-        measured=11,
-        required=10,
+        message="Complexity is 11, the limit is 10.",
         fix="Split the function.",
         fingerprint=marker,
     )

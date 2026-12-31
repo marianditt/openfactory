@@ -1,0 +1,29 @@
+rules:
+  - id: python-nesting
+    languages: [python]
+    severity: ERROR
+    message: Control blocks are nested more than 3 deep.
+    metadata:
+      fix: Return early, or move the inner blocks into a function.
+      # The pattern finds every block; the scanner reports those enclosed by this many.
+      max_depth: 3
+    pattern-either:
+      - pattern: |
+          if $CONDITION:
+              ...
+      - pattern: |
+          for $ITEM in $ITEMS:
+              ...
+      - pattern: |
+          while $CONDITION:
+              ...
+      - pattern: |
+          with $CONTEXT:
+              ...
+      - pattern: |
+          with $CONTEXT as $NAME:
+              ...
+      # No code pattern stands for a `try` with any clauses: the keyword is matched
+      # outside strings and comments, and the scanner finds where its block ends.
+      - pattern-regex: |-
+          (?m)(?:"""(?:[^"\\]++|\\[\s\S]|"(?!""))*+"""|'''(?:[^'\\]++|\\[\s\S]|'(?!''))*+'''|"(?:[^"\\\n]++|\\.)*+"|'(?:[^'\\\n]++|\\.)*+'|#[^\n]*+)(*SKIP)(*FAIL)|^[ \t]*+try(?=[ \t]*:)

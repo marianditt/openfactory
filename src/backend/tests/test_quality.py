@@ -4,13 +4,14 @@ import asyncio
 import json
 import re
 import subprocess
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from pathlib import Path
 
 import pytest
 
 from openfactory.config import Settings
-from openfactory.quality import Finding, QualityGate, QualityOutcome, scan
+from openfactory.factory_results import quality_result
+from openfactory.quality import Finding, QualityGate, QualityOutcome, _parse, scan
 from openfactory.sandbox import SandboxError, SandboxTimeout
 from openfactory.sandbox.docker import SandboxResult
 
@@ -19,6 +20,16 @@ def _write(root: Path, name: str, content: str) -> None:
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+def _numbers(message: str) -> list[int]:
+    return [int(number) for number in re.findall(r"\b\d+\b", message)]
+
+
+def _says(message: str, measured: int, limit: int) -> None:
+    """The message states the measured value and, as such, the limit."""
+    assert sorted(_numbers(message)) == sorted([measured, limit]), message
+    assert re.search(rf"limit\D*\b{limit}\b", message), message
 
 
 def _complex(complexity: int, *, name: str = "tangled", marker: str = "") -> str:
@@ -59,7 +70,8 @@ def test_complexity_above_ten_is_a_finding(tmp_path: Path) -> None:
     (finding,) = scan(tmp_path)
 
     assert (finding.file, finding.line) == ("src/app.py", 4)
-    assert (finding.measured, finding.required) == (11, 10)
+    assert finding.rule == "complexity"
+    _says(finding.message, 11, 10)
 
 
 def test_complexity_of_ten_passes(tmp_path: Path) -> None:
@@ -68,21 +80,29 @@ def test_complexity_of_ten_passes(tmp_path: Path) -> None:
     assert scan(tmp_path) == []
 
 
-@pytest.mark.parametrize(("lines", "measured"), [(50, []), (51, [(51, 50)])])
+@pytest.mark.parametrize(("lines", "over"), [(50, []), (51, [(51, 50)])])
 def test_function_length_limit_counts_non_comment_lines(
-    tmp_path: Path, lines: int, measured: list
+    tmp_path: Path, lines: int, over: list
 ) -> None:
     _write(tmp_path, "app.py", _long(lines))
 
-    assert [(f.measured, f.required) for f in scan(tmp_path)] == measured
+    findings = scan(tmp_path)
+
+    assert len(findings) == len(over)
+    for finding, (measured, limit) in zip(findings, over, strict=True):
+        _says(finding.message, measured, limit)
 
 
-@pytest.mark.parametrize(("count", "measured"), [(5, []), (6, [(6, 5)])])
-def test_parameter_limit(tmp_path: Path, count: int, measured: list) -> None:
+@pytest.mark.parametrize(("count", "over"), [(5, []), (6, [(6, 5)])])
+def test_parameter_limit(tmp_path: Path, count: int, over: list) -> None:
     params = ", ".join(f"p{i}" for i in range(count))
     _write(tmp_path, "app.py", f"def wide({params}):\n    return p0\n")
 
-    assert [(f.measured, f.required) for f in scan(tmp_path)] == measured
+    findings = scan(tmp_path)
+
+    assert len(findings) == len(over)
+    for finding, (measured, limit) in zip(findings, over, strict=True):
+        _says(finding.message, measured, limit)
 
 
 def _statements(count: int) -> str:
@@ -143,7 +163,21 @@ def test_duplicated_block_of_50_tokens_fails_in_untouched_files(tmp_path: Path) 
     assert findings, "a 50-token duplicate must fail the gate"
     assert {f.file for f in findings} <= {"one.js", "two.js"}
     assert all(f.line == 2 for f in findings)
-    assert all(f.required == 50 and f.measured >= 50 for f in findings)
+    assert {f.rule for f in findings} == {"duplication"}
+    for finding in findings:
+        assert 50 in _numbers(finding.message)
+        assert len([n for n in _numbers(finding.message) if n >= 50]) >= 2
+
+
+def test_a_duplication_message_says_how_long_the_block_is(tmp_path: Path) -> None:
+    _duplicate(tmp_path, _block(40))
+
+    findings = scan(tmp_path)
+
+    assert findings
+    for finding in findings:
+        assert 50 in _numbers(finding.message)
+        assert max(_numbers(finding.message)) >= 81
 
 
 # ── configuration is the factory's ──────────────────────────────────────────
@@ -153,7 +187,9 @@ def test_duplicated_block_of_50_tokens_fails_in_untouched_files(tmp_path: Path) 
 def test_lizard_suppression_marker_has_no_effect(tmp_path: Path, marker: str) -> None:
     _write(tmp_path, "app.py", _complex(11, marker=marker))
 
-    assert [(f.measured, f.required) for f in scan(tmp_path)] == [(11, 10)]
+    (finding,) = scan(tmp_path)
+
+    _says(finding.message, 11, 10)
 
 
 def test_jscpd_suppression_marker_has_no_effect(tmp_path: Path) -> None:
@@ -164,7 +200,7 @@ def test_jscpd_suppression_marker_has_no_effect(tmp_path: Path) -> None:
         after="/* jscpd:ignore-end */\n",
     )
 
-    assert any(f.required == 50 for f in scan(tmp_path))
+    assert any(f.rule == "duplication" for f in scan(tmp_path))
 
 
 def test_project_configuration_cannot_relax_the_limits(tmp_path: Path) -> None:
@@ -175,9 +211,9 @@ def test_project_configuration_cannot_relax_the_limits(tmp_path: Path) -> None:
     _write(tmp_path, "app.py", _complex(11))
     _duplicate(tmp_path, _block(40))
 
-    required = {f.required for f in scan(tmp_path)}
+    rules = {f.rule for f in scan(tmp_path)}
 
-    assert required == {10, 50}
+    assert rules == {"complexity", "duplication"}
 
 
 # ── findings ────────────────────────────────────────────────────────────────
@@ -199,8 +235,86 @@ def test_a_finding_carries_everything_needed_to_fix_it(tmp_path: Path) -> None:
     assert finding.file == "app.py"
     assert finding.line == 1
     assert "tangled" in finding.code
-    assert (finding.measured, finding.required) == (11, 10)
+    _says(finding.message, 11, 10)
     assert finding.fix.strip()
+
+
+def test_a_finding_has_a_message_and_no_numeric_fields(tmp_path: Path) -> None:
+    _write(tmp_path, "app.py", _complex(14))
+
+    (finding,) = scan(tmp_path)
+
+    assert {field.name for field in fields(finding)} == {
+        "analyzer", "rule", "file", "line", "code", "message", "fix", "fingerprint"
+    }
+    assert finding.rule == "complexity"
+    _says(finding.message, 14, 10)
+
+
+# ── reading an analyzer's answer ────────────────────────────────────────────
+
+_COMMON = {
+    "analyzer": "lizard",
+    "rule": "complexity",
+    "file": "app.py",
+    "line": 3,
+    "code": "def tangled(value):",
+    "fix": "Split the function.",
+    "fingerprint": "f1",
+}
+_CURRENT = {**_COMMON, "message": "Complexity is 14, the limit is 10."}
+_EARLIER = {**_COMMON, "measured": 14, "required": 10}
+
+
+def _answer(*items: dict) -> str:
+    return json.dumps({"findings": list(items)})
+
+
+def test_an_answer_in_the_current_format_is_read() -> None:
+    assert _parse(_answer(_CURRENT), {"app.py"}) == [Finding(**_CURRENT)]
+
+
+def test_an_answer_in_the_earlier_format_is_still_read() -> None:
+    (finding,) = _parse(_answer(_EARLIER), {"app.py"})
+
+    assert {name: getattr(finding, name) for name in _COMMON} == _COMMON
+    _says(finding.message, 14, 10)
+
+
+def _without(item: dict, name: str) -> dict:
+    return {key: value for key, value in item.items() if key != name}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "{}",
+        _answer({**_CURRENT, "severity": "low"}),
+        _answer({**_EARLIER, "severity": "low"}),
+        _answer(_without(_CURRENT, "message")),
+        _answer(_without(_CURRENT, "fix")),
+        _answer(_without(_EARLIER, "required")),
+        _answer(_without(_EARLIER, "line")),
+    ],
+    ids=[
+        "no-findings",
+        "unknown",
+        "earlier-unknown",
+        "no-message",
+        "no-fix",
+        "earlier-no-limit",
+        "earlier-no-line",
+    ],
+)
+def test_an_incomplete_or_unknown_answer_is_refused(answer: str) -> None:
+    with pytest.raises(ValueError):
+        _parse(answer, {"app.py"})
+
+
+@pytest.mark.parametrize("item", [_CURRENT, _EARLIER], ids=["current", "earlier"])
+def test_a_finding_in_a_file_that_was_not_scanned_is_refused(item: dict) -> None:
+    with pytest.raises(ValueError, match=r"app\.py"):
+        _parse(_answer(item), {"other.py"})
 
 
 # ── the gate ────────────────────────────────────────────────────────────────
@@ -299,6 +413,54 @@ async def test_analyzers_work_on_a_copy_of_the_workspace(tmp_path: Path) -> None
     assert not any(mount.exists() for mount in sandbox.mounts)
 
 
+# ── languages without rules ─────────────────────────────────────────────────
+
+_RULED = ("app.py", "web/a.js", "web/b.jsx", "web/c.ts", "web/d.tsx")
+_VERDICTS = pytest.mark.parametrize("failing", [False, True], ids=["passes", "fails"])
+
+
+class _ViewSandbox(_Sandbox):
+    """Answers like the analyzer: a finding only where the file it names lies."""
+
+    async def run(self, workspace, command, **kwargs):
+        if (Path(workspace) / "app.py").exists():
+            return await super().run(workspace, command, **kwargs)
+        return SandboxResult(0, '{"findings": []}', "", [])
+
+
+async def _outcome_of(tmp_path: Path, names: tuple[str, ...], failing: bool) -> QualityOutcome:
+    """The gate's outcome for a project of these files, with or without a finding."""
+    workspace = tmp_path / "ws"
+    for name in names:
+        _write(workspace, name, "\n")
+    findings = [asdict(_finding("app.py", 0))] if failing else []
+    answer = SandboxResult(0, json.dumps({"findings": findings}), "", [])
+    gate = QualityGate(_settings(tmp_path), sandbox=_ViewSandbox(answer))
+    return await gate.run(workspace, run_id="run_x", note=_note)
+
+
+@_VERDICTS
+async def test_a_language_without_rules_is_named(tmp_path: Path, failing: bool) -> None:
+    outcome = await _outcome_of(tmp_path, (*_RULED, "cmd/main.go"), failing)
+
+    result = quality_result(1, outcome)
+
+    assert outcome.unruled_languages == ["Go"]
+    assert result.status == ("failed" if failing else "ok")
+    assert any(line.endswith(". No source rules for: Go") for line in result.summary)
+
+
+@_VERDICTS
+async def test_languages_with_rules_are_not_named(tmp_path: Path, failing: bool) -> None:
+    outcome = await _outcome_of(tmp_path, _RULED, failing)
+
+    result = quality_result(1, outcome)
+
+    assert outcome.unruled_languages == []
+    assert result.status == ("failed" if failing else "ok")
+    assert not any("No source rules" in line for line in result.summary)
+
+
 # ── tests and source apart ──────────────────────────────────────────────────
 
 _MANIFEST = """apiVersion: openfactory/v1
@@ -374,9 +536,9 @@ def _finding(file: str, index: int) -> Finding:
         file=file,
         line=index + 1,
         code=f"def marker_{index}_(value):",
-        measured=11,
-        required=10,
+        message="Complexity is 11, the limit is 10.",
         fix="Split the function.",
+        fingerprint=f"marker-{index}",
     )
 
 

@@ -1,0 +1,5 @@
+def load(read):
+    try:
+        return read()
+    except ValueError:
+        return None

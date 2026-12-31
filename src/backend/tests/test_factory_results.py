@@ -91,8 +91,7 @@ def test_quality_problems_are_complete_and_ordered_by_file() -> None:
             file=file,
             line=line,
             code="def a():\n  pass",
-            measured=11,
-            required=10,
+            message="Complexity is 11, the limit is 10.",
             fix="Split it.",
             fingerprint="f1",
         )
@@ -104,7 +103,7 @@ def test_quality_problems_are_complete_and_ordered_by_file() -> None:
     places = [(item.id, item.file, item.line) for item in result.problems]
     assert places == [("9.1", "a.py", 2), ("9.2", "a.py", 7), ("9.3", "b.py", 1)]
     first = result.problems[0]
-    assert (first.metric, first.measured, first.limit) == ("complexity", 11, 10)
+    assert (first.rule, first.message) == ("complexity", "Complexity is 11, the limit is 10.")
     assert (first.source, first.fix, first.fingerprint) == (["def a():", "  pass"], ["Split it."], "f1")
     assert count_problems(result) == 3
 

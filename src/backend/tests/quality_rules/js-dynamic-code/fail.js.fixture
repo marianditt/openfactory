@@ -1,0 +1,6 @@
+export function run(text) {
+  eval(text);
+  new Function(text)();
+  setTimeout("tick()", 10);
+  setInterval("tock()", 10);
+}

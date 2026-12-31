@@ -1,0 +1,11 @@
+// Takes any value: any shape will do, as any caller knows.
+/*
+ * const value: any = input as any;
+ */
+import {
+  any,
+  object,
+} from "./schema";
+
+/** Accepts <any> of them. */
+export const shape = object(any());

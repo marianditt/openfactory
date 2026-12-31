@@ -1,0 +1,8 @@
+rules:
+  - id: js-shared-mutable-state
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: A module-level variable can be reassigned from anywhere in the module.
+    metadata:
+      fix: Declare it with `const`, or move it into the function or object that owns it.
+    pattern-regex: (?m)^(export[ \t]+)?(let|var)[ \t]+[\w$\[{]

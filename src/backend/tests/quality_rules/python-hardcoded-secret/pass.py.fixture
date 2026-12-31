@@ -1,0 +1,5 @@
+import os
+
+password = os.environ["PASSWORD"]
+API_KEY = os.getenv("API_KEY")
+greeting = "welcome to the shop"

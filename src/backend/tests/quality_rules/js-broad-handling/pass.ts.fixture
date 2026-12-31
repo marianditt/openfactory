@@ -1,0 +1,8 @@
+export function sync(push: () => void, restore: () => void): void {
+  try {
+    push();
+  } catch (error) {
+    console.log(error);
+    restore();
+  }
+}

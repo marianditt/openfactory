@@ -239,8 +239,11 @@ class DockerSandbox:
             "memory": "4g",
             "cpus": "2",
             "pids_limit": "256",
-            "tmp": "/tmp:rw,noexec,nosuid,size=1g,mode=1777",
-            "home": "/home/agent:rw,noexec,nosuid,size=64m,mode=1777",
+            # Opengrep is one self-extracting binary: it unpacks itself into a
+            # scratch folder and runs from there, so both must allow `exec` and
+            # hold the unpacked program. Only the factory's analyzers run here.
+            "tmp": "/tmp:rw,exec,nosuid,size=1g,mode=1777",
+            "home": "/home/agent:rw,exec,nosuid,size=1g,mode=1777",
         },
     }
 

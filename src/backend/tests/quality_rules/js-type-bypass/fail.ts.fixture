@@ -1,0 +1,7 @@
+export function loose(input: any, name?: string): number[] {
+  const size = name!.length;
+  // @ts-ignore
+  const ignored = input.missing;
+  const forced = input as unknown as number;
+  return [size, ignored, forced];
+}

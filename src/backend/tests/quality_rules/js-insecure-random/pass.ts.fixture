@@ -1,0 +1,4 @@
+export function shade(): number {
+  const hue: number = Math.floor(Math.random() * 360);
+  return hue;
+}

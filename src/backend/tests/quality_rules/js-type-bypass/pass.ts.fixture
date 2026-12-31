@@ -1,0 +1,6 @@
+export function strict(input: unknown, many: boolean): string {
+  if (input !== null && !many) {
+    return input as string;
+  }
+  return "any value, as unknown to us";
+}

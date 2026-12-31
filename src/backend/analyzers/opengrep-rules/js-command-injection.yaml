@@ -1,0 +1,68 @@
+rules:
+  - id: js-command-injection
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: A shell runs a command that is not a fixed string.
+    metadata:
+      fix: Use `execFile` or `spawn` with a list of arguments.
+    patterns:
+      - pattern-either:
+          - pattern: child_process.$RUN($CMD, ...)
+          - patterns:
+              - pattern-either:
+                  - pattern: require("$MODULE").$RUN($CMD, ...)
+                  # The module under a name of its own.
+                  - patterns:
+                      - pattern-either:
+                          - pattern-inside: |
+                              import $OBJECT from "$MODULE";
+                              ...
+                          - pattern-inside: |
+                              import * as $OBJECT from "$MODULE";
+                              ...
+                          - pattern-inside: |
+                              $OBJECT = require("$MODULE");
+                              ...
+                      - pattern: $OBJECT.$RUN($CMD, ...)
+                  # The function under its own name.
+                  - patterns:
+                      - pattern-either:
+                          - pattern-inside: |
+                              import {$RUN} from "$MODULE";
+                              ...
+                          - pattern-inside: |
+                              const {$RUN} = require("$MODULE");
+                              ...
+                          - pattern-inside: |
+                              let {$RUN} = require("$MODULE");
+                              ...
+                          - pattern-inside: |
+                              var {$RUN} = require("$MODULE");
+                              ...
+                      - pattern: $RUN($CMD, ...)
+                  # The function under another name.
+                  - patterns:
+                      - pattern-either:
+                          - pattern-inside: |
+                              import {$RUN as $ALIAS} from "$MODULE";
+                              ...
+                          - pattern-inside: |
+                              const {$RUN: $ALIAS} = require("$MODULE");
+                              ...
+                          - pattern-inside: |
+                              let {$RUN: $ALIAS} = require("$MODULE");
+                              ...
+                          - pattern-inside: |
+                              var {$RUN: $ALIAS} = require("$MODULE");
+                              ...
+                      - pattern: $ALIAS($CMD, ...)
+              - metavariable-regex:
+                  metavariable: $MODULE
+                  regex: ^(node:)?child_process$
+      - metavariable-regex:
+          metavariable: $RUN
+          regex: ^(exec|execSync)$
+      - metavariable-pattern:
+          metavariable: $CMD
+          patterns:
+            - pattern-not: '"..."'

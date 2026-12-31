@@ -9,3 +9,12 @@ uv = "0.14"
 # The quality gate's analyzers, at the versions of src/backend/analyzers.
 "pipx:lizard" = "1.26.2"
 "npm:jscpd" = "4.0.5"
+
+# Follows docker/quality/Dockerfile: the version that the quality image installs.
+[tools."github:opengrep/opengrep"]
+version = "1.11.5"
+bin = "opengrep"
+
+[tools."github:opengrep/opengrep".platforms]
+linux-x64 = { asset_pattern = "opengrep_manylinux_x86" }
+linux-arm64 = { asset_pattern = "opengrep_manylinux_aarch64" }

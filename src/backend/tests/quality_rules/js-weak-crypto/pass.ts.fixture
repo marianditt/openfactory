@@ -1,0 +1,5 @@
+import { createHash } from "node:crypto";
+
+export function sum(data: string): string {
+  return createHash("sha512").update(data).digest("hex");
+}

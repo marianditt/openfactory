@@ -25,6 +25,7 @@ from pydantic import (
 )
 
 from .models import AgentRole, TestCounts, utcnow
+from .quality_scan import limit_message
 
 # Agents read files by lines and cannot page through a single endless one.
 LINE_LENGTH = 1500
@@ -108,19 +109,30 @@ class _Strict(BaseModel):
 
 
 class QualityProblem(_Strict):
-    """Code that exceeds a limit of the quality gate."""
+    """What the quality gate found in one place."""
 
     kind: Literal["quality"]
     id: ProblemId
-    metric: Line
-    measured: int
-    limit: int
+    rule: Line
+    message: Line
     file: Line
     line: LineNumber
     source: Text
     fix: Text
     # Recognizes the same code in a later run, wherever its lines stand.
     fingerprint: Line
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reads_the_earlier_format(cls, data: object) -> object:
+        """Finished runs keep `metric`, `measured` and `limit` in their files."""
+        if not isinstance(data, dict) or data.keys() & {"rule", "message"}:
+            return data
+        metric, measured, limit = (data.get(name) for name in ("metric", "measured", "limit"))
+        if not (isinstance(metric, str) and type(measured) is int and type(limit) is int):
+            return data
+        rest = {k: v for k, v in data.items() if k not in ("metric", "measured", "limit")}
+        return {**rest, "rule": metric, "message": limit_message(metric, measured, limit)}
 
 
 class CodeProblem(_Strict):
@@ -557,13 +569,10 @@ def _task_parts(task: Task) -> list[str]:
 
 def _found(problem: Finding) -> str:
     """A problem that the factory found, in short."""
-    if isinstance(problem, QualityProblem):
-        return (
-            f"{problem.file}:{problem.line}: {problem.metric} {problem.measured}, "
-            f"allowed {problem.limit}"
-        )
-    line = f":{problem.line}" if isinstance(problem, CodeProblem) else ""
-    return f"{problem.file}{line}: {_joined(problem.message)}"
+    line = "" if isinstance(problem, ConflictProblem) else f":{problem.line}"
+    # A quality finding's message is one sentence, every other one lines of text.
+    said = problem.message if isinstance(problem, QualityProblem) else _joined(problem.message)
+    return f"{problem.file}{line}: {said}"
 
 
 def _question_parts(question: Question) -> list[str]:

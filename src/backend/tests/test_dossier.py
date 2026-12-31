@@ -319,8 +319,7 @@ def _failed_gate(name: str) -> Result:
             file="app.py",
             line=1,
             code="def a():",
-            measured=11,
-            required=10,
+            message="Complexity is 11, the limit is 10.",
             fix="Split it.",
             fingerprint="f1",
         )

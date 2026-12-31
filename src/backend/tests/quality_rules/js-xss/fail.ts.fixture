@@ -1,0 +1,5 @@
+export function show(target: HTMLElement, title: string): object {
+  target.innerHTML = `<h1>${title}</h1>`;
+  document.write("<p>" + title);
+  return createElement("span", { dangerouslySetInnerHTML: { __html: title } });
+}

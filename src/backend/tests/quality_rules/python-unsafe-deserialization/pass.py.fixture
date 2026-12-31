@@ -1,0 +1,10 @@
+import json
+
+import yaml
+
+
+def decode(blob, first, second):
+    return json.loads(blob), [
+        yaml.safe_load(first),
+        yaml.load(second, Loader=yaml.SafeLoader),
+    ]

@@ -33,6 +33,22 @@ OpenFactory's own repositories.
 Nothing is removed by force. A removal that Docker refuses is listed, with everything removed, in
 the diagnostics entry `backend.upgrade_cleanup`.
 
+## To the release with source rules
+
+The quality gate now also checks Python, JavaScript, and TypeScript with OpenFactory's own
+[source rules](source-rules.md).
+
+**What you do**
+
+- Nothing to set up. `openfactory up` pulls the new `openfactory-quality` image.
+
+**What changes**
+
+- The first run on an existing project may report many new findings, also in code the run did not
+  touch. All of them are fixed in that run; it asks you when the attempt limit is reached.
+- Quality results have a new format: `rule` and `message` replace `metric`, `measured`, and `limit`.
+  Results of earlier runs stay readable. A script of yours that reads them needs the new fields.
+
 ## To the release with only its own languages
 
 OpenFactory knows Python, Go, JavaScript, and TypeScript. It no longer finds the checks and tests of

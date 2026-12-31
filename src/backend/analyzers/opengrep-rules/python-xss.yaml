@@ -1,0 +1,15 @@
+rules:
+  - id: python-xss
+    languages: [python]
+    severity: ERROR
+    message: Text reaches a page without being escaped.
+    metadata:
+      fix: Leave escaping on, and use `format_html` or a template for markup with values.
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: markupsafe.Markup($HTML)
+              - pattern: flask.Markup($HTML)
+              - pattern: django.utils.safestring.mark_safe($HTML)
+          - pattern-not: $SAFE("...")
+      - pattern: $ENGINE(..., autoescape=False, ...)

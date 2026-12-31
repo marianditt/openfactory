@@ -1,0 +1,22 @@
+rules:
+  - id: js-no-timeout
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: The request has no time limit.
+    metadata:
+      fix: Give `fetch` a `signal` such as `AbortSignal.timeout`, and `axios` a `timeout`.
+    pattern-either:
+      - patterns:
+          - pattern: fetch(...)
+          - pattern-not: 'fetch($URL, {..., signal: $SIGNAL, ...})'
+      - patterns:
+          - pattern: axios(...)
+          - pattern-not: 'axios({..., timeout: $LIMIT, ...})'
+          - pattern-not: 'axios($URL, {..., timeout: $LIMIT, ...})'
+      - patterns:
+          - pattern: axios.$METHOD(...)
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: ^(get|post|put|patch|delete|head|options|request)$
+          - pattern-not: 'axios.$METHOD(..., {..., timeout: $LIMIT, ...})'
+          - pattern-not: 'axios.$METHOD(..., {..., signal: $SIGNAL, ...})'

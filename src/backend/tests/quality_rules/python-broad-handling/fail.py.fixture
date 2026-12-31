@@ -1,0 +1,13 @@
+def load(read, log):
+    try:
+        read(1)
+    except:
+        log("one")
+    try:
+        read(2)
+    except Exception as error:
+        log(error)
+    try:
+        read(3)
+    except BaseException:
+        log("three")

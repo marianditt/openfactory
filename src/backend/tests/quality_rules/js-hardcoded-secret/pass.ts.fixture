@@ -1,0 +1,5 @@
+export function login(readSecret: (name: string) => string): string[] {
+  const password: string = readSecret("password");
+  const authToken: string = readSecret("token");
+  return [password, authToken];
+}

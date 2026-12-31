@@ -1,0 +1,6 @@
+import * as fs from "node:fs";
+
+export function append(path: string, line: string): void {
+  const descriptor: number = fs.openSync(path, "a");
+  fs.writeSync(descriptor, line);
+}

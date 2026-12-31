@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -21,9 +22,10 @@ from openfactory.agents.base import AgentFailure, AgentSend, Violation
 from openfactory.automation.nodes import send_round
 from openfactory.checks import CheckResult, GateOutcome
 from openfactory.config import Settings
-from openfactory.factory_results import checks_result
-from openfactory.messages import human_task
+from openfactory.factory_results import checks_result, quality_result
+from openfactory.messages import human_task, read_message
 from openfactory.models import AgentRole, CheckSpec, ModelChoice, RunCreate, RunStatus
+from openfactory.quality import Finding, QualityOutcome
 from openfactory.steps import ORDER, StepFolders
 from openfactory.testing import (
     FakeAgent,
@@ -436,6 +438,86 @@ async def test_the_api_serves_the_steps_their_activity_and_their_files(
         "/api/runs/run_unknown/steps",
     ):
         assert (await api_client.get(missing)).status_code == 404
+
+
+_EARLIER_NUMBERS = {"complexity": (14, 10), "function-length": (80, 50)}
+
+
+def _as_recorded_earlier(file: Path) -> None:
+    """Rewrite a stored quality result the way it was written before `rule` and `message`."""
+    result = json.loads(file.read_text(encoding="utf-8"))
+    for problem in result["problems"]:
+        metric = problem.pop("rule")
+        del problem["message"]
+        measured, limit = _EARLIER_NUMBERS[metric]
+        problem.update(metric=metric, measured=measured, limit=limit)
+    file.write_text(json.dumps(result), encoding="utf-8")
+
+
+def _record_earlier_run(store, settings: Settings, run_id: str) -> Path:
+    """A run whose quality step has the earlier format, followed by a checks step."""
+    findings = [
+        Finding(
+            analyzer="lizard",
+            rule=rule,
+            file="app.py",
+            line=line,
+            code="def a():",
+            message="Replaced by the earlier fields.",
+            fix="Split it.",
+            fingerprint=f"f{line}",
+        )
+        for line, rule in enumerate(_EARLIER_NUMBERS, 1)
+    ]
+    store.steps.order(run_id, human_task("Report"))
+    store.steps.begin(run_id, "quality")
+    store.steps.put(run_id, quality_result(1, QualityOutcome(findings)), {})
+    store.steps.end(run_id, "done")
+    store.steps.begin(run_id, "checks")
+    passed = CheckResult("lint", "make lint", "fine", exit_code=0)
+    store.steps.put(run_id, *checks_result(2, GateOutcome([passed])))
+    store.steps.end(run_id, "done")
+    file = settings.db_path.parent / "runs" / run_id / "0001-quality/out/result.json"
+    _as_recorded_earlier(file)
+    return file
+
+
+async def test_a_run_recorded_in_the_earlier_format_still_shows_all_steps(
+    api_stack, api_client
+) -> None:
+    store = api_stack.store
+    run = await store.create_run(RunCreate(task="Report"))
+    file = _record_earlier_run(store, api_stack.settings, run.id)
+    recorded = file.read_bytes()
+    url = f"/api/runs/{run.id}"
+
+    response = await api_client.get(f"{url}/steps")
+
+    assert response.status_code == 200, response.text
+    steps = response.json()
+    assert [(step["phase"], step["outcome"]) for step in steps[1:]] == [
+        ("quality", "failed"),
+        ("checks", "ok"),
+    ]
+    assert steps[1]["files"] == ["0001-quality/out/result.json"]
+    assert steps[2]["files"] == ["0002-checks/out/01-lint.log", "0002-checks/out/result.json"]
+    served = await api_client.get(f"{url}/files/0001-quality/out/result.json")
+    assert served.status_code == 200
+    assert file.read_bytes() == recorded
+
+
+async def test_an_earlier_quality_problem_is_read_as_rule_and_message(api_stack) -> None:
+    store = api_stack.store
+    run = await store.create_run(RunCreate(task="Report"))
+    file = _record_earlier_run(store, api_stack.settings, run.id)
+
+    problems = read_message(file.read_text(encoding="utf-8")).problems
+
+    assert [problem.rule for problem in problems] == list(_EARLIER_NUMBERS)
+    for problem, (measured, limit) in zip(problems, _EARLIER_NUMBERS.values(), strict=True):
+        numbers = [int(number) for number in re.findall(r"\b\d+\b", problem.message)]
+        assert sorted(numbers) == sorted([measured, limit]), problem.message
+        assert re.search(rf"limit\D*\b{limit}\b", problem.message), problem.message
 
 
 async def _say(store, runner, run_id: str, *answers: str) -> None:

@@ -1,0 +1,10 @@
+from pathlib import Path
+
+from flask import request
+
+
+def download():
+    with open(request.args["name"]) as handle:
+        first = handle.read()
+    second = Path(request.args.get("other")).read_text()
+    return first + second

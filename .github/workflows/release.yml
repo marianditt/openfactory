@@ -31,6 +31,14 @@ jobs:
           npm ci --prefix src/backend/analyzers --ignore-scripts --no-audit --no-fund
           echo "$RUNNER_TEMP/lizard/bin" >> "$GITHUB_PATH"
           echo "$GITHUB_WORKSPACE/src/backend/analyzers/node_modules/.bin" >> "$GITHUB_PATH"
+      # Opengrep at the version that the quality image installs.
+      - run: |
+          version="$(sed -n 's/^ARG OPENGREP_VERSION=//p' docker/quality/Dockerfile)"
+          mkdir "$RUNNER_TEMP/opengrep"
+          curl -fsSL -o "$RUNNER_TEMP/opengrep/opengrep" \
+            "https://github.com/opengrep/opengrep/releases/download/v${version}/opengrep_manylinux_x86"
+          chmod 755 "$RUNNER_TEMP/opengrep/opengrep"
+          echo "$RUNNER_TEMP/opengrep" >> "$GITHUB_PATH"
       - run: uv run pytest src/backend/tests
 
       - uses: actions/setup-go@v5

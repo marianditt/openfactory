@@ -1,0 +1,6 @@
+import axios from "axios";
+
+export async function call(url) {
+  await fetch(url, { signal: AbortSignal.timeout(5000) });
+  await axios.get(url, { timeout: 5000 });
+}

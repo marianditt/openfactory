@@ -1,0 +1,22 @@
+rules:
+  - id: python-unreachable-or-constant
+    languages: [python]
+    severity: ERROR
+    message: This code never runs, or its condition never changes.
+    metadata:
+      fix: Delete the dead code, or write the condition that was meant.
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: |
+                  return $VALUE
+                  $DEAD
+              - pattern: |
+                  return
+                  $DEAD
+              - pattern: |
+                  raise $ERROR
+                  $DEAD
+          - focus-metavariable: $DEAD
+      - pattern-regex: '(?m)^[ \t]*(el)?if[ \t]+\(?(True|False|None|\d+)\)?[ \t]*:'
+      - pattern-regex: '(?m)^[ \t]*while[ \t]+\(?(False|None|0)\)?[ \t]*:'

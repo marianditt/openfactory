@@ -1,0 +1,16 @@
+counter = 0
+
+
+def collect(item, items=[]):
+    items.append(item)
+    return items
+
+
+def remember(key, seen={}):
+    seen[key] = True
+    return seen
+
+
+def bump():
+    global counter
+    counter += 1

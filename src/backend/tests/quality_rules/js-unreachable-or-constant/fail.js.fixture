@@ -1,0 +1,18 @@
+export function early(value) {
+  return value;
+  afterReturn();
+}
+
+export function failing() {
+  throw new Error("no");
+  afterThrow();
+}
+
+export function constant() {
+  if (false) {
+    never();
+  }
+  if (true) {
+    always();
+  }
+}

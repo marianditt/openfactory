@@ -95,7 +95,7 @@ def escalation_payload(case: EscalationCase, gate: Result | None = None) -> dict
 def finding_refs(gate: Result) -> list[dict]:
     """Each distinct finding once, as a grant of exceptions names it."""
     refs = {
-        (item.metric, item.file, item.fingerprint): item
+        (item.rule, item.file, item.fingerprint): item
         for item in gate.problems
         if item.kind == "quality"
     }

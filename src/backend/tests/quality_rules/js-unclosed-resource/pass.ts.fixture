@@ -1,0 +1,6 @@
+import * as fs from "node:fs";
+
+export function touch(path: string): void {
+  const descriptor: number = fs.openSync(path, "a");
+  fs.closeSync(descriptor);
+}

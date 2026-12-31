@@ -1,0 +1,27 @@
+rules:
+  - id: python-shared-mutable-state
+    languages: [python]
+    severity: ERROR
+    message: State is shared between calls and can be changed by any of them.
+    metadata:
+      fix: Default to `None` and create the value inside, or pass the state in and return it.
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: |
+                  def $F(..., $ARG=[], ...):
+                      ...
+              - pattern: |
+                  def $F(..., $ARG={}, ...):
+                      ...
+              - pattern: |
+                  def $F(..., $ARG=list(), ...):
+                      ...
+              - pattern: |
+                  def $F(..., $ARG=dict(), ...):
+                      ...
+              - pattern: |
+                  def $F(..., $ARG=set(), ...):
+                      ...
+          - focus-metavariable: $ARG
+      - pattern-regex: (?m)^[ \t]*global[ \t]+\w+([ \t]*,[ \t]*\w+)*[ \t]*(#.*)?$

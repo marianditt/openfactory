@@ -1,0 +1,4 @@
+def strict(value: object) -> int:
+    if isinstance(value, int):
+        return value
+    return 0

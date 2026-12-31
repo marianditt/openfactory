@@ -1,0 +1,5 @@
+export function trace(step: string, detail: object): void {
+  console.log("step", step);
+  console.debug("detail", detail);
+  debugger;
+}

@@ -1,0 +1,15 @@
+export function walk(rows, use) {
+  if (rows) {
+    for (const row of rows) {
+      if (row.ready) {
+        use(row);
+      } else if (row.late) {
+        use(null);
+      } else if (row.lost) {
+        use(0);
+      } else if (row.open) {
+        use(1);
+      }
+    }
+  }
+}

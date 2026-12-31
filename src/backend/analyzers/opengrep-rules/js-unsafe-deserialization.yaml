@@ -1,0 +1,36 @@
+rules:
+  - id: js-unsafe-deserialization
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Deserializing this data can create code or unexpected types.
+    metadata:
+      fix: Use `JSON.parse`, or give `js-yaml` the option `schema` with `JSON_SCHEMA`.
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $LIB = require("node-serialize");
+                  ...
+              - pattern-inside: |
+                  import $LIB from "node-serialize";
+                  ...
+              - pattern-inside: |
+                  import * as $LIB from "node-serialize";
+                  ...
+          - pattern: $LIB.unserialize(...)
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $YAML = require("js-yaml");
+                  ...
+              - pattern-inside: |
+                  import $YAML from "js-yaml";
+                  ...
+              - pattern-inside: |
+                  import * as $YAML from "js-yaml";
+                  ...
+          - pattern: $YAML.load(...)
+          - pattern-not: '$YAML.load($DATA, {..., schema: $YAML.JSON_SCHEMA, ...})'
+          - pattern-not: '$YAML.load($DATA, {..., schema: $YAML.CORE_SCHEMA, ...})'
+          - pattern-not: '$YAML.load($DATA, {..., schema: $YAML.FAILSAFE_SCHEMA, ...})'
+          - pattern-not: '$YAML.load($DATA, {..., schema: $YAML.DEFAULT_SAFE_SCHEMA, ...})'

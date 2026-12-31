@@ -1,0 +1,6 @@
+import * as fs from "node:fs";
+
+export function handle(req: Request, res: Response): void {
+  res.send(fs.readFileSync(req.body.path, "utf8"));
+  fs.writeFileSync(req.query.target, "saved");
+}

@@ -1,0 +1,3 @@
+export function decode(cookie: string): unknown {
+  return JSON.parse(cookie);
+}

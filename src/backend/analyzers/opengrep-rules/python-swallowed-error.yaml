@@ -1,0 +1,8 @@
+rules:
+  - id: python-swallowed-error
+    languages: [python]
+    severity: ERROR
+    message: An error is caught and ignored.
+    metadata:
+      fix: Handle the error, let it pass on, or say why nothing has to happen with `contextlib.suppress`.
+    pattern-regex: (?m)^[ \t]*except\b[^:]*:\s*(#[^\n]*\s+)*(pass\b|\.\.\.)

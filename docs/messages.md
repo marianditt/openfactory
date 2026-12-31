@@ -210,11 +210,14 @@ A problem has a `kind` with its own fields, and an `id` such as `12.3`: the thir
 
 | Kind | Meaning | Fields |
 | --- | --- | --- |
-| `quality` | code exceeds a limit | `metric`, `measured`, `limit`, `file`, `line`, `source`, `fix`, and the `fingerprint` that recognizes the same code later |
+| `quality` | the quality gate found something | `rule`, `message` (what is wrong, in a sentence), `file`, `line`, `source`, `fix`, and the `fingerprint` that recognizes the same code later |
 | `code` | a linter or a compiler found something | `check` (the command that found it), `rule` or `null`, `file`, `line`, and the `message` as it was printed |
 | `conflict` | a file cannot be merged with the base | `file`, `message` |
 | `remark` | an agent objects, or suspects a defect | `for` (who has to act), `file`, `line`, `problem`, `expected` |
 | `violation` | an agent broke a rule | `rule` (`outside_view`, `invalid_result`, or `commit_during_conflict`), `file`, `message` |
+
+Results of earlier runs have `metric`, `measured` and `limit` in a `quality` problem instead of `rule`
+and `message`. They are still read, as the new fields.
 
 Failed commands and tests are no problems of their own: `commands` has them already. What a failed check
 printed without a place in the code is only in its `output_file`. Warnings count when there are no errors.
@@ -226,7 +229,8 @@ printed without a place in the code is only in its `output_file`. Warnings count
   "summary": ["One example of each kind; a real result has only its own"],
   "problems": [
     {
-      "kind": "quality", "id": "12.1", "metric": "complexity", "measured": 14, "limit": 10,
+      "kind": "quality", "id": "12.1", "rule": "complexity",
+      "message": "Complexity is 14, the limit is 10.",
       "file": "src/pages/AgentsPage.tsx", "line": 40,
       "source": ["export function AgentCard(props) {", "}"],
       "fix": ["Split the function"], "fingerprint": "a81f"

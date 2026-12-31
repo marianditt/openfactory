@@ -1,0 +1,9 @@
+def load(read):
+    try:
+        read()
+    except ValueError:
+        pass  # first
+    try:
+        read()
+    except:
+        pass  # second

@@ -1,0 +1,7 @@
+import random
+
+
+def credentials(alphabet):
+    token = "".join(random.choice(alphabet) for _ in range(32))
+    password = str(random.randint(100000, 999999))
+    return token, password
