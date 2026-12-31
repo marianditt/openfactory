@@ -148,7 +148,7 @@ class Settings(BaseSettings):
     # delegate (the tester, the implementer) without a commit escalates. A
     # clarifying question never counts and never escalates. The default of 5
     # lets the factory retry four times, then asks on the fifth attempt; each
-    # human Continue resets the count.
+    # human Continue and each gate's first pass in a run reset the count.
     attempts: int = Field(default=5, ge=1)
     # Pre-commit safety limits. The gate runs on a throwaway workspace copy,
     # so these catch what the implementing agent itself leaves behind: a

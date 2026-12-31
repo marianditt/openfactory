@@ -258,11 +258,16 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       (and uncommitted workspace changes). If no files are touched, checks are skipped.
     - **Run the project's checks.** The factory knows Python, Go, JavaScript, and TypeScript, and builds the commands from
       the project's own files ([agents.md](agents.md#where-the-checks-come-from)). A failed round
-      without progress increments the shared `attempts` counter (since the run began or the human
-      last chose Continue). A failing
+      without progress increments the shared `attempts` counter (since the run began, the human
+      last chose Continue, or `checks`, `quality`, or `tests` first passed). A failing
       report loops back to `orchestrator` alone, which reads it and delegates the next round
       with a fresh task. The complete output is kept as files that only the orchestrator's view
       contains; the human finds the same files in the step that wrote them.
+    - **A first pass is progress** (ADR 0055). When `checks`, `quality`, or `tests` passes for the first
+      time in a run, the run records it (`passed_gates`) and sets `attempts` to 0. Later passes of that
+      gate change nothing. A skipped or unavailable gate has not passed. While no agent has worked on the
+      change, a pass neither records nor resets: after a verification-only resume and after accepted
+      problems, in both cases until the next tester or implementer round.
     - When the shared `attempts` counter reaches `OPENFACTORY_ATTEMPTS` (default 5), an
       `escalation` node — a real phase with its own events — raises an interrupt carrying the loop's `origin` —
       `checks`, `quality`, `tests`, `implementation_reviewer`, `conflicts`, `delegates`,
@@ -287,7 +292,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
       checkpointed thread re-enters at `rebase` *as if `commit` had just finished*, so the run
       re-runs both gates and the agent review against the (possibly fixed) latest base — no
       prompt goes back to any agent, the commit is not amended, and the attempt count is **not**
-      reset, so the first failing gate or rejection escalates again immediately. A passing run
+      reset, also not by a gate that passes, so the first failing gate or rejection escalates again immediately. A passing run
       publishes as usual. The action is manual, offered for exactly the runs whose escalation
       decision was answered **Cancel** — the operator's recourse when the checks, not the
       change, were broken (ADR 0024).
@@ -478,6 +483,7 @@ cockpit suggests. It warns when a named agent has no more steps.
 
 The escalation decision is the one place the implement workflow hands the loop to the human.
 Failed gates, implementation reviewer rejections, and stopped rebases all spend one attempt on the same counter;
+the first pass of `checks`, `quality`, and `tests` each sets it to 0 ([section 3](#3-request-lifecycle), ADR 0055);
 when it reaches `OPENFACTORY_ATTEMPTS` (default 5), the `escalation` node raises an `escalation`
 whose payload names the loop's `origin` — `checks`, `tests`, `implementation_reviewer`, `conflicts`,
 `delegates`, or `violation` — and offers **Continue**

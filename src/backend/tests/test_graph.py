@@ -7,7 +7,22 @@ from pathlib import Path
 
 import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-from support import GATE_CHECKS, new_store, status_of
+from support import (
+    GATE_CHECKS,
+    RecordingGate,
+    _answer,
+    _cancel,
+    _escalation,
+    _execute_next,
+    _graph,
+    _pending,
+    _relay_roles,
+    _resume_verification,
+    _state,
+    new_store,
+    run_helpers,
+    status_of,
+)
 
 from openfactory.agents.base import AgentFailure, Violation, refused
 from openfactory.automation.runner import GraphRunner
@@ -58,6 +73,7 @@ from openfactory.testing.agents import (
 )
 
 _TASK = "Add a health check endpoint"
+_start, _started, _paused = run_helpers(_TASK)
 
 
 register_repo_provider("fixture", FixtureRepoProvider)
@@ -170,89 +186,12 @@ class PRFixtureProvider(FixtureRepoProvider):
 register_repo_provider("pr-fixture", PRFixtureProvider)
 
 
-class RecordingGate(FakeGate):
-    """The deterministic gate, recording every run into the provider's order.
-
-    `fail_stages` scopes the failing rounds to one stage (the FakeGate's own
-    `fail_times` bound applies to every stage, which would also fail rounds a
-    test did not ask for).
-    """
-
-    def __init__(
-        self,
-        settings: Settings,
-        order: list[str],
-        *,
-        fail_times: int = 0,
-        fail_stages: dict[str, int] | None = None,
-    ) -> None:
-        super().__init__(settings, fail_times=fail_times)
-        self.order = order
-        self.fail_stages = fail_stages or {}
-
-    async def run(self, workspace: Path, checks, **options):
-        stage = checks[0].stage if checks else "precommit"
-        self.order.append(f"gate:{stage}")
-        saved, self.fail_times = self.fail_times, self.fail_stages.get(
-            stage, self.fail_times
-        )
-        try:
-            return await super().run(workspace, checks, **options)
-        finally:
-            self.fail_times = saved
-
-
 def _scripted(settings: Settings) -> ScriptedRebaseProvider:
     """One scripted provider instance wired in as the run's repo connector."""
     provider = ScriptedRebaseProvider(settings)
     register_repo_provider("scripted", lambda _settings: provider)
     settings.repo_connector = "scripted"
     return provider
-
-
-@asynccontextmanager
-async def _graph(settings: Settings, store: Store, agent, **roles):
-    """A runner over the settings' checkpoint database."""
-    async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
-        recorder = EventRecorder(store, EventBus())
-        yield GraphRunner(settings, store, recorder, checkpointer, agent, **roles)
-
-
-async def _execute_next(store: Store, runner: GraphRunner):
-    """Claim the queued run and execute it; return the claim."""
-    claimed = await store.claim_next()
-    assert claimed is not None
-    await runner.execute(claimed)
-    return claimed
-
-
-async def _start(store: Store, runner: GraphRunner, task: str = _TASK):
-    run = await store.create_run(RunCreate(task=task))
-    await _execute_next(store, runner)
-    return run
-
-
-@asynccontextmanager
-async def _started(settings: Settings, agent, task: str = _TASK, **roles):
-    """A new store and runner with one run already executed once."""
-    store = await new_store(settings)
-    async with _graph(settings, store, agent, **roles) as runner:
-        yield store, runner, await _start(store, runner, task)
-
-
-@asynccontextmanager
-async def _paused(settings: Settings, agent, task: str = _TASK, **roles):
-    """`_started`, with the run waiting for the human."""
-    async with _started(settings, agent, task, **roles) as (store, runner, run):
-        await status_of(store, run.id, RunStatus.NEEDS_INPUT)
-        yield store, runner, run
-
-
-def _relay_roles(settings: Settings):
-    """The default orchestrator, tester, and implementer, none of them asking."""
-    orchestrator = FakeOrchestratorAgent(settings)
-    tester = FakeTesterAgent(settings)
-    return orchestrator, tester, FakeAgent(settings, ask=False)
 
 
 @asynccontextmanager
@@ -327,19 +266,6 @@ def _route(message: Task | Commit) -> str:
     return message.to if isinstance(message, Task) else "commit"
 
 
-async def _pending(store: Store, run_id: str) -> list:
-    return await store.list_interrupts(run_id, InterruptStatus.PENDING)
-
-
-async def _escalation(store: Store, run_id: str, origin: str | None = None):
-    """The one pending escalation, optionally of a given origin."""
-    pending = await _pending(store, run_id)
-    assert [item.kind.value for item in pending] == ["escalation"]
-    if origin is not None:
-        assert pending[0].payload["origin"] == origin
-    return pending[0]
-
-
 async def _clarify(store: Store, run_id: str, asker: str):
     """The one pending question, routed from and back to `asker`."""
     pending = await _pending(store, run_id)
@@ -348,22 +274,6 @@ async def _clarify(store: Store, run_id: str, asker: str):
     assert pending[0].payload["agent"] == asker
     assert pending[0].payload["return_to"] == asker
     return pending[0]
-
-
-async def _cancel(store: Store, runner: GraphRunner, run_id: str):
-    """Answer the pending decision with Cancel and check the run ended so."""
-    await _answer(store, runner, run_id, "Cancel")
-    return await status_of(store, run_id, RunStatus.CANCELLED)
-
-
-async def _resume_verification(store: Store, runner: GraphRunner, run_id: str) -> None:
-    await store.requeue_for_verification(run_id)
-    assert (await _execute_next(store, runner)).resume_verify is True
-
-
-async def _state(runner: GraphRunner, run_id: str) -> dict:
-    snapshot = await runner.graph.aget_state({"configurable": {"thread_id": run_id}})
-    return snapshot.values or {}
 
 
 async def _drive(settings: Settings, store: Store, agent, gate, **roles) -> str:
@@ -1971,18 +1881,23 @@ async def test_quality_and_checks_share_the_attempt_counter(settings: Settings) 
     settings.attempts = 2
     store = await new_store(settings)
 
+    # Checks pass their first time, then fail in the round after the quality failure.
+    gate = _ShrinkingGate([0, 1])
+
     run_id = await _drive(
         settings,
         store,
         FakeAgent(settings, ask=False),
-        FakeGate(settings, fail_times=1),
-        quality_gate=_QualityGate(order, [failed, failed]),
+        gate,
+        quality_gate=_QualityGate(order, [failed]),
     )
 
-    # One failed check plus one failed quality round is the limit of two.
+    # One failed quality round plus one failed check is the limit of two.
     assert order == ["quality"]
+    assert gate.failed == []
     (pending,) = await store.list_interrupts(run_id, InterruptStatus.PENDING)
     assert pending.kind is InterruptKind.ESCALATION
+    assert pending.payload["origin"] == "checks"
 
 
 async def test_a_passing_quality_gate_reaches_tests_and_counts_nothing(
@@ -2488,7 +2403,7 @@ async def test_test_rebase_rewrite_refreshes_the_commit(
 async def test_a_round_with_fewer_problems_is_no_attempt(
     settings: Settings, failing: str
 ) -> None:
-    """Three attempts are allowed; the seven failed rounds hold only two."""
+    """Three attempts are allowed; the six failed rounds hold only two."""
     GATE_CHECKS[:] = [CheckSpec(name="tests", command="pytest", stage=failing)]
     settings.attempts = 3
     gate = _ShrinkingGate([9, 5, 4, 2, 2, 1])
@@ -2498,7 +2413,10 @@ async def test_a_round_with_fewer_problems_is_no_attempt(
     ) as (store, runner, run):
         await status_of(store, run.id, RunStatus.SUCCEEDED)
         state = await _state(runner, run.id)
-        assert state["attempts"] == 2
+        history = runner.graph.aget_state_history({"configurable": {"thread_id": run.id}})
+        # The first pass resets the counter, so the count shows in earlier checkpoints.
+        assert max([past.values.get("attempts", 0) async for past in history]) == 2
+        assert state["attempts"] == 0
         assert state["fewest_problems"] == {_PHASES[failing]: 1}
 
 
@@ -2561,15 +2479,6 @@ async def _until_paused(settings: Settings, gate, orchestrator, checkpointer):
     )
     run = await _start(store, runner, "Add a helper")
     return store, runner, run.id
-
-
-async def _answer(store: Store, runner: GraphRunner, run_id: str, choice: str) -> RunStatus:
-    pending = await _pending(store, run_id)
-    await store.answer_interrupt(run_id, pending[0].id, choice)
-    await _execute_next(store, runner)
-    run = await store.get_run(run_id)
-    assert run is not None
-    return run.status
 
 
 async def test_checks_docker_cannot_run_ask_the_user_not_the_agents(settings: Settings) -> None:
