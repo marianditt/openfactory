@@ -13,7 +13,6 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from .. import __version__, egress
 from ..accounts import Accounts
-from ..agents import get_agent_runner
 from ..agents.sessions import reconcile
 from ..automation.runner import GraphRunner
 from ..config import Settings
@@ -127,22 +126,6 @@ async def _reconciled_accounts(settings: Settings, store: Store, boot_id: str) -
     return accounts
 
 
-def _agent_runners(settings: Settings, store: Store) -> dict:
-    # One wiring path for all six roles: each role's runner comes from the
-    # same factory with its own per-agent model override and test double.
-    roles = {
-        "agent": "implementer",
-        "planner": "planner",
-        "orchestrator": "orchestrator",
-        "tester": "tester",
-        "implementation_reviewer": "implementation_reviewer",
-        "plan_reviewer": "plan_reviewer",
-    }
-    return {
-        name: get_agent_runner(settings, store=store, agent=role) for name, role in roles.items()
-    }
-
-
 async def _clean_after_upgrade(settings: Settings, store: Store, boot_id: str) -> None:
     report = await clean_after_upgrade(
         settings, run_docker, helper_timeout=600, attempts=5, retry_delay=5
@@ -215,7 +198,6 @@ async def lifespan(app: FastAPI):
     accounts = await _reconciled_accounts(settings, store, boot_id)
     bus = EventBus()
     recorder = EventRecorder(store, bus)
-    agents = _agent_runners(settings, store)
     # The agents' only way out; the test factory's agents need none.
     proxy = None if settings.testing else await egress.serve()
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
@@ -225,7 +207,6 @@ async def lifespan(app: FastAPI):
             recorder,
             checkpointer=checkpointer,
             settings_loader=settings_loader,
-            **agents,
         )
         worker = Worker(
             store,

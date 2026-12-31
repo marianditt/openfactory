@@ -33,7 +33,7 @@ def graph_runner(
     """A runner with the given roles; the implementer defaults to the fake agent."""
     recorder = EventRecorder(store, EventBus())
     implementer = implementer or FakeAgent(settings)
-    return GraphRunner(settings, store, recorder, implementer, checkpointer, **roles)
+    return GraphRunner(settings, store, recorder, checkpointer, implementer, **roles)
 
 
 async def new_plan_run(store: Store):

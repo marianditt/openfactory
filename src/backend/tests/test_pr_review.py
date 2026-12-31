@@ -82,7 +82,7 @@ def pr_review_settings(demo_settings) -> Settings:
 def the_runner(settings: Settings, store: Store, checkpointer: object) -> GraphRunner:
     """The graph, driven by the deterministic test agent."""
     return GraphRunner(
-        settings, store, EventRecorder(store, EventBus()), FakeAgent(settings), checkpointer
+        settings, store, EventRecorder(store, EventBus()), checkpointer, FakeAgent(settings)
     )
 
 

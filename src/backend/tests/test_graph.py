@@ -215,7 +215,7 @@ async def _graph(settings: Settings, store: Store, agent, **roles):
     """A runner over the settings' checkpoint database."""
     async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoints_db)) as checkpointer:
         recorder = EventRecorder(store, EventBus())
-        yield GraphRunner(settings, store, recorder, agent, checkpointer, **roles)
+        yield GraphRunner(settings, store, recorder, checkpointer, agent, **roles)
 
 
 async def _execute_next(store: Store, runner: GraphRunner):
@@ -2554,8 +2554,8 @@ async def _until_paused(settings: Settings, gate, orchestrator, checkpointer):
         settings,
         store,
         EventRecorder(store, EventBus()),
-        FakeAgent(settings, ask=False),
         checkpointer,
+        FakeAgent(settings, ask=False),
         orchestrator=orchestrator,
         gate=gate,
     )

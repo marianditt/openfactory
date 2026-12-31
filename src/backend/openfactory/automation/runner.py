@@ -72,8 +72,8 @@ class _RunnerParts:
     settings: Settings
     store: Store
     recorder: EventRecorder
-    agent: AgentRunner
     checkpointer: Any
+    agent: AgentRunner | None = None
     gate: GateRunner | None = None
     planner: AgentRunner | None = None
     orchestrator: AgentRunner | None = None
@@ -93,13 +93,10 @@ class GraphRunner:
         self.settings_loader = parts.settings_loader
         self.store = store
         self.recorder = parts.recorder
-        self.agent = parts.agent
-        # The planner runs the plan workflow; the orchestrator routes and
-        # relays briefs, the tester writes the falsifying tests, and the
-        # implementation reviewer judges the finished diff — the relay the implement
-        # workflow builds on. Constructing them the same way as the
-        # implementer keeps every role configurable (per-agent model
-        # override, test factory double) without a second wiring path.
+        # The only place that puts the agents together; tests hand in their own.
+        self.agent = parts.agent or get_agent_runner(
+            settings, store=store, agent=AgentRole.IMPLEMENTER
+        )
         self.planner = parts.planner or get_agent_runner(
             settings, store=store, agent=AgentRole.PLANNER
         )

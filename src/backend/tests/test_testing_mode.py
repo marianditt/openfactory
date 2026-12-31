@@ -11,6 +11,7 @@ import pytest
 from openfactory.agents import get_agent_runner
 from openfactory.agents.runner import SandboxedAgent
 from openfactory.config import Settings
+from openfactory.models import AgentRole
 from openfactory.store import Store
 from openfactory.testing import FakeAgent, FakeGate, FixtureRepoProvider
 
@@ -33,7 +34,7 @@ def test_production_agent_is_sandboxed(tmp_path: Path) -> None:
     settings = Settings(_env_file=None)
 
     # when the agent runner is selected
-    runner = get_agent_runner(settings, store=Store(tmp_path / "db"), agent="tester")
+    runner = get_agent_runner(settings, store=Store(tmp_path / "db"), agent=AgentRole.TESTER)
 
     # then it is the sandboxed agent
     assert isinstance(runner, SandboxedAgent)
