@@ -38,10 +38,10 @@ async def test_only_one_run_is_ever_running(settings: Settings) -> None:
         await backend.reaches(RunStatus.SUCCEEDED, *(run.id for run in runs))
 
         assert set(backend.stage.running_counts) == {1}
-        # The runs really were interleaved, not executed one after another.
-        owners = backend.stage.owners()
-        first_rounds = [at for at, owner in enumerate(owners) if owner == runs[0].id]
-        assert first_rounds[-1] - first_rounds[0] >= len(first_rounds)
+        # They took turns: however long a step takes, a run that has begun gives
+        # way to one that has not.
+        for run in runs[:2]:
+            assert (await backend.turns(run.id))[:2] == ["run.yielded", "run.continued"]
 
 
 async def test_a_plan_run_starts_after_the_step_in_progress(settings: Settings) -> None:
