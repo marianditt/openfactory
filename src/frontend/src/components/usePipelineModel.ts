@@ -1,37 +1,26 @@
 import { useMemo } from "react";
-import {
-  derivePipeline,
-  pipelineEvents,
-  pipelineFor,
-  type PhaseEdgeSpec,
-} from "../lib/pipeline";
-import type { Run, RunEvent } from "../lib/types";
-import { phaseVisits } from "./phaseHistory";
+import { pipelineFor, type PhaseEdgeSpec, type PipelineSpec } from "../lib/pipeline";
+import { pipelineState } from "../lib/pipelineState";
+import type { Run, Step } from "../lib/types";
 
-/** The pipeline of a run, folded from its events. */
-export function usePipelineModel(events: RunEvent[], run: Run | undefined) {
-  const spec = useMemo(() => pipelineFor(run?.workflow), [run?.workflow]);
-  const relevant = useMemo(() => pipelineEvents(events), [events]);
-  const runtime = useMemo(() => derivePipeline(spec, relevant, run), [spec, relevant, run]);
-  const visits = useMemo(() => phaseVisits(spec, relevant), [spec, relevant]);
-  const outgoing = useMemo(() => {
-    const map: Record<string, PhaseEdgeSpec[]> = {};
-    for (const edge of spec.edges) {
-      (map[edge.from] ??= []).push(edge);
-    }
-    return map;
-  }, [spec]);
-  // A parked Clarify card follows the pending interrupt's routing: the
-  // answer returns to whoever asked (`return_to`), so that one return
-  // edge is disclosed instead of both. Unparked — or an `agent_question`
-  // without routing — the card discloses every way out, like every other
-  // card.
-  const clarifyEdges = useMemo(() => {
-    const edges = outgoing["clarify"] ?? [];
-    return runtime.clarifyReturnTo
-      ? edges.filter((edge) => edge.to === runtime.clarifyReturnTo)
-      : edges;
-  }, [outgoing, runtime.clarifyReturnTo]);
+/**
+ * The ways out of a node. While a question waits, its answer goes back to
+ * whoever asked, so only that return is shown.
+ */
+function edgesFrom(spec: PipelineSpec, id: string, asker: string | null): PhaseEdgeSpec[] {
+  const edges = spec.edges.filter((edge) => edge.from === id);
+  const back = id === "clarify" ? edges.filter((edge) => edge.to === asker) : [];
+  return back.length > 0 ? back : edges;
+}
 
-  return { spec, runtime, visits, outgoing, clarifyEdges };
+/** The pipeline of a run, read from its steps. */
+export function usePipelineModel(steps: Step[], run: Run | undefined) {
+  return useMemo(() => {
+    const spec = pipelineFor(run?.workflow);
+    const state = pipelineState(spec, steps, run);
+    const edges = Object.fromEntries(
+      spec.nodes.map(({ id }) => [id, edgesFrom(spec, id, state.asker)]),
+    );
+    return { spec, state, edges };
+  }, [steps, run]);
 }

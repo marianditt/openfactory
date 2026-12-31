@@ -1,27 +1,20 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { RunEvent } from "../lib/types";
+import type { Step } from "../lib/types";
 import { PhaseGraph } from "./PhaseGraph";
-import { walkToCode } from "./phaseWalks.test-helper";
 import { aRun } from "./runs.test-helper";
+import { aStep } from "./steps/steps.test-helper";
 
 /** Each phase of a queued run's timeline, as "Name — state". */
-function queuedPhases(events: RunEvent[]): string[] {
-  render(<PhaseGraph events={events} run={aRun({ status: "queued" })} />);
+function queuedPhases(steps: Step[]): string[] {
+  render(<PhaseGraph steps={steps} run={aRun({ status: "queued" })} />);
   const list = screen.getByRole("list", { name: "Run phases" });
   const buttons = list.querySelectorAll("button[aria-controls]");
   return Array.from(buttons, (button) => button.getAttribute("aria-label") ?? "");
 }
 
-/** Prepare, Orchestrator, and Tester, each started and finished. */
-function completedSteps(): RunEvent[] {
-  return walkToCode<RunEvent>().slice(0, -1);
-}
-
-function stateOf(phases: string[], name: string): string {
-  const label = phases.find((phase) => phase.startsWith(`${name} — `)) ?? "";
-  return label.slice(name.length);
-}
+const COMPLETED = [aStep(0, "human"), aStep(1, "prepare"), aStep(2, "orchestrator"), aStep(3, "tester")];
+const INTERRUPTED = aStep(4, "implementer", { status: "running", ended_at: null });
 
 describe("PhaseGraph of a queued run", () => {
   beforeAll(() => {
@@ -29,33 +22,21 @@ describe("PhaseGraph of a queued run", () => {
   });
   afterEach(cleanup);
 
-  it("keeps the completed phases as done", () => {
-    const phases = queuedPhases(completedSteps());
+  it("keeps the completed phases as done and shows none as running", () => {
+    const phases = queuedPhases([...COMPLETED, INTERRUPTED]);
 
     for (const name of ["Prepare", "Orchestrator", "Tester"]) {
-      expect(stateOf(phases, name)).toMatch(/^ — done/);
+      expect(phases).toContain(`${name} — done`);
     }
-  });
-
-  it("shows no phase as running", () => {
-    const phases = queuedPhases(completedSteps());
-
-    expect(phases.length).toBeGreaterThan(0);
+    // Started and not finished: neither done nor running.
+    expect(phases).toContain("Implementer — queued");
     expect(phases.filter((phase) => phase.includes(" — running"))).toEqual([]);
   });
 
-  it("shows every phase as pending before any event", () => {
-    const phases = queuedPhases([]);
+  it("shows every phase as pending before the first step", () => {
+    const phases = queuedPhases(COMPLETED.slice(0, 1));
 
     expect(phases.length).toBeGreaterThan(0);
     expect(phases.filter((phase) => !phase.includes(" — pending"))).toEqual([]);
-  });
-
-  it("shows a started, unfinished phase as neither done nor running", () => {
-    // The walk ends with the implementer started and not finished.
-    const state = stateOf(queuedPhases(walkToCode()), "Implementer");
-
-    expect(state).toMatch(/^ — /);
-    expect(state).not.toMatch(/^ — (done|running)/);
   });
 });

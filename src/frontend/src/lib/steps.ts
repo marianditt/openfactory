@@ -1,7 +1,7 @@
 // What the files and the activity of a run's steps mean to the reader.
 import { agentTitle, duration } from "./format";
-import { nodeById, pipelineFor } from "./pipeline";
-import type { Activity, RunEvent, RunWorkflow, Step, StepAttempt } from "./types";
+import { nodeOf, pipelineFor } from "./pipeline";
+import type { Activity, Run, RunEvent, RunWorkflow, Step, StepAttempt } from "./types";
 
 /** `0003-orchestrator/out/task.json` as its step's number and its own name. */
 export function placeOf(file: string): { step: number; name: string } {
@@ -10,7 +10,7 @@ export function placeOf(file: string): { step: number; name: string } {
 
 export function phaseLabel(phase: string, workflow: RunWorkflow | undefined): string {
   if (phase === "human") return "Your task";
-  return nodeById(pipelineFor(workflow), phase)?.label ?? agentTitle(phase);
+  return nodeOf(pipelineFor(workflow), phase)?.label ?? agentTitle(phase);
 }
 
 export type StepTone = "active" | "waiting" | "done" | "error" | "skipped" | "cancelled";
@@ -31,6 +31,7 @@ const FINISHED: Record<NonNullable<Step["outcome"]>, [string, StepTone]> = {
 
 /** A step's state in words, and how it is colored. */
 export function stepState(step: Step): [string, StepTone] {
+  if (step.status === "waiting" && step.asks === "account") return ["waiting for an AI account", "waiting"];
   return OPEN_OR_ENDED[step.status] ?? FINISHED[step.outcome ?? "ok"];
 }
 
@@ -105,6 +106,11 @@ export function previousMemory(steps: Step[], step: Step): string | null {
   const earlier = steps.filter((other) => other.phase === step.phase && other.number < step.number);
   const files = earlier.flatMap((other) => other.files.filter((file) => file.endsWith("/memory.md")));
   return files[files.length - 1] ?? null;
+}
+
+/** Queued, running, and paused runs still move; an ended one never does. */
+export function canProceed(run: Run | undefined): boolean {
+  return !run || ["queued", "running", "needs_input"].includes(run.status);
 }
 
 /** What happened to the run itself, outside its steps. */

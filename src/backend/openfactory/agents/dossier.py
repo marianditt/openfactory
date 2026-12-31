@@ -4,10 +4,9 @@ Everything an agent reads about its round lies under ``.openfactory/run/`` in
 its view (ADR 0033, ADR 0049). The prompt that rides argv is constant: the round
 number, one inbox path, and the tools that end the round. The files:
 
-- ``<role>/view.md`` — the role's repository listing, recomputed from the
-  live workspace before every round, projected exactly like the role's
-  view: full for the read-only roles, minus every declared test path for
-  the implementer, the declared test paths alone for the tester.
+- ``<role>/view.md`` — which files the role may read and change, as the
+  patterns that decide it, and what it cannot see for itself: the checks,
+  and for the tester the project's tools. Written before every round.
 - ``<role>/memory.md`` — the role's own working state. Per run, strictly
   role-private, and fully replaced by the agent every round. It is the only
   file an agent may write.
@@ -36,13 +35,13 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-from ..layout import parse_layout
 from ..mentions import mentioned
 from ..messages import Answer, Message, Plan, Question, Task
 from ..models import AgentRole, CheckSpec
 from ..paths import DOSSIER_DIR
 from ..plan_issues import issue_body
-from ..views import repo_listing, role_view, tester_listing
+from ..toolchain import declared_tools
+from ..views import view_rules
 from .base import AgentSend
 from .skills import AGENT_SKILLS
 
@@ -185,35 +184,30 @@ def collect_memory(workspace: Path, role: str, view: Path) -> str:
     return kept.read_text(encoding="utf-8", errors="replace")
 
 
-def view_listing(workspace: Path, role: str, checks: list[CheckSpec]) -> str:
-    """The role's repository listing, recomputed from the live workspace.
-
-    The projection matches the role's view exactly: full for the
-    read-only roles, blind to every declared test path for the
-    implementer, the declared test paths alone for the tester. The
-    layout re-read is parse-only: ``prepare`` validated the tree, and this
-    happens mid-run while the run changes it. The commands that judge the
-    change follow, for the roles that may know them.
-    """
-    if role == AgentRole.TESTER:
-        body = tester_listing(workspace, parse_layout(workspace))
-    elif role == AgentRole.IMPLEMENTER:
-        hidden = role_view(AgentRole.IMPLEMENTER, parse_layout(workspace)).deny
-        body = repo_listing(workspace, hidden)
-    else:
-        body = repo_listing(workspace)
-    if checks:
-        body += "\n\nChecks the change has to pass:\n" + "\n".join(
-            f"- {check.name} (in `{check.directory}`): `{check.command}`" for check in checks
+def view_text(workspace: Path, role: str, checks: list[CheckSpec]) -> str:
+    """What the role may do in the workspace, and what it cannot see for itself."""
+    parts = [view_rules(role, workspace)]
+    tools = declared_tools(workspace) if role == AgentRole.TESTER else {}
+    if tools:
+        parts.append(
+            "Tools the project already has:\n"
+            + "\n".join(f"- {name} {version}".rstrip() for name, version in tools.items())
         )
-    return body
+    if checks:
+        parts.append(
+            "Checks the change has to pass:\n"
+            + "\n".join(
+                f"- {check.name} (in `{check.directory}`): `{check.command}`" for check in checks
+            )
+        )
+    return "\n\n".join(parts)
 
 
 def write_view_md(workspace: Path, role: str, checks: list[CheckSpec]) -> None:
-    """Write the role's listing into its dossier directory."""
-    body = view_listing(workspace, role, checks)
+    """Write the role's rules into its dossier directory."""
     target = agent_dir(workspace, role) / "view.md"
     target.parent.mkdir(parents=True, exist_ok=True)
+    body = view_text(workspace, role, checks)
     target.write_text(f"# Your view — {role}\n\n{body}\n", encoding="utf-8")
 
 

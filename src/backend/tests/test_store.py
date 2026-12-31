@@ -346,7 +346,7 @@ async def test_an_upgrade_names_the_two_reviewers_apart(tmp_path: Path) -> None:
     for workflow in names:
         run = runs[workflow] = await store.create_run(RunCreate(task="T", workflow=workflow))
         await store.append_event(
-            run.id, "phase.started", message="m", data={"phase": "reviewer", "note": quoted}
+            run.id, "log", message="m", data={"phase": "reviewer", "note": quoted}
         )
         await store.create_interrupt(
             run.id, InterruptKind.ESCALATION, "t", payload={"origin": "reviewer"}

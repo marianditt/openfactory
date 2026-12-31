@@ -141,16 +141,13 @@ Rules:
   labels, an external link); a confirmed pick starts `Issue #N: title` with the issue number.
 - `RunList` — status dots, filters, a `needs you` chip, a `plan` chip for plan runs,
   relative timestamps.
-- `PhaseGraph` — the run pipeline as a mobile-first, single-column timeline: one
-  disclosure card per phase in workflow order (implement: prepare, orchestrator, tester,
-  implementer, clarify, commit, rebase, checks, escalation, tests, implementation_reviewer, publish,
-  pr_review, merge, done; plan:
-  prepare, interview, clarify, confirm, file, done), each showing its icon, state
-  as a visible word, and status line. The focused phase — active, waiting, or
-  failed — opens by itself: its hint, current status and round, every visit with
-  its messages, and, while the run can still proceed, each immediate transition as
-  `condition → target` — for a pending clarify, only the one edge `return_to`
-  names, so the card shows exactly where the answer goes; once the run has ended, the
+- `PhaseGraph` — the run pipeline as a mobile-first, single-column timeline, read from the same steps as
+  the list below it (`lib/pipelineState.ts`): one disclosure card per phase in workflow order
+  (`lib/pipeline.ts`), each showing its icon, its state as a visible word, and how often the run was there.
+  The phase of the newest step opens by itself: its hint, every visit with its step number, how it ended,
+  how long it took, and where the run went, and, while the run can still proceed, each immediate transition as
+  `condition → target` — for a pending clarify, only the one back to
+  whoever asked, so the card shows exactly where the answer goes; once the run has ended, the
   card says so instead of implying transitions that will never fire. Any other card opens on demand with
   the same details, so nothing is hover-only and nothing is dropped on narrow
   screens. The page scrolls to the focused phase on load and on every phase
@@ -192,8 +189,9 @@ Rules:
 
 `useRunEvents` opens `EventSource(/api/runs/{id}/events)` only on the run page. The server
 replays stored events, then streams live ones. Reconnects use the browser's
-`Last-Event-ID`; the hook also dedupes by event id. Relevant events invalidate the run,
-inbox, and diff queries so the UI converges even if a stream is interrupted.
+`Last-Event-ID`; the hook also dedupes by event id. An event only says what changed: the page then
+reads that part again. Whenever the stream opens, it reads the run, its questions, its steps, and its
+diff, so it shows the current state without waiting for an event.
 
 A step's files are never part of the stream, which only says that a step has something new. The page then
 asks for the steps, or for the activity after the last entry it has, so a reconnect neither loses nor

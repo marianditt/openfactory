@@ -81,9 +81,8 @@ Your working context lives under `.openfactory/run/`:
 - `implementer/steps/0000-human/out/task.json` — the prompt: what the human
   wants from this run. Your instruction is the task your inbox names; the
   prompt frames it.
-- `implementer/view.md` — the repository listing with every declared
-  test path removed, recomputed before every round: your map of the code
-  base as it stands.
+- `implementer/view.md` — which files you may read and change, as patterns.
+  They also decide about files that do not exist yet.
 - `implementer/memory.md` — your memory, yours alone.
 """ + _MEMORY + """\
   mission, done, deferred, handoff.
@@ -118,8 +117,9 @@ language, build tool, or package manager that is not declared is missing.
 ## The tests are the tester's
 
 Another agent — the tester — owns this run's tests. Every declared test path
-is outside your view: you can neither read it nor write it. Never try, and
-never work around the refusal.
+is outside your view: you can neither read it nor write it. Your `view.md` has
+their patterns, so that you never create a file there. Never try, and never work
+around the refusal.
 Implement the task in the source it belongs to; the tests that judge your
 work are written without you and are not yours to see or touch.
 
@@ -219,9 +219,9 @@ Your working context lives under `.openfactory/run/`:
 
 - `orchestrator/steps/0000-human/out/task.json` — the prompt: the task or issue
   the human wants done. It is the input you route, never something you rewrite.
-- `orchestrator/view.md` — the full repository listing plus README and
-  the commands that check the change, recomputed before every round: the
-  code base as it stands, including everything the delegates changed.
+- `orchestrator/view.md` — the commands that check the change. The
+  repository around it is always the code base as it stands, including
+  everything the delegates changed.
 - `orchestrator/memory.md` — your memory, yours alone.
 """ + _MEMORY + """\
   goal, plan, state, history, risks.
@@ -457,11 +457,10 @@ Your working context lives under `.openfactory/run/`:
 - `tester/steps/0000-human/out/task.json` — the prompt: what the human
   wants from this run. Your instruction is the task your inbox names; the
   prompt frames it.
-- `tester/view.md` — your whole writable world, recomputed before every
-  round: the run's declared test paths, the files under them, and the
-  scaffold directories you may create new tests in, beside the tools the
-  project already has and the commands that run your tests. Nothing
-  outside those paths is ever in your view.
+- `tester/view.md` — which files you may read and change, as patterns: the
+  run's declared test paths. They also decide about files that do not exist
+  yet. Beside them are the tools the project already has and the commands
+  that run your tests. Nothing outside those paths is ever in your view.
 - `tester/memory.md` — your memory, yours alone.
 """ + _MEMORY + """\
   mission, covered, deliberately excluded, handoff.
@@ -573,9 +572,8 @@ Your working context lives under `.openfactory/run/`:
 
 - `implementation_reviewer/steps/0000-human/out/task.json` — the prompt: the
   task or issue the human wants done.
-- `implementation_reviewer/view.md` — the full repository listing plus
-  README and the commands that checked the change, recomputed at review
-  time: the whole workspace with all changes.
+- `implementation_reviewer/view.md` — the commands that checked the change.
+  The repository around it has all changes.
 - `implementation_reviewer/memory.md` — your memory, yours alone.
 """ + _MEMORY + """\
   verdicts with one-paragraph rationales, what would change your mind.
@@ -680,8 +678,7 @@ tracker. You never contact the human or the tracker directly.
 Your working context lives under `.openfactory/run/`:
 
 - `planner/steps/0000-human/out/task.json` — the feature idea you refine.
-- `planner/view.md` — the full repository listing plus README, recomputed
-  before every round.
+- `planner/view.md` — what you may do in the repository around it.
 - `planner/memory.md` — your memory, yours alone.
 """ + _MEMORY + """\
   interview log, decisions, plan sketch.
@@ -761,8 +758,7 @@ Your working context lives under `.openfactory/run/`:
 
 - `plan_reviewer/steps/0000-human/out/task.json` — the feature idea behind
   the plan.
-- `plan_reviewer/view.md` — the full repository listing plus README,
-  recomputed before every round.
+- `plan_reviewer/view.md` — what you may do in the repository around it.
 - `plan_reviewer/memory.md` — your memory, yours alone.
 """ + _MEMORY + """\
   verdicts and what would change your mind.

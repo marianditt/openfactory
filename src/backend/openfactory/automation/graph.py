@@ -50,11 +50,10 @@ tests that would falsify a buggy implementation of its task — before any
 implementation exists — at the paths the layout manifest declares as tests.
 Its view is the declared test paths and nothing else, so no source crosses
 into its session. `implementer` works behind the information barrier: every test
-path the layout manifest declares is outside its view — excluded from its
-repository listing, denied to its tools, and gated by content, not by path
-mentions. Both delegate views are frozen at `prepare`; the orchestrator's
-own listing is the full view, recomputed at every round so it sees the
-code base as it stands, including the delegates' changes.
+path the layout manifest declares is outside its view — absent from its
+container, denied to its tools, and gated by content, not by path
+mentions. The orchestrator sees the whole code base as it stands,
+including the delegates' changes.
 
 An agent that breaks a rule gets a second attempt in the same session, which
 says what was wrong: it handed in nothing valid, changed a file outside its
@@ -102,8 +101,7 @@ interrupt, so resuming never repeats a commit or a push; failure-loop
 rounds amend the one run commit.
 
 `implementation_reviewer` runs once both gates have passed: the read-only role, with
-the full repository view — its listing recomputed at review time, so it
-sees the whole workspace with all changes — judges the run's whole diff
+the full repository view, with all changes, judges the run's whole diff
 against the task or issue that asked for it and everything the human
 answered in the run, whichever agent asked (ADR 0040). Its verdict is
 binary. A question pauses through the shared
@@ -162,7 +160,6 @@ from ..messages import (
     Task,
     as_text,
     human_task,
-    remarks_by_receiver,
 )
 from ..models import IMPLEMENT_AGENTS, AgentRole, CheckSpec
 from ..quality import QualityGate, QualityOutcome, get_quality_gate
@@ -184,6 +181,7 @@ from .nodes import (
     prepare_workspace,
     received,
     send_round,
+    waiting_for,
 )
 from .state import RunState
 
@@ -262,23 +260,6 @@ def _judge_routing(request: AgentSend, conflict: Message | None) -> Judge:
         return broken
 
     return judge
-
-
-async def _emit_routed(emit, run_id: str, message: Task | Commit) -> None:
-    data: dict = {"phase": "orchestrator", "status": "done"}
-    if isinstance(message, Task):
-        data |= {"delegate": message.to, "brief": as_text(message)}
-    else:
-        data |= {
-            "delegate": "commit",
-            "commit": {
-                "message": "\n".join(message.message),
-                "version": message.version,
-                "title": message.title,
-                "description": "\n".join(message.description),
-            },
-        }
-    await emit(run_id, "phase.finished", f"Routed to {data['delegate']}", data)
 
 
 def _counted(state: RunState, role: AgentRole) -> RunState:
@@ -402,11 +383,6 @@ class _Nodes:
         self.recorder = deps.recorder
         self.quality_gate = deps.quality_gate or get_quality_gate(deps.settings)
 
-    async def emit(
-        self, run_id: str, type: str, message: str | None = None, data: dict | None = None
-    ):
-        return await self.recorder.emit(run_id, type, message=message, data=data or {})
-
     def _result(self, state: RunState, status: str, summary: str, **facts: list) -> Result:
         number = self.store.steps.number(state["run_id"])
         return factory_result(number, status, summary, **facts)
@@ -435,9 +411,7 @@ class _Nodes:
     async def prepare(self, state: RunState) -> RunState:
         run_id = state["run_id"]
         provider = self.provider_for(state)
-        workspace, base_sha = await prepare_workspace(
-            self.settings, self.emit, state, provider
-        )
+        workspace, base_sha = await prepare_workspace(self.settings, state, provider)
         # The layout contract: the root `apps:` registry of the workspace's
         # openfactory.yaml is the one place that decides which paths are
         # source and which are test. It is loaded and validated here —
@@ -459,7 +433,7 @@ class _Nodes:
             await self.recorder.note(run_id, "action", f"Loaded issue {state['issue']} as the task")
         updates: RunState = {"workspace": str(workspace), "base_sha": base_sha}
         self.store.steps.order(run_id, human_task(order))
-        return await finish_prepare(self.store, self.emit, state, updates, provider)
+        return await finish_prepare(self.store, state, updates)
 
     @_agent_round
     async def orchestrator(self, state: RunState) -> RunState:
@@ -471,15 +445,13 @@ class _Nodes:
         round, that delegate's result. The orchestrator alone sees
         those raw inputs; its message replaces them in state, so only the
         task crosses into the chosen delegate's session, and only the
-        commit order toward `commit`. Its listing
-        is the full view, recomputed from the live workspace every round,
-        so it sees the code base as it stands — including the tester's and
+        commit order toward `commit`. It sees the
+        code base as it stands, including the tester's and
         the implementer's changes. A `commit` while a rebase conflict is
         unresolved is never executed — the round is uncounted and escalates
         to the human at once.
         """
         run_id = state["run_id"]
-        await self.emit(run_id, "phase.started", "Routing round", {"phase": "orchestrator"})
         request = self._orchestrator_request(state)
         result = await send_round(
             self.deps.orchestrator,
@@ -494,9 +466,9 @@ class _Nodes:
             return updates if updates.get("blocked") else {**_UNROUTED, **updates}
         file = self.store.steps.put(run_id, result)
         if isinstance(result, Question):
-            return {**_UNROUTED, **await self._waiting(run_id, "orchestrator", result, file)}
+            return {**_UNROUTED, **waiting_for(result, file)}
         assert isinstance(result, Task | Commit)
-        return await self._route(state, result, file)
+        return self._route(state, result, file)
 
     def _orchestrator_request(self, state: RunState) -> AgentSend:
         workspace, run_id = Path(state["workspace"]), state["run_id"]
@@ -527,21 +499,8 @@ class _Nodes:
         relay = (AgentRole.ORCHESTRATOR, AgentRole.TESTER, AgentRole.IMPLEMENTER)
         return open_mentions(self.store.steps, run_id, *relay)
 
-    async def _waiting(
-        self, run_id: str, phase: str, question: Question, file: str
-    ) -> RunState:
-        """Close a phase on a role's question."""
-        await self.emit(
-            run_id,
-            "phase.finished",
-            "Waiting for clarification",
-            {"phase": phase, "status": "question"},
-        )
-        return {"question": file, "question_agent": question.from_}
-
-    async def _route(self, state: RunState, message: Task | Commit, file: str) -> RunState:
+    def _route(self, state: RunState, message: Task | Commit, file: str) -> RunState:
         """Apply what the orchestrator decided."""
-        run_id = state["run_id"]
         asked = self._message(state, "open_question")
         answered = asked is not None and isinstance(message, Task) and asked.from_ == message.to
         updates: RunState = {
@@ -573,7 +532,6 @@ class _Nodes:
                 "tester_rounds": 0,
                 "implementer_rounds": 0,
             }
-        await _emit_routed(self.emit, run_id, message)
         return updates
 
     @_agent_round
@@ -584,12 +542,11 @@ class _Nodes:
         of the orchestrator's task — before any implementation exists, from
         that task alone, at the paths the layout manifest declares as tests.
         """
-        await self.emit(state["run_id"], "phase.started", "Writing tests", {"phase": "tester"})
         checks = project_checks(Path(state["workspace"]))
-        return await self._delegate_round(state, self.deps.tester, "Tests ready", checks)
+        return await self._delegate_round(state, self.deps.tester, checks)
 
     async def _delegate_round(
-        self, state: RunState, runner: AgentRunner, ready: str, checks: list[CheckSpec]
+        self, state: RunState, runner: AgentRunner, checks: list[CheckSpec]
     ) -> RunState:
         """One round of a delegate, which always reports back to the orchestrator.
 
@@ -617,11 +574,9 @@ class _Nodes:
             return self._delegate_failed(state, result, before)
         changes = derived_changes(workspace, before)
         if isinstance(result, Question):
-            return await self._delegate_asked(state, result, changes)
+            return self._delegate_asked(state, result, changes)
         assert isinstance(result, Result)
-        return await self._delegate_done(
-            state, result.model_copy(update={"changes": changes}), ready
-        )
+        return self._delegate_done(state, result.model_copy(update={"changes": changes}))
 
     def _delegate_failed(
         self, state: RunState, failure: AgentFailure, before: dict[str, str]
@@ -639,17 +594,11 @@ class _Nodes:
             "broken_rule": broken.model_copy(update={"back_to": AgentRole.ORCHESTRATOR.phase}),
         }
 
-    async def _delegate_asked(
+    def _delegate_asked(
         self, state: RunState, question: Question, changes: list[Change]
     ) -> RunState:
         """A delegate's question: the orchestrator's to answer, never the human's."""
         run_id = state["run_id"]
-        await self.emit(
-            run_id,
-            "phase.finished",
-            "Asked the orchestrator",
-            {"phase": question.from_, "status": "question", "question": as_text(question)},
-        )
         return {
             **_DELIVERED,
             "open_question": self.store.steps.put(run_id, question),
@@ -657,19 +606,14 @@ class _Nodes:
             **_counted(state, AgentRole(question.from_)),
         }
 
-    async def _delegate_done(self, state: RunState, result: Result, ready: str) -> RunState:
-        run_id = state["run_id"]
-        data = {"phase": result.from_, "status": "done", "summary": as_text(result)}
+    def _delegate_done(self, state: RunState, result: Result) -> RunState:
         updates: RunState = {
             **_DELIVERED,
-            "delegate_result": self.store.steps.put(run_id, result),
+            "delegate_result": self.store.steps.put(state["run_id"], result),
             **_counted(state, AgentRole(result.from_)),
         }
-        if result.from_ == AgentRole.TESTER:
-            data["tests"] = [change.path for change in result.changes]
-        else:
+        if result.from_ == AgentRole.IMPLEMENTER:
             updates["summary"] = "\n".join(result.summary)
-        await self.emit(run_id, "phase.finished", ready, data)
         return updates
 
     async def clarify(self, state: RunState) -> RunState:
@@ -687,7 +631,6 @@ class _Nodes:
         question = self._message(state, "question")
         assert isinstance(question, Question)
         steps.receive(run_id, [str(state["question"])])
-        await self.emit(run_id, "phase.started", "Clarification needed", {"phase": "clarify"})
         file, answer = hear(
             steps,
             run_id,
@@ -701,7 +644,6 @@ class _Nodes:
                 "agents": IMPLEMENT_AGENTS,
             },
         )
-        await self.emit(run_id, "phase.finished", "Clarified", {"phase": "clarify"})
         return heard(state, file, answer)
 
     @_agent_round
@@ -712,8 +654,7 @@ class _Nodes:
         behind the information barrier: every declared test path is outside
         its view, and the commands that judge its work are not named to it.
         """
-        await self.emit(state["run_id"], "phase.started", "Implementing", {"phase": "implementer"})
-        return await self._delegate_round(state, self.deps.agent, "Implementation ready", [])
+        return await self._delegate_round(state, self.deps.agent, [])
 
     async def rebase(self, state: RunState) -> RunState:
         """Move the one run commit onto the latest base before the gates.
@@ -751,15 +692,9 @@ class _Nodes:
     async def _rebase_landed(
         self, state: RunState, provider: RepoProvider, report: RebaseResult
     ) -> RunState:
-        run_id = state["run_id"]
-        phase = "rebase"
         pending = state.get("conflict")
         updates, diff, changes = await self._persist_move(state, provider, report)
         updates["conflict"] = None
-        if not pending:
-            await self.emit(
-                run_id, "phase.started", "Rebasing onto latest base", {"phase": phase}
-            )
         if report.status == "noop":
             message = "Already on latest base"
         elif pending:
@@ -768,17 +703,6 @@ class _Nodes:
             message = "Rebased onto latest base"
         else:
             message = f"Rebase finished ({report.status})"
-        await self.emit(
-            run_id,
-            "phase.finished",
-            message,
-            {
-                "phase": phase,
-                "status": report.status,
-                "base_sha": (updates.get("base_sha") or state.get("base_sha")),
-                "head_sha": report.head_sha,
-            },
-        )
         result = self._result(
             state,
             "skipped" if report.status == "noop" else "ok",
@@ -851,16 +775,9 @@ class _Nodes:
         workspace = Path(state["workspace"])
         if not await self._repo_touched(state, self.provider_for(state)):
             await self.store.update_run(run_id, excepted_findings=0)
-            await self.emit(
-                run_id,
-                "phase.finished",
-                "Quality skipped: no repository changes",
-                {"phase": "quality", "skipped": True, "reason": "repo_not_touched"},
-            )
             self._finish(state, "skipped", "The run changed nothing")
             return _gate_passed()
 
-        await self.emit(run_id, "phase.started", "Checking code quality", {"phase": "quality"})
         outcome = await self.quality_gate.run(
             workspace, run_id=run_id, note=functools.partial(self.recorder.note, run_id)
         )
@@ -868,34 +785,12 @@ class _Nodes:
         result = quality_result(self.store.steps.number(run_id), outcome)
         file = self.store.steps.put(run_id, result)
         if outcome.passed:
-            await self.emit(
-                run_id,
-                "phase.finished",
-                "Quality passed",
-                {"phase": "quality", "passed": True, "failed": [], "report": file},
-            )
             return _gate_passed()
-        return await self._quality_failed(state, result, file)
+        return self._quality_failed(state, result, file)
 
-    async def _quality_failed(self, state: RunState, result: Result, file: str) -> RunState:
-        run_id = state["run_id"]
+    def _quality_failed(self, state: RunState, result: Result, file: str) -> RunState:
         unavailable = result.status == "unavailable"
         counted = {} if unavailable else _count_round(state, "quality", result)
-        attempts = counted.get("attempts", state.get("attempts") or 0)
-        await self.emit(
-            run_id,
-            "phase.finished",
-            "Quality gate could not run" if unavailable else "Quality failed",
-            {
-                "phase": "quality",
-                "passed": False,
-                "failed": ["quality"],
-                "attempts": attempts,
-                "report": file,
-                "findings": len(result.problems),
-                "unavailable": unavailable,
-            },
-        )
         return {
             "gate_result": file,
             "check_stage": "quality",
@@ -903,7 +798,7 @@ class _Nodes:
             **counted,
         }
 
-    async def _gate(self, state: RunState, phase: str, stage: str) -> RunState:
+    async def _gate(self, state: RunState, stage: str) -> RunState:
         """Run one QA gate; on failure count it and loop back to orchestrator.
 
         Both gates run after the single post-commit rebase, so the work has
@@ -917,28 +812,13 @@ class _Nodes:
         if stage == PRECOMMIT:
             await self._warn_of_unknown_apps(run_id, workspace)
         found = project_checks(workspace)
-        names = [spec.name for spec in found if spec.stage == stage]
-        if not names:
+        if all(spec.stage != stage for spec in found):
             self._finish(state, "skipped", "OpenFactory found nothing to run")
-            return await self._no_checks(run_id, phase)
-
-        if not await self._repo_touched(state, self.provider_for(state)):
-            await self.emit(
-                run_id,
-                "phase.finished",
-                "Checks skipped: no repository changes",
-                {"phase": phase, "skipped": True, "reason": "repo_not_touched"},
-            )
-            self._finish(state, "skipped", "The run changed nothing")
             return _gate_passed()
 
-        label = "checks" if stage == PRECOMMIT else "tests"
-        await self.emit(
-            run_id,
-            "phase.started",
-            f"Running {label} ({len(names)})",
-            {"phase": phase, "checks": names, "stage": stage},
-        )
+        if not await self._repo_touched(state, self.provider_for(state)):
+            self._finish(state, "skipped", "The run changed nothing")
+            return _gate_passed()
 
         outcome = await self.deps.gate.run(
             workspace,
@@ -949,14 +829,8 @@ class _Nodes:
         result, files = checks_result(self.store.steps.number(run_id), outcome)
         file = self.store.steps.put(run_id, result, files)
         if outcome.passed:
-            await self.emit(
-                run_id,
-                "phase.finished",
-                "Checks passed",
-                {"phase": phase, "passed": True, "failed": [], "report": file},
-            )
             return _gate_passed()
-        return await self._gate_failed(state, stage, result, file)
+        return self._gate_failed(state, stage, result, file)
 
     async def _warn_of_unknown_apps(self, run_id: str, workspace: Path) -> None:
         """Say which apps nothing can check, instead of passing them in silence."""
@@ -967,38 +841,12 @@ class _Nodes:
                 f"No checks for {app}: OpenFactory found no project file it knows",
             )
 
-    async def _no_checks(self, run_id: str, phase: str) -> RunState:
-        await self.emit(
-            run_id, "phase.started", "Checks skipped", {"phase": phase, "skipped": True}
-        )
-        await self.emit(
-            run_id,
-            "phase.finished",
-            "No checks found",
-            {"phase": phase, "skipped": True},
-        )
-        return _gate_passed()
-
-    async def _gate_failed(
+    def _gate_failed(
         self, state: RunState, stage: str, result: Result, file: str
     ) -> RunState:
-        run_id = state["run_id"]
         phase = "checks" if stage == PRECOMMIT else "tests"
         unavailable = result.status == "unavailable"
         counted = {} if unavailable else _count_round(state, phase, result)
-        attempts = counted.get("attempts", state.get("attempts") or 0)
-        await self.emit(
-            run_id,
-            "phase.finished",
-            "Checks could not start" if unavailable else "Checks failed",
-            {
-                "phase": phase,
-                "passed": False,
-                "failed": [item.name for item in result.commands if not item.succeeded],
-                "attempts": attempts,
-                "report": file,
-            },
-        )
         # A failing gate loops back to the orchestrator, which reads the step's
         # files. State names the result and never carries its content.
         return {
@@ -1011,18 +859,17 @@ class _Nodes:
         }
 
     async def checks(self, state: RunState) -> RunState:
-        return await self._gate(state, "checks", PRECOMMIT)
+        return await self._gate(state, PRECOMMIT)
 
     async def tests(self, state: RunState) -> RunState:
-        return await self._gate(state, "tests", PREPUSH)
+        return await self._gate(state, PREPUSH)
 
     @_agent_round
     async def implementation_reviewer(self, state: RunState) -> RunState:
         """One implementation reviewer round: a question, or the binary verdict.
 
-        The implementation reviewer is read-only, with the full repository view — its
-        listing recomputed at review time, so it sees the whole workspace
-        with all changes — and judges the run's diff against the
+        The implementation reviewer is read-only, sees the whole workspace
+        with all changes, and judges the run's diff against the
         authoritative prompt — the task or issue, as amended by everything
         the human answered in this run, whichever agent asked. No task or
         report enters its session. A question
@@ -1032,29 +879,25 @@ class _Nodes:
         counting as one attempt on the shared counter.
         """
         run_id = state["run_id"]
-        await self.emit(run_id, "phase.started", "Agent review", {"phase": "implementation_reviewer"})
         result = await self._send_review(state)
         if isinstance(result, AgentFailure):
             updates = failed_round(self.store.steps, state, result)
             return updates if updates.get("blocked") else {**_REVIEWED, **updates}
         file = self.store.steps.put(run_id, result)
         if isinstance(result, Question):
-            asked = await self._waiting(run_id, "implementation_reviewer", result, file)
-            return {"answers": [], **asked}
+            return {"answers": [], **waiting_for(result, file)}
         assert isinstance(result, Result)
         if result.status == "ok":
-            await self.emit(
-                run_id,
-                "phase.finished",
-                "Approved",
-                {
-                    "phase": "implementation_reviewer",
-                    "approved": True,
-                    "summary": as_text(result),
-                },
-            )
             return {**_REVIEWED, "review_approved": True, "review_result": None}
-        return await self._reject_review(state, result, file)
+        # A rejection is one automatic attempt on the same counter as
+        # the gates and rebase conflicts; the escalation bound covers all.
+        attempts = (state.get("attempts") or 0) + 1
+        return {
+            **_REVIEWED,
+            "review_approved": False,
+            "review_result": file,
+            "attempts": attempts,
+        }
 
     async def _send_review(self, state: RunState) -> AgentResult:
         run_id, steps = state["run_id"], self.store.steps
@@ -1072,33 +915,9 @@ class _Nodes:
             ),
         )
 
-    async def _reject_review(self, state: RunState, verdict: Result, file: str) -> RunState:
-        run_id = state["run_id"]
-        attempts = (state.get("attempts") or 0) + 1
-        await self.emit(
-            run_id,
-            "phase.finished",
-            "Rejected",
-            {
-                "phase": "implementation_reviewer",
-                "approved": False,
-                "summary": "\n".join(verdict.summary),
-                "feedback": remarks_by_receiver(verdict),
-                "attempts": attempts,
-            },
-        )
-        return {
-            **_REVIEWED,
-            "review_approved": False,
-            "review_result": file,
-            # A rejection is one automatic attempt on the same counter as
-            # the gates and rebase conflicts; the escalation bound covers all.
-            "attempts": attempts,
-        }
-
     async def escalation(self, state: RunState) -> RunState:
         """A failure loop reached its bound, or a role broke a rule: the
-        human decides. A real phase with its own events; what it asks and
+        human decides. A step of its own; what it asks and
         what the answer changes live in `escalation`.
         """
         run_id = state["run_id"]
@@ -1114,7 +933,7 @@ class _Nodes:
         about.append(rule.result if rule else None)
         self.store.steps.receive(run_id, [file for file in about if file])
         payload = {**escalation_payload(case, gate), "agents": IMPLEMENT_AGENTS}
-        file, answer = await decide(self.store, self.emit, run_id, case, payload)
+        file, answer = decide(self.store, run_id, case, payload)
         return {**heard(state, file, answer), **continue_updates(state, case.origin, answer)}
 
     async def commit(self, state: RunState) -> RunState:
@@ -1125,20 +944,9 @@ class _Nodes:
         with a fresh message), and its version impact is recorded here.
         The pull request's title and description ride on to `publish`.
         """
-        run_id = state["run_id"]
         amend = bool(state.get("commit_sha"))
         order = self._commit_order(state)
         message = "\n".join(order.message) if order else f"OpenFactory: {state['task'][:60]}"
-        await self.emit(
-            run_id,
-            "phase.started",
-            "Amending" if amend else "Committing",
-            {
-                "phase": "commit",
-                "amend": amend,
-                **({"version": order.version} if order else {}),
-            },
-        )
         workspace = Path(state["workspace"])
         provider = self.provider_for(state)
         branch, sha = await provider.commit(workspace, message, amend=amend)
@@ -1152,20 +960,6 @@ class _Nodes:
             references=reference("branch", branch) + reference("commit", sha),
         )
         diff_file = self._finish_with(state, result, diff)
-        await self.emit(
-            run_id,
-            "phase.finished",
-            "Amended" if amend else "Committed",
-            {
-                "phase": "commit",
-                "amend": amend,
-                "branch": branch,
-                "commit_sha": sha,
-                "message": message,
-                **({"version": order.version} if order else {}),
-                "files": files,
-            },
-        )
         return {
             "branch": branch,
             "commit_sha": sha,
@@ -1190,7 +984,6 @@ class _Nodes:
             self._finish(state, "skipped", "The project has no pull requests")
             return {}
         run_id = state["run_id"]
-        await self.emit(run_id, "phase.started", "Publishing branch", {"phase": "publish"})
         order = self._commit_order(state)
         title = _pr_title(state, order)
         pr = await provider.publish(
@@ -1207,17 +1000,6 @@ class _Nodes:
             pr_url=pr.url,
             pr_number=pr.number,
             pr_state=pr.state,
-        )
-        await self.emit(
-            run_id,
-            "phase.finished",
-            f"Opened PR #{pr.number}",
-            {
-                "phase": "publish",
-                "pr_url": pr.url,
-                "pr_number": pr.number,
-                "pr_state": pr.state,
-            },
         )
         self._finish(
             state,
@@ -1241,9 +1023,6 @@ class _Nodes:
             self._finish(state, "skipped", "Your settings merge without a review")
             return {"review_decision": PR_REVIEW_APPROVE}
         run_id = state["run_id"]
-        await self.emit(
-            run_id, "phase.started", "Waiting for review", {"phase": "pr_review"}
-        )
         file, answer = ask(
             self.store.steps,
             run_id,
@@ -1265,9 +1044,6 @@ class _Nodes:
                     "destructive": list(PR_REVIEW_DESTRUCTIVE),
                 },
             ),
-        )
-        await self.emit(
-            run_id, "phase.finished", "Review received", {"phase": "pr_review"}
         )
         return {
             "review_decision": answer.choice,
@@ -1309,17 +1085,10 @@ class _Nodes:
 
     async def _merge_pr(self, state: RunState, provider: RepoProvider, number) -> RunState:
         run_id = state["run_id"]
-        await self.emit(run_id, "phase.started", f"Merging PR #{number}", {"phase": "merge"})
         merged_sha = await provider.merge_pull_request(
             state.get("repo"), int(number), title=state["task"].splitlines()[0][:72]
         )
         await self.store.update_run(run_id, pr_state="merged", merged_sha=merged_sha or None)
-        await self.emit(
-            run_id,
-            "phase.finished",
-            f"Merged PR #{number}",
-            {"phase": "merge", "merged": True, "pr_number": number, "merged_sha": merged_sha},
-        )
         self._finish(
             state,
             "ok",
@@ -1335,15 +1104,8 @@ class _Nodes:
 
     async def _close_pr(self, state: RunState, provider: RepoProvider, number) -> RunState:
         run_id = state["run_id"]
-        await self.emit(run_id, "phase.started", f"Closing PR #{number}", {"phase": "merge"})
         pr = await provider.close_pull_request(state.get("repo"), int(number))
         await self.store.update_run(run_id, pr_state=pr.state or "closed")
-        await self.emit(
-            run_id,
-            "phase.finished",
-            f"Rejected PR #{number}",
-            {"phase": "merge", "merged": False, "closed": True, "pr_number": number},
-        )
         self._finish(
             state,
             "ok",
@@ -1360,7 +1122,6 @@ class _Nodes:
 
     async def done(self, state: RunState) -> RunState:
         run_id = state["run_id"]
-        await self.emit(run_id, "phase.started", "Finishing", {"phase": "done"})
         try:
             await self.deps.agent.close_run(run_id)
         except Exception:  # noqa: BLE001 - never fail a finished run here
@@ -1368,7 +1129,6 @@ class _Nodes:
                 run_id, "error", "Could not delete the run's conversations; the next start retries"
             )
         self._finish(state, "ok", state.get("summary") or "The run is finished")
-        await self.emit(run_id, "phase.finished", "Done", {"phase": "done"})
         return {}
 
     @staticmethod

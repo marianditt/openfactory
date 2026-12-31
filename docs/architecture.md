@@ -159,7 +159,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    `Issue #12: Stream the report API`).
 2. Backend inserts a `queued` run and emits `run.created`.
 3. Worker claims it (atomically `queued → running`, lowest scheduling time first) and emits
-   `run.status` + `phase.started`. The run may yield between graph nodes (see the state machine).
+   `run.status`, and the run's first step begins. The run may yield between graph nodes (see the state machine).
 4. LangGraph runs the implement graph
    `prepare → orchestrator ⇄ {tester, implementer} → commit → rebase → checks → quality → tests → implementation_reviewer → publish → pr_review → merge → done`
    (with `clarify` and `escalation` as the pause points between). Every node checks cancellation
@@ -170,15 +170,12 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    validates the workspace's layout manifest — the root `apps:` registry — before any agent
    sees the workspace: a declared app that does not exist, overlapping declarations, or a path
    under the source root that no app maps fails the run with the app path and the offending
-   glob. From the same registry it freezes one repository listing per view: the full listing for
-   the read-only roles, the listing minus every declared test path for the implementer, and the
-   declared test paths alone (plus the scaffold directories they anchor under) for the tester.
+   glob.
 5. `orchestrator` — the read-only **orchestrator** is the hub every round flows
    through: it receives the task or issue, failed gate reports, implementation reviewer feedback,
    rebase-conflict reports, and — after every delegate round — that delegate's
    result (with its changed paths as the factory derived them from the
-   workspace's before/after diff), beside a
-   repository listing recomputed from the live workspace each round, so it sees
+   workspace's before/after diff). It sees
    the code base as it stands, including the tester's and the implementer's
    changes. It hands in one [message](messages.md): a `task` for the `tester` or the
    `implementer`, which is that role's whole round-specific input, or a `commit` — the
@@ -200,7 +197,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
 6. `tester` — the **tester** writes, from the orchestrator's task alone and before any
    implementation exists, the tests that would falsify a buggy implementation of it: it
    creates, updates, and deletes test files at the paths the manifest declares as tests, and
-   the tests' tool file `mise.test.toml`. Its listing carries only those paths, the names of the
+   the tests' tool file `mise.test.toml`. Its `view.md` has those patterns, the names of the
    project's tools, and the check commands, so no source crosses into its session.
    Its changed files are never its to report: the node diffs the workspace before and
    after the round (factory-managed furniture excluded) and validates the derived set
@@ -213,8 +210,8 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
    return: it ends by continuing the stopped rebase directly (the automation stages
    the resolutions), so no commit can bypass an unresolved conflict.
 7. `implementer` — the **implementer** codes from its own task, behind the information
-   barrier: every declared test path and `mise.test.toml` are outside its view — excluded from its
-   listing and absent from its container (see the security model) — and it never learns the check
+   barrier: every declared test path and `mise.test.toml` are outside its view — named to it only as
+   patterns, and absent from its container (see the security model) — and it never learns the check
    commands. It owns the project's tool file, `mise.toml`. It gets
    only the task; the orchestrator's and tester's conversations never cross roles with it.
    Its changed files are derived from the same before/after diff — never reported — and a
@@ -299,8 +296,7 @@ through `POST /api/runs`; the third re-enters the cancelled run's checkpoint.
 13. `implementation_reviewer` — once both gates pass, the read-only **implementation reviewer**
     judges the run's diff against the authoritative prompt — the task or issue that asked for
     it — and everything the human answered in the run, whichever agent asked: an answer
-    outranks the prompt (ADR 0040). Its listing
-    is the full view, recomputed at review time, so it sees the whole workspace with all
+    outranks the prompt (ADR 0040). It sees the whole workspace with all
     changes; no task, gate report, or delegate result crosses into its session. The verdict
     is binary. Approval publishes — the implementation reviewer is a quality gate for the
     human PR review, not a publish alternative — and providers without pull requests end at `done` with the
@@ -541,18 +537,14 @@ The agents are untrusted. Layered controls:
    host socket, which the gate must not reach because it executes
    agent-written repo code.
 6. **Role-scoped views (the information barrier)** — the manifest's source/test
-    classification is a boundary, not a hint. `prepare` freezes one repository listing per
-    role from the `apps:` registry: the read-only roles — the orchestrator, the implementation reviewer, and
-    the planner on plan runs — see the full tree; the implementer's listing omits every declared
-    test path; the tester's carries the declared test paths alone (plus the directories they
-    anchor under, scaffolded so it can create new tests). The delegates' listings stay frozen,
-    while the orchestrator's and the implementation reviewer's are recomputed from the live workspace on
-    every round — they see every change, and their mutating tools are denied outright
-    (`edit` on anything), so both read the full up-to-date workspace and never write a byte
-    of it. Each role's prompt carries its own
-    listing, and the container mounts a directory holding exactly that view, never the
-    workspace itself (ADR 0034): a declared test path does not exist for the implementer,
-    whatever its tools can do, and neither does the manifest that names it. Symlinks that lead
+    classification is a boundary, not a hint. The read-only roles — the orchestrator, the reviewers, and
+    the planner — see the full tree, and their mutating tools are denied outright
+    (`edit` on anything). The implementer sees everything but the declared test paths, the tester
+    those alone (plus the directories they anchor under, so it can create new tests). Both know
+    their limits as the declared patterns, which also cover files that do not exist yet (ADR 0053).
+    The container mounts a directory holding exactly the role's view, never the
+    workspace itself (ADR 0034): a declared test file does not exist for the implementer,
+    whatever its tools can do. Symlinks that lead
     out of the workspace are left out. The read-only roles cannot edit files: only `read`,
     `glob`, and `grep` are allowed, and for the orchestrator the tool that changes the manifest's
     test globs without letting an existing file change sides (ADR 0041). After each send the round's changes are merged into

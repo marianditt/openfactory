@@ -101,6 +101,15 @@ describe("the timeline of a run's steps", () => {
     for (const text of ["First", "Second", "Third"]) expect(screen.getAllByText(text)).toHaveLength(1);
   });
 
+  it("moves the overview with the steps, also after the connection was lost", async () => {
+    const all = renderSteps({ steps: [aStep(1, "prepare")] });
+    await screen.findByRole("button", { name: "Prepare — done" });
+
+    all.steps = [...all.steps, aStep(2, "orchestrator", { status: "running", ended_at: null })];
+    act(() => FedStream.opened.forEach((stream) => stream.onopen?.()));
+    await screen.findByRole("button", { name: "Orchestrator — running" });
+  });
+
   it("shows each attempt within its step, and a tool's result with its call", async () => {
     renderSteps({
       steps: [aStep(1, "tester", { attempts: [anAttempt("limit", "opus"), anAttempt("ok", "sonnet")] })],
@@ -124,12 +133,10 @@ describe("the timeline of a run's steps", () => {
     renderSteps({ steps: [aStep(1, "prepare")] });
     await header(1);
     send("log", anEvent<RunEvent>("log", "Cancellation requested; stopping run"));
-    send("phase.started", anEvent<RunEvent>("phase.started", "Preparing", { phase: "prepare" }));
     fireEvent.click(await header("run"));
     expect(openSteps()).toEqual(["run"]);
     const shown = timeline().querySelector('[data-step="run"]')!.textContent;
     expect(shown).toContain("Cancellation requested; stopping run");
-    expect(shown).not.toContain("Preparing");
   });
 
   it.each([
@@ -139,6 +146,8 @@ describe("the timeline of a run's steps", () => {
     renderSteps({}, { status });
     expect(await screen.findByText(text)).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
+    // The overview of a run that will never have steps would be empty.
+    expect(screen.queryByRole("list", { name: "Run phases" }) !== null).toBe(status === "queued");
   });
 });
 

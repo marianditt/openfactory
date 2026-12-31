@@ -40,7 +40,7 @@ The view contains, beside the repository's files:
 .openfactory/skill.md                 # the role's contract
 .openfactory/run/                     # the run dossier, kept in the workspace
   orchestrator/peers/{README,tester,implementer}.md   # hub only
-  <role>/view.md                      # the role's file listing, per round
+  <role>/view.md                      # which files the role may read and change
   <role>/memory.md                    # written by the agent, per run
   <role>/frames/NNNN-inbox.md         # what the round is about, and which messages to read
   <role>/steps/0000-human/out/task.json # what you asked for, for every role
@@ -109,8 +109,7 @@ how a round ends last. Concretely:
   test path and `mise.test.toml` are outside its view, never to be read or written. The tester
   learns the reverse: it writes only there, and the source is
   deliberately absent from its view. The orchestrator, implementation reviewer, and planner read the
-  full repository — every role's listing is recomputed from
-  the live workspace on every round, so they see every change — and the read-only
+  full repository as it stands, with every change, and the read-only
   roles have no
   tool to edit files: every `edit` is denied but their own memory file, no `shell`
   is ever granted, and the bulk file tool is not injected for them. Only the

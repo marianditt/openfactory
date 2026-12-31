@@ -1,26 +1,30 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Run, RunEvent } from "../lib/types";
+import type { Run, Step } from "../lib/types";
 import { PhaseGraph } from "./PhaseGraph";
-import * as log from "./logEvents.test-helper";
-import * as walks from "./phaseWalks.test-helper";
 import { aRun } from "./runs.test-helper";
+import { aStep } from "./steps/steps.test-helper";
 
-type Interruption = { id: string; kind: string; payload: Record<string, unknown> };
+const RUNNING = { status: "running", ended_at: null } as const;
+const WAITING = { status: "waiting", ended_at: null } as const;
+const FAILED = { outcome: "failed" } as const;
 
-// The helpers are generic; these fix what they build to the application's event.
-const started: (phase: string, message: string) => RunEvent = log.started;
-const finished: (phase: string, message: string, data?: object) => RunEvent = log.finished;
-const asked: (question: string, id: string, agent: string) => RunEvent = walks.asked;
-const interrupted: (message: string, interrupt: Interruption) => RunEvent = walks.interrupted;
-const escalated: (message: string, id: string, origin: string, choice?: string) => RunEvent =
-  walks.escalated;
-const routedToCommit: () => RunEvent[] = walks.routedToCommit;
-const walkToCode: () => RunEvent[] = walks.walkToCode;
-const walkToFailedChecks: () => RunEvent[] = walks.walkToFailedChecks;
-const walkToRebase: () => RunEvent[] = walks.walkToRebase;
-const walkToRejection: () => RunEvent[] = walks.walkToRejection;
-const walkToReview: () => RunEvent[] = walks.walkToReview;
+/** Finished steps of these phases, after the human's task; the last one as given. */
+function walk(phases: string, last: Partial<Step> = {}): Step[] {
+  const names = ["human", ...phases.split(" ")];
+  return names.map((phase, number) => aStep(number, phase, number === names.length - 1 ? last : {}));
+}
+
+/** `walk`, with the steps of this phase as given. */
+function walkWith(phases: string, phase: string, facts: Partial<Step>, last: Partial<Step> = {}): Step[] {
+  return walk(phases, last).map((step) => (step.phase === phase ? { ...step, ...facts } : step));
+}
+
+const TO_CODE = "prepare orchestrator tester orchestrator implementer";
+const TO_CHECKS = `${TO_CODE} orchestrator commit rebase checks`;
+const TO_REVIEW = `${TO_CHECKS} quality tests implementation_reviewer`;
+const coding = () => walk(TO_CODE, RUNNING);
+const committing = () => walk(`${TO_CODE} orchestrator commit`, RUNNING);
 
 type ScrollGesture = "wheel" | "touchmove";
 
@@ -36,17 +40,21 @@ function manualScroll(kind: ScrollGesture): void {
   fireEvent(window, new Event(kind));
 }
 
+function card(name: RegExp): HTMLElement {
+  return screen.getByRole("button", { name });
+}
+
 /** The card of that name is open. */
 function expectOpen(name: RegExp): void {
-  expect(screen.getByRole("button", { name }).getAttribute("aria-expanded")).toBe("true");
+  expect(card(name).getAttribute("aria-expanded")).toBe("true");
 }
 
 function expectTexts(...texts: string[]): void {
   for (const text of texts) expect(screen.getByText(text)).toBeTruthy();
 }
 
-function renderGraph(events: RunEvent[], run: Run = aRun()) {
-  return render(<PhaseGraph events={events} run={run} />);
+function renderGraph(steps: Step[], run: Run = aRun()) {
+  return render(<PhaseGraph steps={steps} run={run} />);
 }
 
 /** The phase labels as the timeline lists them, top to bottom. */
@@ -57,14 +65,8 @@ function phaseLabels(): string[] {
   );
 }
 
-/** Stream the run forward: the result returns, the orchestrator commits. */
-function advanceToCommit(view: ReturnType<typeof renderGraph>, base: RunEvent[]): void {
-  view.rerender(
-    <PhaseGraph
-      events={[...base, ...routedToCommit()]}
-      run={aRun()}
-    />,
-  );
+function advanceToCommit(view: ReturnType<typeof renderGraph>): void {
+  view.rerender(<PhaseGraph steps={committing()} run={aRun()} />);
 }
 
 /** The card a header button controls. */
@@ -80,7 +82,7 @@ describe("PhaseGraph", () => {
   });
 
   it("lists every implement phase in workflow order", () => {
-    renderGraph(walkToCode());
+    renderGraph(coding());
 
     expect(phaseLabels()).toEqual([
       "Prepare",
@@ -103,14 +105,7 @@ describe("PhaseGraph", () => {
   });
 
   it("lists every plan phase and follows the planner's interview", () => {
-    renderGraph(
-      [
-        started("prepare", "Preparing workspace"),
-        finished("prepare", "Workspace ready"),
-        started("interview", "Refining the idea"),
-      ],
-      aRun({ workflow: "plan" }),
-    );
+    renderGraph(walk("prepare interview", RUNNING), aRun({ workflow: "plan" }));
 
     expect(phaseLabels()).toEqual([
       "Prepare",
@@ -132,7 +127,7 @@ describe("PhaseGraph", () => {
   });
 
   it("expands the active phase with hint, status, and every immediate transition", () => {
-    renderGraph(walkToCode());
+    renderGraph(coding());
 
     expectOpen(/^Implementer — running/);
     // every other phase stays closed but present
@@ -142,7 +137,7 @@ describe("PhaseGraph", () => {
 
     expectTexts(
       "writes the code, then reports back",
-      "running — Implementing",
+      "Step 5",
       "result or question returns → Orchestrator",
       "conflict → continue rebase → Rebase",
       "rounds ×N → Escalate",
@@ -150,218 +145,76 @@ describe("PhaseGraph", () => {
   });
 
   it("shows that a run waits for an AI account, not for an answer", () => {
-    renderGraph(
-      [
-        ...walkToCode(),
-        interrupted("Waiting for an AI account", {
-          id: "int_1",
-          kind: "blocked",
-          payload: { agent: "implementer", retry_at: null },
-        }),
-      ],
-      aRun({ status: "needs_input" }),
-    );
+    const steps = walk(`${TO_CODE} clarify`, { ...WAITING, asks: "account" });
+    renderGraph(steps, aRun({ status: "needs_input" }));
 
-    expect(screen.getByRole("button", { name: /^Clarify — waiting/ })).toBeTruthy();
-    expect(screen.getByText("waiting — waiting for an AI account")).toBeTruthy();
+    expectOpen(/^Clarify — waiting for an AI account/);
   });
 
-  it("parks an orchestrator's question with the answer returning to the Orchestrator", () => {
-    renderGraph(
-      [
-        started("prepare", "Preparing workspace"),
-        finished("prepare", "Workspace ready"),
-        started("orchestrator", "Routing the round"),
-        asked("Which delegate should resolve this?", "int_4", "orchestrator"),
-      ],
-      aRun({ status: "needs_input" }),
-    );
+  it.each([
+    ["prepare orchestrator clarify", "answered → the orchestrator → Orchestrator"],
+    [`${TO_REVIEW} clarify`, "answered → the implementation reviewer → Implementation reviewer"],
+  ])("returns the answer of %s only to whoever asked", (phases, back) => {
+    renderGraph(walk(phases, { ...WAITING, asks: "clarification" }), aRun({ status: "needs_input" }));
 
-    expectOpen(/^Clarify — waiting/);
-    expectTexts(
-      "an agent has a question — your answer goes back to whoever asked",
-      "waiting — waiting for your answer",
-    );
-    // the routing round stays open while the human answers — the run
-    // parks on the question, mid-round, never past it.
-    expect(screen.getByRole("button", { name: /^Orchestrator — running/ })).toBeTruthy();
-    // the answer resumes the orchestrator's own session at Orchestrator —
-    // the only return edge the card discloses.
-    expect(screen.getByText("answered → the orchestrator → Orchestrator")).toBeTruthy();
-    expect(screen.queryByText("answered → the implementer → Implementer")).toBeNull();
+    expectOpen(/^Clarify — waiting for you/);
+    expectTexts("an agent has a question — your answer goes back to whoever asked", back);
+    expect(screen.getAllByText(/^answered → /)).toHaveLength(1);
   });
 
-  it("sends a tester's question to the orchestrator, not to the human", () => {
-    renderGraph(
-      [
-        started("prepare", "Preparing workspace"),
-        finished("prepare", "Workspace ready"),
-        started("orchestrator", "Routing the round"),
-        finished("orchestrator", "Routed to tester"),
-        started("tester", "Writing the tests"),
-        finished("tester", "Asked the orchestrator"),
-        started("orchestrator", "Routing the round"),
-      ],
-      aRun({ status: "running" }),
-    );
+  it("shows the questions and the revision notes of a plan on one card", () => {
+    const steps = walk("prepare interview ask interview plan_reviewer confirm revise", WAITING);
+    renderGraph(steps, aRun({ workflow: "plan", status: "needs_input" }));
 
-    expect(screen.getByRole("button", { name: /^Orchestrator — running/ })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /^Clarify — waiting/ })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /^Tester — done/ }));
-    expectTexts("Writing the tests → Asked the orchestrator");
-  });
-
-  it("parks a reviewer's question with the answer returning to the implementation reviewer", () => {
-    renderGraph(
-      [
-        ...walkToReview(),
-        asked("Should the verdict weigh the fixture's own tests?", "int_6", "implementation_reviewer"),
-      ],
-      aRun({ status: "needs_input" }),
-    );
-
-    expectOpen(/^Clarify — waiting/);
-    // the review round stays open while the human answers — asking is not
-    // a verdict, so the run parks mid-judgment, never past it.
-    expect(screen.getByRole("button", { name: /^Implementation reviewer — running/ })).toBeTruthy();
-    // the answer resumes the implementation reviewer's own session at Agent Review — the
-    // only return edge the card discloses.
-    expect(screen.getByText("answered → the implementation reviewer → Implementation reviewer")).toBeTruthy();
-    expect(screen.queryByText("answered → the implementer → Implementer")).toBeNull();
+    expectOpen(/^Clarify — waiting for you · 2 visits/);
+    expectTexts("Step 3", "done · 1m 5s → Interview", "Step 7");
   });
 
   it("walks an implementation reviewer rejection back into the relay", () => {
-    renderGraph([...walkToRejection(), started("orchestrator", "Routing the round")]);
+    const steps = walkWith(`${TO_REVIEW} orchestrator`, "implementation_reviewer", FAILED, RUNNING);
+    renderGraph(steps);
 
     // the rejection goes back to the orchestrator, which decides the next
     // delegate: the routing round is the run's focus.
-    expect(screen.getByRole("button", { name: /^Orchestrator — running/ })).toBeTruthy();
-    expect(screen.getByText("running — visit 4 · Routing the round")).toBeTruthy();
-    // the verdict is spent, its card holds the rejection
-    fireEvent.click(screen.getByRole("button", { name: /^Implementation reviewer — done/ }));
-    expect(screen.getByText("Agent review → Rejected — routing the round")).toBeTruthy();
-    // the transitions name the relay the verdict can still re-enter
-    expect(screen.getByText("approved → Publish")).toBeTruthy();
-    expect(screen.getByText("rejected → route back → Orchestrator")).toBeTruthy();
+    expectOpen(/^Orchestrator — running · 4 visits/);
+    // the verdict is spent, its card says how it ended and where the run went
+    fireEvent.click(card(/^Implementation reviewer — found problems/));
+    expectTexts(
+      "found problems · 1m 5s → Orchestrator",
+      // the transitions name the relay the verdict can still re-enter
+      "approved → Publish",
+      "rejected → route back → Orchestrator",
+    );
   });
 
   it("parks a plan run on the confirm card with both of its choices", () => {
     renderGraph(
-      [
-        started("prepare", "Preparing workspace"),
-        finished("prepare", "Workspace ready"),
-        started("interview", "Refining the idea"),
-        finished("interview", "Plan proposed"),
-        started("confirm", "Waiting for your approval"),
-        interrupted("File the issues or keep refining?", {
-          id: "int_2",
-          kind: "plan_confirm",
-          payload: { choices: ["File the issues", "Keep refining"] },
-        }),
-      ],
+      walk("prepare interview plan_reviewer confirm", WAITING),
       aRun({ workflow: "plan", status: "needs_input" }),
     );
 
-    expectOpen(/^Confirm — waiting/);
-    expect(screen.getByText("file the issues → File")).toBeTruthy();
-    expect(screen.getByText("keep refining → Clarify")).toBeTruthy();
+    expectOpen(/^Confirm — waiting for you/);
+    expectTexts("file the issues → File", "keep refining → Clarify");
   });
 
-  it("parks a failing gate on the escalate card", () => {
+  it.each([
+    [TO_CHECKS, "checks", /^Checks — found problems/],
+    [TO_REVIEW, "implementation_reviewer", /^Implementation reviewer — found problems/],
+    [`${TO_CODE} orchestrator commit rebase`, "rebase", /^Rebase — found problems/],
+  ])("parks a loop that reached its bound on the escalate card, after %s", (phases, phase, stopped) => {
     renderGraph(
-      [
-        ...walkToFailedChecks(),
-        started("escalation", "Waiting for a decision"),
-        escalated(
-          "The agent did not make the checks gate pass 2 attempt(s)",
-          "int_3",
-          "checks",
-          "Cancel the run",
-        ),
-      ],
+      walkWith(`${phases} escalation`, phase, FAILED, WAITING),
       aRun({ status: "needs_input" }),
     );
 
-    expectOpen(/^Escalate — waiting/);
-    expect(
-      screen.getByText("the run needs a decision from you to go on"),
-    ).toBeTruthy();
-    expect(screen.getByText("continue → Orchestrator")).toBeTruthy();
-    // the escalation's visit is the question the human must answer
-    expect(
-      screen.getByText("The agent did not make the checks gate pass 2 attempt(s)"),
-    ).toBeTruthy();
-    // the failing gate itself stays at its failure
-    expect(screen.getByRole("button", { name: /^Checks — failed/ })).toBeTruthy();
-  });
-
-  it("parks an implementation reviewer escalation on the escalate card with the rejection kept", () => {
-    renderGraph(
-      [
-        ...walkToRejection(),
-        started("escalation", "Waiting for a decision"),
-        escalated(
-          "The implementation reviewer rejected the change 3 time(s)",
-          "int_3",
-          "implementation_reviewer",
-        ),
-      ],
-      aRun({ status: "needs_input" }),
-    );
-
-    // the decision parks on the escalate card, not the implementation reviewer's own —
-    // an escalation is the whole run's pause, never one role's session.
-    expectOpen(/^Escalate — waiting/);
-    expect(
-      screen.getByText("The implementation reviewer rejected the change 3 time(s)"),
-    ).toBeTruthy();
-    // the implementation reviewer's card keeps its own verdict, not the pause that
-    // followed it — the same state a below-threshold rejection shows.
-    const review = screen.getByRole("button", { name: /^Implementation reviewer — done/ });
-    fireEvent.click(review);
-    expect(
-      screen.getByText("Agent review → Rejected — routing the round"),
-    ).toBeTruthy();
-  });
-
-  it("parks recurring rebase conflicts on the escalate card", () => {
-    renderGraph(
-      [
-        // a conflicted rebase emits no finish of its own — only the
-        // conflict log and, once the attempts are spent, this decision
-        ...walkToRebase(),
-        started("escalation", "Waiting for a decision"),
-        escalated("The rebase stopped with conflicts 3 attempt(s)", "int_4", "conflicts"),
-      ],
-      aRun({ status: "needs_input" }),
-    );
-
-    expectOpen(/^Escalate — waiting/);
-    expect(
-      screen.getByText("The rebase stopped with conflicts 3 attempt(s)"),
-    ).toBeTruthy();
-    expect(screen.getByText("continue → Orchestrator")).toBeTruthy();
-    // the rebase keeps its own in-progress state; the pause belongs to the
-    // decision, never to the move itself.
-    expect(screen.getByRole("button", { name: /^Rebase — running/ })).toBeTruthy();
+    // the decision is the whole run's pause; what failed keeps its own state
+    expectOpen(/^Escalate — waiting for you/);
+    expectTexts("the run needs a decision from you to go on", "continue → Orchestrator");
+    expect(card(stopped)).toBeTruthy();
   });
 
   it("ends a succeeded run without implying further transitions", () => {
-    renderGraph(
-      [
-        ...walkToReview(),
-        finished("implementation_reviewer", "Approved", { approved: true }),
-        started("publish", "Publishing branch"),
-        finished("publish", "Pull request opened"),
-        started("pr_review", "Waiting for review"),
-        finished("pr_review", "Review received"),
-        started("merge", "Merging"),
-        finished("merge", "Merged"),
-        started("done", "Finishing"),
-        finished("done", "Done"),
-      ],
-      aRun({ status: "succeeded" }),
-    );
+    renderGraph(walk(`${TO_REVIEW} publish pr_review merge done`), aRun({ status: "succeeded" }));
 
     // nothing is in progress, so no card opens itself and the page never moves
     const headers = within(screen.getByRole("list")).getAllByRole("button");
@@ -369,10 +222,10 @@ describe("PhaseGraph", () => {
     expect(headers.every((button) => button.getAttribute("aria-expanded") === "false")).toBe(true);
     expect(scrollIntoView).not.toHaveBeenCalled();
 
-    // phases the run never reached are marked as skipped, not forgotten;
+    // phases the run never needed are marked as such, not forgotten;
     // the routing the run passed through stands done
     expect(screen.getByRole("button", { name: /^Orchestrator — done/ })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /^Clarify — skipped/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Clarify — not needed/ })).toBeTruthy();
     expect(screen.queryByText("get a fresh copy of the repository")).toBeNull();
 
     // opening a card reveals where the run ended, never where it could go
@@ -382,7 +235,7 @@ describe("PhaseGraph", () => {
   });
 
   it("focuses the phase a failed run died on, without next steps", () => {
-    renderGraph(walkToFailedChecks(), aRun({ status: "failed" }));
+    renderGraph(walk(TO_CHECKS, { status: "failed", outcome: "unavailable" }), aRun({ status: "failed" }));
 
     expectOpen(/^Checks — failed/);
     expect(screen.getByText("The run has ended — no further transitions.")).toBeTruthy();
@@ -390,27 +243,19 @@ describe("PhaseGraph", () => {
     expect(screen.queryByText("fails → route back → Orchestrator")).toBeNull();
   });
 
-  it("keeps every visit of a retried phase with its round and messages", () => {
-    renderGraph([
-      ...walkToFailedChecks(),
-      started("orchestrator", "Routing the round"),
-      finished("orchestrator", "Routed to implementer"),
-      started("implementer", "Implementing fixes"),
-    ]);
+  it("keeps every visit of a retried phase", () => {
+    const phases = `${TO_CHECKS} orchestrator implementer`;
+    renderGraph(walkWith(phases, "checks", FAILED, RUNNING));
 
-    // the fix round is the run's focus, at round 2
-    expect(screen.getByRole("button", { name: /^Implementer — running/ })).toBeTruthy();
-    expect(screen.getByText("running — visit 2 · Implementing fixes")).toBeTruthy();
-    expect(screen.getByText("Visit 1")).toBeTruthy();
-    expect(screen.getByText("Implementing → Implementation ready")).toBeTruthy();
-    expect(screen.getByText("Visit 2")).toBeTruthy();
-    expect(screen.getByText("Implementing fixes")).toBeTruthy();
+    expectOpen(/^Implementer — running · 2 visits/);
+    // the step's number, as the list of steps has it
+    expectTexts("Step 5", "done · 1m 5s → Orchestrator", "Step 11");
     // the gate that sent the run back stays at its failure
-    expect(screen.getByRole("button", { name: /^Checks — failed/ })).toBeTruthy();
+    expect(card(/^Checks — found problems/)).toBeTruthy();
   });
 
   it("opens and closes any phase through its disclosure control", () => {
-    renderGraph(walkToCode());
+    renderGraph(coding());
 
     const prepare = screen.getByRole("button", { name: /^Prepare — done/ });
     expect(prepare.getAttribute("aria-expanded")).toBe("false");
@@ -422,7 +267,7 @@ describe("PhaseGraph", () => {
     // the control is wired to the region it reveals
     const panel = panelOf(prepare);
     expect(panel).toBeTruthy();
-    expect(panel?.textContent).toContain("Workspace ready");
+    expect(panel?.textContent).toContain("done · 1m 5s → Orchestrator");
 
     fireEvent.click(prepare);
     expect(prepare.getAttribute("aria-expanded")).toBe("false");
@@ -498,7 +343,7 @@ describe("PhaseGraph", () => {
   }
 
   it("exposes every phase's transitions through its disclosure", () => {
-    renderGraph(walkToCode());
+    renderGraph(coding());
 
     // in this order: later assertions rely on which cards are already open
     expectAgentTransitions();
@@ -507,8 +352,7 @@ describe("PhaseGraph", () => {
   });
 
   it("scrolls the focused phase into view and follows phase changes", () => {
-    const base = walkToCode();
-    const view = renderGraph(base);
+    const view = renderGraph(coding());
 
     // the page moved to where the run stands, and that card is marked as
     // the current step
@@ -516,7 +360,7 @@ describe("PhaseGraph", () => {
     expect(screen.getByRole("listitem", { current: "step" }).textContent).toContain("Implementer");
 
     // a live event moves the run to Commit — the page follows
-    advanceToCommit(view, base);
+    advanceToCommit(view);
     expect(scrollIntoView).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("listitem", { current: "step" }).textContent).toContain("Commit");
     // the new focus opens itself with its details and next steps, and the
@@ -533,8 +377,7 @@ describe("PhaseGraph", () => {
   });
 
   it("hands control to the reader on the first manual scroll", () => {
-    const base = walkToCode();
-    const view = renderGraph(base);
+    const view = renderGraph(coding());
 
     // while following, the focused phase is brought into view and no jump
     // bar is needed
@@ -545,7 +388,7 @@ describe("PhaseGraph", () => {
     manualScroll("wheel");
 
     // a phase change now updates the cards but never moves the page
-    advanceToCommit(view, base);
+    advanceToCommit(view);
     expect(scrollIntoView).toHaveBeenCalledTimes(1);
     expect(
       screen.getByText(
@@ -561,12 +404,11 @@ describe("PhaseGraph", () => {
   });
 
   it("restores following from the jump bar", () => {
-    const base = walkToCode();
-    const view = renderGraph(base);
+    const view = renderGraph(coding());
 
     // touch browsing disables the follow too
     manualScroll("touchmove");
-    advanceToCommit(view, base);
+    advanceToCommit(view);
     expect(scrollIntoView).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole("button", { name: "Jump to current" }));

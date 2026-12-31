@@ -115,6 +115,7 @@ async def test_a_waiting_step_keeps_its_number(settings: Settings, drive) -> Non
     name, waiting = list(records(settings, run.id).items())[-1]
     assert name.endswith("-confirm")
     assert (waiting["status"], waiting["ended_at"], waiting["attempts"]) == ("waiting", None, [])
+    assert store.steps.every(run.id)[-1].asks == "plan"
 
     (question,) = await pending_interrupts(store, run.id)
     await store.answer_interrupt(run.id, question.id, "File the issues")
@@ -123,6 +124,7 @@ async def test_a_waiting_step_keeps_its_number(settings: Settings, drive) -> Non
     steps = records(settings, run.id)
     assert steps[name]["status"] == "done"
     assert steps[name]["started_at"] == waiting["started_at"]
+    assert {step.asks for step in store.steps.every(run.id)} == {None}
     phases = [record["phase"] for record in steps.values()]
     assert phases == ["prepare", "interview", "plan_reviewer", "confirm", "file", "done"]
 

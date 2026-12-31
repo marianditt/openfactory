@@ -127,6 +127,8 @@ async def test_plan_run_interviews_then_files_issues(settings: Settings) -> None
         assert finished.pr_number is None
 
         _assert_plan_events(await store.list_events(run.id))
+        phases = {step.phase for step in store.steps.every(run.id)}
+        assert {"prepare", "interview", "ask", "confirm", "file", "done"} <= phases
 
 
 def _assert_confirm_decision(confirm) -> None:
@@ -162,8 +164,6 @@ def _assert_plan_events(events) -> None:
     assert "issue.created" in types
     assert "run.issues" in types
     assert "artifact.updated" not in types
-    phases = {event.data.get("phase") for event in events if event.type == "phase.started"}
-    assert {"prepare", "interview", "clarify", "confirm", "file", "done"} <= phases
 
 
 async def test_plan_run_reports_label_warning_without_failing(settings: Settings) -> None:

@@ -1,14 +1,14 @@
-import type { PhaseEdgeSpec, PhaseNodeSpec, PhaseRuntime, PipelineSpec } from "../lib/pipeline";
-import type { PhaseVisit } from "./phaseHistory";
+import type { PhaseEdgeSpec, PhaseNodeSpec, PipelineSpec } from "../lib/pipeline";
+import type { PhaseState } from "../lib/pipelineState";
 
 /** What one phase's card is rendered from. */
 export interface TimelineItemProps {
   node: PhaseNodeSpec;
   spec: PipelineSpec;
-  runtime: PhaseRuntime;
-  visits: PhaseVisit[];
+  state: PhaseState;
   edges: PhaseEdgeSpec[];
-  nextRuntime: PhaseRuntime | undefined;
+  /** The state of the next card, which colors the line to it. */
+  following: PhaseState | undefined;
   open: boolean;
   focused: boolean;
   canProceed: boolean;

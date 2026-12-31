@@ -222,14 +222,8 @@ async def test_a_rejection_closes_the_pull_request(pr_review_settings: Settings)
     assert finished.merged_sha is None
     assert "rejected" in (finished.summary or "")
 
-    merge_events = [
-        event
-        for event in await store.list_events(finished.id)
-        if event.type == "phase.finished" and event.data.get("phase") == "merge"
-    ]
-    assert merge_events
-    assert merge_events[-1].data.get("closed") is True
-    assert merge_events[-1].data.get("merged") is False
+    (result,) = store.steps.results(finished.id, "merge").values()
+    assert result.references[0].state == "closed"
 
 
 async def test_prose_neither_merges_nor_closes(pr_review_settings: Settings) -> None:

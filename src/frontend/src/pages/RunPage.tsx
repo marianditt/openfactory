@@ -27,9 +27,11 @@ import {
   useRunInterrupts,
 } from "../hooks/useRuns";
 import { useRunEvents } from "../hooks/useRunEvents";
+import { useSteps } from "../hooks/useSteps";
+import { canProceed } from "../lib/steps";
 import { relativeTime, shortId, shortSha } from "../lib/format";
 import { cn } from "../lib/cn";
-import type { Run, RunEvent } from "../lib/types";
+import type { Run } from "../lib/types";
 import { PhaseGraph } from "../components/PhaseGraph";
 import { StepTimeline } from "../components/steps/StepTimeline";
 import { DiffPanel } from "../components/DiffPanel";
@@ -273,14 +275,17 @@ function ConnectionStatus({ connection }: { connection: Connection }) {
 }
 
 function PipelineCard({
+  runId,
   run,
-  events,
   connection,
 }: {
+  runId: string;
   run: Run | undefined;
-  events: RunEvent[];
   connection: Connection;
 }) {
+  const { data: steps } = useSteps(runId);
+  // A run from before there were steps; the list below says so.
+  if (steps?.length === 0 && !canProceed(run)) return null;
   return (
     <div className="surface shrink-0 px-3 py-3">
       <div className="mb-2 flex items-center gap-2 px-1">
@@ -289,7 +294,7 @@ function PipelineCard({
         </span>
         <ConnectionStatus connection={connection} />
       </div>
-      <PhaseGraph events={events} run={run} />
+      {steps && <PhaseGraph steps={steps} run={run} />}
     </div>
   );
 }
@@ -406,7 +411,7 @@ function RunView({ runId }: { runId: string }) {
         </div>
       )}
 
-      <PipelineCard run={run} events={events} connection={connection} />
+      <PipelineCard runId={runId} run={run} connection={connection} />
 
       <TabBar tab={tab} onSelect={setTab} changedFiles={diff.data?.files.length ?? 0} />
 

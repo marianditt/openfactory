@@ -19,7 +19,7 @@ from ..agents.base import (
 from ..config import Settings
 from ..connectors.repos import RepoProvider
 from ..factory_results import factory_result, reference, violation_result
-from ..messages import Change, Message
+from ..messages import Change, Message, Question
 from ..models import BrokenRule
 from ..steps import StepFolders
 from ..store import Store
@@ -164,20 +164,24 @@ def received(steps: StepFolders, run_id: str, *files: str | None) -> dict[str, M
     return dict(sorted(messages.items(), key=lambda item: (item[1].step, item[1].time)))
 
 
+def waiting_for(question: Question, file: str) -> RunState:
+    """The run waits for an answer, which goes back into the asking role's session."""
+    return {"question": file, "question_agent": question.from_}
+
+
 async def prepare_workspace(
-    settings: Settings, emit, state: RunState, provider: RepoProvider
+    settings: Settings, state: RunState, provider: RepoProvider
 ) -> tuple[Path, str]:
     """Check the run's repository out; its workspace and base commit."""
     run_id = state["run_id"]
-    await emit(run_id, "phase.started", "Preparing workspace", {"phase": "prepare"})
     workspace = (settings.workspaces_dir / run_id).resolve()
     return workspace, await provider.prepare(workspace, state.get("repo"))
 
 
 async def finish_prepare(
-    store: Store, emit, state: RunState, updates: RunState, provider: RepoProvider
+    store: Store, state: RunState, updates: RunState
 ) -> RunState:
-    """Record the base commit, and report the workspace ready."""
+    """Record the base commit."""
     run_id, base_sha = state["run_id"], updates["base_sha"]
     result = factory_result(
         store.steps.number(run_id),
@@ -187,10 +191,4 @@ async def finish_prepare(
     )
     store.steps.put(run_id, result)
     await store.update_run(run_id, base_sha=base_sha)
-    await emit(
-        run_id,
-        "phase.finished",
-        "Workspace ready",
-        {"phase": "prepare", "base_sha": base_sha, "provider": provider.name},
-    )
     return updates

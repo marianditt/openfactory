@@ -5,8 +5,8 @@ import { CardDetails, CardHeader, panelIdOf } from "./TimelineCard";
 import type { TimelineItemProps } from "./timelineTypes";
 
 export function TimelineItem(props: TimelineItemProps) {
-  const { node, runtime, nextRuntime, open, focused, latest, isLast, track } = props;
-  const state = runtime.state;
+  const { node, state, following, open, focused, latest, isLast, track } = props;
+  const style = STATE_STYLES[state.tone];
 
   return (
     <li
@@ -18,7 +18,7 @@ export function TimelineItem(props: TimelineItemProps) {
         <span
           aria-hidden
           className="absolute bottom-[-22px] left-[13px] top-[23px] w-[2px] rounded-full transition-colors duration-300"
-          style={{ backgroundColor: segmentColor(nextRuntime, latest) }}
+          style={{ backgroundColor: segmentColor(following, latest) }}
         />
       )}
       <div className="flex items-start gap-2">
@@ -26,14 +26,14 @@ export function TimelineItem(props: TimelineItemProps) {
           <span
             className={cn(
               "absolute left-1/2 top-[12px] h-2.5 w-2.5 -translate-x-1/2 rounded-full border transition-all duration-300",
-              STATE_STYLES[state].marker,
+              style.marker,
             )}
           />
         </span>
         <div
           className={cn(
             "min-w-0 flex-1 rounded-xl border transition-all duration-300",
-            STATE_STYLES[state].card,
+            style.card,
           )}
         >
           <CardHeader {...props} />

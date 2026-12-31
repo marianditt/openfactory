@@ -103,27 +103,14 @@ def heard(state: RunState, file: str, answer: Answer) -> RunState:
     return {"answers": [*waiting, file] if answer.text else waiting}
 
 
-async def decide(
-    store: Store, emit, run_id: str, case: EscalationCase, payload: dict
+def decide(
+    store: Store, run_id: str, case: EscalationCase, payload: dict
 ) -> tuple[str, Answer]:
     """Park the run on an escalation: the human goes on with it or cancels it."""
-    origin = str(case.origin)
-    await emit(
-        run_id,
-        "phase.started",
-        "Waiting for a decision",
-        {"phase": "escalation", "origin": origin},
-    )
     asking = Asking(case.topic, case.question, case.reason, payload, case.choices)
     file, answer = ask(store.steps, run_id, asking)
     if answer.choice == GATE_CANCEL:
-        raise RunCancelled(f"cancelled by user at the {origin} escalation: {case.cancel_detail}")
-    await emit(
-        run_id,
-        "phase.finished",
-        "Continuing",
-        {"phase": "escalation", "decision": answer.choice, "origin": origin},
-    )
+        raise RunCancelled(f"cancelled by user at the {case.origin} escalation: {case.cancel_detail}")
     return file, answer
 
 

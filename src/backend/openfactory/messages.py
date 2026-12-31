@@ -519,14 +519,6 @@ def asked_text(question: Question) -> str:
     return f"{_joined(question.text)}\n\n{_joined(question.reason)}"
 
 
-def remarks_by_receiver(result: Result) -> dict[str, str]:
-    """What a result asks each agent to change."""
-    found: dict[str, list[str]] = {}
-    for remark in _remarks(result):
-        found.setdefault(remark.for_, []).append(remark_text(remark))
-    return {receiver: "\n\n".join(texts) for receiver, texts in found.items()}
-
-
 def remark_text(remark: RemarkProblem) -> str:
     place = remark.file or ""
     if remark.file and remark.line:

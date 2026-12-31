@@ -52,8 +52,9 @@ page shows them all. See [ADR 0048](adr/0048-one-folder-per-step.md),
 
 - The run page shows the steps of a run with all their files. The log and the **Reports** page are gone.
 - Runs from earlier releases show "Not recorded".
-- The event stream has no agent output and no check output any more. It is the
-  [activity](messages.md#activity-what-happened-while-a-step-ran) of a step.
+- The event stream has no agent output, no check output, and no `phase.started` or `phase.finished` any
+  more. Read the run's steps and their [activity](messages.md#activity-what-happened-while-a-step-ran);
+  the event `step` says when there is more.
 - The tester and the implementer ask the orchestrator instead of you. See
   [ADR 0045](adr/0045-delegates-ask-the-orchestrator.md).
 - Every decision takes a remark, also the pull request review, where it becomes a comment on GitHub.

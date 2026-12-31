@@ -73,7 +73,7 @@ async def test_a_plan_run_yields_and_continues(settings: Settings) -> None:
 
         assert (await backend.turns(plan.id))[:2] == ["run.yielded", "run.continued"]
         assert backend.stage.rounds(plan.id) == ["planner"]
-        assert (await backend.phases(plan.id)).count("prepare") == 1
+        assert backend.phases(plan.id).count("prepare") == 1
 
 
 async def test_an_equal_scheduling_time_does_not_yield(settings: Settings) -> None:
@@ -197,7 +197,7 @@ async def test_yielding_keeps_completed_steps_and_conversations(settings: Settin
         for run in runs:
             assert "run.yielded" in await backend.event_types(run.id)
             assert backend.stage.rounds(run.id) == SOLO_ROUNDS
-            phases = await backend.phases(run.id)
+            phases = backend.phases(run.id)
             assert phases.count("prepare") == 1
             assert phases.count("commit") == 1
             assert backend.implementer.closed_runs.count(run.id) == 1
@@ -237,7 +237,7 @@ async def test_a_yielded_run_continues_after_a_restart(settings: Settings) -> No
 
         # Only the rounds after the first orchestrator round are left.
         assert restarted.stage.rounds(first.id) == SOLO_ROUNDS[1:]
-        assert (await restarted.phases(first.id)).count("prepare") == 1
+        assert restarted.phases(first.id).count("prepare") == 1
 
 
 async def test_a_continuing_run_interrupted_mid_step_fails_on_restart(
@@ -396,7 +396,7 @@ async def test_a_run_alone_keeps_its_outcome_and_phases(settings: Settings) -> N
         await backend.start()
         await backend.reaches(RunStatus.SUCCEEDED, run.id)
 
-        assert (await backend.phases(run.id))[:7] == [
+        assert backend.phases(run.id)[:7] == [
             "prepare",
             "orchestrator",
             "tester",

@@ -53,7 +53,7 @@ so merging it closes the issue. `null` for prompt-dispatched runs and all plan r
   "id": 42,
   "run_id": "run_...",
   "seq": 7,
-  "type": "run.created|run.status|phase.started|phase.finished|log|interrupt.created|interrupt.answered|artifact.updated|run.pr|run.issues|issue.created|run.yielded|run.continued|error",
+  "type": "run.created|run.status|log|interrupt.created|interrupt.answered|artifact.updated|run.pr|run.issues|issue.created|run.yielded|run.continued|error",
   "level": "info|warn|error",
   "message": "string|null",
   "data": { },
@@ -339,6 +339,7 @@ without step folders. `404` unknown run.
     "phase": "tests",
     "status": "done",
     "outcome": "failed",
+    "asks": null,
     "started_at": "2026-12-30T10:32:00Z",
     "ended_at": "2026-12-30T10:37:00Z",
     "received": [],
@@ -350,7 +351,8 @@ without step folders. `404` unknown run.
 
 `status` is `running`, `waiting` (for the human), `done`, `failed`, or `cancelled`, and says whether the
 step ran through. `outcome` is the `status` of its [`result`](messages.md#result-how-a-step-ended), or
-`null`. An agent's `attempts` name the `account`, the `model`, and the `outcome` of each try.
+`null`. `asks` is the `topic` of the [`question`](messages.md#question-what-somebody-needs-to-know-or-have-decided)
+that a waiting step asks, else `null`. An agent's `attempts` name the `account`, the `model`, and the `outcome` of each try.
 
 ### `GET /api/runs/{run_id}/steps/{number}/activity`
 The step's [activity](messages.md#activity-what-happened-while-a-step-ran) so far. `?after=20` leaves out

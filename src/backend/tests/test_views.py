@@ -23,7 +23,6 @@ from openfactory.views import (
     is_factory_path,
     project,
     projected_paths,
-    repo_listing,
     role_view,
     workspace_scope,
 )
@@ -319,18 +318,6 @@ def test_copy_back_never_writes_outside_the_workspace(tmp_path: Path) -> None:
     (projection.view / "planted-link").symlink_to("/etc/passwd")
     with pytest.raises(ViewError, match="leave the workspace"):
         copy_back(projection)
-
-
-def test_the_listing_never_follows_a_link_out_of_the_workspace(tmp_path: Path) -> None:
-    root, _layout = _workspace(tmp_path)
-    (tmp_path / "backend.env").write_text("TOKEN=hunter2", encoding="utf-8")
-    (root / "README.md").unlink()
-    (root / "README.md").symlink_to(tmp_path / "backend.env")
-
-    listing = repo_listing(root)
-
-    assert "hunter2" not in listing
-    assert "README.md" not in listing.split("README:")[0]
 
 
 def test_copy_back_never_crosses_factory_files(tmp_path: Path) -> None:

@@ -1,12 +1,12 @@
 import { LocateFixed } from "lucide-react";
 import { cn } from "../lib/cn";
-import type { PhaseNodeSpec, PhaseState } from "../lib/pipeline";
-import { STATE_WORDS } from "./phaseStates";
+import type { PhaseNodeSpec } from "../lib/pipeline";
+import type { PhaseState, PhaseTone } from "../lib/pipelineState";
 import { STATE_STYLES } from "./phaseStyles";
 
-function dotColor(state: PhaseState): string {
-  if (state === "waiting") return "bg-amber-400";
-  return state === "error" ? "bg-rose-500" : "bg-glow";
+function dotColor(tone: PhaseTone): string {
+  if (tone === "waiting") return "bg-amber-400";
+  return tone === "error" ? "bg-rose-500" : "bg-glow";
 }
 
 /** The sticky bar that hands control of the page back to the run. */
@@ -24,7 +24,7 @@ export function JumpBar({
       <div className="flex items-center gap-2 rounded-xl border border-glow/35 bg-midnight-950/90 px-2.5 py-1.5 shadow-glow-sm backdrop-blur-md">
         <span
           aria-hidden
-          className={cn("h-1.5 w-1.5 shrink-0 animate-pulse rounded-full", dotColor(state))}
+          className={cn("h-1.5 w-1.5 shrink-0 animate-pulse rounded-full", dotColor(state.tone))}
         />
         <span className="shrink-0 text-xs font-semibold uppercase tracking-[0.18em] text-ink-faint">
           Current
@@ -33,10 +33,10 @@ export function JumpBar({
         <span
           className={cn(
             "shrink-0 text-xs font-semibold uppercase tracking-[0.14em]",
-            STATE_STYLES[state].icon,
+            STATE_STYLES[state.tone].icon,
           )}
         >
-          {STATE_WORDS[state]}
+          {state.word}
         </span>
         <button
           type="button"

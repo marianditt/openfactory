@@ -31,7 +31,6 @@ from openfactory.testing.agents import (
     rejection,
     task_for,
 )
-from openfactory.views import repo_listing
 
 
 def _request(tmp_path: Path, **kwargs) -> AgentSend:
@@ -124,7 +123,7 @@ def test_prepare_round_writes_the_whole_dossier(tmp_path: Path) -> None:
         encoding="utf-8"
     )
     assert view.startswith("# Your view — implementer")
-    assert "src/app.py" in view
+    assert "`mise.test.toml`" in view
 
     memory = workspace / dossier.DOSSIER_DIR / "implementer" / "memory.md"
     assert "## Lessons" in memory.read_text(encoding="utf-8")
@@ -148,56 +147,34 @@ def test_prepare_round_writes_the_whole_dossier(tmp_path: Path) -> None:
     assert (workspace / dossier.DOSSIER_DIR / "implementer" / "frames" / "0002-inbox.md").is_file()
 
 
-def test_view_md_projects_each_roles_view(tmp_path: Path) -> None:
-    """The view file is recomputed from the live workspace per send, with
-    the role's exact projection: full for the read-only roles, blind to the
-    declared test paths for the implementer, those paths alone for the
-    tester."""
-    workspace = tmp_path
-    (workspace / "src" / "demo").mkdir(parents=True)
-    (workspace / "src" / "demo" / "app.py").write_text("x = 1\n", encoding="utf-8")
-    (workspace / "tests").mkdir()
-    (workspace / "tests" / "test_app.py").write_text("def test_x(): pass\n", encoding="utf-8")
-    (workspace / "openfactory.yaml").write_text(
-        "apiVersion: openfactory/v1\n"
-        "apps:\n"
-        "  demo:\n"
-        "    path: src/demo\n"
-        "    tests:\n"
-        "      - tests/**\n",
-        encoding="utf-8",
+def test_view_md_says_which_files_a_role_may_change(tmp_path: Path) -> None:
+    """As patterns, which also cover the files that do not exist yet."""
+    manifest = "apiVersion: openfactory/v1\napps:\n  demo:\n    path: src/demo\n    tests:\n"
+    (tmp_path / "src" / "demo").mkdir(parents=True)
+    (tmp_path / "openfactory.yaml").write_text(
+        f'{manifest}      - "src/demo/**/*_test.py"\n', encoding="utf-8"
     )
+    views = {}
+    for role in ("orchestrator", "implementer", "tester"):
+        dossier.write_view_md(tmp_path, role, [])
+        file = tmp_path / dossier.DOSSIER_DIR / role / "view.md"
+        views[role] = file.read_text(encoding="utf-8")
 
-    dossier.write_view_md(workspace, "orchestrator", [])
-    full = (workspace / dossier.DOSSIER_DIR / "orchestrator" / "view.md").read_text(
-        encoding="utf-8"
-    )
-    assert "src/demo/app.py" in full
-    assert "tests/test_app.py" in full
-    assert "openfactory.yaml" in full
+    assert "read every file of the repository, and change none" in views["orchestrator"]
+    patterns = "these patterns:\n- `src/demo/**/*_test.py`\n- `mise.test.toml`\n"
+    assert f"every file, except the tester's. Those match one of {patterns}" in views["implementer"]
+    assert "and no others:\n- `src/demo/**/*_test.py`\n- `mise.test.toml`\n" in views["tester"]
+    for role in ("implementer", "tester"):
+        assert "Nobody may create or change these" in views[role]
+        assert "- `openfactory.yaml`\n" in views[role]
 
-    dossier.write_view_md(workspace, "implementer", [])
-    blind = (workspace / dossier.DOSSIER_DIR / "implementer" / "view.md").read_text(
-        encoding="utf-8"
-    )
-    assert "src/demo/app.py" in blind
-    assert "test_app.py" not in blind
-
-    dossier.write_view_md(workspace, "tester", [])
-    tests = (workspace / dossier.DOSSIER_DIR / "tester" / "view.md").read_text(
-        encoding="utf-8"
-    )
-    assert "tests/test_app.py" in tests
-    assert "Scaffolded test directories" in tests
-    assert "src/demo/app.py" not in tests
-
-    # A manifest broken mid-run names no barrier: the delegates' listing
-    # fails instead of showing what it can no longer tell apart.
-    (workspace / "openfactory.yaml").write_text("apps: [\n", encoding="utf-8")
-    dossier.write_view_md(workspace, "orchestrator", [])
+    # A manifest broken mid-run names no barrier: the delegates' rules
+    # fail instead of allowing what they can no longer tell apart.
+    (tmp_path / "openfactory.yaml").write_text("apps: [\n", encoding="utf-8")
+    dossier.write_view_md(tmp_path, "orchestrator", [])
     for role in ("implementer", "tester"):
         with pytest.raises(LayoutError):
-            dossier.write_view_md(workspace, role, [])
+            dossier.write_view_md(tmp_path, role, [])
 
 
 def test_who_learns_about_tools_and_checks(tmp_path: Path) -> None:
@@ -222,46 +199,7 @@ def test_who_learns_about_tools_and_checks(tmp_path: Path) -> None:
     assert "- unit (in `.`): `make test`" in views[AgentRole.TESTER]
     assert "- node 24\n- rust 1.90" in views[AgentRole.TESTER]
     assert "make test" not in views[AgentRole.IMPLEMENTER]
-    assert "mise.test.toml" not in views[AgentRole.IMPLEMENTER]
-    assert "mise.toml" in views[AgentRole.IMPLEMENTER]
-
-
-def test_a_long_listing_says_what_it_leaves_out(tmp_path: Path) -> None:
-    for number in range(123):
-        (tmp_path / f"{number:03d}.py").touch()
-    listing = repo_listing(tmp_path)
-    assert "119.py\n(3 more files are not listed here; search for them)" in listing
-    assert "120.py" not in listing
-
-
-def test_repo_listing_skips_factory_artifacts_but_keeps_the_manifest(
-    tmp_path: Path,
-) -> None:
-    """The dossier's accumulating frames would crowd the 120-entry listing
-    until the repository disappeared from it; the listing names repository
-    content only. The manifest is the repository's own file, and only a view
-    that hides files does not have it."""
-    workspace = tmp_path
-    (workspace / "src").mkdir()
-    (workspace / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
-    (workspace / "openfactory.yaml").write_text("apps: []\n", encoding="utf-8")
-    (workspace / "AGENTS.md").write_text("# agents\n", encoding="utf-8")
-    (workspace / "opencode.json").write_text("{}", encoding="utf-8")
-    (workspace / ".opencode").mkdir()
-    (workspace / ".opencode" / "SKILL.md").write_text("skill\n", encoding="utf-8")
-    run_dir = workspace / ".openfactory" / "run"
-    run_dir.mkdir(parents=True)
-    (run_dir / "tester" / "frames").mkdir(parents=True)
-    (run_dir / "tester" / "frames" / "0001-inbox.md").write_text("in\n", encoding="utf-8")
-
-    listing = repo_listing(workspace)
-    assert "src/app.py" in listing
-    assert "openfactory.yaml" in listing
-    assert "openfactory.yaml" not in repo_listing(workspace, ("tests/**",))
-    assert "AGENTS.md" not in listing
-    assert "opencode.json" not in listing
-    assert "SKILL.md" not in listing
-    assert "0001-inbox.md" not in listing
+    assert "node" not in views[AgentRole.IMPLEMENTER]
 
 
 # ── privacy and git isolation ───────────────────────────────────────────────

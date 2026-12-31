@@ -21,7 +21,7 @@ from openfactory.connectors.repos import (
 )
 from openfactory.events import EventBus, EventRecorder
 from openfactory.languages import project_checks
-from openfactory.messages import Commit, Question, Task, as_text
+from openfactory.messages import Answer, Commit, Question, Result, Task, as_text
 from openfactory.models import (
     AgentRole,
     CheckSpec,
@@ -66,14 +66,6 @@ register_repo_provider("fixture", FixtureRepoProvider)
 @pytest.fixture
 def settings(demo_settings, gate_checks) -> Settings:  # noqa: ARG001 - patches what the gates find
     return demo_settings(repo_connector="fixture")
-
-
-def _gate_events(events, phase: str) -> list:
-    return [
-        event
-        for event in events
-        if event.type == "phase.started" and event.data.get("phase") == phase
-    ]
 
 
 def _git(*args: str, cwd: Path) -> str:
@@ -422,14 +414,12 @@ def _assert_falsifying_test_beside_fixture(workspace: Path) -> None:
 async def _assert_relay_events(store: Store, run_id: str) -> None:
     events = await store.list_events(run_id)
     types = [event.type for event in events]
-    assert "phase.started" in types
     assert "interrupt.created" in types
     assert "artifact.updated" in types
-    phases = {event.data.get("phase") for event in events if event.type == "phase.started"}
     assert {
         "prepare", "orchestrator", "tester", "clarify", "implementer", "commit", "rebase",
         "checks", "tests", "done",
-    } <= phases
+    } <= set(_phase_order(store, run_id))
 
 
 async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
@@ -482,31 +472,6 @@ async def test_fake_run_pauses_then_completes(settings: Settings) -> None:
         await _assert_relay_events(store, run.id)
 
 
-@pytest.mark.parametrize(
-    "expected",
-    ["Routing round", "Writing tests", "Running checks (1)", "Running tests (1)"],
-)
-async def test_phases_are_announced_in_consistent_wording(
-    settings: Settings, expected: str
-) -> None:
-    GATE_CHECKS[:] = [
-        CheckSpec(name="static", command="make lint"),
-        CheckSpec(name="tests", command="python3 -m pytest -q", stage="prepush"),
-    ]
-    store = await new_store(settings)
-
-    run_id = await _drive(
-        settings,
-        store,
-        FakeAgent(settings, ask=False),
-        FakeGate(settings),
-        orchestrator=FakeOrchestratorAgent(settings),
-        tester=FakeTesterAgent(settings),
-    )
-
-    assert expected in [event.message for event in await store.list_events(run_id)]
-
-
 async def test_the_orchestrators_task_reaches_each_delegate(settings: Settings) -> None:
     """A fake-driven run walks orchestrator → tester → orchestrator → code
     → orchestrator → commit.
@@ -529,7 +494,7 @@ async def test_the_orchestrators_task_reaches_each_delegate(settings: Settings) 
 
         # The run walked the relay in order: prepare, orchestrator, tester,
         # orchestrator, implementer, orchestrator, commit.
-        order = _phase_order(await store.list_events(run.id))
+        order = _phase_order(store, run.id)
         assert order[:7] == [
             "prepare",
             "orchestrator",
@@ -607,9 +572,8 @@ async def test_the_implementer_never_sees_a_test_path(settings: Settings) -> Non
 
     The fixture declares `tests/**` and carries a test file; the run's own
     tester adds its falsifying test at the same declared path. The
-    implementer's rounds — first round, and every listing after — carry
-    the blind context: no test path appears in it, not even the one the
-    run's tester wrote, while the orchestrator's round keeps the full one.
+    implementer's rounds have no test file, not even the one the run's tester
+    wrote, while the orchestrator has them all.
     The gates still run and pass, and both test files sit in the
     workspace, exactly as their authors left them.
     """
@@ -624,9 +588,8 @@ async def test_the_implementer_never_sees_a_test_path(settings: Settings) -> Non
         await status_of(store, run.id, RunStatus.SUCCEEDED)
 
         # The orchestrator read the full repository — and read it fresh
-        # every round: its first listing names the fixture's test file, and
-        # its third, recomputed after both delegates ran, still names the
-        # fixture's test and now also the files the relay itself wrote.
+        # every round: first with the fixture's test file, and in the third
+        # round, after both delegates ran, also with the files they wrote.
         assert len(orchestrator.sent_views) == 3
         assert "tests/test_greeting.py" in orchestrator.sent_views[0]
         assert "tests/test_greeting.py" in orchestrator.sent_views[1]
@@ -648,16 +611,11 @@ async def test_the_implementer_never_sees_a_test_path(settings: Settings) -> Non
 
 
 def _assert_implementer_stayed_blind(agent: FakeAgent) -> None:
-    # No round of the implementer's ever names a test path — not the
-    # fixture's, not the run's own tester's, nor the task it was sent.
-    # (The README is an ordinary file in its view and may mention the
-    # tests directory in prose — the barrier hides test paths, not
-    # the repo's own documentation.)
+    # No round of the implementer's ever has a test file — not the fixture's
+    # and not the run's own tester's — and no task names one.
     assert agent.sent_views
-    for context in agent.sent_views:
-        assert "tests/test_greeting.py" not in context
-        assert "test_greeting" not in context
-        assert "test_factory_report" not in context
+    for files in agent.sent_views:
+        assert not [file for file in files if "test" in file]
     for task in agent.sent_orders:
         said = as_text(task)
         assert "tests/" not in said
@@ -690,7 +648,7 @@ async def test_the_tester_writes_tests_before_any_implementation(
         # The relay in order: the orchestrator delegates to the tester, the
         # tests are written from its task, the orchestrator delegates to
         # the implementer, and only then does the implementer code.
-        order = _phase_order(await store.list_events(run.id))
+        order = _phase_order(store, run.id)
         assert order[:5] == [
             "prepare",
             "orchestrator",
@@ -713,11 +671,8 @@ async def test_the_tester_writes_tests_before_any_implementation(
 async def test_the_tester_never_sees_a_source_path(settings: Settings) -> None:
     """The tester's side of the information barrier, end to end.
 
-    Its listing is the manifest's declared test paths alone: the
-    fixture's test file is named in it, the scaffolded directory where
-    new tests may be created rides alongside, and no source path, no
-    README, and not the manifest that names the bounds ever crosses
-    into the tester's session.
+    Its view is the manifest's declared test paths alone: no source, no
+    README, and not the manifest that names the bounds.
     """
     agent = FakeAgent(settings, ask=False)
     tester = FakeTesterAgent(settings)
@@ -725,15 +680,7 @@ async def test_the_tester_never_sees_a_source_path(settings: Settings) -> None:
     async with _started(settings, agent, tester=tester) as (store, _runner, run):
         await status_of(store, run.id, RunStatus.SUCCEEDED)
 
-        assert len(tester.sent_views) == 1
-        context = tester.sent_views[0]
-        # The declared test paths, and the scaffold to create new ones in.
-        assert "tests/test_greeting.py" in context
-        assert "- tests" in context
-        # Nothing else: no source, no README, not the manifest.
-        assert "src/demo" not in context
-        assert "README.md" not in context
-        assert "openfactory.yaml" not in context
+        assert tester.sent_views == [["tests/test_greeting.py"]]
 
 
 async def test_the_tester_changes_ride_the_single_commit(settings: Settings) -> None:
@@ -800,8 +747,7 @@ async def test_a_delegate_asks_the_orchestrator_not_the_human(
         assert await store.list_interrupts(run.id) == []
         (asked,) = [item for item in orchestrator.sent_questions if item]
         assert asked.from_ == role
-        events = await store.list_events(run.id)
-        assert as_text(asked) in [event.data.get("question") for event in events]
+        assert store.steps.message(run.id, f"{asked.step:04d}-{role}/out/question.json") == asked
         assert asker.sent_runs == [run.id, run.id]
         task = asker.sent_orders[-1]
         assert task.context == ["Answer to your question: yes"]
@@ -937,7 +883,7 @@ async def test_a_corrected_round_keeps_the_run_going(settings: Settings) -> None
     async with _started(settings, FakeAgent(settings, ask=False), tester=tester) as (store, _, run):
         await status_of(store, run.id, RunStatus.SUCCEEDED)
         assert len(tester.sent_runs) == 2
-        assert "escalation" not in await _phases(store, run.id)
+        assert "escalation" not in set(_phase_order(store, run.id))
 
 
 async def test_orchestrator_question_round_returns_to_orchestrator(
@@ -1016,7 +962,7 @@ async def test_an_invalid_message_escalates_instead_of_failing(
         pending = await _escalation(store, run.id, "violation")
         assert field in (pending.body or "")
         _assert_corrected_once(orchestrator, field)
-        assert await _phases(store, run.id) == {"prepare", "orchestrator", "escalation"}
+        assert set(_phase_order(store, run.id)) == {"prepare", "orchestrator", "escalation"}
         values = await _state(runner, run.id)
         assert values.get("attempts", 0) == 0
         assert values.get("broken_rule") is not None
@@ -1063,10 +1009,6 @@ def _assert_corrected_once(role, breach: str) -> None:
     assert len(role.sent_corrections) == 2
     assert breach in (role.sent_corrections[1] or "")
     assert role.sent_corrections[0] is None
-
-
-async def _phases(store: Store, run_id: str) -> set:
-    return set(_phase_order(await store.list_events(run_id)))
 
 
 async def test_an_implementer_task_naming_a_test_path_is_relayed(
@@ -1161,7 +1103,7 @@ async def test_prepare_enforces_the_layout_contract(settings: Settings) -> None:
         assert "'ghost'" in (failed.error or "")
         assert "src/ghost" in (failed.error or "")
         assert "'tests/**'" in (failed.error or "")
-        assert await _phases(store, broken.id) == {"prepare"}
+        assert set(_phase_order(store, broken.id)) == {"prepare"}
         assert await _pending(store, broken.id) == []
 
     # The stock fixture declares its layout and conforms: the same task,
@@ -1172,8 +1114,7 @@ async def test_prepare_enforces_the_layout_contract(settings: Settings) -> None:
         assert (await _execute_next(store, conforming_runner)).id == conforming.id
 
         await status_of(store, conforming.id, RunStatus.NEEDS_INPUT)
-        events = await store.list_events(conforming.id)
-        phases = set(_phase_order(events))
+        phases = set(_phase_order(store, conforming.id))
         assert {"prepare", "orchestrator", "tester", "implementer"} <= phases
         prepared = [entry.text for entry in store.steps.activity(conforming.id, 1)]
         assert "App demo at src/demo, tests: tests/**" in prepared
@@ -1213,10 +1154,8 @@ async def test_checks_failure_feeds_report_back_to_the_orchestrator(
         assert _route(orchestrator.decisions[2]) == "commit"
         assert _route(orchestrator.decisions[3]) == "implementer"
         assert _route(orchestrator.decisions[4]) == "commit"
-        events = await store.list_events(run.id)
-        published = _failed_checks(events)
-        assert published
-        log = beside(published[0].data["report"], "01-static.log")
+        (failed, _passed) = store.steps.results(run.id, "checks")
+        log = beside(failed, "01-static.log")
         assert store.steps.text(run.id, log) == "fake failure #1\n"
         # The failed gate looped back through orchestrator → implementer →
         # orchestrator → commit, reattaching each role's own session; the
@@ -1225,25 +1164,14 @@ async def test_checks_failure_feeds_report_back_to_the_orchestrator(
         assert tester.sent_runs == [run.id]
         assert agent.sent_runs == [run.id, run.id]
         assert agent.closed_runs == [run.id]
-        order = _phase_order(events)
+        order = _phase_order(store, run.id)
         assert order[:9] == [
             "prepare", "orchestrator", "tester", "orchestrator", "implementer",
             "orchestrator", "commit", "rebase", "checks",
         ]
         assert order[9:14] == ["orchestrator", "implementer", "orchestrator", "commit", "rebase"]
 
-        assert len(_gate_events(events, "checks")) == 2
-        assert published[0].data["failed"] == ["static"]
-
-
-def _failed_checks(events) -> list:
-    return [
-        event
-        for event in events
-        if event.type == "phase.finished"
-        and event.data.get("phase") == "checks"
-        and event.data.get("passed") is False
-    ]
+        assert order.count("checks") == 2
 
 
 async def test_fix_rounds_amend_the_single_run_commit(settings: Settings) -> None:
@@ -1257,12 +1185,8 @@ async def test_fix_rounds_amend_the_single_run_commit(settings: Settings) -> Non
         settings, agent, "Amend, don't stack", gate=gate
     )
 
-    commits = [
-        event
-        for event in await store.list_events(run_id)
-        if event.type == "phase.finished" and event.data.get("phase") == "commit"
-    ]
-    assert [event.data["amend"] for event in commits] == [False, True]
+    said = [result.summary[0].split(":")[0] for result in _results(store, run_id, "commit")]
+    assert said == ["Committed", "Amended"]
 
 
 async def test_checks_test_stage_relays_before_publish(settings: Settings) -> None:
@@ -1280,7 +1204,7 @@ async def test_checks_test_stage_relays_before_publish(settings: Settings) -> No
         # One failed test round, one orchestrator-led delegation, then a
         # passing test. The raw report reached only the orchestrator; the
         # implementer received its task instead.
-        assert len(_gate_events(await store.list_events(run.id), "tests")) == 2
+        assert _phase_order(store, run.id).count("tests") == 2
         reports = [report for report in orchestrator.sent_reports if report]
         assert len(reports) == 1
         assert reports[0] == {"tests": "fake failure #1\n"}
@@ -1675,24 +1599,19 @@ async def test_implementation_reviewer_escalation_continue_reuses_the_rejection_
             orchestrator.decisions[3],
             orchestrator.decisions[5],
         ]
-        _assert_reviewer_decision_events(await store.list_events(run.id))
+        _assert_reviewer_decisions(store, run.id)
 
 
-def _assert_reviewer_decision_events(events) -> None:
-    # The decision is its own phase — never the agent review's, never a
-    # gate's — and its events name the origin.
-    decisions = [
-        event for event in events if event.message == "Waiting for a decision"
-    ]
+def _assert_reviewer_decisions(store: Store, run_id: str) -> None:
+    # The decision is a step of its own, right after the review's.
+    steps = store.steps.every(run_id)
+    decisions = [step for step in steps if step.phase == "escalation"]
     assert decisions
-    assert all(
-        event.data.get("phase") == "escalation"
-        and event.data.get("origin") == "implementation_reviewer"
-        for event in decisions
-    )
-    continued = [event for event in events if event.message == "Continuing"]
-    assert continued
-    assert all(event.data.get("decision") == "Continue" for event in continued)
+    for step in decisions:
+        assert steps[step.number - 1].phase == "implementation_reviewer"
+        answer = store.steps.message(run_id, f"{step.number:04d}-escalation/out/answer.json")
+        assert isinstance(answer, Answer)
+        assert answer.choice == "Continue"
 
 
 async def test_implementation_reviewer_escalation_cancel_cancels_the_run(settings: Settings) -> None:
@@ -1967,7 +1886,7 @@ async def test_quality_runs_after_the_rebase_and_before_tests(
 
     await status_of(store, run_id, RunStatus.SUCCEEDED)
     assert provider.order == expected
-    assert _gate_events(await store.list_events(run_id), "quality")
+    assert "quality" in _phase_order(store, run_id)
 
 
 def _quality_finding(file: str, marker: str, line: int = 1) -> Finding:
@@ -2107,13 +2026,12 @@ async def test_verification_resume_runs_quality_before_tests(settings: Settings)
 
         order.clear()
         rounds_before = len(agent.sent_runs)
-        events_before = len(await store.list_events(run.id))
+        steps_before = len(_phase_order(store, run.id))
         await _resume_verification(store, runner, run.id)
 
     assert order == ["quality", "gate:prepush"]
     assert len(agent.sent_runs) == rounds_before
-    resumed_events = (await store.list_events(run.id))[events_before:]
-    assert _gate_events(resumed_events, "quality")
+    assert "quality" in _phase_order(store, run.id)[steps_before:]
     await status_of(store, run.id, RunStatus.SUCCEEDED)
 
 
@@ -2246,7 +2164,7 @@ async def test_rebase_conflict_in_a_fix_round_resolves_before_checks(
     _assert_both_sides_kept(settings.workspaces_dir / run_id)
     # Conflicts produce no human interrupt — the run simply finished.
     assert await store.list_interrupts(run_id, InterruptStatus.PENDING) == []
-    _assert_conflict_messages(store, run_id, await store.list_events(run_id))
+    _assert_conflict_messages(store, run_id)
 
 
 def _assert_both_sides_kept(workspace: Path) -> None:
@@ -2257,8 +2175,7 @@ def _assert_both_sides_kept(workspace: Path) -> None:
     assert "The upstream line." in readme
 
 
-def _assert_conflict_messages(store: Store, run_id: str, events) -> None:
-    messages = [event.message or "" for event in events]
+def _assert_conflict_messages(store: Store, run_id: str) -> None:
     noted = [
         entry.text
         for step in range(1, store.steps.number(run_id) + 1)
@@ -2269,9 +2186,9 @@ def _assert_conflict_messages(store: Store, run_id: str, events) -> None:
         r"delegating resolution \(attempt \d of 3\)"
     )
     assert any(stopped.fullmatch(text) for text in noted)
-    assert "Resolved rebase conflicts" in messages
-    assert "Already on latest base" in messages
-    assert not any("conflicts were resolved" in message for message in messages)
+    said = ["\n".join(result.summary) for result in _results(store, run_id, "rebase")]
+    assert said[-1] == "Resolved rebase conflicts"
+    assert "Already on latest base" in said
 
 
 async def test_test_stage_rebase_conflict_resolves_before_push(
@@ -2486,15 +2403,6 @@ async def _changed_since(settings: Settings, run_id: str, base: str) -> list[str
     return [change.path for change in changes]
 
 
-def _phase_data(events: list, phase: str) -> dict:
-    """What the first event that finished this phase says."""
-    return next(
-        event.data
-        for event in events
-        if event.type == "phase.finished" and event.data.get("phase") == phase
-    )
-
-
 async def test_checks_stage_rebase_move_is_reflected_in_the_diff(
     settings: Settings,
 ) -> None:
@@ -2513,11 +2421,10 @@ async def test_checks_stage_rebase_move_is_reflected_in_the_diff(
     assert finished.base_sha is not None
 
     events = await store.list_events(run_id)
-    old_base = _phase_data(events, "prepare")["base_sha"]
+    old_base = _references(_results(store, run_id, "prepare")[0])["base"]
     assert finished.base_sha != old_base
-    messages = [event.message or "" for event in events]
-    assert "Rebased onto latest base" in messages
-    assert not any("The base moved" in message for message in messages)
+    (rebased,) = _results(store, run_id, "rebase")
+    assert rebased.summary == ["Rebased onto latest base"]
 
     # The API diff is computed from the stored base: the upstream file is now
     # part of the base, so only the agent's change remains the run's diff.
@@ -2557,15 +2464,13 @@ async def test_test_rebase_rewrite_refreshes_the_commit(
 
     finished = await status_of(store, run_id, RunStatus.SUCCEEDED)
     events = await store.list_events(run_id)
-    stale = _phase_data(events, "commit")["commit_sha"]
+    stale = _references(_results(store, run_id, "commit")[0])["commit"]
 
     # The recorded commit follows the rewritten head, and the base follows
     # the upstream tip the run was moved onto.
     assert finished.commit_sha == saw["head"]
     assert finished.commit_sha != stale
     assert finished.base_sha == saw["base"]
-    messages = [event.message or "" for event in events]
-    assert not any("rewrote the run commit" in message for message in messages)
 
     # The committed diff metadata was recomputed against the moved base: the
     # upstream file is part of the base, not part of the run.
@@ -2622,12 +2527,11 @@ async def test_the_projects_own_files_decide_what_the_gates_run(
         settings, FakeAgent(settings, ask=False), "Add a helper", gate=FakeGate(settings)
     ) as (store, _runner, run):
         await status_of(store, run.id, RunStatus.SUCCEEDED)
-        started = [
-            event.data["checks"]
-            for event in await store.list_events(run.id)
-            if event.type == "phase.started" and event.data.get("checks")
+        ran = [
+            [command.name for command in _results(store, run.id, phase)[0].commands]
+            for phase in ("checks", "tests")
         ]
-        assert started == [["demo-ruff"], ["demo-pytest"]]
+        assert ran == [["demo-ruff"], ["demo-pytest"]]
 
 
 class _DockerDownGate:
@@ -2688,11 +2592,17 @@ async def test_checks_docker_cannot_run_ask_the_user_not_the_agents(settings: Se
 # ── the implementation reviewer's verdict between the gates and publication ────────────────
 
 
-def _phase_order(events) -> list[str]:
-    """The run's phases in the order their rounds started."""
-    return [
-        event.data.get("phase") for event in events if event.type == "phase.started"
-    ]
+def _phase_order(store: Store, run_id: str) -> list[str]:
+    """The phases of the run's steps in their order, after the human's task."""
+    return [step.phase for step in store.steps.every(run_id) if step.phase != "human"]
+
+
+def _results(store: Store, run_id: str, phase: str) -> list[Result]:
+    return list(store.steps.results(run_id, phase).values())
+
+
+def _references(result: Result) -> dict[str, str]:
+    return {item.kind: item.value for item in result.references}
 
 
 async def test_implementation_reviewer_approval_gates_publication(settings: Settings) -> None:
@@ -2723,7 +2633,7 @@ async def test_implementation_reviewer_approval_gates_publication(settings: Sett
 
         # The verdict sits between the gates and publication: the implementation reviewer
         # judged exactly once, after `tests` and before `publish`.
-        order = _phase_order(await store.list_events(run.id))
+        order = _phase_order(store, run.id)
         assert order.index("implementation_reviewer") == order.index("tests") + 1
         assert order.index("publish") == order.index("implementation_reviewer") + 1
         assert "merge" in order
@@ -2755,15 +2665,13 @@ async def test_an_implementer_rejection_routes_through_the_orchestrator(
 
     async with _rejected_once(settings, feedback) as (store, runner, run, roles):
         orchestrator, _tester, agent = roles
-        events = await store.list_events(run.id)
-        _assert_rejection_relayed_through_the_gates(_phase_order(events))
+        _assert_rejection_relayed_through_the_gates(_phase_order(store, run.id))
 
-        # The rejection event names the sections; the orchestrator alone
-        # received them, and chose the implementer with its own task.
-        rejected = _rejections(events)
-        assert "Cover the report module's error behavior in the change." in (
-            rejected[0].data["feedback"]["implementer"]
-        )
+        # The orchestrator alone received the rejection's remark, and chose
+        # the implementer with its own task.
+        rejected, _approved = _results(store, run.id, "implementation_reviewer")
+        (remark,) = rejected.problems
+        assert (remark.for_, remark.problem) == ("implementer", list(feedback.values()))
         assert len([verdict for verdict in orchestrator.sent_verdicts if verdict]) == 1
         assert _route(orchestrator.decisions[-2]) == "implementer"
         assert _route(orchestrator.decisions[-1]) == "commit"
@@ -2804,16 +2712,6 @@ def _assert_rejection_relayed_through_the_gates(order: list[str]) -> None:
     assert order.count("implementation_reviewer") == 2
 
 
-def _rejections(events) -> list:
-    return [
-        event
-        for event in events
-        if event.type == "phase.finished"
-        and event.data.get("phase") == "implementation_reviewer"
-        and event.data.get("approved") is False
-    ]
-
-
 async def _assert_approved_after_one_rejection(runner: GraphRunner, run_id: str) -> None:
     # The rejection counted as one failed round; the approval spent the
     # feedback and task, and nothing after it failed a gate.
@@ -2844,7 +2742,7 @@ async def test_a_tester_rejection_routes_through_the_orchestrator(
 
     async with _rejected_once(settings, feedback) as (store, _runner, run, roles):
         orchestrator, tester, agent = roles
-        order = _phase_order(await store.list_events(run.id))
+        order = _phase_order(store, run.id)
         first = order.index("implementation_reviewer")
         assert order[first + 1 : first + 5] == [
             "orchestrator",
@@ -2897,13 +2795,13 @@ async def test_an_unclear_rejection_asks_the_human_then_delegates(
         assert _route(orchestrator.decisions[-1]) == "commit"
         assert agent.sent_answers == [None, None]
         assert agent.sent_orders[-1] == orchestrator.decisions[-2]
-        order = _phase_order(await store.list_events(run.id))
+        order = _phase_order(store, run.id)
         first = order.index("implementation_reviewer")
         assert order[first + 1 : first + 5] == [
             "orchestrator",
             "clarify",
-            "clarify",
             "orchestrator",
+            "implementer",
         ]
 
 
@@ -2991,7 +2889,7 @@ async def test_a_correction_round_repairs_a_breach_in_session(
         assert orchestrator.sent_corrections[0] is None
         assert orchestrator.sent_tasks[0] == orchestrator.sent_tasks[1]
         assert (await _state(runner, run.id)).get("broken_rule") is None
-        order = _phase_order(await store.list_events(run.id))
+        order = _phase_order(store, run.id)
         assert "escalation" not in order
         assert order[0] == "prepare"
 
@@ -3029,7 +2927,7 @@ async def test_continue_after_a_broken_rule_repeats_the_round(
         await _escalation(store, run.id, "violation")
         _assert_note_survived_correction(implementation_reviewer, note, rounds_before)
         assert (await _state(runner, run.id)).get("attempts", 0) == 0
-        order = _phase_order(await store.list_events(run.id))
+        order = _phase_order(store, run.id)
         assert order[-1] == "escalation"
         assert order[-2] == "implementation_reviewer"
 
@@ -3095,7 +2993,7 @@ async def test_an_implementation_reviewer_question_returns_to_its_asker(settings
         assert implementation_reviewer.sent_answers == [None, answer]
         assert agent.closed_runs == [run.id]
 
-        order = _phase_order(await store.list_events(run.id))
+        order = _phase_order(store, run.id)
         assert order.count("implementation_reviewer") == 2
         assert order[-1] == "done"
         values = await _state(runner, run.id)

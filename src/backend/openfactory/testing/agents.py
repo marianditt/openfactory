@@ -23,21 +23,22 @@ from ..agents.base import (
     not_valid,
     refused,
 )
-from ..agents.dossier import view_listing
 from ..agents.tools import complete
 from ..config import Settings
+from ..layout import parse_layout
 from ..messages import (
     Answer,
     Commit,
     InvalidMessage,
     Plan,
     Question,
+    RemarkProblem,
     Result,
     Task,
-    remarks_by_receiver,
 )
 from ..models import AgentRole
 from ..steps import StepFolders, beside
+from ..views import projected_paths
 
 # What an agent hands in: the name of its tool, and the arguments of the call.
 Call = tuple[str, dict]
@@ -273,6 +274,11 @@ def _task_of(inp: AgentSend) -> Task | None:
     return message if isinstance(message, Task) else None
 
 
+def _seen(workspace: Path, role: AgentRole) -> list[str]:
+    """The files that the role's container would hold."""
+    return projected_paths(workspace, parse_layout(workspace), role)
+
+
 class _FakeDelegate(_FakeRole):
     """What the fake tester and implementer are both sent, kept for tests."""
 
@@ -285,7 +291,7 @@ class _FakeDelegate(_FakeRole):
         # The orchestrator's tasks, and the prompt behind the run.
         self.sent_orders: list[Task | None] = []
         self.sent_tasks: list[str] = []
-        self.sent_views: list[str] = []
+        self.sent_views: list[list[str]] = []
 
     def _outside_view(self) -> AgentResult:
         """What the runner says when an agent also changed `rogue_files`."""
@@ -299,7 +305,7 @@ class _FakeDelegate(_FakeRole):
         super()._record(inp)
         self.sent_orders.append(_task_of(inp))
         self.sent_tasks.append(order_in(inp))
-        self.sent_views.append(view_listing(inp.workspace, self.agent, inp.checks))
+        self.sent_views.append(_seen(inp.workspace, self.agent))
 
 
 class FakeAgent(_FakeDelegate):
@@ -491,7 +497,8 @@ def _view_of(role: str) -> str:
 
 def _verdict_task(verdict: Result) -> Call:
     """The rejected change goes to the tester first, when it has to act."""
-    tester = AgentRole.TESTER in remarks_by_receiver(verdict)
+    remarks = [item for item in verdict.problems if isinstance(item, RemarkProblem)]
+    tester = any(remark.for_ == AgentRole.TESTER for remark in remarks)
     role = AgentRole.TESTER if tester else AgentRole.IMPLEMENTER
     return task_for(
         role,
@@ -574,7 +581,7 @@ class FakeOrchestratorAgent(_FakeRole):
         self.role = script.role
         self.conflict_roles = list(script.conflict_roles or [])
         self.sent_tasks: list[str] = []
-        self.sent_views: list[str] = []
+        self.sent_views: list[list[str]] = []
         # What it read about each failed gate, by step; empty without one.
         self.sent_reports: list[dict[str, str]] = []
         self.sent_conflicts: list[list[str] | None] = []
@@ -592,7 +599,7 @@ class FakeOrchestratorAgent(_FakeRole):
     def _record(self, inp: AgentSend) -> None:
         super()._record(inp)
         self.sent_tasks.append(order_in(inp))
-        self.sent_views.append(view_listing(inp.workspace, self.agent, inp.checks))
+        self.sent_views.append(_seen(inp.workspace, self.agent))
         self.sent_reports.append(_gate_output(self.settings, inp))
         self.sent_conflicts.append(conflict_in(inp))
         self.sent_verdicts.append(inp.result_from(AgentRole.IMPLEMENTATION_REVIEWER))
@@ -807,7 +814,7 @@ class FakeImplementationReviewerAgent(_FakeRole):
         self.sent_messages: list[dict] = []
         self.sent_diffs: list[str | None] = []
         self.sent_human_answers: list[list[tuple[str, str]]] = []
-        self.sent_views: list[str] = []
+        self.sent_views: list[list[str]] = []
 
     def _record(self, inp: AgentSend) -> None:
         super()._record(inp)
@@ -816,7 +823,7 @@ class FakeImplementationReviewerAgent(_FakeRole):
         steps = StepFolders(self.settings.db_path.parent / "runs")
         self.sent_diffs.append(steps.text(inp.run_id, inp.diff) if inp.diff else None)
         self.sent_human_answers.append(_answered(inp))
-        self.sent_views.append(view_listing(inp.workspace, self.agent, inp.checks))
+        self.sent_views.append(_seen(inp.workspace, self.agent))
 
     async def send(self, *, request: AgentSend, note: NoteFn) -> AgentResult:
         inp = request.for_role(self.agent)

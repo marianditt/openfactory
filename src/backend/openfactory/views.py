@@ -19,7 +19,7 @@ same declared globs so no role can bypass its view through bulk selectors:
   implementation reviewer** read the full repository and never write. The one
   exception is the orchestrator's change to the manifest's test globs, made with
   the factory's own tool, which lets no existing file change sides.
-A view is more than a listing. ``project`` materializes it as the
+``project`` materializes a view as the
 directory the agent sandbox mounts — the workspace itself is never mounted,
 so what a view hides does not exist for the agent, whatever its tools can
 do. Files that would steer a coding-agent program (`REPO_FILES`) are left out
@@ -33,14 +33,14 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from .agents.base import AgentRole
 from .harnesses import REPO_FILES
-from .layout import Layout, glob_matches
+from .layout import Layout, glob_matches, parse_layout
 from .paths import MANIFEST_NAME, TEST_TOOLS
-from .toolchain import declared_tools
 
 # The roles that read the whole repository and never write to it.
 READ_ONLY_ROLES = frozenset(
@@ -278,78 +278,31 @@ def projected_paths(root: Path, layout: Layout, role: str) -> list[str]:
     ]
 
 
-# The files a listing names; an agent searches for the others.
-_LISTED = 120
+def view_rules(role: str, workspace: Path) -> str:
+    """What the role may read and change, as the patterns that decide it.
 
-
-def repo_listing(workspace: Path, hidden: tuple[str, ...] = ()) -> str:
-    """The repository listing and README shared into an agent's view file.
-
-    ``hidden`` globs remove every matching path from the listing: a role
-    that must not see the tests — the implementer, whose view denies
-    every declared test glob — must not learn their names here either.
-    Factory-injected artifacts (the bundle, the run dossier, git scratch)
-    are never listed: they are the machinery around the run, not content.
+    A pattern also covers the files that do not exist yet. The files themselves
+    are in the view, where the role searches them.
     """
-    files = [
-        str(path.relative_to(workspace))
-        for path in sorted(workspace.rglob("*"))
-        if _is_listed(workspace, path, hidden)
-    ]
-    more = len(files) - _LISTED
-    listing = "\n".join(files[:_LISTED])
-    if more > 0:
-        listing += f"\n({more} more files are not listed here; search for them)"
-    return f"Files:\n{listing}\n\nREADME:\n{_readme(workspace)}".strip()
-
-
-def _readme(workspace: Path) -> str:
-    for name in ("README.md", "README.rst", "README.txt"):
-        candidate = workspace / name
-        if candidate.is_file() and _stays_inside(workspace, candidate):
-            return candidate.read_text(encoding="utf-8", errors="replace")[:4000]
-    return ""
-
-
-def _is_listed(workspace: Path, path: Path, hidden: tuple[str, ...]) -> bool:
-    if not path.is_file() or not _stays_inside(workspace, path):
-        return False
-    rel = str(path.relative_to(workspace))
-    # Machinery is not content. The layout manifest is the repository's own
-    # file, but only in the views that hide nothing it names.
-    if is_factory_path(rel) and (hidden or rel != MANIFEST_NAME):
-        return False
-    return not any(glob_matches(glob, rel) for glob in hidden)
-
-
-def tester_listing(workspace: Path, layout: Layout) -> str:
-    """The tester's repository listing: the declared test paths alone.
-
-    The same declared globs that bound the tester's view bound this
-    listing: every file it names is a test path the tester may touch,
-    and nothing else crosses — no source, no README, not even the
-    manifest that names the bounds. The scaffold directories its globs
-    are anchored under are named alongside, so the tester can create
-    new tests where they are declared even where none exist yet. So are
-    the tools the project already has: by name and version only, which is
-    what a test needs to know of the implementer's file.
-    """
-    view = role_view(AgentRole.TESTER, layout)
-    files = projected_paths(workspace, layout, AgentRole.TESTER)
-    listing = "\n".join(files) or "(no test files exist yet — write the first ones)"
-    parts = [f"Files:\n{listing}"]
-    if view.scaffold:
-        parts.append(
-            "Scaffolded test directories (create new tests there):\n"
-            + "\n".join(f"- {rel}" for rel in view.scaffold)
+    if role in READ_ONLY_ROLES:
+        return "You may read every file of the repository, and change none."
+    view = role_view(role, parse_layout(workspace))
+    protected = _globs([MANIFEST_NAME, *(f"**/{name}" for name in sorted(REPO_FILES))])
+    if role == AgentRole.TESTER:
+        bounds = (
+            "You may read, change, and create the files that match one of these patterns, "
+            f"and no others:\n{_globs(view.include)}"
         )
-    tools = declared_tools(workspace)
-    if tools:
-        parts.append(
-            "Tools the project already has:\n"
-            + "\n".join(f"- {name} {version}".rstrip() for name, version in tools.items())
+    else:
+        bounds = (
+            "You may read, change, and create every file, except the tester's. "
+            f"Those match one of these patterns:\n{_globs(view.deny)}"
         )
-    return "\n\n".join(parts)
+    return f"{bounds}\n\nNobody may create or change these, whatever a pattern says:\n{protected}"
+
+
+def _globs(patterns: Iterable[str]) -> str:
+    return "\n".join(f"- `{pattern}`" for pattern in patterns)
 
 
 @dataclass(frozen=True)

@@ -3,7 +3,7 @@
 // old overlapping graph drew (every phase, every pause, every transition)
 // laid out so nothing ever overlaps and nothing ever hides behind a hover.
 // Each card is a disclosure carrying its hint, its current status, every
-// visit with its round and messages, and — while the run can still
+// visit with the way it left, and — while the run can still
 // proceed — its immediate outgoing transitions as `condition → target`.
 //
 // The focused phase (active, waiting, or failed) opens by itself and the
@@ -14,8 +14,9 @@
 // its focus too, but says the run has ended instead of implying
 // transitions that will never fire.
 
-import { nodeById } from "../lib/pipeline";
-import type { Run, RunEvent } from "../lib/types";
+import { nodeOf } from "../lib/pipeline";
+import { canProceed } from "../lib/steps";
+import type { Run, Step } from "../lib/types";
 import { JumpBar } from "./JumpBar";
 import { TimelineItem } from "./TimelineItem";
 import { useDisclosures } from "./useDisclosures";
@@ -30,7 +31,7 @@ interface PhaseListProps {
 }
 
 function PhaseList({ model, disclosures, canProceed, trackItem }: PhaseListProps) {
-  const { spec, runtime, visits, outgoing, clarifyEdges } = model;
+  const { spec, state, edges } = model;
   return (
     <ol aria-label="Run phases" className="relative">
       {spec.nodes.map((node, index) => (
@@ -38,16 +39,13 @@ function PhaseList({ model, disclosures, canProceed, trackItem }: PhaseListProps
           key={node.id}
           node={node}
           spec={spec}
-          runtime={runtime.phases[node.id]}
-          visits={visits[node.id] ?? []}
-          edges={node.id === "clarify" ? clarifyEdges : outgoing[node.id] ?? []}
-          nextRuntime={
-            index + 1 < spec.nodes.length ? runtime.phases[spec.nodes[index + 1].id] : undefined
-          }
+          state={state.phases[node.id]}
+          edges={edges[node.id]}
+          following={index + 1 < spec.nodes.length ? state.phases[spec.nodes[index + 1].id] : undefined}
           open={disclosures.isOpen(node.id)}
-          focused={node.id === runtime.focus}
+          focused={node.id === state.focus}
           canProceed={canProceed}
-          latest={runtime.latest}
+          latest={state.latest}
           isLast={index === spec.nodes.length - 1}
           track={trackItem(node.id)}
           onToggle={() => disclosures.toggle(node.id)}
@@ -57,31 +55,26 @@ function PhaseList({ model, disclosures, canProceed, trackItem }: PhaseListProps
   );
 }
 
-export function PhaseGraph({ events, run }: { events: RunEvent[]; run: Run | undefined }) {
-  const model = usePipelineModel(events, run);
-  const { spec, runtime } = model;
+export function PhaseGraph({ steps, run }: { steps: Step[]; run: Run | undefined }) {
+  const model = usePipelineModel(steps, run);
+  const { spec, state } = model;
 
-  const focusId = runtime.focus;
-  const focusNode = focusId ? nodeById(spec, focusId) : undefined;
-  const focusRuntime = focusId ? runtime.phases[focusId] : undefined;
-  // Queued, running, and paused runs can still move; terminal ones must
-  // never promise a transition again.
-  const canProceed = !run || ["queued", "running", "needs_input"].includes(run.status);
-
+  const focusId = state.focus;
+  const focusNode = focusId ? nodeOf(spec, focusId) : undefined;
   const disclosures = useDisclosures(focusId);
   const { autoFollow, setAutoFollow, trackItem, focusOnScreen } = useFollowFocus(focusId, spec);
   const showBar = !autoFollow && !focusOnScreen;
 
   return (
     <div className="relative mx-auto w-full max-w-[560px]">
-      {showBar && focusNode && focusRuntime && (
-        <JumpBar node={focusNode} state={focusRuntime.state} onJump={() => setAutoFollow(true)} />
+      {showBar && focusNode && (
+        <JumpBar node={focusNode} state={state.phases[focusNode.id]} onJump={() => setAutoFollow(true)} />
       )}
 
       <PhaseList
         model={model}
         disclosures={disclosures}
-        canProceed={canProceed}
+        canProceed={canProceed(run)}
         trackItem={trackItem}
       />
     </div>

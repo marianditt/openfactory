@@ -1,7 +1,7 @@
 // How each state styles a card's marker, frame, icon, and status line.
-import type { PhaseState } from "../lib/pipeline";
+import type { PhaseTone } from "../lib/pipelineState";
 
-export const STATE_STYLES: Record<PhaseState, Record<"marker" | "card" | "icon" | "meta", string>> = {
+export const STATE_STYLES: Record<PhaseTone, Record<"marker" | "card" | "icon" | "meta", string>> = {
   pending: {
     marker: "border-midnight-600 bg-midnight-900",
     card: "border-midnight-700/50 bg-midnight-900/30 text-ink-faint",

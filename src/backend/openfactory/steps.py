@@ -67,6 +67,8 @@ class RecordedStep(Step):
     # How its work ended, when it says so: a step of a gate runs through (`done`)
     # also when it finds problems (`failed`).
     outcome: Literal["ok", "failed", "unavailable", "skipped"] | None = None
+    # What a waiting step asks about, a `Question.topic`.
+    asks: str | None = None
     # What it wrote, by place, such as `0003-orchestrator/out/task.json`.
     files: list[str] = []
 
@@ -180,13 +182,16 @@ class StepFolders:
         return [self._recorded(record.parent) for record in sorted(folders)]
 
     def _recorded(self, folder: Path) -> RecordedStep:
-        result = folder / "out" / "result.json"
-        message = read_message(result.read_text("utf-8")) if result.is_file() else None
+        step = _read(folder)
+        result, question = _message_in(folder, "result.json"), None
+        if step.status == "waiting":
+            question = _message_in(folder, "question.json")
         own = [folder / _MEMORY, *sorted(folder.glob("out/[!.]*"))]
         return RecordedStep(
-            **_read(folder).model_dump(),
+            **step.model_dump(),
             number=_number(folder),
-            outcome=message.status if isinstance(message, Result) else None,
+            outcome=result.status if isinstance(result, Result) else None,
+            asks=question.topic if isinstance(question, Question) else None,
             files=[str(file.relative_to(folder.parent)) for file in own if file.is_file()],
         )
 
@@ -302,6 +307,11 @@ class StepFolders:
 
 def _number(folder: Path) -> int:
     return int(folder.name.split("-", 1)[0])
+
+
+def _message_in(folder: Path, name: str) -> Message | None:
+    file = folder / "out" / name
+    return read_message(file.read_text("utf-8")) if file.is_file() else None
 
 
 def _read(folder: Path) -> Step:

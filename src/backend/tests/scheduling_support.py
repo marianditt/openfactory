@@ -284,9 +284,9 @@ class Factory:
         wanted = {"run.yielded", "run.continued"}
         return [kind for kind in await self.event_types(run_id) if kind in wanted]
 
-    async def phases(self, run_id: str) -> list[str]:
-        events = await self.store.list_events(run_id)
-        return [event.data.get("phase") for event in events if event.type == "phase.started"]
+    def phases(self, run_id: str) -> list[str]:
+        steps = self.store.steps.every(run_id)
+        return [step.phase for step in steps if step.phase != "human"]
 
 
 @asynccontextmanager

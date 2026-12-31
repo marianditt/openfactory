@@ -237,6 +237,8 @@ export interface Step {
   phase: string;
   status: "running" | "waiting" | "done" | "failed" | "cancelled";
   outcome: StepOutcome | null;
+  /** What a waiting step asks about, such as `account` when no AI account can go on. */
+  asks: string | null;
   started_at: string;
   ended_at: string | null;
   /** Files of earlier steps it was given, such as `0003-orchestrator/out/task.json`. */
@@ -362,8 +364,6 @@ export interface PublicConfig extends FactoryReadiness {
 export const EVENT_TYPES = [
   "run.created",
   "run.status",
-  "phase.started",
-  "phase.finished",
   "log",
   "interrupt.created",
   "interrupt.answered",

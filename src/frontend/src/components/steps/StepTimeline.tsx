@@ -6,7 +6,7 @@ import { ChevronDown, ClipboardList, LocateFixed, Radio, UserRound, type LucideI
 import { isOpenStep, useSteps } from "../../hooks/useSteps";
 import { cn } from "../../lib/cn";
 import { clockTime } from "../../lib/format";
-import { phaseLabel, runEvents, stepDuration, stepState, type StepTone } from "../../lib/steps";
+import { canProceed, phaseLabel, runEvents, stepDuration, stepState, type StepTone } from "../../lib/steps";
 import type { Run, RunEvent, Step } from "../../lib/types";
 import { ICONS } from "../phaseIcons";
 import { STATE_STYLES } from "../phaseStyles";
@@ -150,10 +150,9 @@ function useSelection(newest: number | undefined) {
 }
 
 function EmptyTimeline({ run }: { run: Run | undefined }) {
-  const active = !run || ["queued", "running", "needs_input"].includes(run.status);
   return (
     <p className="p-6 text-center text-xs text-ink-faint">
-      {active ? "The first step has not started yet." : "Not recorded"}
+      {canProceed(run) ? "The first step has not started yet." : "Not recorded"}
     </p>
   );
 }

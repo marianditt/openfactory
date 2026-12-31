@@ -18,9 +18,14 @@ const INVALIDATING = new Set([
 
 // When the browser gives up on an EventSource (a backend restart, a long
 // network drop), it stays dead forever. Recreate it from the last seen event
-// id — the server replays the gap, so the stream never silently stops and
-// the pipeline keeps updating in real time.
+// id — the server replays the gap, so the stream never silently stops.
 const RESUME_DELAY = 2_000;
+
+/** What is read again whenever the stream opens: nothing depends on an event that was missed. */
+const STATE = ["run", "interrupts", "steps", "diff"];
+
+/** What a step can change besides its activity. */
+const CHANGED_BY_A_STEP = ["steps", "diff"];
 
 export function useRunEvents(runId: string | null) {
   const queryClient = useQueryClient();
@@ -42,6 +47,10 @@ export function useRunEvents(runId: string | null) {
     let resumeTimer: number | undefined;
     let disposed = false;
 
+    const refresh = (keys: string[]) => {
+      for (const key of keys) void queryClient.invalidateQueries({ queryKey: [key, runId] });
+    };
+
     const handler = (message: MessageEvent<string>) => {
       let event: RunEvent;
       try {
@@ -58,28 +67,26 @@ export function useRunEvents(runId: string | null) {
       );
 
       if (INVALIDATING.has(event.type)) {
-        void queryClient.invalidateQueries({ queryKey: ["run", runId] });
+        refresh(["run"]);
         void queryClient.invalidateQueries({ queryKey: ["runs"] });
       }
       if (event.type === "interrupt.created" || event.type === "interrupt.answered") {
-        void queryClient.invalidateQueries({ queryKey: ["interrupts", runId] });
+        refresh(["interrupts"]);
         void queryClient.invalidateQueries({ queryKey: ["inbox"] });
       }
-      if (event.type === "artifact.updated" || event.type === "phase.finished") {
-        void queryClient.invalidateQueries({ queryKey: ["diff", runId] });
-      }
+      if (event.type === "artifact.updated") refresh(["diff"]);
     };
 
     // Steps are read from their files: the stream only says that there is more.
     const onStep = (message: MessageEvent<string>) => {
       setActivitySignal((count) => count + 1);
       const { activity } = JSON.parse(message.data) as { step: number; activity: boolean };
-      if (!activity) void queryClient.invalidateQueries({ queryKey: ["steps", runId] });
+      if (!activity) refresh(CHANGED_BY_A_STEP);
     };
     const onOpen = () => {
       setConnection("live");
       setActivitySignal((count) => count + 1);
-      void queryClient.invalidateQueries({ queryKey: ["steps", runId] });
+      refresh(STATE);
     };
 
     const connect = () => {

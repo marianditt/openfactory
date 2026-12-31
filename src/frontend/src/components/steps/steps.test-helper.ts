@@ -10,6 +10,7 @@ export function aStep(number: number, phase: string, overrides: Partial<Step> = 
     phase,
     status: "done",
     outcome: null,
+    asks: null,
     started_at: "2026-01-01T12:00:00Z",
     ended_at: "2026-01-01T12:01:05Z",
     received: [],

@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-30
+- Superseded in part by: ADR 0053 (no phase events)
 
 ## Context
 
