@@ -106,8 +106,13 @@ class RunState(TypedDict, total=False):
     # Continue: failed checks, failed tests, implementation reviewer rejections, and stopped
     # rebases all count. Reaching `attempts` asks the human. A clarifying
     # question never touches this counter, and neither does a gate round that
-    # made progress: one with fewer problems than its gate ever had.
+    # made progress: one with fewer problems than its gate ever had. A gate's
+    # first pass sets it to 0 (`passed_gates`).
     attempts: int
+    # The gates (`checks`, `quality`, `tests`) that have passed, in order of
+    # first pass. Nothing is recorded while `resume_verify`,
+    # `unworked_since_accept`, or `gate_rerun` is set.
+    passed_gates: list[str]
     # The fewest problems each gate has found so far, by its name.
     fewest_problems: dict[str, int]
     # Delegate rounds per role since the orchestrator last chose commit (or
@@ -129,8 +134,13 @@ class RunState(TypedDict, total=False):
     # Set by the runner (with a `commit` checkpoint) when a run cancelled at
     # escalation is resumed for verification: the thread re-enters at `rebase`
     # and the attempt count is kept, so a failing gate escalates again
-    # immediately instead of buying another fix round.
+    # immediately instead of buying another fix round. The next tester or
+    # implementer round ends this.
     resume_verify: bool
+    # The human accepted problems and no tester or implementer has worked on
+    # the change since: a passing gate is neither recorded nor resets
+    # `attempts`. The next tester or implementer round ends this.
+    unworked_since_accept: bool
     # Plan workflow: the file of the plan the planner handed in, and the
     # links the issue tracker returned after filing one issue per task.
     plan: str | None

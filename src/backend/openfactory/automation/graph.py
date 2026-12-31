@@ -77,7 +77,9 @@ which delegates resolution to the tester, the implementer, or both in
 sequence, asking a human only when the delegation is unclear. Every
 automatic loop-back — a conflicted rebase, a failed checks gate, a failed
 tests gate, or an implementation reviewer rejection — counts as one attempt on the same
-`attempts` counter; a question never does. Once `attempts` is reached
+`attempts` counter; a question never does. The first pass of `checks`,
+`quality`, and `tests` each sets the counter to 0 (ADR 0055), except while no
+agent has worked on the change. Once `attempts` is reached
 the `escalation` node — a real phase with its own events — raises an
 interrupt carrying the loop's `origin` (a gate's stage label, the
 implementation reviewer, the conflicts, the relay that never commits, or an
@@ -208,6 +210,26 @@ _REVIEWED: RunState = {"answers": [], "question": None, "question_agent": None}
 def _gate_passed() -> RunState:
     return {"gate_result": None, "check_stage": None, "checks_unavailable": False}
 
+
+# The name each check stage's gate goes by.
+_GATE_NAMES = {PRECOMMIT: "checks", PREPUSH: "tests"}
+
+
+def _gate_ran_and_passed(state: RunState, gate: str) -> RunState:
+    """A gate's first pass is progress: record it and give all attempts back.
+
+    Not while no agent has worked on the change: after a verification resume
+    or accepted problems, until a tester or implementer round has run.
+    """
+    passed = state.get("passed_gates") or []
+    unworked = ("resume_verify", "unworked_since_accept", "gate_rerun")
+    if gate in passed or any(state.get(flag) for flag in unworked):
+        return _gate_passed()
+    return {**_gate_passed(), "passed_gates": [*passed, gate], "attempts": 0}
+
+
+# A tester or implementer round, whatever its outcome, has worked on the change.
+_WORKED: RunState = {"resume_verify": False, "unworked_since_accept": False}
 
 # What a delegate's round leaves in state. `answers` are not its to read: what the
 # human said waits there for the orchestrator.
@@ -543,7 +565,8 @@ class _Nodes:
         that task alone, at the paths the layout manifest declares as tests.
         """
         checks = project_checks(Path(state["workspace"]))
-        return await self._delegate_round(state, self.deps.tester, checks)
+        updates = await self._delegate_round(state, self.deps.tester, checks)
+        return {**_WORKED, **updates}
 
     async def _delegate_round(
         self, state: RunState, runner: AgentRunner, checks: list[CheckSpec]
@@ -654,7 +677,8 @@ class _Nodes:
         behind the information barrier: every declared test path is outside
         its view, and the commands that judge its work are not named to it.
         """
-        return await self._delegate_round(state, self.deps.agent, [])
+        updates = await self._delegate_round(state, self.deps.agent, [])
+        return {**_WORKED, **updates}
 
     async def rebase(self, state: RunState) -> RunState:
         """Move the one run commit onto the latest base before the gates.
@@ -785,7 +809,7 @@ class _Nodes:
         result = quality_result(self.store.steps.number(run_id), outcome)
         file = self.store.steps.put(run_id, result)
         if outcome.passed:
-            return _gate_passed()
+            return _gate_ran_and_passed(state, "quality")
         return self._quality_failed(state, result, file)
 
     def _quality_failed(self, state: RunState, result: Result, file: str) -> RunState:
@@ -804,7 +828,8 @@ class _Nodes:
         Both gates run after the single post-commit rebase, so the work has
         already moved onto the latest base before any check executes. Stages
         with no checks stay skipped. A failed round without progress increments
-        the count; only the human's Continue resets it. Checks that Docker
+        the count; only the human's Continue and a gate's first pass in the run
+        reset it. Checks that Docker
         cannot run are not the agents' failure: they go to the human, uncounted.
         """
         run_id = state["run_id"]
@@ -829,7 +854,7 @@ class _Nodes:
         result, files = checks_result(self.store.steps.number(run_id), outcome)
         file = self.store.steps.put(run_id, result, files)
         if outcome.passed:
-            return _gate_passed()
+            return _gate_ran_and_passed(state, _GATE_NAMES[stage])
         return self._gate_failed(state, stage, result, file)
 
     async def _warn_of_unknown_apps(self, run_id: str, workspace: Path) -> None:
@@ -844,9 +869,8 @@ class _Nodes:
     def _gate_failed(
         self, state: RunState, stage: str, result: Result, file: str
     ) -> RunState:
-        phase = "checks" if stage == PRECOMMIT else "tests"
         unavailable = result.status == "unavailable"
-        counted = {} if unavailable else _count_round(state, phase, result)
+        counted = {} if unavailable else _count_round(state, _GATE_NAMES[stage], result)
         # A failing gate loops back to the orchestrator, which reads the step's
         # files. State names the result and never carries its content.
         return {

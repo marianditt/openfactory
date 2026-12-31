@@ -117,6 +117,7 @@ def continue_updates(state: RunState, origin: EscalationOrigin, answer: Answer) 
             "gate_result": None,
             "check_stage": None,
             "gate_rerun": True,
+            "unworked_since_accept": True,
             "escalation_return": "rebase",
         }
     if origin is EscalationOrigin.UNAVAILABLE:

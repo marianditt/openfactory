@@ -241,7 +241,11 @@ implementer as behavior, expected and actual, and never names the test.
 
 Implementation reviewer rejections and stopped rebases spend one attempt on the shared
 `OPENFACTORY_ATTEMPTS` counter (default 5). A failed gate does too, unless it made progress: fewer
-problems than this gate ever had in the run. A question never counts as an attempt. When the bound
+problems than this gate ever had in the run. A question never counts as an attempt.
+`checks`, `quality`, and `tests` each set the counter to 0 when they first pass in a run, as
+**Continue** does ([ADR 0055](adr/0055-a-first-pass-resets-the-attempts.md)). A skipped or unavailable
+gate has not passed, and after a verification resume or accepted problems a pass does not count until
+a tester or implementer round has run. When the bound
 is reached, the `escalation` node pauses on an `escalation` interrupt whose payload names
 the failing loop's `origin` — `checks`, `tests`, `unavailable`, `implementation_reviewer`, `conflicts`, `delegates`,
 or `violation` — and offers

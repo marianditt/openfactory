@@ -117,6 +117,10 @@ without progress, implementation reviewer rejection, stopped rebase) spends one 
 interrupt asks the human once it is reached; the same bound also limits the relay — more
 calls to either delegate than this without a commit decision escalates, calls that ended with
 a question included.
+The first pass of `checks`, `quality`, and `tests` in a run each gives all attempts back
+([ADR 0055](adr/0055-a-first-pass-resets-the-attempts.md)). A skipped or unavailable gate has not
+passed. After a verification resume or accepted problems, a pass does not count as a first pass and
+gives nothing back until a tester or implementer round has run.
 `ready` is true only when a repository and an AI account are both connected; `missing` names what
 is not (`ai_account`, `repository`).
 
@@ -395,7 +399,8 @@ manual action for the
 case where the checks or their infrastructure, not the change, were broken. The run
 rebases onto the latest base (picking up any fix) and runs checks, tests, and the
 agent review again,
-*without* returning to any agent and *without* resetting the attempt count: a failing
+*without* returning to any agent and *without* resetting the attempt count, also when a gate
+passes: a failing
 gate or a rejection escalates again immediately; a passing one publishes as usual.
 `202` + `Run`
 (requeued, status `queued`).
