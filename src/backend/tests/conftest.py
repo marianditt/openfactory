@@ -102,6 +102,16 @@ async def api_client(api_stack: ApiStack) -> httpx.AsyncClient:
         yield client
 
 
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch):
+    """Computing time passes only when the test calls `advance` or `spend`."""
+    from scheduling_support import Clock
+
+    stopped = Clock()
+    monkeypatch.setattr("openfactory.scheduling.monotonic", stopped)
+    return stopped
+
+
 @pytest.fixture(autouse=True)
 def _no_pacing(monkeypatch: pytest.MonkeyPatch) -> None:
     """The fake agents pause between log lines for a watching human only."""

@@ -8,18 +8,19 @@ from dataclasses import asdict, fields
 from pathlib import Path
 
 import pytest
+from analyzer_scans import (
+    Files,
+    findings_in,
+    limit_findings_in,
+    without_source_rules,
+    write_files,
+)
 
 from openfactory.config import Settings
 from openfactory.factory_results import quality_result
-from openfactory.quality import Finding, QualityGate, QualityOutcome, _parse, scan
+from openfactory.quality import Finding, QualityGate, QualityOutcome, scan
 from openfactory.sandbox import SandboxError, SandboxTimeout
 from openfactory.sandbox.docker import SandboxResult
-
-
-def _write(root: Path, name: str, content: str) -> None:
-    path = root / name
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
 
 
 def _numbers(message: str) -> list[int]:
@@ -56,53 +57,49 @@ def _block(identifiers: int, *, extra: str = "") -> str:
     return "[" + ",\n".join(rows) + "]" + extra
 
 
-def _duplicate(root: Path, block: str, *, before: str = "", after: str = "") -> None:
-    for name, tag in (("one.js", "Alpha"), ("two.js", "Beta")):
-        _write(root, name, f"head{tag}\n{before}{block}\n{after}tail{tag}\n")
+def _duplicate(block: str, *, before: str = "", after: str = "") -> Files:
+    """Two files that share nothing but the block, on line 2 without `before`."""
+    return {
+        name: f"head{tag}\n{before}{block}\n{after}tail{tag}\n"
+        for name, tag in (("one.js", "Alpha"), ("two.js", "Beta"))
+    }
 
 
 # ── limits ──────────────────────────────────────────────────────────────────
 
 
-def test_complexity_above_ten_is_a_finding(tmp_path: Path) -> None:
-    _write(tmp_path, "src/app.py", "# one\n# two\n\n" + _complex(11))
-
-    (finding,) = scan(tmp_path)
+def test_complexity_above_ten_is_a_finding() -> None:
+    (finding,) = limit_findings_in({"src/app.py": "# one\n# two\n\n" + _complex(11)})
 
     assert (finding.file, finding.line) == ("src/app.py", 4)
     assert finding.rule == "complexity"
     _says(finding.message, 11, 10)
 
 
-def test_complexity_of_ten_passes(tmp_path: Path) -> None:
-    _write(tmp_path, "app.py", _complex(10))
-
-    assert scan(tmp_path) == []
+def test_complexity_of_ten_passes() -> None:
+    assert limit_findings_in({"app.py": _complex(10)}) == []
 
 
-@pytest.mark.parametrize(("lines", "over"), [(50, []), (51, [(51, 50)])])
-def test_function_length_limit_counts_non_comment_lines(
-    tmp_path: Path, lines: int, over: list
-) -> None:
-    _write(tmp_path, "app.py", _long(lines))
-
-    findings = scan(tmp_path)
-
-    assert len(findings) == len(over)
-    for finding, (measured, limit) in zip(findings, over, strict=True):
-        _says(finding.message, measured, limit)
+def test_a_function_of_50_lines_passes() -> None:
+    assert limit_findings_in({"app.py": _long(50)}) == []
 
 
-@pytest.mark.parametrize(("count", "over"), [(5, []), (6, [(6, 5)])])
-def test_parameter_limit(tmp_path: Path, count: int, over: list) -> None:
-    params = ", ".join(f"p{i}" for i in range(count))
-    _write(tmp_path, "app.py", f"def wide({params}):\n    return p0\n")
+def test_a_function_of_51_lines_is_a_finding_and_comments_do_not_count() -> None:
+    (finding,) = limit_findings_in({"app.py": _long(51)})
 
-    findings = scan(tmp_path)
+    assert finding.rule == "function-length"
+    _says(finding.message, 51, 50)
 
-    assert len(findings) == len(over)
-    for finding, (measured, limit) in zip(findings, over, strict=True):
-        _says(finding.message, measured, limit)
+
+def test_five_parameters_pass() -> None:
+    assert limit_findings_in({"app.py": "def wide(a, b, c, d, e):\n    return a\n"}) == []
+
+
+def test_six_parameters_are_a_finding() -> None:
+    (finding,) = limit_findings_in({"app.py": "def wide(a, b, c, d, e, f):\n    return a\n"})
+
+    assert finding.rule == "parameters"
+    _says(finding.message, 6, 5)
 
 
 def _statements(count: int) -> str:
@@ -118,47 +115,40 @@ def _statements(count: int) -> str:
     ],
     ids=["object-return-type", "arrow-callback"],
 )
-def test_a_long_typescript_function_is_found_where_it_stands(
-    tmp_path: Path, suffix: str, opening: str
-) -> None:
-    _write(tmp_path, f"app.{suffix}", f"start();\n\n{opening}{_statements(60)}}}\n")
-
-    (finding,) = scan(tmp_path)
+def test_a_long_typescript_function_is_found_where_it_stands(suffix: str, opening: str) -> None:
+    (finding,) = limit_findings_in(
+        {f"app.{suffix}": f"start();\n\n{opening}{_statements(60)}}}\n"}
+    )
 
     assert (finding.rule, finding.line) == ("function-length", 3)
     assert finding.code.startswith("function lengthy(")
 
 
 @pytest.mark.parametrize("suffix", ["ts", "tsx"])
-def test_typescript_code_outside_functions_is_no_function(tmp_path: Path, suffix: str) -> None:
+def test_typescript_code_outside_functions_is_no_function(suffix: str) -> None:
     short = "function kinds() {\n  const all = entries.map((entry) => entry.kind);\n  use(all);\n}\n"
-    _write(tmp_path, f"app.{suffix}", short + _statements(60))
 
-    assert scan(tmp_path) == []
+    assert limit_findings_in({f"app.{suffix}": short + _statements(60)}) == []
 
 
-def test_duplicated_block_of_49_tokens_passes(tmp_path: Path) -> None:
-    _duplicate(tmp_path, _block(24))
-
-    assert scan(tmp_path) == []
+def test_duplicated_block_of_49_tokens_passes() -> None:
+    assert limit_findings_in(_duplicate(_block(24))) == []
 
 
 def test_duplicated_block_of_50_tokens_fails_in_untouched_files(tmp_path: Path) -> None:
-    _duplicate(tmp_path, _block(24, extra=";"))
-    for command in (
-        ["init", "--quiet"],
-        ["add", "."],
-        ["commit", "--quiet", "-m", "base"],
-    ):
+    write_files(tmp_path, _duplicate(_block(24, extra=";")))
+    for command in (["init", "--quiet"], ["add", "."], ["commit", "--quiet", "-m", "base"]):
         subprocess.run(
             ["git", "-c", "user.name=T", "-c", "user.email=t@example.test", *command],
             cwd=tmp_path,
             check=True,
+            timeout=30,
         )
     # The only change of the "run" is elsewhere.
-    _write(tmp_path, "new.py", "VALUE = 1\n")
+    write_files(tmp_path, {"new.py": "VALUE = 1\n"})
 
-    findings = scan(tmp_path)
+    with without_source_rules():
+        findings = scan(tmp_path)
 
     assert findings, "a 50-token duplicate must fail the gate"
     assert {f.file for f in findings} <= {"one.js", "two.js"}
@@ -169,10 +159,8 @@ def test_duplicated_block_of_50_tokens_fails_in_untouched_files(tmp_path: Path) 
         assert len([n for n in _numbers(finding.message) if n >= 50]) >= 2
 
 
-def test_a_duplication_message_says_how_long_the_block_is(tmp_path: Path) -> None:
-    _duplicate(tmp_path, _block(40))
-
-    findings = scan(tmp_path)
+def test_a_duplication_message_says_how_long_the_block_is() -> None:
+    findings = limit_findings_in(_duplicate(_block(40)))
 
     assert findings
     for finding in findings:
@@ -184,51 +172,44 @@ def test_a_duplication_message_says_how_long_the_block_is(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize("marker", ["    #lizard forgives\n", "    # lizard forgives\n"])
-def test_lizard_suppression_marker_has_no_effect(tmp_path: Path, marker: str) -> None:
-    _write(tmp_path, "app.py", _complex(11, marker=marker))
-
-    (finding,) = scan(tmp_path)
+def test_lizard_suppression_marker_has_no_effect(marker: str) -> None:
+    (finding,) = limit_findings_in({"app.py": _complex(11, marker=marker)})
 
     _says(finding.message, 11, 10)
 
 
-def test_jscpd_suppression_marker_has_no_effect(tmp_path: Path) -> None:
-    _duplicate(
-        tmp_path,
-        _block(40),
-        before="/* jscpd:ignore-start */\n",
-        after="/* jscpd:ignore-end */\n",
+def test_jscpd_suppression_marker_has_no_effect() -> None:
+    hidden = _duplicate(
+        _block(40), before="/* jscpd:ignore-start */\n", after="/* jscpd:ignore-end */\n"
     )
 
-    assert any(f.rule == "duplication" for f in scan(tmp_path))
+    assert "duplication" in {finding.rule for finding in limit_findings_in(hidden)}
 
 
-def test_project_configuration_cannot_relax_the_limits(tmp_path: Path) -> None:
+def test_project_configuration_cannot_relax_the_limits() -> None:
     relaxed = '{"minTokens": 10000, "minLines": 10000, "threshold": 100, "ignore": ["**/*"]}'
-    _write(tmp_path, ".jscpd.json", relaxed)
-    _write(tmp_path, "package.json", f'{{"name": "p", "jscpd": {relaxed}}}\n')
-    _write(tmp_path, "whitelizard.txt", "tangled\napp.py:tangled\n")
-    _write(tmp_path, "app.py", _complex(11))
-    _duplicate(tmp_path, _block(40))
+    configuration = {
+        ".jscpd.json": relaxed,
+        "package.json": f'{{"name": "p", "jscpd": {relaxed}}}\n',
+        "whitelizard.txt": "tangled\napp.py:tangled\n",
+    }
 
-    rules = {f.rule for f in scan(tmp_path)}
+    findings = findings_in({**configuration, "app.py": _complex(11), **_duplicate(_block(40))})
 
-    assert rules == {"complexity", "duplication"}
+    assert {finding.rule for finding in findings} == {"complexity", "duplication"}
 
 
 # ── findings ────────────────────────────────────────────────────────────────
 
 
-def test_a_test_file_is_scanned_like_any_other(tmp_path: Path) -> None:
-    _write(tmp_path, "tests/test_app.py", _complex(11, name="test_tangled"))
+def test_a_test_file_is_scanned_like_any_other() -> None:
+    findings = limit_findings_in({"tests/test_app.py": _complex(11, name="test_tangled")})
 
-    assert [f.file for f in scan(tmp_path)] == ["tests/test_app.py"]
+    assert [finding.file for finding in findings] == ["tests/test_app.py"]
 
 
-def test_a_finding_carries_everything_needed_to_fix_it(tmp_path: Path) -> None:
-    _write(tmp_path, "app.py", _complex(11))
-
-    (finding,) = scan(tmp_path)
+def test_a_finding_carries_everything_needed_to_fix_it() -> None:
+    (finding,) = limit_findings_in({"app.py": _complex(11)})
 
     assert finding.analyzer.strip()
     assert finding.rule.strip()
@@ -239,82 +220,14 @@ def test_a_finding_carries_everything_needed_to_fix_it(tmp_path: Path) -> None:
     assert finding.fix.strip()
 
 
-def test_a_finding_has_a_message_and_no_numeric_fields(tmp_path: Path) -> None:
-    _write(tmp_path, "app.py", _complex(14))
-
-    (finding,) = scan(tmp_path)
+def test_a_finding_has_a_message_and_no_numeric_fields() -> None:
+    (finding,) = limit_findings_in({"app.py": _complex(14)})
 
     assert {field.name for field in fields(finding)} == {
         "analyzer", "rule", "file", "line", "code", "message", "fix", "fingerprint"
     }
     assert finding.rule == "complexity"
     _says(finding.message, 14, 10)
-
-
-# ── reading an analyzer's answer ────────────────────────────────────────────
-
-_COMMON = {
-    "analyzer": "lizard",
-    "rule": "complexity",
-    "file": "app.py",
-    "line": 3,
-    "code": "def tangled(value):",
-    "fix": "Split the function.",
-    "fingerprint": "f1",
-}
-_CURRENT = {**_COMMON, "message": "Complexity is 14, the limit is 10."}
-_EARLIER = {**_COMMON, "measured": 14, "required": 10}
-
-
-def _answer(*items: dict) -> str:
-    return json.dumps({"findings": list(items)})
-
-
-def test_an_answer_in_the_current_format_is_read() -> None:
-    assert _parse(_answer(_CURRENT), {"app.py"}) == [Finding(**_CURRENT)]
-
-
-def test_an_answer_in_the_earlier_format_is_still_read() -> None:
-    (finding,) = _parse(_answer(_EARLIER), {"app.py"})
-
-    assert {name: getattr(finding, name) for name in _COMMON} == _COMMON
-    _says(finding.message, 14, 10)
-
-
-def _without(item: dict, name: str) -> dict:
-    return {key: value for key, value in item.items() if key != name}
-
-
-@pytest.mark.parametrize(
-    "answer",
-    [
-        "{}",
-        _answer({**_CURRENT, "severity": "low"}),
-        _answer({**_EARLIER, "severity": "low"}),
-        _answer(_without(_CURRENT, "message")),
-        _answer(_without(_CURRENT, "fix")),
-        _answer(_without(_EARLIER, "required")),
-        _answer(_without(_EARLIER, "line")),
-    ],
-    ids=[
-        "no-findings",
-        "unknown",
-        "earlier-unknown",
-        "no-message",
-        "no-fix",
-        "earlier-no-limit",
-        "earlier-no-line",
-    ],
-)
-def test_an_incomplete_or_unknown_answer_is_refused(answer: str) -> None:
-    with pytest.raises(ValueError):
-        _parse(answer, {"app.py"})
-
-
-@pytest.mark.parametrize("item", [_CURRENT, _EARLIER], ids=["current", "earlier"])
-def test_a_finding_in_a_file_that_was_not_scanned_is_refused(item: dict) -> None:
-    with pytest.raises(ValueError, match=r"app\.py"):
-        _parse(_answer(item), {"other.py"})
 
 
 # ── the gate ────────────────────────────────────────────────────────────────
@@ -355,6 +268,19 @@ class _Sandbox:
         return self.answer
 
 
+class _ViewSandbox(_Sandbox):
+    """Answers like the analyzer: a finding only where the file it names lies."""
+
+    def __init__(self, answer: SandboxResult, file: str = "app.py") -> None:
+        super().__init__(answer)
+        self.file = file
+
+    async def run(self, workspace, command, **kwargs):
+        if (Path(workspace) / self.file).exists():
+            return await super().run(workspace, command, **kwargs)
+        return SandboxResult(0, '{"findings": []}', "", [])
+
+
 async def _note(*args, **kwargs) -> None:  # noqa: ARG001
     return None
 
@@ -363,18 +289,18 @@ async def _note(*args, **kwargs) -> None:  # noqa: ARG001
     "answer",
     [
         SandboxResult(2, "", "Traceback: analyzer crashed\n", []),
+        SandboxResult(2, '{"findings": []}', "analyzer crashed at the end\n", []),
         SandboxResult(0, "", "", []),
         SandboxResult(0, "this is not a result {", "", []),
         SandboxResult(125, "", "docker: no such image\n", []),
         SandboxError("docker was not found"),
         SandboxTimeout("job exceeded the sandbox timeout"),
     ],
-    ids=["crash", "no-output", "garbage", "docker", "no-docker", "timeout"],
+    ids=["crash", "crash-after-output", "no-output", "garbage", "docker", "no-docker", "timeout"],
 )
 async def test_an_analyzer_that_cannot_answer_never_passes(tmp_path: Path, answer) -> None:
     workspace = tmp_path / "ws"
-    workspace.mkdir()
-    _write(workspace, "other.py", "VALUE = 1\n")
+    write_files(workspace, {"other.py": "VALUE = 1\n"})
 
     outcome = await QualityGate(_settings(tmp_path), sandbox=_Sandbox(answer)).run(
         workspace, run_id="run_x", note=_note
@@ -389,8 +315,8 @@ async def test_analyzers_work_on_a_copy_of_the_workspace(tmp_path: Path) -> None
     workspace.mkdir()
     git_init = await asyncio.create_subprocess_exec("git", "init", "--quiet", cwd=workspace)
     assert await git_init.wait() == 0
-    _write(workspace, "app.py", "VALUE = 1\n")
-    _write(workspace, "tests/test_app.py", "EXPECTED = 1\n")
+    write_files(workspace, {"app.py": "VALUE = 1\n"})
+    write_files(workspace, {"tests/test_app.py": "EXPECTED = 1\n"})
 
     def snapshot() -> dict[str, bytes]:
         return {
@@ -413,26 +339,93 @@ async def test_analyzers_work_on_a_copy_of_the_workspace(tmp_path: Path) -> None
     assert not any(mount.exists() for mount in sandbox.mounts)
 
 
+# ── reading an analyzer's answer ────────────────────────────────────────────
+
+_COMMON = {
+    "analyzer": "lizard",
+    "rule": "complexity",
+    "file": "app.py",
+    "line": 3,
+    "code": "def tangled(value):",
+    "fix": "Split the function.",
+    "fingerprint": "f1",
+}
+_CURRENT = {**_COMMON, "message": "Complexity is 14, the limit is 10."}
+_EARLIER = {**_COMMON, "measured": 14, "required": 10}
+
+
+def _answer(*items: dict) -> str:
+    return json.dumps({"findings": list(items)})
+
+
+async def _outcome_of_answer(tmp_path: Path, answer: str, file: str = "app.py") -> QualityOutcome:
+    """What the gate makes of this answer about a project of one file."""
+    workspace = write_files(tmp_path / "ws", {file: "VALUE = 1\n"})
+    sandbox = _ViewSandbox(SandboxResult(0, answer, "", []), file)
+    return await QualityGate(_settings(tmp_path), sandbox=sandbox).run(
+        workspace, run_id="run_x", note=_note
+    )
+
+
+async def test_an_answer_in_the_current_format_is_read(tmp_path: Path) -> None:
+    outcome = await _outcome_of_answer(tmp_path, _answer(_CURRENT))
+
+    assert outcome.findings == [Finding(**_CURRENT)]
+
+
+async def test_an_answer_in_the_earlier_format_is_still_read(tmp_path: Path) -> None:
+    outcome = await _outcome_of_answer(tmp_path, _answer(_EARLIER))
+
+    (finding,) = outcome.findings
+    assert {name: getattr(finding, name) for name in _COMMON} == _COMMON
+    _says(finding.message, 14, 10)
+
+
+def _without(item: dict, name: str) -> dict:
+    return {key: value for key, value in item.items() if key != name}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param("{}", id="no-findings"),
+        pytest.param(_answer({**_CURRENT, "severity": "low"}), id="unknown"),
+        pytest.param(_answer({**_EARLIER, "severity": "low"}), id="earlier-unknown"),
+        pytest.param(_answer(_without(_CURRENT, "message")), id="no-message"),
+        pytest.param(_answer(_without(_CURRENT, "fix")), id="no-fix"),
+        pytest.param(_answer(_without(_EARLIER, "required")), id="earlier-no-limit"),
+        pytest.param(_answer(_without(_EARLIER, "line")), id="earlier-no-line"),
+        pytest.param(_answer({**_CURRENT, "line": "3"}), id="line-is-text"),
+    ],
+)
+async def test_an_incomplete_or_unknown_answer_is_refused(tmp_path: Path, answer: str) -> None:
+    outcome = await _outcome_of_answer(tmp_path, answer)
+
+    assert outcome.unavailable is True
+    assert "unreadable output" in outcome.error
+
+
+@pytest.mark.parametrize("item", [_CURRENT, _EARLIER], ids=["current", "earlier"])
+async def test_a_finding_in_a_file_that_was_not_scanned_is_refused(
+    tmp_path: Path, item: dict
+) -> None:
+    outcome = await _outcome_of_answer(tmp_path, _answer(item), file="other.py")
+
+    assert outcome.unavailable is True
+    assert "app.py" in outcome.error
+
+
 # ── languages without rules ─────────────────────────────────────────────────
 
 _RULED = ("app.py", "web/a.js", "web/b.jsx", "web/c.ts", "web/d.tsx")
 _VERDICTS = pytest.mark.parametrize("failing", [False, True], ids=["passes", "fails"])
 
 
-class _ViewSandbox(_Sandbox):
-    """Answers like the analyzer: a finding only where the file it names lies."""
-
-    async def run(self, workspace, command, **kwargs):
-        if (Path(workspace) / "app.py").exists():
-            return await super().run(workspace, command, **kwargs)
-        return SandboxResult(0, '{"findings": []}', "", [])
-
-
 async def _outcome_of(tmp_path: Path, names: tuple[str, ...], failing: bool) -> QualityOutcome:
     """The gate's outcome for a project of these files, with or without a finding."""
     workspace = tmp_path / "ws"
     for name in names:
-        _write(workspace, name, "\n")
+        write_files(workspace, {name: "\n"})
     findings = [asdict(_finding("app.py", 0))] if failing else []
     answer = SandboxResult(0, json.dumps({"findings": findings}), "", [])
     gate = QualityGate(_settings(tmp_path), sandbox=_ViewSandbox(answer))
@@ -473,7 +466,7 @@ apps:
 
 
 class _ScanningSandbox:
-    """Runs the real scanner over whatever is mounted, without a container."""
+    """Runs the real scanner for the limits over whatever is mounted, without a container."""
 
     def __init__(self, *, broken_call: int | None = None) -> None:
         self.broken_call = broken_call
@@ -483,7 +476,8 @@ class _ScanningSandbox:
         self.calls += 1
         if self.calls == self.broken_call:
             return SandboxResult(2, "", "analyzer crashed\n", [])
-        findings = [asdict(finding) for finding in scan(Path(workspace))]
+        with without_source_rules():
+            findings = [asdict(finding) for finding in scan(Path(workspace))]
         return SandboxResult(0, json.dumps({"findings": findings}), "", [])
 
 
@@ -492,9 +486,9 @@ async def _judge(
 ) -> QualityOutcome:
     """The gate's outcome for a project whose named files share one block."""
     workspace = tmp_path / "ws"
-    _write(workspace, "openfactory.yaml", _MANIFEST)
+    write_files(workspace, {"openfactory.yaml": _MANIFEST})
     for index, name in enumerate(names):
-        _write(workspace, f"src/shop/{name}", f"head{index}\n{_block(40)}\ntail{index}\n")
+        write_files(workspace, {f"src/shop/{name}": f"head{index}\n{_block(40)}\ntail{index}\n"})
     gate = QualityGate(_settings(tmp_path), sandbox=sandbox or _ScanningSandbox())
     return await gate.run(workspace, run_id="run_x", note=_note)
 
@@ -554,7 +548,7 @@ async def test_files_of_one_name_are_told_apart_by_their_full_paths(tmp_path: Pa
 @pytest.mark.parametrize("file", ["index.js", "/workspace/src/shop/index.js", "./src/shop/index.js"])
 async def test_a_finding_without_the_full_path_is_refused(tmp_path: Path, file: str) -> None:
     workspace = tmp_path / "ws"
-    _write(workspace, "src/shop/index.js", "VALUE\n")
+    write_files(workspace, {"src/shop/index.js": "VALUE\n"})
     answer = json.dumps({"findings": [asdict(_finding(file, 0))]})
 
     outcome = await QualityGate(

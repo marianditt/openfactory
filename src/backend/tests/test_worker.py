@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import pytest
+
 from openfactory.config import Settings
 from openfactory.events import EventBus, EventRecorder
 from openfactory.models import RunCreate, RunStatus
@@ -19,7 +21,7 @@ class _FailingRunner:
 
 
 async def _wait_for(predicate) -> None:
-    for _ in range(200):
+    for _ in range(1000):
         if await predicate():
             return
         await asyncio.sleep(0.01)
@@ -60,7 +62,10 @@ async def test_worker_records_stale_recovery_and_execution_exception(
     assert errors[0].data == {"exception": "RuntimeError"}
 
 
-async def test_worker_holds_queued_runs_until_services_are_ready(tmp_path: Path) -> None:
+@pytest.mark.parametrize("woken", [True, False], ids=["woken", "looks-by-itself"])
+async def test_worker_holds_queued_runs_until_services_are_ready(
+    tmp_path: Path, woken: bool
+) -> None:
     store = Store(tmp_path / "openfactory.db")
     await store.init()
     run = await store.create_run(RunCreate(task="wait for the gateway"))
@@ -97,7 +102,8 @@ async def test_worker_holds_queued_runs_until_services_are_ready(tmp_path: Path)
             return await _status(store, run.id) is RunStatus.SUCCEEDED
 
         state["ready"] = True
-        worker.wake()
+        if woken:
+            worker.wake()
         await _wait_for(run_succeeded)
     finally:
         await worker.stop()

@@ -47,6 +47,14 @@ cd src/cli          # the CLI; the same in src/agent-tools
 go vet ./... && go tool staticcheck ./... && go test ./...
 ```
 
+How the backend's tests are written, and which helper fits which test, is in
+[`src/backend/tests/README.md`](../src/backend/tests/README.md). It lies beside the tests because the
+tester agent sees nothing else of the repository.
+
+The quality gate's tests run the real analyzers, so `lizard`, `jscpd`, and `opengrep` must be on the
+`PATH`, at the versions that `docker/quality/Dockerfile` and `src/backend/analyzers` pin.
+`.github/workflows/release.yml` shows how to install them.
+
 The default suite needs no AI account, no GitHub token, and no Docker. It does include the tests
 that exercise the Docker CLI — the backend's upgrade path and the CLI's no-sudo wipe and
 gate-network idempotence — which skip honestly (rather than fake the daemon) on a host without it.

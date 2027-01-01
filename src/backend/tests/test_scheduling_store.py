@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from scheduling_support import set_fields
+from scheduling_support import Clock, set_fields
 
 from openfactory.db import connect
 from openfactory.models import InterruptKind, RunCreate, RunStatus
@@ -72,6 +72,23 @@ async def test_a_new_run_counts_a_running_run(store: Store, db_path: Path) -> No
 
     # No worker is timing a step here, so only the recorded time can count.
     assert joined.scheduling_time >= 70.0
+
+
+async def test_a_run_that_gave_way_stops_counting(
+    store: Store, db_path: Path, clock: Clock
+) -> None:
+    first = await store.create_run(RunCreate(task="first"))
+    rival = await store.create_run(RunCreate(task="rival"))
+    await store.claim_next()
+    store.start_clock(first.id)
+    clock.advance(30)
+    assert await store.yield_run(first.id)
+    await set_fields(db_path, rival.id, scheduling_time=500)
+
+    clock.advance(1000)  # the first run is queued
+    joined = await store.create_run(RunCreate(task="late"))
+
+    assert joined.scheduling_time == 30
 
 
 @pytest.mark.parametrize(("own", "expected"), [(5.0, 40.0), (40.0, 40.0), (90.0, 90.0)])

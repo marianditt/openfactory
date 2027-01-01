@@ -405,6 +405,25 @@ async def test_accepted_problems_rerun_suppresses_record_and_reset(settings: Set
     assert after.get("attempts") == 1
 
 
+async def test_a_failed_rerun_asks_the_human_even_with_attempts_left(settings: Settings) -> None:
+    """Whoever accepted the findings decides again, before any agent does."""
+    GATE_CHECKS[:] = _CHECKS_AND_TESTS
+    settings.attempts = 1
+    gate = RecordingGate(settings, [], fail_stages={"prepush": 1})
+    quality = ScriptedQualityGate(outcomes=[QualityOutcome([_finding()])])
+    implementer = FakeAgent(settings, ask=False)
+
+    async with _paused(
+        settings, implementer, "Accept, then fail", gate=gate, quality_gate=quality
+    ) as (store, runner, run):
+        rounds = len(implementer.sent_orders)
+        settings.attempts = 3  # raised while the run waits
+        await _accept_after_checks_passed(store, runner, run.id)
+
+        await _escalation(store, run.id, "tests")
+        assert len(implementer.sent_orders) == rounds
+
+
 async def test_after_accepted_problems_agent_work_clears_suppression(settings: Settings) -> None:
     # Quality fails -> human accepts problems (rerun suppresses) while gate_rerun
     # is active. The accepted rerun passes quality (suppressed) but we force a

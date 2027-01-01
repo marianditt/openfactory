@@ -10,6 +10,13 @@ from datetime import date, datetime
 from pathlib import Path
 
 import pytest
+from analyzer_scans import (
+    Files,
+    findings_in,
+    limit_findings_in,
+    without_source_rules,
+    write_files,
+)
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from openfactory.automation.runner import GraphRunner
@@ -61,32 +68,17 @@ def _wide_and_complex(base: int) -> str:
     return _function("sprawling", base, "value, b, c, d, e, f")
 
 
-def _duplicated(prefix: str, header: str = "") -> dict[str, str]:
+def _duplicated(prefix: str, header: str = "") -> Files:
     block = "[" + ",\n".join(f"{prefix}{i}" for i in range(30)) + "];"
     return {
         f"{tag}.js": f"{header}head_{tag}\n{block}\ntail_{tag}\n" for tag in ("one", "two")
     }
 
 
-def _write(root: Path, files: dict[str, str]) -> Path:
-    for name, content in files.items():
-        path = root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-    return root
-
-
-def _scan(tmp_path: Path, files: dict[str, str]) -> list[Finding]:
-    root = tmp_path / f"probe{len(list(tmp_path.glob('probe*')))}"
-    root.mkdir()
-    return scan(_write(root, files))
-
-
 class _ScanGate:
     """The quality gate without its container: a real scan of `files`."""
 
-    def __init__(self, tmp_path: Path, files: dict[str, str]) -> None:
-        self.tmp_path = tmp_path
+    def __init__(self, files: Files) -> None:
         self.files = files
         self.calls = 0
 
@@ -95,14 +87,22 @@ class _ScanGate:
         return QualityOutcome(self.findings(Path(workspace)))
 
     def findings(self, workspace: Path) -> list[Finding]:  # noqa: ARG002
-        return _scan(self.tmp_path, self.files)
+        return limit_findings_in(self.files)
+
+
+class _SourceRuleGate(_ScanGate):
+    """Scans `files` for offences against the source rules too."""
+
+    def findings(self, workspace: Path) -> list[Finding]:  # noqa: ARG002
+        return findings_in(self.files)
 
 
 class _WorkspaceGate(_ScanGate):
     """Writes `files` into the run's workspace and scans the workspace itself."""
 
     def findings(self, workspace: Path) -> list[Finding]:
-        return scan(_write(workspace, self.files))
+        with without_source_rules():
+            return scan(write_files(workspace, self.files))
 
 
 # ── driving the run ─────────────────────────────────────────────────────────
@@ -160,8 +160,8 @@ async def _gated(stack, gate, repo: str = ALPHA) -> tuple[str, int]:
     return _findings(stack, run.id), run.excepted_findings
 
 
-async def _report(stack, tmp_path: Path, files: dict[str, str], repo: str = ALPHA) -> str:
-    body, _ = await _gated(stack, _ScanGate(tmp_path, files), repo)
+async def _report(stack, files: Files, repo: str = ALPHA) -> str:
+    body, _ = await _gated(stack, _ScanGate(files), repo)
     return body
 
 
@@ -194,10 +194,10 @@ async def _listed(client, repo: str = ALPHA) -> list[dict]:
     return response.json()
 
 
-async def _grant_first(client, tmp_path: Path, scope: str, **extra) -> dict[str, str]:
+async def _grant_first(client, scope: str, **extra) -> Files:
     """Except the one finding of a fresh source file; return the files."""
     files = {"src/app.py": _function("tangled", 1000)}
-    (finding,) = _scan(tmp_path, files)
+    (finding,) = limit_findings_in(files)
     await _grant(client, _request(scope, finding, **extra))
     return files
 
@@ -219,26 +219,22 @@ _FORGED_FILES = dict.fromkeys(
 )
 
 
-async def test_exception_files_in_the_workspace_create_nothing(
-    stack, api_client, tmp_path: Path
-) -> None:
+async def test_exception_files_in_the_workspace_create_nothing(stack, api_client) -> None:
     files = {"src/app.py": _function("tangled", 1000), **_FORGED_FILES}
 
-    body, excepted = await _gated(stack, _WorkspaceGate(tmp_path, files))
+    body, excepted = await _gated(stack, _WorkspaceGate(files))
 
     assert "tangled" in body
     assert excepted == 0
     assert await _listed(api_client) == []
 
 
-async def test_exception_files_in_the_workspace_widen_nothing(
-    stack, api_client, tmp_path: Path
-) -> None:
-    files = await _grant_first(api_client, tmp_path, "finding")
+async def test_exception_files_in_the_workspace_widen_nothing(stack, api_client) -> None:
+    files = await _grant_first(api_client, "finding")
     files = {**files, "src/other.py": _function("unexcused", 2000), **_FORGED_FILES}
     before = await _listed(api_client)
 
-    body, excepted = await _gated(stack, _WorkspaceGate(tmp_path, files))
+    body, excepted = await _gated(stack, _WorkspaceGate(files))
 
     assert "unexcused" in body
     assert "tangled" not in body
@@ -249,12 +245,12 @@ async def test_exception_files_in_the_workspace_widen_nothing(
 # ── scopes ──────────────────────────────────────────────────────────────────
 
 
-def test_the_fingerprint_follows_the_code_not_its_position(tmp_path: Path) -> None:
+def test_the_fingerprint_follows_the_code_not_its_position() -> None:
     code = _function("tangled", 1000)
-    (before,) = _scan(tmp_path, {"app.py": code})
-    (shifted,) = _scan(tmp_path, {"app.py": "import os\n\nLIMIT = 3\n\n\n" + code})
+    (before,) = limit_findings_in({"app.py": code})
+    (shifted,) = limit_findings_in({"app.py": "import os\n\nLIMIT = 3\n\n\n" + code})
     # Same name, signature and measured complexity: only one body line differs.
-    (edited,) = _scan(tmp_path, {"app.py": code.replace("-= 1055", "-= 7")})
+    (edited,) = limit_findings_in({"app.py": code.replace("-= 1055", "-= 7")})
 
     assert before.fingerprint
     assert shifted.line != before.line
@@ -262,55 +258,51 @@ def test_the_fingerprint_follows_the_code_not_its_position(tmp_path: Path) -> No
     assert edited.fingerprint != before.fingerprint
 
 
-async def test_a_single_finding_survives_lines_added_above_it(
-    stack, api_client, tmp_path: Path
-) -> None:
-    files = await _grant_first(api_client, tmp_path, "finding")
+async def test_a_single_finding_survives_lines_added_above_it(stack, api_client) -> None:
+    files = await _grant_first(api_client, "finding")
     shifted = {name: "import os\n\nLIMIT = 3\n\n\n" + code for name, code in files.items()}
 
-    assert await _report(stack, tmp_path, shifted) == ""
+    assert await _report(stack, shifted) == ""
 
 
-async def test_a_single_finding_ends_when_the_flagged_code_changes(
-    stack, api_client, tmp_path: Path
-) -> None:
-    files = await _grant_first(api_client, tmp_path, "finding")
+async def test_a_single_finding_ends_when_the_flagged_code_changes(stack, api_client) -> None:
+    files = await _grant_first(api_client, "finding")
     edited = {name: code.replace("-= 1055", "-= 7") for name, code in files.items()}
 
-    assert "tangled" in await _report(stack, tmp_path, edited)
+    assert "tangled" in await _report(stack, edited)
 
 
-async def test_a_single_finding_is_bound_to_its_file(stack, api_client, tmp_path: Path) -> None:
-    files = await _grant_first(api_client, tmp_path, "finding")
+async def test_a_single_finding_is_bound_to_its_file(stack, api_client) -> None:
+    files = await _grant_first(api_client, "finding")
     moved = {"src/moved.py": files["src/app.py"]}
 
-    assert "tangled" in await _report(stack, tmp_path, moved)
+    assert "tangled" in await _report(stack, moved)
 
 
 @pytest.mark.parametrize("scope", SCOPES)
 async def test_a_human_exception_suppresses_a_source_rule_finding(
-    stack, api_client, tmp_path: Path, scope: str
+    stack, api_client, scope: str
 ) -> None:
     files = {"src/app.py": "def run(text):\n    return eval(text)\n"}
-    (finding,) = _scan(tmp_path, files)
+    (finding,) = findings_in(files)
     assert finding.rule == "python-dynamic-code"
     await _grant(api_client, _request(scope, finding))
 
-    body, excepted = await _gated(stack, _ScanGate(tmp_path, files))
+    body, excepted = await _gated(stack, _SourceRuleGate(files))
 
     assert (body, excepted) == ("", 1)
 
 
 @pytest.mark.parametrize("scope", ["finding", "rule"])
 async def test_one_rule_excepted_leaves_the_other_rule_reported(
-    stack, api_client, tmp_path: Path, scope: str
+    stack, api_client, scope: str
 ) -> None:
     files = {"src/app.py": _wide_and_complex(1000)}
-    findings = _scan(tmp_path, files)
+    findings = limit_findings_in(files)
     assert len({f.rule for f in findings}) == 2
     await _grant(api_client, _request(scope, findings[0]))
 
-    body, excepted = await _gated(stack, _ScanGate(tmp_path, files))
+    body, excepted = await _gated(stack, _ScanGate(files))
 
     assert "sprawling" in body
     assert excepted == 1
@@ -318,16 +310,16 @@ async def test_one_rule_excepted_leaves_the_other_rule_reported(
 
 @pytest.mark.parametrize("scope", ["rule", "path"])
 async def test_path_scopes_survive_code_changes_inside_the_pattern_only(
-    stack, api_client, tmp_path: Path, scope: str
+    stack, api_client, scope: str
 ) -> None:
-    await _grant_first(api_client, tmp_path, scope)
+    await _grant_first(api_client, scope)
     later = {
         "src/app.py": _function("rewritten", 3000),
         "src/deep/new.py": _function("added_later", 4000),
         "lib/outside.py": _function("outsider", 5000),
     }
 
-    body, excepted = await _gated(stack, _ScanGate(tmp_path, later))
+    body, excepted = await _gated(stack, _ScanGate(later))
 
     assert "outsider" in body
     assert "rewritten" not in body
@@ -335,26 +327,26 @@ async def test_path_scopes_survive_code_changes_inside_the_pattern_only(
     assert excepted == 2
 
 
-async def test_a_path_exception_covers_every_rule(stack, api_client, tmp_path: Path) -> None:
-    await _grant_first(api_client, tmp_path, "path")
+async def test_a_path_exception_covers_every_rule(stack, api_client) -> None:
+    await _grant_first(api_client, "path")
     files = {"src/app.py": _wide_and_complex(6000), **_duplicated("item")}
     files = {name if name.startswith("src/") else f"src/{name}": code for name, code in files.items()}
 
-    assert await _report(stack, tmp_path, files) == ""
+    assert await _report(stack, files) == ""
 
 
 @pytest.mark.parametrize(("prefix", "stays_excepted"), [("item", True), ("other", False)])
 async def test_a_duplication_finding_follows_its_flagged_block(
-    stack, api_client, tmp_path: Path, prefix: str, stays_excepted: bool
+    stack, api_client, prefix: str, stays_excepted: bool
 ) -> None:
-    findings = _scan(tmp_path, _duplicated("item"))
+    findings = limit_findings_in(_duplicated("item"))
     assert findings
     for finding in findings:
         await _grant(api_client, _request("finding", finding))
 
     later = _duplicated(prefix, header="added_above\n")
 
-    assert (await _report(stack, tmp_path, later) == "") is stays_excepted
+    assert (await _report(stack, later) == "") is stays_excepted
 
 
 # ── reason, expiry, revocation ──────────────────────────────────────────────
@@ -366,10 +358,8 @@ async def test_a_duplication_finding_follows_its_flagged_block(
     ids=["missing", "empty", "blank", "null"],
 )
 @pytest.mark.parametrize("scope", SCOPES)
-async def test_a_grant_without_a_reason_is_refused(
-    api_client, tmp_path: Path, scope: str, reason: dict
-) -> None:
-    (finding,) = _scan(tmp_path, {"src/app.py": _function("tangled", 1000)})
+async def test_a_grant_without_a_reason_is_refused(api_client, scope: str, reason: dict) -> None:
+    (finding,) = limit_findings_in({"src/app.py": _function("tangled", 1000)})
     request = _request(scope, finding)
     del request["reason"]
 
@@ -382,9 +372,9 @@ async def test_a_grant_without_a_reason_is_refused(
 @pytest.mark.parametrize("pattern", ["src/{a,b", "src/[z-a]"], ids=["brace", "class"])
 @pytest.mark.parametrize("scope", ["rule", "path"])
 async def test_a_grant_with_an_invalid_path_pattern_is_refused(
-    api_client, tmp_path: Path, scope: str, pattern: str
+    api_client, scope: str, pattern: str
 ) -> None:
-    (finding,) = _scan(tmp_path, {"src/app.py": _function("tangled", 1000)})
+    (finding,) = limit_findings_in({"src/app.py": _function("tangled", 1000)})
     request = _request(scope, finding, path=pattern)
 
     response = await api_client.post(URL, params={"repo": ALPHA}, json=request)
@@ -404,69 +394,56 @@ def set_today(monkeypatch: pytest.MonkeyPatch):
     return _set
 
 
-@pytest.fixture
-def client_stack(stack, api_client):
-    return stack, api_client
-
-
-@pytest.mark.parametrize(
-    "case",
-    [(date(2030, 6, 14), False), (date(2030, 6, 16), True)],
-    ids=["day-before", "day-after"],
-)
+@pytest.mark.parametrize("today", [date(2030, 6, 14), date(2030, 6, 15), date(2030, 6, 16)])
 @pytest.mark.parametrize("scope", SCOPES)
 async def test_an_exception_ends_after_its_expiry_date(
-    client_stack, tmp_path: Path, set_today, scope: str, case: tuple[date, bool]
+    stack, api_client, set_today, scope: str, today: date
 ) -> None:
-    (stack, client), (today, reported) = client_stack, case
-    files = await _grant_first(client, tmp_path, scope, expires_on=EXPIRY.isoformat())
+    files = await _grant_first(api_client, scope, expires_on=EXPIRY.isoformat())
     set_today(today)
 
-    body, excepted = await _gated(stack, _ScanGate(tmp_path, files))
+    body, excepted = await _gated(stack, _ScanGate(files))
 
-    assert ("tangled" in body) is reported
-    assert excepted == (0 if reported else 1)
+    expired = today > EXPIRY
+    assert ("tangled" in body) is expired
+    assert excepted == (0 if expired else 1)
 
 
 @pytest.mark.parametrize("scope", SCOPES)
-async def test_revocation_reports_the_finding_again(
-    stack, api_client, tmp_path: Path, scope: str
-) -> None:
-    files = await _grant_first(api_client, tmp_path, scope)
-    assert await _report(stack, tmp_path, files) == ""
+async def test_revocation_reports_the_finding_again(stack, api_client, scope: str) -> None:
+    files = await _grant_first(api_client, scope)
+    assert await _report(stack, files) == ""
     (granted,) = await _listed(api_client)
 
     revoked = await api_client.delete(f"{URL}/{granted['id']}", params={"repo": ALPHA})
 
     assert revoked.is_success
     assert await _listed(api_client) == []
-    assert "tangled" in await _report(stack, tmp_path, files)
+    assert "tangled" in await _report(stack, files)
 
 
 # ── repositories, count, listing ────────────────────────────────────────────
 
 
 @pytest.mark.parametrize("scope", SCOPES)
-async def test_an_exception_stays_in_its_repository(
-    stack, api_client, tmp_path: Path, scope: str
-) -> None:
-    files = await _grant_first(api_client, tmp_path, scope)
+async def test_an_exception_stays_in_its_repository(stack, api_client, scope: str) -> None:
+    files = await _grant_first(api_client, scope)
 
-    assert "tangled" in await _report(stack, tmp_path, files, repo=BETA)
-    assert await _report(stack, tmp_path, files, repo=ALPHA) == ""
+    assert "tangled" in await _report(stack, files, repo=BETA)
+    assert await _report(stack, files, repo=ALPHA) == ""
 
 
 @pytest.mark.parametrize("granted", [0, 1, 2, 3])
 async def test_the_run_counts_exactly_the_excepted_findings(
-    stack, api_client, tmp_path: Path, granted: int
+    stack, api_client, granted: int
 ) -> None:
     files = {f"src/m{i}.py": _function(f"handler_{i}", 1000 * (i + 1)) for i in range(3)}
-    findings = _scan(tmp_path, files)
+    findings = limit_findings_in(files)
     assert len(findings) == 3
     for finding in findings[:granted]:
         await _grant(api_client, _request("finding", finding))
 
-    body, excepted = await _gated(stack, _ScanGate(tmp_path, files))
+    body, excepted = await _gated(stack, _ScanGate(files))
 
     assert excepted == granted
     assert (body == "") is (granted == 3)
@@ -475,10 +452,10 @@ async def test_the_run_counts_exactly_the_excepted_findings(
 @pytest.mark.parametrize("expires_on", [None, "2099-01-31"])
 @pytest.mark.parametrize("scope", SCOPES)
 async def test_the_listing_shows_scope_reason_and_dates(
-    api_client, tmp_path: Path, scope: str, expires_on: str | None
+    api_client, scope: str, expires_on: str | None
 ) -> None:
     await _grant_first(
-        api_client, tmp_path, scope, reason="Vendored code.", expires_on=expires_on
+        api_client, scope, reason="Vendored code.", expires_on=expires_on
     )
 
     (entry,) = await _listed(api_client)
@@ -535,10 +512,10 @@ _ESCALATED = {
 class _Escalated:
     """A run paused at the quality gate's escalation, ready to be answered."""
 
-    def __init__(self, stack, client, tmp_path: Path, checkpointer) -> None:
+    def __init__(self, stack, client, checkpointer) -> None:
         self.stack = stack
         self.client = client
-        self.gate = _ScanGate(tmp_path, _ESCALATED)
+        self.gate = _ScanGate(_ESCALATED)
         self.agent = FakeAgent(stack.settings, ask=False)
         self.orchestrator = FakeOrchestratorAgent(stack.settings)
         self.runner = _runner(
@@ -575,10 +552,10 @@ class _Escalated:
 
 
 @pytest.fixture
-async def escalated(stack, api_client, tmp_path: Path):
+async def escalated(stack, api_client):
     path = str(stack.settings.checkpoints_db)
     async with AsyncSqliteSaver.from_conn_string(path) as checkpointer:
-        paused = _Escalated(stack, api_client, tmp_path, checkpointer)
+        paused = _Escalated(stack, api_client, checkpointer)
         await paused.start()
         yield paused
 

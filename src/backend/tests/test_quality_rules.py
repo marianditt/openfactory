@@ -1,20 +1,28 @@
-"""OpenFactory's source rules: each one against a failing and a passing fixture.
+"""OpenFactory's source rules: what each one reports, and what it leaves alone.
 
-A fixture is stored with the suffix `.fixture`, so the repository's own scan does
-not read it, and is scanned as `fail.<ext>` or `pass.<ext>` in an empty directory.
-Every entry of a rule's sites is one variant the rule must report on its line; a
-site lists the texts that mark the lines a finding for it may stand on.
+The samples are in `quality_rules/<rule>/`: `fail.<ext>.fixture` contains every
+variant that the rule must report, `pass.<ext>.fixture` the accepted ways. The
+suffix `.fixture` keeps them out of the repository's own scan.
+
+To add a variant, add it to the `fail` file and its text to the table below. To add
+a rule, add both files and a line to the table. `rule_samples.py` does the rest.
 """
 
 import os
 import subprocess
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from analyzer_scans import findings_in, write_files
+from rule_samples import Sample, samples_of, scan_together, stored
 
 from openfactory.quality_scan import AnalyzerError, Finding, scan
 
-FIXTURES = Path(__file__).parent / "quality_rules"
+# A site is one variant that the rule must report: a text on the line where the
+# finding stands. With several texts, any of their lines is right.
+Site = list[str]
 
 PYTHON = {
     "sql-interpolation": [["f\"select"], [".format("], ["+ name"]],
@@ -89,23 +97,26 @@ TYPESCRIPT_ONLY = {
     "type-bypass": [[": any"], ["name!."], ["@ts-ignore", "ignored ="], ["as unknown as"]],
 }
 
-# (rule ID, fixture extension, extension it is scanned as, its sites)
-CASES = [
-    *((f"python-{name}", "py", "py", sites) for name, sites in PYTHON.items()),
+_JAVASCRIPT_FILES = (("js", "js"), ("js", "jsx"), ("ts", "ts"), ("ts", "tsx"))
+_TYPESCRIPT_FILES = (("ts", "ts"), ("ts", "tsx"))
+
+# (rule, name of its samples, extension they are scanned with, sites)
+RULES = [
+    *((f"python-{rule}", "py", "py", sites) for rule, sites in PYTHON.items()),
     *(
-        (f"js-{name}", stored, scanned, sites)
-        for name, sites in JAVASCRIPT.items()
-        for stored, scanned in (("js", "js"), ("js", "jsx"), ("ts", "ts"), ("ts", "tsx"))
+        (f"js-{rule}", name, extension, sites)
+        for rule, sites in JAVASCRIPT.items()
+        for name, extension in _JAVASCRIPT_FILES
     ),
     *(
-        (f"js-{name}", "ts", scanned, sites)
-        for name, sites in TYPESCRIPT_ONLY.items()
-        for scanned in ("ts", "tsx")
+        (f"js-{rule}", name, extension, sites)
+        for rule, sites in TYPESCRIPT_ONLY.items()
+        for name, extension in _TYPESCRIPT_FILES
     ),
 ]
 
 # Further forms of a rule, each in fixtures of its own, so that no other form in
-# the same file helps to find it: (rule ID, fixture name, scanned as, sites).
+# the same file helps to find it: (rule, name of its samples, sites).
 _SECRETS = [["SECRET_KEY ="], ["AWS_SECRET_ACCESS_KEY ="]]
 _FORMS = [
     ("js-command-injection", "default-import.js", [["cp.exec("], ["cp.execSync("]]),
@@ -117,87 +128,126 @@ _FORMS = [
     ),
     ("js-hardcoded-secret", "secret-names.js", _SECRETS),
 ]
-CASES += [
+RULES += [
     ("python-hardcoded-secret", "secret-names.py", "py", _SECRETS),
     ("js-type-bypass", "non-null.ts", "ts", [["first! +"], ["callback!()"], ["= last!"]]),
     *(
-        (rule, stored, scanned, sites)
-        for rule, stored, sites in _FORMS
-        for scanned in ("js", "ts")
+        (rule, name, extension, sites)
+        for rule, name, sites in _FORMS
+        for extension in ("js", "ts")
     ),
 ]
-IDS = [
-    "-".join([rule, scanned, *stored.split(".")[:-1]]) for rule, stored, scanned, _ in CASES
-]
 
 
-def _fixture(rule: str, verdict: str, ext: str) -> str:
-    return (FIXTURES / rule / f"{verdict}.{ext}.fixture").read_text(encoding="utf-8")
+def _id(rule: str, name: str, extension: str) -> str:
+    form = name.split(".")[:-1]
+    return "-".join([rule, extension, *form])
 
 
-def _write(root: Path, name: str, content: str) -> None:
-    path = root / name
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
+# ── the findings ────────────────────────────────────────────────────────────
 
 
-def _matches(root: Path, rule: str) -> list[Finding]:
-    return [finding for finding in scan(root) if finding.rule == rule]
+@pytest.fixture(scope="session")
+def findings_of(request: pytest.FixtureRequest) -> Callable[[Sample], list[Finding]]:
+    """What the scan reports about a sample, by all rules."""
+    return scan_together(samples_of(request.session.items)).__getitem__
 
 
-def _lines(content: str, markers: list[str]) -> set[int]:
-    return {
-        number
-        for number, line in enumerate(content.splitlines(), start=1)
-        if any(marker in line for marker in markers)
-    }
-
-
-@pytest.mark.parametrize(("rule", "stored", "scanned", "sites"), CASES, ids=IDS)
-def test_a_rule_reports_every_variant_of_its_failing_fixture(
-    tmp_path: Path, rule: str, stored: str, scanned: str, sites: list[list[str]]
-) -> None:
-    content = _fixture(rule, "fail", stored)
-    _write(tmp_path, f"fail.{scanned}", content)
-
-    findings = _matches(tmp_path, rule)
-
-    reported = {finding.line for finding in findings}
-    allowed = [_lines(content, markers) for markers in sites]
-    missed = [markers for markers, lines in zip(sites, allowed, strict=True) if not lines & reported]
-    assert missed == []
-    assert reported <= set().union(*allowed)
-    for finding in findings:
-        assert (finding.file, finding.analyzer) == (f"fail.{scanned}", "opengrep")
+def _assert_reported(sample: Sample, sites: list[Site], findings: list[Finding]) -> None:
+    """The rule reports every site, nothing else, and says what to do."""
+    own = [finding for finding in findings if finding.rule == sample.rule]
+    reported = {finding.line for finding in own}
+    missed = [site for site in sites if not sample.lines_with(*site) & reported]
+    assert missed == [], "variants that the rule does not report"
+    expected = sample.lines_with(*(text for site in sites for text in site))
+    assert reported <= expected, "the rule reports lines that are no offence"
+    for finding in own:
+        assert finding.analyzer == "opengrep"
         assert finding.message.strip()
         assert finding.fix.strip()
         assert finding.fingerprint
 
 
-@pytest.mark.parametrize(("rule", "stored", "scanned", "sites"), CASES, ids=IDS)
-def test_a_rule_accepts_its_passing_fixture(
-    tmp_path: Path,
-    rule: str,
-    stored: str,
-    scanned: str,
-    sites: list[list[str]],  # noqa: ARG001
-) -> None:
-    _write(tmp_path, f"pass.{scanned}", _fixture(rule, "pass", stored))
-
-    assert _matches(tmp_path, rule) == []
+# "No finding" alone would also be true for a file that was never read. So each
+# clean sample ends with an offence against another rule, which must be found.
+_LAST_LINES = {
+    "py": {"python-dynamic-code": "eval(last_line)", "python-debug-leftover": "breakpoint()"},
+    "js": {"js-dynamic-code": "eval(lastLine);", "js-debug-leftover": "debugger;"},
+}
 
 
-def test_type_bypass_leaves_javascript_files_alone(tmp_path: Path) -> None:
-    _write(tmp_path, "app.js", "// @ts-ignore\nexport const ignored = load();\n")
+def _clean(rule: str, extension: str, content: str) -> tuple[Sample, str]:
+    """A clean sample, and the other rule that its last line offends."""
+    offences = _LAST_LINES["py" if extension == "py" else "js"]
+    other, offence = next(item for item in offences.items() if item[0] != rule)
+    return Sample(rule, f"pass.{extension}", f"{content}\n{offence}\n"), other
 
-    assert _matches(tmp_path, "js-type-bypass") == []
+
+def _assert_accepted(sample: Sample, other_rule: str, findings: list[Finding]) -> None:
+    """The rule reports nothing, although the scan read the file to its end."""
+    last_line = len(sample.content.splitlines())
+    assert (other_rule, last_line) in {(f.rule, f.line) for f in findings}, "never scanned"
+    assert [f.line for f in findings if f.rule == sample.rule] == []
 
 
-@pytest.mark.parametrize(("rule", "ext"), [("python-type-bypass", "py"), ("js-type-bypass", "ts")])
-def test_type_bypass_ignores_a_mere_mention(tmp_path: Path, rule: str, ext: str) -> None:
-    _write(tmp_path, f"pass.{ext}", _fixture(rule, "pass", f"mentions.{ext}"))
+# ── every rule ──────────────────────────────────────────────────────────────
 
-    assert _matches(tmp_path, rule) == []
+
+@pytest.mark.parametrize(
+    ("sample", "sites"),
+    [
+        pytest.param(
+            Sample(rule, f"fail.{extension}", stored(rule, f"fail.{name}")),
+            sites,
+            id=_id(rule, name, extension),
+        )
+        for rule, name, extension, sites in RULES
+    ],
+)
+def test_a_rule_reports_every_variant(sample: Sample, sites: list[Site], findings_of) -> None:
+    _assert_reported(sample, sites, findings_of(sample))
+
+
+_ACCEPTED = [
+    *(
+        pytest.param(
+            *_clean(rule, extension, stored(rule, f"pass.{name}")), id=_id(rule, name, extension)
+        )
+        for rule, name, extension, _ in RULES
+    ),
+    pytest.param(
+        *_clean("python-type-bypass", "py", stored("python-type-bypass", "pass.mentions.py")),
+        id="python-type-bypass-mere-mention",
+    ),
+    pytest.param(
+        *_clean("js-type-bypass", "ts", stored("js-type-bypass", "pass.mentions.ts")),
+        id="js-type-bypass-mere-mention",
+    ),
+    pytest.param(
+        *_clean("js-type-bypass", "js", "// @ts-ignore\nexport const ignored = load();\n"),
+        id="js-type-bypass-in-javascript",
+    ),
+]
+
+
+@pytest.mark.parametrize(("sample", "other_rule"), _ACCEPTED)
+def test_a_rule_accepts_clean_code(sample: Sample, other_rule: str, findings_of) -> None:
+    _assert_accepted(sample, other_rule, findings_of(sample))
+
+
+_VIEW = """export function View({ name }) {
+  return <div dangerouslySetInnerHTML={{ __html: name }} />;
+}
+"""
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [Sample("js-xss", "view.jsx", _VIEW), Sample("js-xss", "view.tsx", _VIEW)],
+    ids=["jsx", "tsx"],
+)
+def test_xss_is_found_in_a_jsx_attribute(sample: Sample, findings_of) -> None:
+    _assert_reported(sample, [["dangerouslySetInnerHTML"]], findings_of(sample))
 
 
 # ── every kind of control block is one level of nesting ─────────────────────
@@ -224,16 +274,14 @@ _NESTING = {
     "js": ("js-nesting", _SCRIPT_BLOCKS, ["function walk(state) {"], "state.use();", ["}"]),
     "ts": ("js-nesting", _SCRIPT_BLOCKS, ["function walk(state: State) {"], "state.use();", ["}"]),
 }
-_KINDS = [(ext, kind) for ext, (_, blocks, *_rest) in _NESTING.items() for kind in blocks]
-
 
 def _indented(lines: list[str]) -> list[str]:
     return [f"    {line}" for line in lines]
 
 
-def _nested(ext: str, kind: str, depth: int) -> str:
+def _nested(extension: str, kind: str, depth: int) -> str:
     """A function with `depth` blocks of one kind inside each other."""
-    _, blocks, head, body, tail = _NESTING[ext]
+    _, blocks, head, body, tail = _NESTING[extension]
     opening, closing = blocks[kind]
     lines = [body]
     for _ in range(depth):
@@ -241,121 +289,142 @@ def _nested(ext: str, kind: str, depth: int) -> str:
     return "\n".join([*head, *_indented(lines), *tail, ""])
 
 
-@pytest.mark.parametrize(("ext", "kind"), _KINDS)
-def test_four_nested_blocks_of_a_kind_are_reported(tmp_path: Path, ext: str, kind: str) -> None:
-    rule, blocks, *_ = _NESTING[ext]
-    content = _nested(ext, kind, 4)
-    _write(tmp_path, f"walk.{ext}", content)
-
-    reported = {finding.line for finding in _matches(tmp_path, rule)}
-
-    assert reported
-    assert reported <= _lines(content, blocks[kind][0][:1])
+# (rule, extension, kind of block, the line that opens it)
+_BLOCKS = [
+    (rule, extension, kind, opening[0])
+    for extension, (rule, blocks, *_) in _NESTING.items()
+    for kind, (opening, _) in blocks.items()
+]
 
 
-@pytest.mark.parametrize(("ext", "kind"), _KINDS)
-def test_three_nested_blocks_of_a_kind_pass(tmp_path: Path, ext: str, kind: str) -> None:
-    _write(tmp_path, f"walk.{ext}", _nested(ext, kind, 3))
+@pytest.mark.parametrize(
+    ("sample", "opening"),
+    [
+        pytest.param(
+            Sample(rule, f"walk.{extension}", _nested(extension, kind, 4)),
+            opening,
+            id=f"{extension}-{kind}",
+        )
+        for rule, extension, kind, opening in _BLOCKS
+    ],
+)
+def test_four_nested_blocks_of_a_kind_are_reported(
+    sample: Sample, opening: str, findings_of
+) -> None:
+    _assert_reported(sample, [[opening]], findings_of(sample))
 
-    assert _matches(tmp_path, _NESTING[ext][0]) == []
 
-
-@pytest.mark.parametrize("ext", ["jsx", "tsx"])
-def test_xss_is_found_in_a_jsx_attribute(tmp_path: Path, ext: str) -> None:
-    view = (
-        "export function View({ name }) {\n"
-        "  return <div dangerouslySetInnerHTML={{ __html: name }} />;\n"
-        "}\n"
-    )
-    _write(tmp_path, f"view.{ext}", view)
-
-    assert [finding.line for finding in _matches(tmp_path, "js-xss")] == [2]
+@pytest.mark.parametrize(
+    ("sample", "other_rule"),
+    [
+        pytest.param(
+            *_clean(rule, extension, _nested(extension, kind, 3)), id=f"{extension}-{kind}"
+        )
+        for rule, extension, kind, _ in _BLOCKS
+    ],
+)
+def test_three_nested_blocks_of_a_kind_pass(
+    sample: Sample, other_rule: str, findings_of
+) -> None:
+    _assert_accepted(sample, other_rule, findings_of(sample))
 
 
 # ── nothing in the project hides a finding ──────────────────────────────────
 
-_DYNAMIC = [
-    ("python-dynamic-code", "py", "  # nosemgrep"),
-    ("js-dynamic-code", "js", " // nosemgrep"),
-]
+_EVAL = {"fail.py": stored("python-dynamic-code", "fail.py")}
 
 
-@pytest.mark.parametrize("named", [False, True], ids=["bare", "with-rule"])
-@pytest.mark.parametrize(("rule", "ext", "marker"), _DYNAMIC, ids=["py", "js"])
-def test_a_nosemgrep_marker_has_no_effect(
-    tmp_path: Path, rule: str, ext: str, marker: str, named: bool
-) -> None:
-    suffix = f"{marker}: {rule}" if named else marker
-    content = _fixture(rule, "fail", ext)
-    _write(tmp_path, f"plain/fail.{ext}", content)
-    marked = "".join(f"{line}{suffix}\n" for line in content.splitlines())
-    _write(tmp_path, f"marked/fail.{ext}", marked)
+def _files_with_eval(files: dict[str, str]) -> set[str]:
+    return {f.file for f in findings_in(files) if f.rule == "python-dynamic-code"}
 
-    plain = [finding.line for finding in _matches(tmp_path / "plain", rule)]
 
-    assert plain
-    assert [finding.line for finding in _matches(tmp_path / "marked", rule)] == plain
+def _with_marker(sample: Sample, marker: str) -> Sample:
+    """The sample with a comment on each line that switches Semgrep off."""
+    marked = "".join(f"{line}  {marker}\n" for line in sample.content.splitlines())
+    return replace(sample, content=marked)
+
+
+_PYTHON_EVAL = Sample("python-dynamic-code", "fail.py", _EVAL["fail.py"])
+_SCRIPT_EVAL = Sample("js-dynamic-code", "fail.js", stored("js-dynamic-code", "fail.js"))
+
+
+@pytest.mark.parametrize(
+    ("plain", "marked"),
+    [
+        (_PYTHON_EVAL, _with_marker(_PYTHON_EVAL, "# nosemgrep")),
+        (_PYTHON_EVAL, _with_marker(_PYTHON_EVAL, "# nosemgrep: python-dynamic-code")),
+        (_SCRIPT_EVAL, _with_marker(_SCRIPT_EVAL, "// nosemgrep")),
+        (_SCRIPT_EVAL, _with_marker(_SCRIPT_EVAL, "// nosemgrep: js-dynamic-code")),
+    ],
+    ids=["py-bare", "py-with-rule", "js-bare", "js-with-rule"],
+)
+def test_a_nosemgrep_marker_has_no_effect(plain: Sample, marked: Sample, findings_of) -> None:
+    expected = [f.line for f in findings_of(plain) if f.rule == plain.rule]
+
+    assert expected
+    assert [f.line for f in findings_of(marked) if f.rule == marked.rule] == expected
 
 
 @pytest.mark.parametrize("ignore_file", [".semgrepignore", ".opengrepignore", ".gitignore"])
 @pytest.mark.parametrize("listed", ["fail.py", "*"], ids=["by-name", "everything"])
 def test_an_ignore_file_has_no_effect(tmp_path: Path, ignore_file: str, listed: str) -> None:
-    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
-    _write(tmp_path, "fail.py", _fixture("python-dynamic-code", "fail", "py"))
-    _write(tmp_path, ignore_file, f"{listed}\n")
+    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True, timeout=30)
+    write_files(tmp_path, {**_EVAL, ignore_file: f"{listed}\n"})
 
-    assert {finding.file for finding in _matches(tmp_path, "python-dynamic-code")} == {"fail.py"}
+    assert "python-dynamic-code" in {finding.rule for finding in scan(tmp_path)}
 
 
-@pytest.mark.parametrize("folder", ["tests", "test", "vendor"])
-def test_no_project_folder_is_skipped_by_default(tmp_path: Path, folder: str) -> None:
-    _write(tmp_path, f"{folder}/fail.py", _fixture("python-dynamic-code", "fail", "py"))
+def test_no_project_folder_is_skipped_by_default() -> None:
+    files = {f"{folder}/fail.py": _EVAL["fail.py"] for folder in ("tests", "test", "vendor")}
 
-    found = {finding.file for finding in _matches(tmp_path, "python-dynamic-code")}
-
-    assert found == {f"{folder}/fail.py"}
+    assert _files_with_eval(files) == set(files)
 
 
 # ── the scan itself ─────────────────────────────────────────────────────────
 
 
 def test_the_scan_needs_no_network(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    unreachable = "http://127.0.0.1:9"
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
-        monkeypatch.setenv(name, "http://127.0.0.1:9")
-        monkeypatch.setenv(name.lower(), "http://127.0.0.1:9")
+        monkeypatch.setenv(name, unreachable)
+        monkeypatch.setenv(name.lower(), unreachable)
     monkeypatch.delenv("NO_PROXY", raising=False)
     monkeypatch.delenv("no_proxy", raising=False)
-    _write(tmp_path, "fail.py", _fixture("python-dynamic-code", "fail", "py"))
 
-    assert _matches(tmp_path, "python-dynamic-code")
+    findings = scan(write_files(tmp_path, _EVAL))
+
+    assert "python-dynamic-code" in {finding.rule for finding in findings}
 
 
-def test_limit_and_rule_findings_are_sorted_together(tmp_path: Path) -> None:
-    evaluated = _fixture("python-dynamic-code", "fail", "py")
+def test_limit_and_rule_findings_are_sorted_together() -> None:
     wide = "def wide(a, b, c, d, e, f):\n    return a\n"
-    _write(tmp_path, "b.py", evaluated)
-    _write(tmp_path, "a.py", f"{evaluated}\n\n{wide}")
 
-    places = [(finding.file, finding.line, finding.rule) for finding in scan(tmp_path)]
+    findings = findings_in({"b.py": _EVAL["fail.py"], "a.py": f"{_EVAL['fail.py']}\n\n{wide}"})
 
+    places = [(finding.file, finding.line, finding.rule) for finding in findings]
     assert places == sorted(places)
     assert {"a.py", "b.py"} == {file for file, _, _ in places}
-    assert "python-dynamic-code" in {rule for _, _, rule in places}
+    assert {"parameters", "python-dynamic-code"} <= {rule for _, _, rule in places}
+
+
+_HALF_READ = '{"results": [], "errors": [{"level": "warn", "message": "app.py: syntax error"}]}'
 
 
 @pytest.mark.parametrize(
     "script",
-    ["#!/bin/sh\nexit 2\n", "#!/bin/sh\necho 'this is not a result {'\n"],
-    ids=["fails", "garbage"],
+    [
+        "#!/bin/sh\nexit 2\n",
+        "#!/bin/sh\necho 'this is not a result {'\n",
+        f"#!/bin/sh\necho '{_HALF_READ}'\n",
+    ],
+    ids=["fails", "garbage", "file-read-in-part"],
 )
 def test_a_broken_opengrep_is_never_a_clean_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str
 ) -> None:
-    broken = tmp_path / "bin" / "opengrep"
-    _write(tmp_path, "bin/opengrep", script)
-    broken.chmod(0o755)
-    _write(tmp_path, "project/app.py", "VALUE = 1\n")
-    monkeypatch.setenv("PATH", f"{broken.parent}{os.pathsep}{os.environ['PATH']}")
+    write_files(tmp_path, {"bin/opengrep": script, "project/app.py": "VALUE = 1\n"})
+    (tmp_path / "bin" / "opengrep").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
 
     with pytest.raises(AnalyzerError):
         scan(tmp_path / "project")

@@ -32,32 +32,39 @@ register_fakes()
 # Recorded times far enough apart that no test's steps can close the gap.
 AHEAD = 2000.0
 BEHIND = 1000.0
-# Only for "equal": a float this large absorbs any step duration (its spacing
-# is 128), so two runs stay exactly equal however long a step really takes.
-FAR = 1e18
 
 # The agent rounds of one implement run that nobody interrupts.
 SOLO_ROUNDS = ["orchestrator", "tester", "orchestrator", "implementer", "orchestrator"]
 
 
+_UPDATES = {
+    "computing_seconds": "UPDATE runs SET computing_seconds = ? WHERE id = ?",
+    "created_at": "UPDATE runs SET created_at = ? WHERE id = ?",
+    "repo": "UPDATE runs SET repo = ? WHERE id = ?",
+    "scheduling_time": "UPDATE runs SET scheduling_time = ? WHERE id = ?",
+    "status": "UPDATE runs SET status = ? WHERE id = ?",
+}
+
+
 async def set_fields(db_path: Path, run_id: str, **fields: object) -> None:
     """Write run columns directly, to arrange a scheduling situation."""
-    columns = ", ".join(f"{name} = ?" for name in fields)
     async with connect(db_path) as conn:
-        await conn.execute(f"UPDATE runs SET {columns} WHERE id = ?", (*fields.values(), run_id))
+        for name, value in fields.items():
+            await conn.execute(_UPDATES[name], (value, run_id))
         await conn.commit()
 
 
 async def eventually(predicate: Callable, what: str = "condition") -> None:
+    """Wait until the predicate holds; fail with `what` when it never does."""
     try:
-        async with asyncio.timeout(30):
-            # The store has no change notification to wait on, so poll it.
-            while True:
-                if await predicate():
-                    return
-                await asyncio.sleep(0.01)
+        await asyncio.wait_for(_polled(predicate), timeout=30)
     except TimeoutError:
         raise AssertionError(what) from None
+
+
+async def _polled(predicate: Callable) -> None:
+    while not await predicate():  # noqa: ASYNC110 - the store has no notification to wait for
+        await asyncio.sleep(0.01)
 
 
 class Hold:
@@ -72,6 +79,25 @@ class Hold:
 
     def release(self) -> None:
         self.released.set()
+
+
+class Clock:
+    """Computing time under a test's control: it stands still until `advance`."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+    async def spend(self, seconds: float, held: Hold) -> None:
+        """Let the held round take this long."""
+        await held.reached()
+        self.advance(seconds)
+        held.release()
 
 
 class Stage:
@@ -174,17 +200,15 @@ def publish_through(settings: Settings, stage: Stage) -> None:
 
 
 class Gate:
-    """A check gate that fails chosen runs and can take real time."""
+    """A check gate that fails chosen runs."""
 
     def __init__(self, stage: Stage) -> None:
         self.stage = stage
         self.failures: dict[str, int] = {}
-        self.seconds = 0.0
 
     async def run(self, workspace, checks, **options) -> GateOutcome:  # noqa: ARG002
         run_id = options["run_id"]
         await self.stage.enter("gate", run_id)
-        await asyncio.sleep(self.seconds)
         passed = self.failures.get(run_id, 0) == 0
         if not passed:
             self.failures[run_id] -= 1
@@ -203,6 +227,8 @@ class Factory:
         self.gate = Gate(stage)
         self.worker: Worker | None = None
         self.started = False
+        # The runs whose turn is not over yet, its last records included.
+        self.executing: set[str] = set()
 
     def build(self, checkpointer, *, ask: bool) -> None:
         settings, stage = self.settings, self.stage
@@ -225,6 +251,16 @@ class Factory:
             **({"gate": self.gate} if GATE_CHECKS else {}),
         )
         self.runner = runner
+        execute = runner.execute
+
+        async def execute_noted(run) -> None:
+            self.executing.add(run.id)
+            try:
+                await execute(run)
+            finally:
+                self.executing.remove(run.id)
+
+        runner.execute = execute_noted
         readiness = RuntimeReadiness(settings, self.store, probe=always_ready(), settle_seconds=0)
         recorder = EventRecorder(self.store, EventBus())
         self.worker = Worker(self.store, recorder, runner, readiness)
@@ -267,14 +303,14 @@ class Factory:
         return await self.store.get_run(run_id)
 
     async def reaches(self, status: RunStatus, *run_ids: str) -> None:
+        """Wait until each run has the status and its turn is over."""
         for run_id in run_ids:
 
             async def arrived(run_id: str = run_id) -> bool:
-                return (await self.run_of(run_id)).status is status
+                arrived = (await self.run_of(run_id)).status is status
+                return arrived and run_id not in self.executing
 
             await eventually(arrived, f"{run_id} did not become {status}")
-        # Let the worker finish recording the turn that set the status.
-        await asyncio.sleep(0.1)
 
     async def event_types(self, run_id: str) -> list[str]:
         return [event.type for event in await self.store.list_events(run_id)]

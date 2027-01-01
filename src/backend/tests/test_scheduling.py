@@ -1,14 +1,11 @@
 """Runs take turns at graph step boundaries, least computing time first."""
 
-import asyncio
-import time
-
 import pytest
 from scheduling_support import (
     AHEAD,
     BEHIND,
-    FAR,
     SOLO_ROUNDS,
+    Clock,
     Stage,
     factory,
     held_with_rival,
@@ -76,9 +73,12 @@ async def test_a_plan_run_yields_and_continues(settings: Settings) -> None:
         assert backend.phases(plan.id).count("prepare") == 1
 
 
-async def test_an_equal_scheduling_time_does_not_yield(settings: Settings) -> None:
+async def test_an_equal_scheduling_time_does_not_yield(
+    settings: Settings,
+    clock: Clock,  # noqa: ARG001 - its standstill keeps both times equal
+) -> None:
     async with factory(settings) as backend:
-        first, rival, held = await held_with_rival(backend, own_time=FAR, rival_time=FAR)
+        first, rival, held = await held_with_rival(backend, own_time=AHEAD, rival_time=AHEAD)
         held.release()
         await backend.reaches(RunStatus.SUCCEEDED, first.id, rival.id)
 
@@ -108,84 +108,81 @@ async def test_each_yield_and_continuation_is_a_status_event(settings: Settings)
         assert "run.yielded" not in await backend.turns(rival.id)
 
 
-async def test_computing_time_counts_agent_rounds_and_checks(settings: Settings) -> None:
+async def test_computing_time_counts_agent_rounds_and_checks(
+    settings: Settings, clock: Clock
+) -> None:
     with_checks(settings, attempts=3)
     async with factory(settings) as backend:
-        backend.gate.seconds = 1.0
         run = await backend.submit()
-        held = backend.stage.hold("implementer", run.id)
+        coding = backend.stage.hold("implementer", run.id)
+        checking = backend.stage.hold("gate", run.id)
         await backend.start()
-        await held.reached()
-        await asyncio.sleep(1.0)
-        held.release()
+
+        await clock.spend(30, coding)
+        await clock.spend(12, checking)
         await backend.reaches(RunStatus.SUCCEEDED, run.id)
 
         finished = await backend.run_of(run.id)
-        assert finished.computing_seconds >= 1.9
-        assert finished.scheduling_time >= 1.9
+        assert finished.computing_seconds == 42
+        assert finished.scheduling_time == 42
 
 
-async def test_queued_and_waiting_time_is_not_computing_time(settings: Settings) -> None:
+async def test_queued_and_waiting_time_is_not_computing_time(
+    settings: Settings, clock: Clock
+) -> None:
     async with factory(settings, ask=True) as backend:
         run = await backend.submit()
-        await asyncio.sleep(1.0)  # queued
-        started = time.monotonic()
+        clock.advance(1000)  # queued
+        planning = backend.stage.hold("orchestrator", run.id)
         await backend.start()
+        await clock.spend(30, planning)
         await backend.reaches(RunStatus.NEEDS_INPUT, run.id)
-        executing = time.monotonic() - started
-        paused = (await backend.run_of(run.id)).computing_seconds
+        assert (await backend.run_of(run.id)).computing_seconds == 30
 
-        await asyncio.sleep(1.0)  # waiting for the human
-        assert (await backend.run_of(run.id)).computing_seconds == paused
-        resumed = time.monotonic()
+        clock.advance(1000)  # waiting for the human
+        coding = backend.stage.hold("implementer", run.id)
         await backend.answer(run.id, "Yes, add a test")
+        await clock.spend(12, coding)
         await backend.reaches(RunStatus.SUCCEEDED, run.id)
-        executing += time.monotonic() - resumed
 
-        total = (await backend.run_of(run.id)).computing_seconds
-        assert 0 < paused < total <= executing
+        assert (await backend.run_of(run.id)).computing_seconds == 42
 
 
-async def test_computing_time_survives_a_restart(settings: Settings) -> None:
+async def test_computing_time_survives_a_restart(settings: Settings, clock: Clock) -> None:
     async with factory(settings, ask=True) as backend:
         run = await backend.submit()
+        planning = backend.stage.hold("orchestrator", run.id)
         await backend.start()
+        await clock.spend(30, planning)
         await backend.reaches(RunStatus.NEEDS_INPUT, run.id)
-        before = (await backend.run_of(run.id)).computing_seconds
-    assert before > 0
 
     async with factory(settings, ask=True) as restarted:
-        assert (await restarted.run_of(run.id)).computing_seconds == before
-        held = restarted.stage.hold("implementer", run.id)
+        assert (await restarted.run_of(run.id)).computing_seconds == 30
+        coding = restarted.stage.hold("implementer", run.id)
         await restarted.answer(run.id, "Yes, add a test")
         await restarted.start()
-        await held.reached()
-        await asyncio.sleep(0.3)
-        held.release()
+        await clock.spend(12, coding)
         await restarted.reaches(RunStatus.SUCCEEDED, run.id)
 
-        assert (await restarted.run_of(run.id)).computing_seconds >= before + 0.3
+        assert (await restarted.run_of(run.id)).computing_seconds == 42
 
 
-async def test_a_late_joiner_counts_the_step_in_progress(settings: Settings) -> None:
+async def test_a_late_joiner_counts_the_step_in_progress(
+    settings: Settings, clock: Clock
+) -> None:
     async with factory(settings) as backend:
         first = await backend.submit()
         held = backend.stage.hold("orchestrator", first.id)
         await backend.start()
         await held.reached()
-        await asyncio.sleep(0.5)  # the step in progress costs at least this much
+        clock.advance(30)
 
         late = await backend.submit("late")
-        assert (await backend.run_of(late.id)).computing_seconds == 0.0
-        late_held = backend.stage.hold("orchestrator", late.id)
-        held.release()
-        await late_held.reached()
 
-        # Read once the late run has its turn, wherever the raise was applied.
-        # The bound leaves room for clock granularity.
+        # It starts level with the other run instead of getting 30 seconds ahead.
         joined = await backend.run_of(late.id)
-        # Its own execution since then is taken out: what is left is the raise.
-        assert joined.scheduling_time - joined.computing_seconds >= 0.4
+        assert joined.computing_seconds == 0
+        assert joined.scheduling_time == 30
 
 
 async def test_yielding_keeps_completed_steps_and_conversations(settings: Settings) -> None:
