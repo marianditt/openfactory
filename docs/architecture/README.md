@@ -60,3 +60,4 @@ Only the builder can change the product's files.
 
 - [ADR 1: TypeScript without runtime dependencies](decisions/0001-typescript-without-dependencies.md)
 - [ADR 2: The recorded steps are the state](decisions/0002-steps-are-the-state.md)
+- [ADR 3: Every merge is a release, and its commits give the version](decisions/0003-release-every-merge.md)

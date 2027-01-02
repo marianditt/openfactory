@@ -1,5 +1,6 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
+import { isConventional } from './commit.ts';
 import type { Result } from './store.ts';
 
 export type Role = 'plan' | 'build' | 'review';
@@ -17,7 +18,9 @@ export function readAnswer(role: Role, json: string): Result {
 
   if (outcome === PASSES[role]) {
     if (role !== 'plan') return { status: 'passed', text };
-    if (typeof title !== 'string' || !title.trim()) throw new Error('The plan has no title.');
+    if (typeof title !== 'string' || !isConventional(title.trim())) {
+      throw new Error('The title of the plan is not a Conventional Commit.');
+    }
     return { status: 'passed', text, title: title.trim().split('\n')[0]?.slice(0, 72) ?? '' };
   }
   if (role === 'review' && outcome === 'rejected') return { status: 'rejected', text };

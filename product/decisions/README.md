@@ -10,3 +10,4 @@
 | 2027-01-02 | Build the thorough process first, fast tracks later | Quality comes before speed |
 | 2027-01-02 | Design for phones first | The factory is mostly used on the go |
 | 2027-01-02 | Issues are files in the repository | Static tools can check their links |
+| 2027-01-02 | Every merge is a release, counted from 0.0.0 ([versioning](../../docs/architecture/decisions/0003-release-every-merge.md)) | Only checked versions reach the Product Owner |

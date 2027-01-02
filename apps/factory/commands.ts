@@ -51,11 +51,17 @@ export async function down(machine: Machine): Promise<void> {
 export async function upgrade(machine: Machine): Promise<void> {
   requireInstalled(machine);
   const git = (...args: string[]) => machine.run('git', '-C', machine.app, ...args);
+  // Asks GitHub, because tags on this machine may be outdated.
+  const order = '--sort=-version:refname';
+  const releases = await git('ls-remote', '--tags', '--refs', order, 'origin', 'v*');
+  const version = /refs\/tags\/v(\S+)/.exec(releases)?.[1];
+  if (!version) throw new Error('There is no release yet.');
+  await git('fetch', '--quiet', '--no-tags', 'origin', `refs/tags/v${version}`);
+  const newest = await git('rev-parse', 'FETCH_HEAD^{commit}');
   const current = await git('rev-parse', 'HEAD');
-  await git('fetch', '--quiet', 'origin', 'main');
-  const newest = await git('rev-parse', 'FETCH_HEAD');
-  if (current === newest) {
-    machine.say('OpenFactory is up to date.');
+  // Nothing is left to add if this copy already contains the release.
+  if ((await git('merge-base', newest, current)) === newest) {
+    machine.say(`OpenFactory is up to date. The newest version is ${version}.`);
     return;
   }
   const changes = await git('log', '--format=- %s', `${current}..${newest}`);
@@ -68,7 +74,7 @@ export async function upgrade(machine: Machine): Promise<void> {
     await up(machine);
     throw new Error('The upgrade was undone. The previous version is running.', { cause: error });
   }
-  machine.say(`What is new:\n${changes}`);
+  machine.say(`This is version ${version}. What is new:\n${changes}`);
 }
 
 export async function uninstall(machine: Machine): Promise<void> {

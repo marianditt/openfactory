@@ -12,7 +12,7 @@ GitHub.
 |---|---|
 | `openfactory up` | Starts the factory, now and after every restart of the machine, and shows its address |
 | `openfactory down` | Stops it. Unfinished runs continue after the next start |
-| `openfactory upgrade` | Switches to the newest version, or back if that does not work |
+| `openfactory upgrade` | Switches to the newest [release](https://github.com/marianditt/openfactory/releases), or back if that does not work |
 | `openfactory uninstall` | Removes the factory completely, **with your runs and sign-ins**. Pull requests stay on GitHub |
 | `openfactory login claude` | Signs in to Claude. `login opencode` is for paid OpenCode models |
 

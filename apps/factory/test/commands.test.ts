@@ -22,6 +22,7 @@ async function installation(name: string) {
     await writeFile(join(origin, 'version'), version);
     await git('add', '.');
     await git('commit', '--quiet', '-m', `Version ${version}`);
+    await git('tag', `v${version}`);
   };
   await mkdir(origin, { recursive: true });
   await mkdir(join(origin, 'sandbox'));
@@ -57,7 +58,7 @@ async function installation(name: string) {
     removeContainers: async () => void events.push('remove containers'),
     say: (text) => void said.push(text),
   };
-  return { machine, release, version, broken, events, said };
+  return { machine, release, version, broken, events, said, git };
 }
 
 test('AC-40 up starts the factory and says where it is', async () => {
@@ -80,15 +81,34 @@ test('AC-41 down stops the factory and its agents', async () => {
   assert.deepEqual(events, ['stop', 'remove containers']);
 });
 
-test('AC-42 upgrade switches to the newest version and says what is new', async () => {
-  const { machine, release, version, events, said } = await installation('upgrade');
+test('AC-42 upgrade switches to the newest release and says what is new', async () => {
+  const { machine, release, version, events, said, git } = await installation('upgrade');
   await upgrade(machine);
   assert.match(said.at(-1) ?? '', /up to date/);
   assert.deepEqual(events, []);
-  await release('2');
+  await release('9');
+  await release('10');
+  await git('commit', '--quiet', '--allow-empty', '-m', 'Not released yet');
+  // A tag of the previous factory with the same name must not matter.
+  await run('git', '-C', machine.app, 'tag', 'v10', 'HEAD');
   await upgrade(machine);
-  assert.equal(await version(), '2');
-  assert.match(said.at(-1) ?? '', /Version 2/);
+  assert.equal(await version(), '10');
+  assert.equal(said.at(-1), 'This is version 10. What is new:\n- Version 10\n- Version 9');
+});
+
+test('upgrade never goes back to an older release', async () => {
+  const { machine, events, said, git } = await installation('ahead');
+  await git('commit', '--quiet', '--allow-empty', '-m', 'Not released yet');
+  await run('git', '-C', machine.app, 'pull', '--quiet');
+  await upgrade(machine);
+  assert.match(said.at(-1) ?? '', /up to date/);
+  assert.deepEqual(events, []);
+});
+
+test('upgrade says when there is no release', async () => {
+  const { machine, git } = await installation('unreleased');
+  await git('tag', '--delete', 'v1');
+  await assert.rejects(upgrade(machine), /no release/);
 });
 
 test('AC-43 an upgrade that does not work is undone', async () => {
