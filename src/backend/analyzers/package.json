@@ -1,7 +1,0 @@
-{
-  "name": "openfactory-quality-analyzers",
-  "private": true,
-  "dependencies": {
-    "jscpd": "4.0.5"
-  }
-}

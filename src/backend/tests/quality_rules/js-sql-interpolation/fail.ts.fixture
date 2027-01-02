@@ -1,4 +1,0 @@
-export function find(db: Database, id: string): void {
-  db.query(`select * from orders where id = ${id}`);
-  db.execute("select * from carts where id = " + id);
-}

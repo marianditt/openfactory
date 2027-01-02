@@ -1,8 +1,0 @@
-export function store(write: () => void): boolean {
-  try {
-    write();
-    return true;
-  } catch {
-    return false;
-  }
-}

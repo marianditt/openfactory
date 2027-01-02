@@ -1,6 +1,0 @@
-import { exec, execSync } from "child_process";
-
-export function run(command, folder) {
-  exec(command);
-  execSync(`ls ${folder}`);
-}

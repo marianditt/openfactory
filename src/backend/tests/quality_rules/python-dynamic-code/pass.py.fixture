@@ -1,6 +1,0 @@
-import ast
-
-
-def run(model, text):
-    model.eval()
-    return ast.literal_eval(text)

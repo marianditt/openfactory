@@ -1,6 +1,0 @@
-import { exec, execSync } from "node:child_process";
-
-export function run(command: string, folder: string): void {
-  exec(command);
-  execSync("du " + folder);
-}

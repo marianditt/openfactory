@@ -1,7 +1,0 @@
-export const names: readonly string[] = ["one"];
-
-export const count = (): number => {
-  let seen: number = names.length;
-  seen += 1;
-  return seen;
-};

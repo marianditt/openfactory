@@ -1,3 +1,0 @@
-export const password = process.env.PASSWORD;
-export const API_KEY = process.env.API_KEY;
-export const greeting = "welcome to the shop";

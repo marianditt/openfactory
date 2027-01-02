@@ -1,6 +1,0 @@
-def walk(rows, use):
-    if rows:
-        for row in rows:
-            while row.open:
-                if row.ready:
-                    use(row)

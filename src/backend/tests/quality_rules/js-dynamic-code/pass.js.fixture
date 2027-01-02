@@ -1,5 +1,0 @@
-export function run(text, tick) {
-  setTimeout(() => tick(), 10);
-  setInterval(tick, 10);
-  return JSON.parse(text);
-}

@@ -1,6 +1,0 @@
-import fs from "fs";
-
-export function head(path, buffer) {
-  const handle = fs.openSync(path, "r");
-  fs.readSync(handle, buffer);
-}

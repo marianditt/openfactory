@@ -1,7 +1,0 @@
-import crypto from "crypto";
-
-export function credentials() {
-  const token = crypto.randomBytes(32).toString("hex");
-  const jitter = Math.random() * 10;
-  return [token, jitter];
-}

@@ -1,7 +1,0 @@
-def first_line(path):
-    handle = open(path)
-    return handle.readline()
-
-
-def everything(path):
-    return open(path).read()

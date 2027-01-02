@@ -1,7 +1,0 @@
-const serialize = require("node-serialize");
-const yaml = require("js-yaml");
-
-export function decode(first, second) {
-  serialize.unserialize(first);
-  yaml.load(second, { schema: yaml.DEFAULT_FULL_SCHEMA });
-}

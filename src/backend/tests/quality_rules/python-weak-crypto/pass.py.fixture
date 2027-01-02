@@ -1,7 +1,0 @@
-import hashlib
-
-from Crypto.Cipher import AES
-
-
-def digest(data, key):
-    return hashlib.sha256(data), AES.new(key, AES.MODE_GCM)

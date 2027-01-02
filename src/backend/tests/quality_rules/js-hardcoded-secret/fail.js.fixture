@@ -1,8 +1,0 @@
-export const password = "s3cr3t-Pa55w0rd-91";
-export const API_KEY = "q8Zr2LmN5vXc7BdT1yHj4KfW";
-export const clientSecret = "mZ3pQ9sV6tYbN2cRfG8hJkL4";
-export const authToken = "tk_9fA7bC2dE5gH8iJ1kM4nP6qR";
-export const awsId = "AKIAQ7XJ2MZP4KD9WTRB";
-export const pem = `-----BEGIN RSA PRIVATE KEY-----
-bm90LWEtcmVhbC1rZXk=
------END RSA PRIVATE KEY-----`;

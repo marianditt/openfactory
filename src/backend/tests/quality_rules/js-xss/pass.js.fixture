@@ -1,4 +1,0 @@
-export function render(element, name) {
-  element.textContent = name;
-  element.innerHTML = "<br>";
-}

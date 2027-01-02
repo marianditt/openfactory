@@ -1,7 +1,0 @@
-import axios from "axios";
-
-export async function load(url: string): Promise<unknown[]> {
-  const page = await fetch(url, { method: "GET" });
-  const data = await axios.get(url, { params: { page: 1 } });
-  return [page, data];
-}

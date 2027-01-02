@@ -1,5 +1,0 @@
-const yaml = require("js-yaml");
-
-export function decode(first, second) {
-  return [JSON.parse(first), yaml.safeLoad(second)];
-}

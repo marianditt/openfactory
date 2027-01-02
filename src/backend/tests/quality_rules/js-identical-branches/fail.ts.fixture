@@ -1,9 +1,0 @@
-export function choose(flag: boolean, value: number): boolean {
-  let result: number;
-  if (flag) {
-    result = value * 2;
-  } else {
-    result = value * 2;
-  }
-  return value === value && result > 0;
-}

@@ -1,2 +1,0 @@
-def find(cursor, name):
-    cursor.execute("select * from users where name = %s", (name,))

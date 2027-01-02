@@ -1,7 +1,0 @@
-from django.utils.safestring import mark_safe
-from jinja2 import Environment
-from markupsafe import Markup
-
-
-def render():
-    return Markup("<br>"), mark_safe("<hr>"), Environment(autoescape=True)

@@ -1,8 +1,0 @@
-import crypto from "crypto";
-
-export function digest(key, iv) {
-  crypto.createHash("md5");
-  crypto.createHash("sha1");
-  crypto.createCipheriv("des-cbc", key, iv);
-  crypto.createCipheriv("aes-128-ecb", key, null);
-}

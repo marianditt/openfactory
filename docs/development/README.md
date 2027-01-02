@@ -1,0 +1,30 @@
+# Development
+
+`npm ci` installs the tools. `npm run check` runs every gate:
+
+| Gate | Command |
+|---|---|
+| Format and code rules | `npm run lint` (`npm run format` repairs) |
+| Types | `npm run types` |
+| Links, anchors, criteria and their tests | `npm run docs` |
+| Tests | `npm test` |
+
+`main` accepts only pull requests that pass these gates on GitHub.
+
+## Where things belong
+
+| What | Where |
+|---|---|
+| What the product does | [Requirements](../../product/requirements/README.md) |
+| What changes next | [Roadmap](../../product/roadmap.md) and its epics |
+| Why the product is as it is | [Product decisions](../../product/decisions/README.md) |
+| Why it is built this way | [Architecture](../architecture/README.md#decisions) |
+| How to use it | [Manual](../manual/README.md) |
+
+Every fact has one home; everything else links to it. Lessons become a check, a test, a decision or a
+document.
+
+## Criteria and tests
+
+A criterion is a heading with its number in the requirements. Its test starts with the same number:
+`test('AC-1 …')`.

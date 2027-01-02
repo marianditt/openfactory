@@ -1,8 +1,0 @@
-export function load(read, send, report) {
-  try {
-    read();
-  } catch (error) {
-    report(error);
-  }
-  send().catch((error) => report(error));
-}

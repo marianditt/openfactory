@@ -1,4 +1,0 @@
-export function show(target: HTMLElement, title: string): void {
-  target.textContent = title;
-  document.write("<hr>");
-}

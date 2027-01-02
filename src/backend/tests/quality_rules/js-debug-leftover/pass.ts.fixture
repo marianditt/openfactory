@@ -1,3 +1,0 @@
-export function trace(logger: Logger, step: string): void {
-  logger.warn("step", step);
-}

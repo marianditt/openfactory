@@ -1,9 +1,0 @@
-export function visit(rows: Row[], mark: (row: Row) => void): void {
-  for (const row of rows) {
-    while (row.busy) {
-      if (row.done) {
-        mark(row);
-      }
-    }
-  }
-}

@@ -1,8 +1,0 @@
-import ssl
-
-import requests
-
-
-def fetch(url):
-    context = ssl.create_default_context()
-    return context, requests.get(url, verify=True, timeout=5)

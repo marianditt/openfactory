@@ -1,7 +1,0 @@
-export function choose(flag: boolean, value: number): number {
-  if (flag) {
-    return value * 2;
-  } else {
-    return value * 3;
-  }
-}

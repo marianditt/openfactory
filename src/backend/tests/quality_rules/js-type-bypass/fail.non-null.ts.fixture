@@ -1,6 +1,0 @@
-export function use(first?: number, callback?: () => void, last?: string) {
-  const total = first! + 1;
-  callback!();
-  const name = last!
-  return [total, name];
-}

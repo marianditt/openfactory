@@ -1,4 +1,0 @@
-export function find(db, id) {
-  db.query(`select * from users where id = ${id}`);
-  db.execute("select * from pets where id = " + id);
-}

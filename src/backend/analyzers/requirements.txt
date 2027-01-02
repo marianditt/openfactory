@@ -1,7 +1,0 @@
-# Lizard and everything it needs, each verified by checksum (pip --require-hashes).
-lizard==1.26.2 \
-    --hash=sha256:0c479896a9042a016dbc6696532ccb14a4c9331be2378eb8bea5f1d2f0cef182
-pathspec==1.1.1 \
-    --hash=sha256:a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189
-pygments==2.21.1 \
-    --hash=sha256:25abec17e464ad42ce80606a0f2f9d9097c59868e168ec41f28620c1d74f15e6

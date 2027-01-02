@@ -1,5 +1,0 @@
-import { execFileSync } from "node:child_process";
-
-export function run(folder: string): void {
-  execFileSync("du", [folder]);
-}

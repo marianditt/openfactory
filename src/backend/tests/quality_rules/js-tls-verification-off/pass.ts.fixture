@@ -1,3 +1,0 @@
-export function secure(connect: (options: object) => void): void {
-  connect({ port: 443 });
-}

@@ -1,8 +1,0 @@
-export function pick(flag, value, other, use) {
-  if (flag) {
-    use(value + 1);
-  } else {
-    use(value + 2);
-  }
-  return value === other;
-}

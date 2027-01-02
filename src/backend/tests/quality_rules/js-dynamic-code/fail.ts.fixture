@@ -1,6 +1,0 @@
-export function run(source: string): void {
-  eval(source);
-  const built = new Function("value", source);
-  setTimeout("refresh()", 250);
-  setInterval("poll(" + built.length + ")", 250);
-}

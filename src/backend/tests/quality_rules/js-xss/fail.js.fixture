@@ -1,5 +1,0 @@
-export function render(element, name) {
-  element.innerHTML = name;
-  document.write(name);
-  return createElement("div", { dangerouslySetInnerHTML: { __html: name } });
-}

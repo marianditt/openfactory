@@ -1,7 +1,0 @@
-export function load(read, send) {
-  try {
-    read();
-  } catch {
-  }
-  send().catch(() => {});
-}

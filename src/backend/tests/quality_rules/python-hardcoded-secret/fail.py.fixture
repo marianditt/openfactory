@@ -1,8 +1,0 @@
-password = "s3cr3t-Pa55w0rd-91"
-API_KEY = "q8Zr2LmN5vXc7BdT1yHj4KfW"
-client_secret = "mZ3pQ9sV6tYbN2cRfG8hJkL4"
-auth_token = "tk_9fA7bC2dE5gH8iJ1kM4nP6qR"
-AWS_ID = "AKIAQ7XJ2MZP4KD9WTRB"
-PEM = """-----BEGIN RSA PRIVATE KEY-----
-bm90LWEtcmVhbC1rZXk=
------END RSA PRIVATE KEY-----"""
