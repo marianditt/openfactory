@@ -55,3 +55,10 @@
 - **Given** a run that stopped because its review could not be completed
 - **When** the Product Owner lets it continue
 - **Then** it goes on with the review and keeps the plan and the change
+
+### AC-9 A request becomes a reviewed pull request
+
+- **State:** proven
+- **Given** a request whose first result is flawed
+- **When** the crew works on it
+- **Then** the review rejects the flaw, the crew repairs it, and a pull request shows the result
