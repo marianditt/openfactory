@@ -48,3 +48,10 @@
 - **Given** a change to the files that define the checks
 - **When** the pull request is written
 - **Then** it lists these files
+
+### AC-17 Agents cannot use the factory
+
+- **State:** proven
+- **Given** the address that the factory opens for the phone
+- **When** anything outside the Tailscale network connects, such as an agent's container
+- **Then** the connection is closed

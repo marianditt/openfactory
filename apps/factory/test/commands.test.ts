@@ -24,6 +24,8 @@ async function installation(name: string) {
     await git('commit', '--quiet', '-m', `Version ${version}`);
   };
   await mkdir(origin, { recursive: true });
+  await mkdir(join(origin, 'sandbox'));
+  await writeFile(join(origin, 'sandbox', 'Dockerfile'), '# Image\nFROM base:1@sha256:abc\n');
   await git('init', '--quiet', '--initial-branch=main');
   await release('1');
   await run('git', 'clone', '--quiet', origin, app);
@@ -39,14 +41,16 @@ async function installation(name: string) {
     launcher,
     data: join(home, 'data'),
     address: 'http://factory',
+    phone: () => 'http://phone',
     run: async (program, ...args) => {
       if (program === 'git') return run(program, ...args);
-      events.push([program, ...args.slice(0, 2)].join(' '));
+      events.push([program, ...args].join(' '));
       return '';
     },
     service: {
       start: async () => void events.push('start'),
       stop: async () => void events.push('stop'),
+      forget: async () => void events.push('forget'),
     },
     answers: async () => false,
     isHealthy: async () => !broken.has(await version()),
@@ -59,8 +63,11 @@ async function installation(name: string) {
 test('AC-40 up starts the factory and says where it is', async () => {
   const { machine, events, said, broken } = await installation('up');
   await up(machine);
-  assert.deepEqual(events, ['docker build --tag', 'stop', 'start']);
-  assert.match(said.at(-1) ?? '', /http:\/\/factory/);
+  const build = `docker build --tag openfactory-sandbox ${join(machine.app, 'sandbox')}`;
+  assert.deepEqual(events, [build, 'stop', 'start']);
+  assert.match(said.at(-1) ?? '', /http:\/\/phone/);
+  await up({ ...machine, phone: () => undefined });
+  assert.match(said.at(-1) ?? '', /http:\/\/factory.*Tailscale/s);
   broken.add('1');
   await assert.rejects(up(machine), /did not start/);
   const taken = { ...machine, answers: async () => true };
@@ -93,15 +100,19 @@ test('AC-43 an upgrade that does not work is undone', async () => {
   assert.equal(events.at(-1), 'start');
 });
 
-test('AC-44 uninstall removes the factory but keeps the runs', async () => {
-  const { machine, events, said } = await installation('uninstall');
+test('AC-44 uninstall leaves nothing behind', async () => {
+  const { machine, events } = await installation('uninstall');
   await mkdir(machine.data);
   await uninstall(machine);
-  assert.ok(!existsSync(machine.app));
-  assert.ok(!existsSync(machine.launcher));
-  assert.ok(existsSync(machine.data));
-  assert.ok(events.includes('stop'));
-  assert.ok(said.at(-1)?.includes(machine.data));
+  for (const path of [machine.app, machine.launcher, machine.data]) assert.ok(!existsSync(path));
+  assert.deepEqual(events, [
+    'stop',
+    'remove containers',
+    'forget',
+    'docker image rm --force openfactory-sandbox',
+    'docker volume rm --force openfactory-signin-claude openfactory-signin-opencode',
+    'docker builder prune --all --force --filter description~=openfactory-sandbox|base:1@sha256:abc',
+  ]);
 });
 
 test('AC-45 a copy from elsewhere is neither upgraded nor removed', async () => {
@@ -116,7 +127,7 @@ test('AC-45 a copy from elsewhere is neither upgraded nor removed', async () => 
 test('the service starts after every restart until it is stopped', async () => {
   const calls: string[] = [];
   const units = join(folder, 'units');
-  const service = new Service(units, async (...command) => {
+  const service = new Service(units, join(folder, 'linger'), async (...command) => {
     calls.push(command.join(' '));
     return '';
   });
@@ -128,4 +139,19 @@ test('the service starts after every restart until it is stopped', async () => {
   await service.stop();
   assert.ok(!existsSync(join(units, 'openfactory.service')));
   assert.ok(calls.includes('systemctl --user stop openfactory.service'));
+});
+
+test('services without a sign-in are switched off again only if the factory allowed them', async () => {
+  for (const before of ['no', 'yes']) {
+    const calls: string[] = [];
+    const note = join(folder, `lingered-${before}`);
+    const service = new Service(join(folder, 'units'), note, async (...command) => {
+      calls.push(command.join(' '));
+      return command.includes('show-user') ? before : '';
+    });
+    await service.start('/app');
+    await service.forget();
+    assert.equal(calls.includes('loginctl enable-linger'), before === 'no');
+    assert.equal(calls.includes('loginctl disable-linger'), before === 'no');
+  }
 });
