@@ -11,7 +11,13 @@ Read the code that matters. Then decide:
 A plan names the goal, the acceptance criteria in given-when-then form, the approach and the files
 involved. It is short.
 
+The title is a Conventional Commit and decides the version number. Start it with:
+
+- `feat: ` if the Product Owner can do something new, `fix: ` if something broken works again.
+- `feat!: ` or `fix!: ` if something that worked before no longer works the same way.
+- `docs: `, `refactor: `, `perf: `, `test: `, `build: ` or `chore: ` for everything else.
+
 Write `/out/answer.json` in one of these forms:
 
-    {"outcome": "planned", "title": "commit title in the imperative, at most 72 characters", "text": "the plan in Markdown"}
+    {"outcome": "planned", "title": "feat: commit title in the imperative, at most 72 characters", "text": "the plan in Markdown"}
     {"outcome": "question", "text": "the question with its options, consequences and your recommendation"}

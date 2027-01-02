@@ -12,6 +12,8 @@
 `node apps/factory/cli.ts up` runs your own copy as the service. `npm start` runs it in the terminal.
 
 `main` changes only through pull requests, and GitHub runs these gates on each one.
+Every merge becomes a release. Commit titles [decide its number](../architecture/decisions/0003-release-every-merge.md),
+so GitHub checks them too.
 
 ## Where things belong
 

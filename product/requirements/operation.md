@@ -19,7 +19,7 @@
 - **State:** proven
 - **Given** a newer version of the factory
 - **When** the Product Owner runs `openfactory upgrade`
-- **Then** the newest version runs and its changes are listed
+- **Then** the newest release runs, and its number and changes are shown
 
 ### AC-43 A failed upgrade is undone
 
@@ -48,3 +48,11 @@
 - **Given** a running factory
 - **When** its machine joins, changes or leaves a Tailscale network
 - **Then** the factory is open at the machine's current address in that network, and nowhere else
+
+### AC-47 The version says how much changed
+
+- **State:** proven
+- **Given** changes since the last release
+- **When** they are released
+- **Then** the major number rises if something works differently, the minor number if something is new,
+  and otherwise the patch number

@@ -25,8 +25,13 @@ main() {
   mkdir -p "$(dirname "$app")" "$(dirname "$launcher")"
   installed=no
   [ ! -e "$app" ] || installed=yes
-  [ "$installed" = yes ] ||
-    git clone --quiet --branch main https://github.com/marianditt/openfactory.git "$app"
+  if [ "$installed" = no ]; then
+    repository=https://github.com/marianditt/openfactory.git
+    version=$(git ls-remote --tags --refs --sort=-version:refname "$repository" 'v*' |
+      sed -n '1s|.*refs/tags/||p')
+    [ -n "$version" ] || fail 'no release was found.'
+    git -c advice.detachedHead=false clone --quiet --branch "$version" "$repository" "$app"
+  fi
   # Completions of the previous factory would suggest commands that no longer exist.
   rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/openfactory" \
     "$HOME/.zfunc/_openfactory" "$HOME/.config/fish/completions/openfactory.fish"
@@ -39,7 +44,7 @@ main() {
     "$launcher" upgrade
     return
   fi
-  echo 'OpenFactory is installed. Start it with: openfactory up'
+  echo "OpenFactory $version is installed. Start it with: openfactory up"
   case ":$PATH:" in
     *":$HOME/.local/bin:"*) ;;
     *) echo "Add $HOME/.local/bin to your PATH first." ;;
