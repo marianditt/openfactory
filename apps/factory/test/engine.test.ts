@@ -135,6 +135,24 @@ test('AC-7 work is repaired three times, and a note lets it continue', async () 
   assert.equal(store.run(run)?.status, 'done');
 });
 
+test('AC-8 a run continues with its broken step and keeps finished work', async () => {
+  let broken = true;
+  const { store, engine, add, kinds } = factory((kind) => {
+    if (kind === 'review' && broken) throw new Error('limit reached');
+    return passed;
+  });
+  const run = add();
+  await engine.start();
+  assert.equal(store.run(run)?.status, 'failed');
+
+  broken = false;
+  store.addNote(run, 'Try again');
+  store.setStatus(run, 'queued');
+  await engine.wake();
+  assert.equal(store.run(run)?.status, 'done');
+  assert.deepEqual(kinds(run).slice(-3), ['note', 'review', 'publish']);
+});
+
 test('a factory that is interrupted again and again gives up', async () => {
   const { store, engine, add } = factory(() => passed);
   const run = add();

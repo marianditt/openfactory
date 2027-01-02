@@ -21,6 +21,13 @@
 - **When** it reaches the factory
 - **Then** it is refused
 
+### AC-23 The reason of a failure is visible
+
+- **State:** proven
+- **Given** an agent program that gives up, for example because a usage limit is reached
+- **When** its step fails
+- **Then** the step shows the reason that the program gave
+
 ### AC-30 Accept a finished change
 
 - **State:** planned

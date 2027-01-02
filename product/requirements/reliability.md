@@ -48,3 +48,10 @@
 - **Given** a reviewer that always rejects
 - **When** the third attempt is rejected
 - **Then** the run stops, and a note from the Product Owner lets it continue
+
+### AC-8 A broken step does not cost finished work
+
+- **State:** proven
+- **Given** a run that stopped because its review could not be completed
+- **When** the Product Owner lets it continue
+- **Then** it goes on with the review and keeps the plan and the change

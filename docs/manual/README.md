@@ -34,8 +34,9 @@ Everyone in your Tailscale network can then use the factory. It has no user acco
 3. **Review** the finished pull request on GitHub and merge it.
 4. **Update** the factory with `git pull`, `npm run sandbox` and a restart.
 
-A run stops when its work was rejected three times or a step broke three times. Tell the crew what to
-do differently, and it continues.
+A run stops when its work was rejected three times or a step broke three times. The step shows the
+reason. Tell the crew what to do, and it continues: after a broken step with that step, otherwise
+with a new plan.
 
 ## Where your data is
 

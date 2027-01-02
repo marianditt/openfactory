@@ -30,16 +30,24 @@ const AFTER_PASS: Record<StepKind, Next> = {
   publish: { stop: 'done' },
 };
 
-/** A note from the Product Owner restores every limit, so the limits hold between two notes. */
+/**
+ * A note from the Product Owner restores every limit, so the limits hold between two notes. After a
+ * broken step the work goes on there, because nothing is wrong with the work itself. Otherwise the
+ * note may change the direction, so it leads to a new plan.
+ */
 export function next(steps: readonly Outcome[]): Next {
-  const sinceNote = steps.slice(steps.findLastIndex((step) => step.kind === 'note') + 1);
+  const note = steps.findLastIndex((step) => step.kind === 'note');
+  const sinceNote = steps.slice(note + 1);
   const count = (test: (step: Outcome) => boolean) => sinceNote.filter(test).length;
 
   if (count((step) => step.status === 'interrupted') >= MAX_INTERRUPTIONS) {
     return { stop: 'failed', reason: `The factory was interrupted ${MAX_INTERRUPTIONS} times.` };
   }
   const last = sinceNote.findLast((step) => step.status !== 'interrupted');
-  if (!last || last.kind === 'note') return { do: 'plan' };
+  if (!last || last.kind === 'note') {
+    const before = steps.slice(0, Math.max(note, 0)).findLast((step) => step.kind !== 'note');
+    return { do: before?.status === 'failed' ? (before.kind as StepKind) : 'plan' };
+  }
 
   switch (last.status) {
     case 'passed':
