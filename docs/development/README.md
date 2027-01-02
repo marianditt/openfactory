@@ -15,6 +15,13 @@
 Every merge becomes a release. Commit titles [decide its number](../architecture/decisions/0003-release-every-merge.md),
 so GitHub checks them too.
 
+## Tests never use an AI
+
+No test may spend a single token, whatever it proves. A complete run is tested with
+[scripted agents](../../apps/factory/test/stand-ins/agent.ts) in place of the models, Docker and
+GitHub. So the tests are free, repeatable and independent of accounts and usage limits. The factory and
+GitHub also run them without any AI sign-in.
+
 ## Where things belong
 
 | What | Where |
