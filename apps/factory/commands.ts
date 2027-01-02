@@ -1,0 +1,83 @@
+import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { IMAGE } from './sandbox.ts';
+import type { Run } from './service.ts';
+
+/** Everything the commands touch outside their own logic. */
+export interface Machine {
+  /** Where the running code is. */
+  app: string;
+  /** Where the installer puts the code. Only this copy may be upgraded or removed. */
+  installed: string;
+  /** The `openfactory` command itself. */
+  launcher: string;
+  data: string;
+  address: string;
+  run: Run;
+  service: { start(app: string): Promise<void>; stop(): Promise<void> };
+  /** Whether anything answers at the factory's address. */
+  answers(): Promise<boolean>;
+  /** Waits for the factory to answer, but not forever. */
+  isHealthy(): Promise<boolean>;
+  removeContainers(): Promise<void>;
+  say(text: string): void;
+}
+
+export async function up(machine: Machine): Promise<void> {
+  machine.say('Preparing the agents’ machine. The first time takes a few minutes.');
+  await machine.run('docker', 'build', '--tag', IMAGE, join(machine.app, 'sandbox'));
+  await machine.service.stop();
+  if (await machine.answers()) throw new Error(`Another program uses ${machine.address}`);
+  await machine.service.start(machine.app);
+  if (!(await machine.isHealthy())) {
+    throw new Error('OpenFactory did not start. See: journalctl --user --unit openfactory');
+  }
+  machine.say(`OpenFactory is running: ${machine.address}`);
+}
+
+export async function down(machine: Machine): Promise<void> {
+  await machine.service.stop();
+  await machine.removeContainers();
+  machine.say('OpenFactory is stopped. Unfinished runs continue after "openfactory up".');
+}
+
+export async function upgrade(machine: Machine): Promise<void> {
+  requireInstalled(machine);
+  const git = (...args: string[]) => machine.run('git', '-C', machine.app, ...args);
+  const current = await git('rev-parse', 'HEAD');
+  await git('fetch', '--quiet', 'origin', 'main');
+  const newest = await git('rev-parse', 'FETCH_HEAD');
+  if (current === newest) {
+    machine.say('OpenFactory is up to date.');
+    return;
+  }
+  const changes = await git('log', '--format=- %s', `${current}..${newest}`);
+  try {
+    await git('checkout', '--quiet', '--force', '--detach', newest);
+    await up(machine);
+  } catch (error) {
+    machine.say('The new version does not work. Returning to the previous one.');
+    await git('checkout', '--quiet', '--force', '--detach', current);
+    await up(machine);
+    throw new Error('The upgrade was undone. The previous version is running.', { cause: error });
+  }
+  machine.say(`What is new:\n${changes}`);
+}
+
+export async function uninstall(machine: Machine): Promise<void> {
+  requireInstalled(machine);
+  await down(machine);
+  await machine.run('docker', 'image', 'rm', '--force', IMAGE);
+  await rm(machine.app, { recursive: true });
+  await rm(machine.launcher, { force: true });
+  machine.say(
+    `OpenFactory is removed. Your runs and sign-ins are kept. To delete them for good:
+  rm -r "${machine.data}"
+  docker volume rm --force openfactory-signin-claude openfactory-signin-opencode`,
+  );
+}
+
+/** Protects a developer's own copy, which may hold unsaved work. */
+function requireInstalled({ app, installed }: Machine): void {
+  if (app !== installed) throw new Error(`This copy was not put here by the installer: ${app}`);
+}

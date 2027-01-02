@@ -8,9 +8,6 @@
   },
   "scripts": {
     "start": "node apps/factory/main.ts",
-    "sandbox": "docker build -t openfactory-sandbox sandbox",
-    "login:claude": "node apps/factory/login.ts claude",
-    "login:opencode": "node apps/factory/login.ts opencode",
     "format": "biome check --write .",
     "lint": "biome check --error-on-warnings .",
     "types": "tsc",

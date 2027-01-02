@@ -9,6 +9,8 @@
 | Links, anchors, criteria and their tests | `npm run docs` |
 | Tests | `npm test` |
 
+`node apps/factory/cli.ts up` runs your own copy as the service. `npm start` runs it in the terminal.
+
 `main` accepts only pull requests that pass these gates on GitHub.
 
 ## Where things belong
