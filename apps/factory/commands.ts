@@ -44,8 +44,7 @@ Connect this machine and your phone to Tailscale to use it there. Nothing else i
 }
 
 export async function down(machine: Machine): Promise<void> {
-  await machine.service.stop();
-  await machine.removeContainers();
+  await stop(machine);
   machine.say('OpenFactory is stopped. Unfinished runs continue after "openfactory up".');
 }
 
@@ -75,7 +74,7 @@ export async function upgrade(machine: Machine): Promise<void> {
 export async function uninstall(machine: Machine): Promise<void> {
   requireInstalled(machine);
   const traces = buildTraces(await readFile(join(machine.app, 'sandbox', 'Dockerfile'), 'utf8'));
-  await down(machine);
+  await stop(machine);
   await machine.service.forget();
   await machine.run('docker', 'image', 'rm', '--force', IMAGE);
   await machine.run('docker', 'volume', 'rm', '--force', ...SIGN_INS);
@@ -84,6 +83,11 @@ export async function uninstall(machine: Machine): Promise<void> {
   await rm(machine.app, { recursive: true });
   await rm(machine.launcher, { force: true });
   machine.say('OpenFactory is removed, with all its runs and sign-ins.');
+}
+
+async function stop(machine: Machine): Promise<void> {
+  await machine.service.stop();
+  await machine.removeContainers();
 }
 
 /** Protects a developer's own copy, which may hold unsaved work. */

@@ -101,10 +101,11 @@ test('AC-43 an upgrade that does not work is undone', async () => {
 });
 
 test('AC-44 uninstall leaves nothing behind', async () => {
-  const { machine, events } = await installation('uninstall');
+  const { machine, events, said } = await installation('uninstall');
   await mkdir(machine.data);
   await uninstall(machine);
   for (const path of [machine.app, machine.launcher, machine.data]) assert.ok(!existsSync(path));
+  assert.deepEqual(said, ['OpenFactory is removed, with all its runs and sign-ins.']);
   assert.deepEqual(events, [
     'stop',
     'remove containers',
