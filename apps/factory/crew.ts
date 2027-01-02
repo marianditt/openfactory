@@ -33,3 +33,21 @@ export function command({ id, program }: Model): string[] {
       : `opencode run --standalone --auto --format json -m ${id} "$(cat /in/prompt.md)" < /dev/null`;
   return ['sh', '-c', script];
 }
+
+const MAX_COMPLAINT = 500;
+
+/** Finds why an agent program gave up, in its own words: both report errors as lines of JSON. */
+export function complaint(log: string): string {
+  for (const line of log.split('\n').reverse()) {
+    if (!line.startsWith('{')) continue;
+    try {
+      const event = JSON.parse(line);
+      const message =
+        event.type === 'error' ? event.error?.message : event.is_error && event.result;
+      if (typeof message === 'string' && message) return message.slice(0, MAX_COMPLAINT);
+    } catch {
+      // A program that was cut off leaves half a line.
+    }
+  }
+  return 'It gave no reason. The log has the details.';
+}

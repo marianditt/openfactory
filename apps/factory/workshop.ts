@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { type Role, readAnswerFile } from './answer.ts';
-import { command, model } from './crew.ts';
+import { command, complaint, model } from './crew.ts';
 import type { Workshop } from './engine.ts';
 import type { StepKind } from './flow.ts';
 import { Repository } from './repository.ts';
@@ -112,6 +112,7 @@ export class ContainerWorkshop implements Workshop {
       [instructions, rules, history(task.run, task.steps)].join('\n\n'),
     );
     const chosen = model(modelId);
+    const log = join(task.folder, 'log.txt');
     const code = await inSandbox({
       name: task.name,
       command: command(chosen),
@@ -122,11 +123,12 @@ export class ContainerWorkshop implements Workshop {
         signIn(chosen.program),
       ],
       network: true,
-      log: join(task.folder, 'log.txt'),
+      log,
       stop: task.stop,
     });
-    if (code !== 0)
-      throw new Error(`${chosen.label} stopped with an error. The log has the details.`);
+    if (code !== 0) {
+      throw new Error(`${chosen.label} stopped: ${complaint(await readFile(log, 'utf8'))}`);
+    }
     return readAnswerFile(role, join(output, 'answer.json'));
   }
 

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { readAnswer, readAnswerFile } from '../answer.ts';
-import { command, MODELS } from '../crew.ts';
+import { command, complaint, MODELS } from '../crew.ts';
 import { Repository } from '../repository.ts';
 import { type Run, Store } from '../store.ts';
 import { history, isForbidden, isGate, pullRequest } from '../workshop.ts';
@@ -133,4 +133,13 @@ test('every model has a command for its agent program', () => {
     const name = model.program === 'claude' ? model.id.slice('claude/'.length) : model.id;
     assert.match(command(model).join(' '), new RegExp(`^sh -c ${model.program} .*${name}`));
   }
+});
+
+test('AC-23 the reason of a failure is visible', () => {
+  const start = '{"type":"step_start"}\n';
+  const limit = '{"type":"error","error":{"message":"Limit reached"}}\n';
+  const signIn = '{"type":"result","is_error":true,"result":"Not logged in"}\n{"half';
+  assert.equal(complaint(start + limit), 'Limit reached');
+  assert.equal(complaint(start + signIn), 'Not logged in');
+  assert.match(complaint(start), /no reason/);
 });
