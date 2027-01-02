@@ -6,3 +6,4 @@ is **planned** and has none yet. `npm run docs` verifies this.
 - [Reliability](reliability.md)
 - [Safety and evidence](safety.md)
 - [Cockpit](cockpit.md)
+- [Operation](operation.md)

@@ -18,6 +18,7 @@ GitHub, calls Claude Code or OpenCode, and publishes pull requests.
 | [Crew](../../apps/factory/crew.ts) | Knows the models and how to start both agent programs |
 | [Sandbox](../../apps/factory/sandbox.ts) | Runs commands in disposable containers |
 | [Repository](../../apps/factory/repository.ts) | Keeps a run's copy of the product and publishes it |
+| [Commands](../../apps/factory/commands.ts) | Start, stop, upgrade and remove the factory as a [service](../../apps/factory/service.ts) |
 | [Server](../../apps/factory/server.ts) | Serves the [cockpit](../../apps/factory/web/app.js) |
 
 ## A run
