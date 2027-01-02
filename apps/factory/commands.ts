@@ -1,6 +1,6 @@
-import { rm } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { IMAGE } from './sandbox.ts';
+import { buildTraces, IMAGE, SIGN_INS } from './sandbox.ts';
 import type { Run } from './service.ts';
 
 /** Everything the commands touch outside their own logic. */
@@ -13,8 +13,10 @@ export interface Machine {
   launcher: string;
   data: string;
   address: string;
+  /** The address for the phone, if this machine is in a Tailscale network. */
+  phone(): string | undefined;
   run: Run;
-  service: { start(app: string): Promise<void>; stop(): Promise<void> };
+  service: { start(app: string): Promise<void>; stop(): Promise<void>; forget(): Promise<void> };
   /** Whether anything answers at the factory's address. */
   answers(): Promise<boolean>;
   /** Waits for the factory to answer, but not forever. */
@@ -32,7 +34,13 @@ export async function up(machine: Machine): Promise<void> {
   if (!(await machine.isHealthy())) {
     throw new Error('OpenFactory did not start. See: journalctl --user --unit openfactory');
   }
-  machine.say(`OpenFactory is running: ${machine.address}`);
+  const phone = machine.phone();
+  machine.say(
+    phone
+      ? `OpenFactory is running. Open it on your phone or computer: ${phone}`
+      : `OpenFactory is running, but only on this machine: ${machine.address}
+Connect this machine and your phone to Tailscale to use it there. Nothing else is needed.`,
+  );
 }
 
 export async function down(machine: Machine): Promise<void> {
@@ -66,15 +74,16 @@ export async function upgrade(machine: Machine): Promise<void> {
 
 export async function uninstall(machine: Machine): Promise<void> {
   requireInstalled(machine);
+  const traces = buildTraces(await readFile(join(machine.app, 'sandbox', 'Dockerfile'), 'utf8'));
   await down(machine);
+  await machine.service.forget();
   await machine.run('docker', 'image', 'rm', '--force', IMAGE);
+  await machine.run('docker', 'volume', 'rm', '--force', ...SIGN_INS);
+  await machine.run('docker', 'builder', 'prune', '--all', '--force', '--filter', traces);
+  await rm(machine.data, { recursive: true, force: true });
   await rm(machine.app, { recursive: true });
   await rm(machine.launcher, { force: true });
-  machine.say(
-    `OpenFactory is removed. Your runs and sign-ins are kept. To delete them for good:
-  rm -r "${machine.data}"
-  docker volume rm --force openfactory-signin-claude openfactory-signin-opencode`,
-  );
+  machine.say('OpenFactory is removed, with all its runs and sign-ins.');
 }
 
 /** Protects a developer's own copy, which may hold unsaved work. */

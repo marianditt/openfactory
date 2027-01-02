@@ -10,22 +10,22 @@ GitHub.
 
 | Command | What it does |
 |---|---|
-| `openfactory up` | Starts the factory, now and after every restart of the machine |
+| `openfactory up` | Starts the factory, now and after every restart of the machine, and shows its address |
 | `openfactory down` | Stops it. Unfinished runs continue after the next start |
 | `openfactory upgrade` | Switches to the newest version, or back if that does not work |
-| `openfactory uninstall` | Removes the factory, but keeps your runs and sign-ins |
+| `openfactory uninstall` | Removes the factory completely, **with your runs and sign-ins**. Pull requests stay on GitHub |
 | `openfactory login claude` | Signs in to Claude. `login opencode` is for paid OpenCode models |
 
 The free OpenCode models need no account. Their providers may learn from the code they see.
 
 ## Use it on your phone
 
-The factory listens only on its own machine. [Tailscale](https://tailscale.com/kb/1312/serve) brings
-it to your phone, encrypted:
+Connect the machine and your phone to the same [Tailscale](https://tailscale.com/download) network.
+Then open the address that `openfactory up` shows, such as `http://100.101.102.103:4100`. Nothing else
+needs to be set up. Tailscale encrypts the connection.
 
-    tailscale serve --bg 4100
-
-Everyone in your Tailscale network can then use the factory. It has no user accounts.
+The factory has no user accounts: everyone in your Tailscale network can use it. Nobody else can
+reach it, and the machine's public address does not work.
 
 ## Work with it
 
@@ -41,4 +41,4 @@ with a new plan.
 
 ## Where your data is
 
-Everything about your runs is in `~/.local/state/openfactory`. Nothing in it is ever deleted.
+Everything about your runs is in `~/.local/state/openfactory`. Only `openfactory uninstall` deletes it.

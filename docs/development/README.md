@@ -11,7 +11,7 @@
 
 `node apps/factory/cli.ts up` runs your own copy as the service. `npm start` runs it in the terminal.
 
-`main` accepts only pull requests that pass these gates on GitHub.
+`main` changes only through pull requests, and GitHub runs these gates on each one.
 
 ## Where things belong
 

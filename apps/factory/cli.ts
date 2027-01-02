@@ -2,8 +2,9 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { down, type Machine, uninstall, up, upgrade } from './commands.ts';
-import { ADDRESS, DATA } from './environment.ts';
+import { ADDRESS, DATA, PORT } from './environment.ts';
 import { login } from './login.ts';
+import { phoneAddress } from './phone.ts';
 import { removeLeftovers } from './sandbox.ts';
 import { run, Service } from './service.ts';
 
@@ -14,14 +15,18 @@ const HELP = `Usage: openfactory <command>
   up                       Start OpenFactory, now and after every restart
   down                     Stop it
   upgrade                  Switch to the newest version
-  uninstall                Remove it, but keep your runs
+  uninstall                Remove it completely, with its runs and sign-ins
   login claude|opencode    Sign in to an AI account`;
 
 const home = homedir();
 const config = process.env.XDG_CONFIG_HOME ?? join(home, '.config');
 
-const answers = async () =>
-  (await fetch(`${ADDRESS}/api/runs`).catch(() => undefined))?.ok ?? false;
+const answersAt = async (address: string) =>
+  (await fetch(`${address}/api/runs`).catch(() => undefined))?.ok ?? false;
+const phone = () => {
+  const address = phoneAddress();
+  return address && `http://${address}:${PORT}`;
+};
 
 const machine: Machine = {
   app: join(import.meta.dirname, '..', '..'),
@@ -29,13 +34,14 @@ const machine: Machine = {
   launcher: join(home, '.local', 'bin', 'openfactory'),
   data: DATA,
   address: ADDRESS,
+  phone,
   run,
-  service: new Service(join(config, 'systemd', 'user')),
-  answers,
+  service: new Service(join(config, 'systemd', 'user'), join(DATA, 'enabled-linger')),
+  answers: () => answersAt(ADDRESS),
   async isHealthy() {
     for (let second = 0; second < START_SECONDS; second++) {
       await setTimeout(1000);
-      if (await answers()) return true;
+      if ((await answersAt(ADDRESS)) && (await answersAt(phone() ?? ADDRESS))) return true;
     }
     return false;
   },

@@ -19,7 +19,17 @@ GitHub, calls Claude Code or OpenCode, and publishes pull requests.
 | [Sandbox](../../apps/factory/sandbox.ts) | Runs commands in disposable containers |
 | [Repository](../../apps/factory/repository.ts) | Keeps a run's copy of the product and publishes it |
 | [Commands](../../apps/factory/commands.ts) | Start, stop, upgrade and remove the factory as a [service](../../apps/factory/service.ts) |
-| [Server](../../apps/factory/server.ts) | Serves the [cockpit](../../apps/factory/web/app.js) |
+| [Server](../../apps/factory/server.ts) | Serves the [cockpit](../../apps/factory/web/app.js) and its API |
+| [Phone entrance](../../apps/factory/phone.ts) | Opens the server to the Tailscale network |
+
+## Addresses
+
+One process serves everything on port 4100: the cockpit at `/` and its API below `/api/`.
+
+| Address | Who can connect |
+|---|---|
+| `127.0.0.1:4100` | Programs on the same machine |
+| The machine's Tailscale address, port 4100 | Devices in the Tailscale network |
 
 ## A run
 
@@ -38,6 +48,7 @@ Only the builder can change the product's files.
 - Containers have no privileges. Checks also have no network.
 - Git's own directory stays outside the agents' reach.
 - The GitHub account stays on the host.
+- Agents cannot use the factory: both addresses refuse their containers.
 
 **Known gaps**
 

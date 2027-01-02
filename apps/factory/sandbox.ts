@@ -19,6 +19,17 @@ export interface Job {
 /** The volume that keeps one agent program's sign-in. Only that program's containers mount it. */
 export const signIn = (program: Program) => `openfactory-signin-${program}:/signin`;
 
+export const SIGN_INS = ['openfactory-signin-claude', 'openfactory-signin-opencode'];
+
+/**
+ * Finds what Docker keeps from building the image: its steps, which carry the image's name, and its
+ * base. Docker itself spares whatever another build still needs.
+ */
+export function buildTraces(dockerfile: string): string {
+  const base = /^FROM (\S+)/m.exec(dockerfile)?.[1];
+  return `description~=${IMAGE}|${base}`;
+}
+
 /** No privileges, no host access beyond the named volumes, and a share of a small machine. */
 export const LIMITS = [
   '--cap-drop=ALL',
